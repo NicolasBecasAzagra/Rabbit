@@ -648,6 +648,36 @@ jobs:
           grep -q "^INFER tok_per_s " infer-boot.log
           grep -qxF "Rabbit: boot OK" infer-boot.log
 
+      - name: Boot the inference runtime from a GGUF file in the guest
+        run: |
+          # The same synthetic weights, written as a GGUF file in F32, with no
+          # safetensors file in the archive. The gate is that the runtime reads
+          # the GGUF file and generates the tokens of the step before. It does
+          # not cover the quantized types inside the guest.
+          make infer-gguf-initramfs
+          set +e
+          timeout 300 qemu-system-x86_64 -M q35 -cpu Skylake-Client -m 1024M \
+            -kernel "$(make -s print-kernel-path)" \
+            -initrd rabbit-infer/initramfs-gguf.cpio \
+            -display none -monitor none -no-reboot \
+            -serial file:infer-gguf.log \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          status=$?
+          echo "QEMU exit status: $status"
+          set -e
+          cat infer-gguf.log
+          test "$status" -eq 33
+          tr -d '\r' < infer-gguf.log > infer-gguf-boot.log
+          grep -q "^INFER model=/model.gguf weights=F32 " infer-gguf-boot.log
+          grep -q "^INFER OK" infer-gguf-boot.log
+          grep -qxF "Rabbit: boot OK" infer-gguf-boot.log
+          # One line in each log: grep -F reads a text of several lines as
+          # several patterns, and any one of them would pass.
+          test "$(grep -c '^INFER tokens ' infer-boot.log)" -eq 1
+          test "$(grep -c '^INFER tokens ' infer-gguf-boot.log)" -eq 1
+          tokens="$(grep '^INFER tokens ' infer-boot.log)"
+          grep -qxF "$tokens" infer-gguf-boot.log
+
       - name: Run the agent loop in the guest
         run: |
           # The agent is the fourth program: it asks the model for a tool

@@ -134,7 +134,7 @@ QEMU_FLAGS := -M q35 -m 512M \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-smp test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-smp test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate agent agent-initramfs agent-net-initramfs run-infer quantize
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -217,6 +217,23 @@ infer-model:
 # the model, vocabulary and config the runtime opens by path.
 infer-initramfs: infer infer-model
 	EXTRA_DIR=$(INFER_MODEL_DIR) bench/mkinitramfs.sh $(INFER_INITRAMFS) $(INFER_ELF)
+
+# The same runtime with the same synthetic weights as a GGUF file and no
+# safetensors file. The model is written and staged under TARGET_DIR, never in
+# INFER_MODEL_DIR, which can hold a real checkpoint.
+INFER_GGUF_MODEL := $(TARGET_DIR)/infer-gguf/model
+INFER_GGUF_STAGE := $(TARGET_DIR)/infer-gguf/stage
+INFER_GGUF_INITRAMFS := $(INFER_DIR)/initramfs-gguf.cpio
+
+infer-gguf-initramfs: infer
+	$(CARGO) run --release --manifest-path $(INFER_DIR)/Cargo.toml \
+		--target $(HOST_TARGET) --target-dir $(TARGET_DIR)/infer-host \
+		--bin rabbit-infer-gen -- --out $(INFER_GGUF_MODEL) --gguf
+	rm -rf $(INFER_GGUF_STAGE)
+	mkdir -p $(INFER_GGUF_STAGE)
+	cp $(INFER_GGUF_MODEL)/model.gguf $(INFER_GGUF_MODEL)/vocab.json \
+		$(INFER_GGUF_MODEL)/config.json $(INFER_GGUF_STAGE)/
+	EXTRA_DIR=$(INFER_GGUF_STAGE) bench/mkinitramfs.sh $(INFER_GGUF_INITRAMFS) $(INFER_ELF)
 
 # The tool calling agent over the runtime, built with the same rust-lld recipe
 # and packed with the same model. The default task reads /vocab.json from the
