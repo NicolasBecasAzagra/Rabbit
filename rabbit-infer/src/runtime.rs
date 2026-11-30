@@ -213,6 +213,74 @@ fn load_config(path: &str) -> Result<Config> {
     }
 }
 
+/// Load the vocabulary and the model over an open file, then log what was
+/// loaded.
+fn load_model<'a>(
+    file: &'a ModelFile,
+    config: &Config,
+    paths: &Paths,
+) -> Result<(Vocab, Model<'a>)> {
+    let vocab = {
+        let bytes = read_file(&paths.vocab)?;
+        Vocab::parse(&bytes)?
+    };
+    let model = Model::new(file, config)?;
+    let dims = model.dims();
+    if !vocab.covers(dims.vocab) {
+        return Err(Error::new(format!(
+            "runtime: vocab.json does not cover the {} ids the model expects",
+            dims.vocab
+        )));
+    }
+
+    println!(
+        "INFER model={} weights={} tensors={}",
+        paths.model,
+        model.weight_dtype(),
+        model.tensor_count()
+    );
+    println!(
+        "INFER map huge={} bytes={}",
+        file.huge_pages_requested(),
+        file.mapped_len()
+    );
+    println!("INFER source {}", config.provenance());
+    for line in kernel_lines(matvec::active(), matvec::detected(), matvec::kernel_name()) {
+        println!("{line}");
+    }
+    println!(
+        "INFER dims hidden={} layers={} q_heads={} kv_heads={} head_dim={} ffn={} vocab={} eps={} rope_theta={} rope={} tie={} eos={}",
+        dims.hidden,
+        dims.layers,
+        dims.q_heads,
+        dims.kv_heads,
+        dims.head_dim,
+        dims.ffn,
+        dims.vocab,
+        dims.eps,
+        dims.rope_theta,
+        if dims.rope_interleaved {
+            "interleaved"
+        } else {
+            "split-half"
+        },
+        dims.tie_word_embeddings,
+        dims.eos_token_id
+    );
+    Ok((vocab, model))
+}
+
+/// The `INFER pinned` line of one pin attempt.
+fn print_pin(pinned: core::result::Result<usize, i64>, pin_seconds: f64) {
+    match pinned {
+        Ok(bytes) => println!("INFER pinned bytes={bytes} ms={:.3}", pin_seconds * 1000.0),
+        Err(error) => println!(
+            "INFER pinned bytes=0 error={error} ms={:.3}",
+            pin_seconds * 1000.0
+        ),
+    }
+}
+
 /// Generate up to `count` tokens, using the prompt from the config or the baked
 /// reference prompt.
 pub fn generate(count: usize) -> Result<Generation> {
@@ -323,53 +391,7 @@ impl Server {
         println!("INFER root source={} path={}", root_source, paths.root);
         let config = load_config(&paths.config)?;
         let file = Box::leak(Box::new(ModelFile::open(&paths.model)?));
-        let vocab = {
-            let bytes = read_file(&paths.vocab)?;
-            Vocab::parse(&bytes)?
-        };
-        let model = Model::new(file, &config)?;
-        let dims = model.dims();
-        if !vocab.covers(dims.vocab) {
-            return Err(Error::new(format!(
-                "runtime: vocab.json does not cover the {} ids the model expects",
-                dims.vocab
-            )));
-        }
-
-        println!(
-            "INFER model={} weights={} tensors={}",
-            paths.model,
-            model.weight_dtype(),
-            model.tensor_count()
-        );
-        println!(
-            "INFER map huge={} bytes={}",
-            file.huge_pages_requested(),
-            file.mapped_len()
-        );
-        println!("INFER source {}", config.provenance());
-        for line in kernel_lines(matvec::active(), matvec::detected(), matvec::kernel_name()) {
-            println!("{line}");
-        }
-        println!(
-            "INFER dims hidden={} layers={} q_heads={} kv_heads={} head_dim={} ffn={} vocab={} eps={} rope_theta={} rope={} tie={} eos={}",
-            dims.hidden,
-            dims.layers,
-            dims.q_heads,
-            dims.kv_heads,
-            dims.head_dim,
-            dims.ffn,
-            dims.vocab,
-            dims.eps,
-            dims.rope_theta,
-            if dims.rope_interleaved {
-                "interleaved"
-            } else {
-                "split-half"
-            },
-            dims.tie_word_embeddings,
-            dims.eos_token_id
-        );
+        let (vocab, model) = load_model(file, &config, &paths)?;
 
         let start = Instant::now();
         let pinned = file.pin();
@@ -391,16 +413,7 @@ impl Server {
 
     /// Print the pin line once and remember that it was printed.
     fn report_pin(&mut self) {
-        match self.pinned {
-            Ok(bytes) => println!(
-                "INFER pinned bytes={bytes} ms={:.3}",
-                self.pin_seconds * 1000.0
-            ),
-            Err(error) => println!(
-                "INFER pinned bytes=0 error={error} ms={:.3}",
-                self.pin_seconds * 1000.0
-            ),
-        }
+        print_pin(self.pinned, self.pin_seconds);
         self.pin_reported = true;
     }
 
@@ -459,53 +472,7 @@ fn generate_with_prompt(
     }
 
     let file = ModelFile::open(&paths.model)?;
-    let vocab = {
-        let bytes = read_file(&paths.vocab)?;
-        Vocab::parse(&bytes)?
-    };
-    let model = Model::new(&file, config)?;
-    let dims = model.dims();
-    if !vocab.covers(dims.vocab) {
-        return Err(Error::new(format!(
-            "runtime: vocab.json does not cover the {} ids the model expects",
-            dims.vocab
-        )));
-    }
-
-    println!(
-        "INFER model={} weights={} tensors={}",
-        paths.model,
-        model.weight_dtype(),
-        model.tensor_count()
-    );
-    println!(
-        "INFER map huge={} bytes={}",
-        file.huge_pages_requested(),
-        file.mapped_len()
-    );
-    println!("INFER source {}", config.provenance());
-    for line in kernel_lines(matvec::active(), matvec::detected(), matvec::kernel_name()) {
-        println!("{line}");
-    }
-    println!(
-        "INFER dims hidden={} layers={} q_heads={} kv_heads={} head_dim={} ffn={} vocab={} eps={} rope_theta={} rope={} tie={} eos={}",
-        dims.hidden,
-        dims.layers,
-        dims.q_heads,
-        dims.kv_heads,
-        dims.head_dim,
-        dims.ffn,
-        dims.vocab,
-        dims.eps,
-        dims.rope_theta,
-        if dims.rope_interleaved {
-            "interleaved"
-        } else {
-            "split-half"
-        },
-        dims.tie_word_embeddings,
-        dims.eos_token_id
-    );
+    let (vocab, model) = load_model(&file, config, paths)?;
     println!(
         "INFER prompt={} tokens source={}",
         prompt.len(),
@@ -518,13 +485,7 @@ fn generate_with_prompt(
     let start = Instant::now();
     let pinned = file.pin();
     let pin_seconds = start.elapsed().as_secs_f64();
-    match pinned {
-        Ok(bytes) => println!("INFER pinned bytes={bytes} ms={:.3}", pin_seconds * 1000.0),
-        Err(error) => println!(
-            "INFER pinned bytes=0 error={error} ms={:.3}",
-            pin_seconds * 1000.0
-        ),
-    }
+    print_pin(pinned, pin_seconds);
     generate_session(prompt, count, grammar, config, &vocab, &model, start)
 }
 
