@@ -45,6 +45,32 @@ jobs:
       - name: Host tests
         run: make test
 
+      - name: Golden tokens of llama.cpp
+        run: |
+          # The tests of `golden_compare` again, to show the GOLDEN lines that
+          # `make test` captures. The target and its directory are the ones of
+          # `make test`, so nothing is built again. The default shell has no
+          # pipefail, and without it a failed test would be lost in the pipe.
+          set -o pipefail
+          cargo test --manifest-path rabbit-infer/Cargo.toml --lib \
+            --target "$(rustc -vV | sed -n 's/^host: //p')" \
+            --target-dir "$HOME/.cache/rabbit/target/infer-host" \
+            golden_compare -- --nocapture --test-threads=1 \
+            | tee "$RUNNER_TEMP/golden.log"
+          # The first line a test prints follows its name on the same line. The
+          # step fails unless every synthetic file printed its summary, so a
+          # test that is removed, ignored or filtered out does not go unseen.
+          for file in synth-f32 synth-Q8_0 synth-Q4_K_M; do
+            grep -q "GOLDEN file=$file\.gguf prompts=" "$RUNNER_TEMP/golden.log"
+          done
+          grep 'GOLDEN ' "$RUNNER_TEMP/golden.log" \
+            | sed -E 's/^test [^ ]+ \.\.\. //' > "$RUNNER_TEMP/golden-lines.log"
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/golden-lines.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Linux policy on this runner
         env:
           # The runner is known to have Landlock, so a kernel that does not
