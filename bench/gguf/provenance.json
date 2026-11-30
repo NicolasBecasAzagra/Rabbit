@@ -35,9 +35,17 @@
   "llama-quantize smollm2-135m-f16.gguf smollm2-135m-Q8_0.gguf Q8_0",
   "llama-quantize smollm2-135m-f16.gguf smollm2-135m-Q4_K_M.gguf Q4_K_M",
   "llama_golden MODEL.gguf 32 prompts.txt > golden-MODEL.json",
+  "rabbit-infer-gen --gguf --hidden 256 --ffn 384 --heads 4 --kv-heads 2 --vocab 512 --layers 4 --out DIR && cp DIR/model.gguf synth-f32.gguf",
   "llama-quantize synth-f32.gguf synth-Q8_0.gguf Q8_0",
   "llama-quantize synth-f32.gguf synth-Q4_K_M.gguf Q4_K_M",
   "python dump_reference.py --gguf-py llama.cpp/gguf-py --out ref FILES"
+ ],
+ "unverified_commands": [
+  {
+   "output": "synthetic/golden-f32.json",
+   "command": "llama_golden synth-f32.gguf 32 synthetic/prompts.txt > golden-f32.json",
+   "status": "UNVERIFIED: the command was not recorded when the file was made, and it has not been reproduced yet"
+  }
  ],
  "sha256_of_gguf_files": {
   "smollm2-135m-f16.gguf": "9609650ae534c9294ae4853fb10c8332db98181373067cbd7bd366126acb6463",

@@ -143,10 +143,10 @@ noise and with it its excuse. The cap is chosen by the `weights` of the run docu
 (`quantized` when any matrix of the model is quantized, `float` otherwise) and its
 `mode` (`plain` or `emulate-llama`) is printed with it. The cap is twice the largest
 relative noise of the emulated real quantized files (4.2%): 8.5% rounded up, and for
-float files 7e-4. The right synthetic readings are at about 1.1%; the synthetic
-`Q4_K_M` file with the split half RoPE (the negative control) is at 10.1% (emulated
-10.7%) on the Mac, which is only 1.2 times the cap, so the tests do not rely on that
-factor: they assert that it is more than 5 times noisier than the right reading and
+float files 7e-4. The right readings of the quantized synthetic files are at about
+1.1%; the synthetic `Q4_K_M` file with the split half RoPE (the negative control) is
+at 10.1% (emulated 10.7%) on the Mac, which is only 1.2 times the cap, so the tests
+do not rely on that factor: they assert that it is more than 5 times noisier than the right reading and
 that at least two of its first mismatches are not near ties by the yardstick of the
 right reading. The cap and the near tie window were chosen on that Mac and are
 re-checked by the CI on x86 Linux; if one flips there, re-measure on both before
@@ -178,7 +178,23 @@ python dump_reference.py --gguf-py path/gguf-py --out ref smollm2-135m-Q8_0.gguf
 ```
 
 The synthetic F32 file is written by the repository and must hash to the value in
-`provenance.json` (`rabbit-infer-gen`, the command above) before it is quantized.
+`provenance.json` before it is quantized. It is the `model.gguf` that this writes:
+
+```sh
+rabbit-infer-gen --gguf --hidden 256 --ffn 384 --heads 4 --kv-heads 2 --vocab 512 --layers 4 --out DIR
+cp DIR/model.gguf synth-f32.gguf
+```
+
+A unit test of `rabbit-infer` (`cargo test`) builds the same file in memory,
+checks that hash and compares Rabbit's tokens on it with
+`synthetic/golden-f32.json`.
+
+The command of `synthetic/golden-f32.json` was not recorded when the file was made.
+This one is **UNVERIFIED**: it has not been reproduced yet.
+
+```sh
+llama_golden synth-f32.gguf 32 synthetic/prompts.txt > golden-f32.json
+```
 
 ## What this does not show
 
