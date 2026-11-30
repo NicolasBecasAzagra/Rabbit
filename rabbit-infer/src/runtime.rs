@@ -26,7 +26,13 @@
 //! complete or the grammar cannot continue. The plain [`generate`] path is the
 //! unchanged greedy sample.
 //!
-//! The three files live at the initramfs root in the guest. A native run sets
+//! The model is `model.safetensors`, or `model.gguf` when there is no
+//! `safetensors` file ([`choose_model`]). A `safetensors` model takes its
+//! architecture from `config.json`. A GGUF model takes it from its own metadata,
+//! and an optional `config.json` adds only `prompt_ids` and `expected_tokens`.
+//! The vocabulary is `vocab.json` for both: the GGUF tokenizer is not read.
+//!
+//! The files live at the initramfs root in the guest. A native run sets
 //! `RABBIT_INFER_ROOT` to the directory that holds them, and the
 //! `INFER root source=...` line says whether the root came from the
 //! environment or from the guest. The environment is read once, before the
@@ -46,7 +52,7 @@ use crate::grammar::{Grammar, State};
 use crate::mapping::{open_readonly, open_readonly_optional};
 use crate::matvec;
 use crate::model::{Dims, Model, ModelFile};
-use crate::paths::{parse_path_request, resolve, Paths};
+use crate::paths::{choose_model, parse_path_request, resolve, ModelChoice, Paths};
 use crate::reference;
 use crate::vocab::Vocab;
 
@@ -213,6 +219,41 @@ fn load_config(path: &str) -> Result<Config> {
     }
 }
 
+/// Load the config of a GGUF run and say where every value came from.
+fn load_gguf_config(file: &ModelFile, path: &str) -> Result<Config> {
+    let metadata = file
+        .gguf_config()
+        .ok_or_else(|| Error::new("runtime: the GGUF file has no config"))?;
+    let bytes = read_optional(path)?;
+    if bytes.is_some() {
+        println!("INFER config={path} gguf model, only prompt_ids and expected_tokens are read");
+    } else {
+        println!("INFER config={path} missing, using the gguf metadata");
+    }
+    metadata.with_run_fields(bytes.as_deref())
+}
+
+/// Pick the model file, open it and load the config that describes it.
+///
+/// The files are only opened to see whether they exist, and any error other
+/// than a missing file stops the run. The GGUF file is not looked at when the
+/// `safetensors` file exists.
+fn open_model(paths: &Paths) -> Result<(ModelFile, Config)> {
+    let safetensors = open_readonly_optional(&paths.model)?.is_some();
+    let gguf = !safetensors && open_readonly_optional(&paths.gguf)?.is_some();
+    match choose_model(safetensors, gguf).map_err(Error::new)? {
+        ModelChoice::Safetensors => {
+            let config = load_config(&paths.config)?;
+            Ok((ModelFile::open(&paths.model)?, config))
+        }
+        ModelChoice::Gguf => {
+            let file = ModelFile::open_gguf(&paths.gguf)?;
+            let config = load_gguf_config(&file, &paths.config)?;
+            Ok((file, config))
+        }
+    }
+}
+
 /// Load the vocabulary and the model over an open file, then log what was
 /// loaded.
 fn load_model<'a>(
@@ -233,9 +274,14 @@ fn load_model<'a>(
         )));
     }
 
+    let path = if file.gguf_config().is_some() {
+        &paths.gguf
+    } else {
+        &paths.model
+    };
     println!(
         "INFER model={} weights={} tensors={}",
-        paths.model,
+        path,
         model.weight_dtype(),
         model.tensor_count()
     );
@@ -301,12 +347,12 @@ pub fn generate_with(count: usize, grammar: Option<&Grammar>) -> Result<Generati
     let (paths, root_source) = resolve()?;
     apply_path_request(&paths)?;
     println!("INFER root source={} path={}", root_source, paths.root);
-    let config = load_config(&paths.config)?;
+    let (file, config) = open_model(&paths)?;
     let (prompt, source) = match config.prompt_ids.as_deref() {
         Some(ids) => (ids, "config"),
         None => (BAKED_PROMPT_IDS.as_slice(), "baked"),
     };
-    generate_with_prompt(prompt, source, count, &config, &paths, grammar)
+    generate_with_prompt(prompt, source, count, &config, &file, &paths, grammar)
 }
 
 /// Generate from a prompt the caller built, optionally constrained by a
@@ -389,8 +435,8 @@ impl Server {
         let (paths, root_source) = resolve()?;
         apply_path_request(&paths)?;
         println!("INFER root source={} path={}", root_source, paths.root);
-        let config = load_config(&paths.config)?;
-        let file = Box::leak(Box::new(ModelFile::open(&paths.model)?));
+        let (file, config) = open_model(&paths)?;
+        let file = Box::leak(Box::new(file));
         let (vocab, model) = load_model(file, &config, &paths)?;
 
         let start = Instant::now();
@@ -464,6 +510,7 @@ fn generate_with_prompt(
     prompt_source: &str,
     count: usize,
     config: &Config,
+    file: &ModelFile,
     paths: &Paths,
     grammar: Option<&Grammar>,
 ) -> Result<Generation> {
@@ -471,8 +518,7 @@ fn generate_with_prompt(
         return Err(Error::new("runtime: the prompt is empty"));
     }
 
-    let file = ModelFile::open(&paths.model)?;
-    let (vocab, model) = load_model(&file, config, paths)?;
+    let (vocab, model) = load_model(file, config, paths)?;
     println!(
         "INFER prompt={} tokens source={}",
         prompt.len(),

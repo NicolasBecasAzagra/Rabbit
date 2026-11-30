@@ -12,9 +12,8 @@
 //! This module has no I/O and no architecture specific code, so the path rules
 //! are tested on the host.
 //!
-//! [`choose_model`] and [`Paths::gguf`] are not wired into `runtime.rs` yet: the
-//! runtime still opens only the `safetensors` model. That is intended for this
-//! step, which only reads GGUF files.
+//! `runtime.rs` opens the file [`choose_model`] picks: [`Paths::model`], or
+//! [`Paths::gguf`] when only that one exists.
 
 use std::ffi::OsString;
 

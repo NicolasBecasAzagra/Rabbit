@@ -9,9 +9,8 @@
 //! `safetensors` file. The module is pure: it touches no file and no mapping, so
 //! it is tested on every host.
 //!
-//! This step only reads the model: [`crate::paths::choose_model`] and
-//! `Paths.gguf` are not wired into `runtime.rs` yet, and the runtime still opens
-//! only the `safetensors` model. That is intended for this step.
+//! `runtime.rs` opens a GGUF file when [`crate::paths::choose_model`] picks
+//! `Paths.gguf`. The model it runs is the one [`load`] describes.
 //!
 //! ## What was verified, and against what
 //!
@@ -683,18 +682,22 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
         Field::HiddenSize,
         Field::NumHiddenLayers,
         Field::NumAttentionHeads,
-        Field::NumKeyValueHeads,
         Field::IntermediateSize,
         Field::RmsNormEps,
-        Field::RopeTheta,
         Field::VocabSize,
         Field::TieWordEmbeddings,
         Field::RopeInterleaved,
     ] {
         config.mark_present(field);
     }
-    if eos.is_some() {
-        config.mark_present(Field::EosTokenId);
+    for (field, present) in [
+        (Field::NumKeyValueHeads, kv_heads.is_some()),
+        (Field::RopeTheta, theta.is_some()),
+        (Field::EosTokenId, eos.is_some()),
+    ] {
+        if present {
+            config.mark_present(field);
+        }
     }
     let config = config
         .validate()
@@ -710,6 +713,7 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Source;
     use crate::model::ModelFile;
     use crate::synthetic::{
         gguf_builder, weights, GgufBuilder, GgufTensorOut, Meta, Permutation, Spec, Storage,
@@ -759,6 +763,8 @@ mod tests {
         assert!(config.rope_interleaved);
         assert!(config.tie_word_embeddings);
         assert_eq!(config.eos_token_id, 0);
+        assert_eq!(config.source(Field::HiddenSize), Source::Gguf);
+        assert_eq!(config.source(Field::EosTokenId), Source::Default);
         assert_eq!(model.tensors.len(), 2 + 2 * 9);
         let by_name = |name: &str| model.tensors.iter().find(|t| t.name == name).unwrap();
         // A matrix is [out, in] there and [in, out] in the file.
@@ -904,6 +910,9 @@ mod tests {
         let model = load_builder(&file).unwrap();
         assert_eq!(model.config.num_key_value_heads, 2);
         assert_eq!(model.config.rope_theta, 10_000.0);
+        for field in [Field::NumKeyValueHeads, Field::RopeTheta] {
+            assert_eq!(model.config.source(field), Source::Default);
+        }
     }
 
     #[test]

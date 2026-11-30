@@ -18,6 +18,10 @@
 //! records whether it came from the file or from a default, so the serial log
 //! can say where each one came from instead of hiding a fallback.
 //!
+//! A GGUF model carries its own config in its metadata. `config.json` is then
+//! optional and adds only `prompt_ids` and `expected_tokens`
+//! ([`Config::with_run_fields`]).
+//!
 //! The scanner is the flat object reader in [`crate::json`]. Unknown fields,
 //! such as `architectures`, `torch_dtype` or `rope_scaling`, are skipped: they
 //! do not change the arithmetic this runtime performs.
@@ -51,6 +55,8 @@ pub enum Source {
     Config,
     /// The file was absent or did not carry the field.
     Default,
+    /// The value was read or derived from a GGUF model file.
+    Gguf,
 }
 
 impl Source {
@@ -59,6 +65,7 @@ impl Source {
         match self {
             Self::Config => "config",
             Self::Default => "default",
+            Self::Gguf => "gguf",
         }
     }
 }
@@ -200,6 +207,11 @@ impl Config {
 
     /// Parse the config object. Absent fields keep their default value.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::scan(bytes)?.validate()
+    }
+
+    /// Read the fields without checking that they describe a model.
+    fn scan(bytes: &[u8]) -> Result<Self> {
         let mut config = Self::defaults();
         let mut scanner = Scanner::new(bytes);
         let mut flat_theta = None;
@@ -212,7 +224,7 @@ impl Config {
         scanner.skip_whitespace();
         if scanner.peek() == Some(b'}') {
             scanner.expect(b'}')?;
-            return config.validate();
+            return Ok(config);
         }
 
         loop {
@@ -298,7 +310,26 @@ impl Config {
             config.rope_interleaved = interleaved;
             config.set(Field::RopeInterleaved);
         }
-        config.validate()
+        Ok(config)
+    }
+
+    /// The config of a GGUF run: `self`, from the metadata of the model, plus
+    /// the prompt and the expected tokens of an optional `config.json`.
+    ///
+    /// The whole file has to parse, but no other field of it reaches the result,
+    /// so the other fields are not checked as a description of a model. The
+    /// model refuses a prompt token outside its vocabulary when it reads it.
+    pub fn with_run_fields(&self, config_json: Option<&[u8]>) -> Result<Self> {
+        let mut config = self.clone();
+        if let Some(bytes) = config_json {
+            let file = Self::scan(bytes)?;
+            for field in [Field::PromptIds, Field::ExpectedTokens] {
+                config.sources[field as usize] = file.source(field);
+            }
+            config.prompt_ids = file.prompt_ids;
+            config.expected_tokens = file.expected_tokens;
+        }
+        Ok(config)
     }
 
     /// Where one field came from.
@@ -349,7 +380,7 @@ impl Config {
     /// Record that the model file itself carried a value, for a config that
     /// does not come from `config.json`.
     pub(crate) fn mark_present(&mut self, field: Field) {
-        self.set(field);
+        self.sources[field as usize] = Source::Gguf;
     }
 
     /// Reject values that cannot describe a model.
@@ -573,5 +604,90 @@ mod tests {
     #[test]
     fn rejects_an_eos_outside_the_vocabulary() {
         assert!(Config::parse(br#"{"vocab_size":10,"eos_token_id":10}"#).is_err());
+    }
+
+    /// A config as the metadata of a GGUF file describes it.
+    fn gguf_metadata() -> Config {
+        let mut config = Config::defaults();
+        config.hidden_size = 64;
+        config.num_attention_heads = 4;
+        config.num_key_value_heads = 2;
+        config.rope_interleaved = true;
+        for field in [
+            Field::HiddenSize,
+            Field::NumAttentionHeads,
+            Field::NumKeyValueHeads,
+            Field::RopeInterleaved,
+        ] {
+            config.mark_present(field);
+        }
+        config
+    }
+
+    #[test]
+    fn config_json_cannot_override_the_architecture_of_a_gguf() {
+        let merged = gguf_metadata()
+            .with_run_fields(Some(
+                br#"{"hidden_size":576,"num_hidden_layers":2,
+                     "num_attention_heads":9,"num_key_value_heads":3,
+                     "intermediate_size":8,"rms_norm_eps":0.5,
+                     "rope_theta":2.0,"vocab_size":100,
+                     "tie_word_embeddings":false,"eos_token_id":7,
+                     "rope_interleaved":false,
+                     "rope_parameters":{"rope_theta":3.0,"rope_interleaved":false}}"#,
+            ))
+            .unwrap();
+        assert_eq!(merged, gguf_metadata());
+    }
+
+    #[test]
+    fn a_gguf_run_takes_the_prompt_and_expected_tokens_from_config_json() {
+        let merged = gguf_metadata()
+            .with_run_fields(Some(br#"{"prompt_ids":[1,2],"expected_tokens":[3]}"#))
+            .unwrap();
+        assert_eq!(merged.prompt_ids.as_deref(), Some(&[1, 2][..]));
+        assert_eq!(merged.expected_tokens.as_deref(), Some(&[3][..]));
+        let provenance = merged.provenance();
+        assert!(provenance.contains("hidden_size=64(gguf)"));
+        assert!(provenance.contains("num_hidden_layers=30(default)"));
+        assert!(provenance.contains("prompt_ids=1,2(config)"));
+        assert!(provenance.contains("expected_tokens=3(config)"));
+    }
+
+    #[test]
+    fn a_gguf_run_without_config_json_is_the_metadata() {
+        let merged = gguf_metadata().with_run_fields(None).unwrap();
+        assert_eq!(merged, gguf_metadata());
+        let provenance = merged.provenance();
+        assert!(provenance.contains("prompt_ids=none(default)"));
+        assert!(provenance.contains("expected_tokens=none(default)"));
+    }
+
+    #[test]
+    fn a_gguf_run_ignores_architecture_fields_that_would_not_validate() {
+        let merged = gguf_metadata()
+            .with_run_fields(Some(
+                br#"{"eos_token_id":128009,"hidden_size":0,"prompt_ids":[1]}"#,
+            ))
+            .unwrap();
+        assert_eq!(merged.prompt_ids.as_deref(), Some(&[1][..]));
+        assert_eq!(merged.hidden_size, gguf_metadata().hidden_size);
+    }
+
+    #[test]
+    fn a_gguf_run_rejects_a_bad_config_json() {
+        for bytes in [
+            &b""[..],
+            b"{",
+            br#"{"prompt_ids":[1]} x"#,
+            br#"{"prompt_ids":"1"}"#,
+            br#"{"prompt_ids":[-1]}"#,
+            br#"{"expected_tokens":[4294967296]}"#,
+        ] {
+            assert!(
+                gguf_metadata().with_run_fields(Some(bytes)).is_err(),
+                "{bytes:?}"
+            );
+        }
     }
 }
