@@ -117,8 +117,8 @@
 //! the plain runs of the real files are 2.4% and 5.8%, under it. For the float
 //! files it is 2 times the larger relative noise of the two runs of the real `F16`
 //! file (3.3e-4, the plain one, the emulation having only the `f16` cache to
-//! add), [`NOISE_CAP_FLOAT`] = 7e-4. Against these, the synthetic files read with
-//! the right RoPE are at about 1.1% on this host.
+//! add), [`NOISE_CAP_FLOAT`] = 7e-4. Against these, the quantized synthetic files
+//! read with the right RoPE are at about 1.1% on this host.
 //!
 //! The cap is loose and it is what the data allow: a model that is that
 //! sensitive cannot be held to less. The synthetic `Q4_K_M` file read with the
@@ -133,8 +133,8 @@
 //! has the same tokens has noise to report and nothing to excuse.
 //!
 //! No strict comparison (all prompts equal, a small bound on the logits) is made
-//! of the emulated runs: they are not equal to the golden on the synthetic files
-//! either.
+//! of the emulated runs: they are not equal to the golden on the quantized
+//! synthetic files either.
 //!
 //! ## Other hosts
 //!
@@ -1060,6 +1060,10 @@ mod tests {
     const SYNTH_Q4KM_GGUF: &[u8] = include_bytes!("../../bench/gguf/synthetic/synth-Q4_K_M.gguf");
     const SYNTH_Q8_GOLDEN: &str = include_str!("../../bench/gguf/synthetic/golden-Q8_0.json");
     const SYNTH_Q4KM_GOLDEN: &str = include_str!("../../bench/gguf/synthetic/golden-Q4_K_M.json");
+    const SYNTH_F32_GOLDEN: &str = include_str!("../../bench/gguf/synthetic/golden-f32.json");
+    /// `synth-f32.gguf` in `bench/gguf/provenance.json`.
+    const SYNTH_F32_SHA256: &str =
+        "31abc80b7425207d154cb3148e02aec3bd2ee5ef766dce54c97e59453fdfd10a";
     const SMOLLM2_GOLDENS: [&str; 3] = [
         include_str!("../../bench/gguf/smollm2/golden-f16.json"),
         include_str!("../../bench/gguf/smollm2/golden-Q8_0.json"),
@@ -1068,7 +1072,7 @@ mod tests {
 
     const STEPS: usize = 32;
 
-    /// Rabbit's run of a committed file, with the RoPE convention of the caller
+    /// Rabbit's run of a synthetic file, with the RoPE convention of the caller
     /// and, when `emulate` is set, the arithmetic of the CPU backend of
     /// `llama.cpp` ([`crate::llama_emulation`]).
     fn rabbit_run(gguf: &[u8], interleaved: bool, emulate: bool) -> Document {
@@ -1198,7 +1202,7 @@ mod tests {
 
     #[test]
     fn the_committed_goldens_parse_and_print_back_byte_for_byte() {
-        let texts = [SYNTH_Q8_GOLDEN, SYNTH_Q4KM_GOLDEN]
+        let texts = [SYNTH_F32_GOLDEN, SYNTH_Q8_GOLDEN, SYNTH_Q4KM_GOLDEN]
             .into_iter()
             .chain(SMOLLM2_GOLDENS);
         for text in texts {
@@ -1500,6 +1504,37 @@ mod tests {
             prompts: Vec::new(),
         };
         assert!(!compare("x", &empty, &empty).unwrap().passed());
+    }
+
+    #[test]
+    fn the_synthetic_f32_file_decodes_the_golden_tokens_of_llama_cpp() {
+        // The file is not committed: it is built as `rabbit-infer-gen --gguf
+        // --hidden 256 --ffn 384 --heads 4 --kv-heads 2 --vocab 512 --layers 4`
+        // builds it, and must be the file the golden was made from.
+        let spec = Spec {
+            hidden: 256,
+            ffn: 384,
+            heads: 4,
+            kv_heads: 2,
+            vocab: 512,
+            layers: 4,
+            ..Spec::default()
+        };
+        let gguf =
+            gguf_builder(&spec, &weights(&spec), Permutation::Converter, Storage::F32).to_bytes();
+        assert_eq!(
+            crate::sha256::hex(&crate::sha256::digest(&gguf)),
+            SYNTH_F32_SHA256
+        );
+        let golden = Document::parse(SYNTH_F32_GOLDEN).unwrap();
+        let rabbit = rabbit_run(&gguf, true, false);
+        let report = compare("synth-f32.gguf", &golden, &rabbit).unwrap();
+        for line in std::iter::once(report.summary()).chain(report.details()) {
+            println!("{line}");
+        }
+        assert_eq!(rabbit.weights, Some(Weights::Float));
+        assert_eq!(report.noise_cap, NOISE_CAP_FLOAT);
+        assert_invariants(&report, &golden, &rabbit);
     }
 
     #[test]
