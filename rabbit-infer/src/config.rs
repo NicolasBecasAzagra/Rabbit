@@ -23,8 +23,18 @@
 //! ([`Config::with_run_fields`]).
 //!
 //! The scanner is the flat object reader in [`crate::json`]. Unknown fields,
-//! such as `architectures`, `torch_dtype` or `rope_scaling`, are skipped: they
-//! do not change the arithmetic this runtime performs.
+//! such as `torch_dtype` or `max_position_embeddings`, are skipped: they do not
+//! change the arithmetic this runtime performs.
+//!
+//! The runtime derives the head dimension as `hidden_size / num_attention_heads`.
+//! A `head_dim` field is read only to check it: a value that differs is
+//! refused, never followed. The architecture comes from `model_type` and from
+//! the first entry of `architectures`; the two have to agree when both are
+//! present, an unknown name is refused, and a config that names neither is a
+//! Llama. A Qwen3 config also has to leave out what the runtime does not
+//! implement: `attention_bias`, a `rope_scaling` object, a sliding window and
+//! interleaved RoPE are refused instead of skipped, because skipping them would
+//! run a different model than the one the file describes.
 
 use crate::error::{Error, Result};
 use crate::json::Scanner;
@@ -47,6 +57,48 @@ pub const DEFAULT_ROPE_THETA: f32 = 100_000.0;
 pub const DEFAULT_VOCAB_SIZE: usize = 49_152;
 /// Default end of sequence token, the reference model value.
 pub const DEFAULT_EOS_TOKEN_ID: u32 = 0;
+
+/// The decoder layout a config describes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Architecture {
+    /// The Llama layout: no norm on the query and key heads.
+    #[default]
+    Llama,
+    /// The Qwen3 layout: an RMSNorm over every query and key head, before RoPE.
+    Qwen3,
+}
+
+impl Architecture {
+    /// Name of the architecture, for messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Llama => "llama",
+            Self::Qwen3 => "qwen3",
+        }
+    }
+
+    /// The architecture a `model_type` value names.
+    fn from_model_type(value: &str) -> Result<Self> {
+        match value {
+            "llama" => Ok(Self::Llama),
+            "qwen3" => Ok(Self::Qwen3),
+            _ => Err(Error::new(format!(
+                "config: unsupported model_type \"{value}\""
+            ))),
+        }
+    }
+
+    /// The architecture an `architectures` entry names.
+    fn from_class_name(value: &str) -> Result<Self> {
+        match value {
+            "LlamaForCausalLM" => Ok(Self::Llama),
+            "Qwen3ForCausalLM" => Ok(Self::Qwen3),
+            _ => Err(Error::new(format!(
+                "config: unsupported architectures entry \"{value}\""
+            ))),
+        }
+    }
+}
 
 /// Where one configuration value came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +216,8 @@ pub struct Config {
     pub eos_token_id: u32,
     /// `true` for interleaved RoPE pairs, `false` for `(i, i + d/2)`.
     pub rope_interleaved: bool,
+    /// The decoder layout. A config that names none is a Llama.
+    pub architecture: Architecture,
     /// Prompt ids, when the model config carries them.
     ///
     /// The synthetic model writes its own prompt here, so one binary can run
@@ -192,6 +246,7 @@ impl Default for Config {
             tie_word_embeddings: true,
             eos_token_id: DEFAULT_EOS_TOKEN_ID,
             rope_interleaved: false,
+            architecture: Architecture::Llama,
             prompt_ids: None,
             expected_tokens: None,
             sources: [Source::Default; 13],
@@ -207,12 +262,14 @@ impl Config {
 
     /// Parse the config object. Absent fields keep their default value.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        Self::scan(bytes)?.validate()
+        let (config, declared) = Self::scan(bytes)?;
+        config.validate()?.declare(declared)
     }
 
     /// Read the fields without checking that they describe a model.
-    fn scan(bytes: &[u8]) -> Result<Self> {
+    fn scan(bytes: &[u8]) -> Result<(Self, Declared)> {
         let mut config = Self::defaults();
+        let mut declared = Declared::default();
         let mut scanner = Scanner::new(bytes);
         let mut flat_theta = None;
         let mut flat_interleaved = None;
@@ -224,7 +281,7 @@ impl Config {
         scanner.skip_whitespace();
         if scanner.peek() == Some(b'}') {
             scanner.expect(b'}')?;
-            return Ok(config);
+            return Ok((config, declared));
         }
 
         loop {
@@ -234,6 +291,15 @@ impl Config {
             scanner.expect(b':')?;
             scanner.skip_whitespace();
             match key.as_str() {
+                "model_type" => declared.model_type = parse_optional_string(&mut scanner)?,
+                "architectures" => declared.class_name = parse_first_string(&mut scanner)?,
+                "head_dim" => declared.head_dim = parse_optional_usize(&mut scanner)?,
+                "attention_bias" => declared.attention_bias = parse_optional_bool(&mut scanner)?,
+                "use_sliding_window" => {
+                    declared.use_sliding_window = parse_optional_bool(&mut scanner)?;
+                }
+                "rope_scaling" => declared.rope_scaling = !skip_null(&mut scanner)?,
+                "layer_types" => declared.other_layer_types = has_other_layer_type(&mut scanner)?,
                 "hidden_size" => {
                     config.hidden_size = scanner.parse_usize()?;
                     config.set(Field::HiddenSize);
@@ -278,6 +344,7 @@ impl Config {
                         &mut scanner,
                         &mut nested_theta,
                         &mut nested_interleaved,
+                        &mut declared.rope_parameters_scaled,
                     )?;
                 }
                 "prompt_ids" => {
@@ -310,7 +377,65 @@ impl Config {
             config.rope_interleaved = interleaved;
             config.set(Field::RopeInterleaved);
         }
-        Ok(config)
+        Ok((config, declared))
+    }
+
+    /// Check what the file declares against what the runtime derives and
+    /// implements, and take the architecture from it.
+    fn declare(mut self, declared: Declared) -> Result<Self> {
+        let from_type = declared
+            .model_type
+            .as_deref()
+            .map(Architecture::from_model_type)
+            .transpose()?;
+        let from_class = declared
+            .class_name
+            .as_deref()
+            .map(Architecture::from_class_name)
+            .transpose()?;
+        self.architecture = match (from_type, from_class) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(Error::new(format!(
+                    "config: model_type {} and architectures {} name different architectures",
+                    a.name(),
+                    b.name()
+                )));
+            }
+            (Some(a), _) | (None, Some(a)) => a,
+            (None, None) => Architecture::Llama,
+        };
+        let derived = self.hidden_size / self.num_attention_heads;
+        if let Some(head_dim) = declared.head_dim {
+            if head_dim != derived {
+                return Err(Error::new(format!(
+                    "config: head_dim {head_dim} differs from hidden_size / num_attention_heads {derived}"
+                )));
+            }
+        }
+        if self.architecture == Architecture::Qwen3 {
+            if declared.attention_bias == Some(true) {
+                return Err(Error::new("config: qwen3 attention_bias is not supported"));
+            }
+            if declared.rope_scaling || declared.rope_parameters_scaled {
+                return Err(Error::new("config: qwen3 rope_scaling is not supported"));
+            }
+            if declared.other_layer_types {
+                return Err(Error::new(
+                    "config: qwen3 layer_types other than full_attention are not supported",
+                ));
+            }
+            if declared.use_sliding_window == Some(true) {
+                return Err(Error::new(
+                    "config: qwen3 use_sliding_window is not supported",
+                ));
+            }
+            if self.rope_interleaved {
+                return Err(Error::new(
+                    "config: qwen3 rope_interleaved is not supported",
+                ));
+            }
+        }
+        Ok(self)
     }
 
     /// The config of a GGUF run: `self`, from the metadata of the model, plus
@@ -322,7 +447,7 @@ impl Config {
     pub fn with_run_fields(&self, config_json: Option<&[u8]>) -> Result<Self> {
         let mut config = self.clone();
         if let Some(bytes) = config_json {
-            let file = Self::scan(bytes)?;
+            let (file, _) = Self::scan(bytes)?;
             for field in [Field::PromptIds, Field::ExpectedTokens] {
                 config.sources[field as usize] = file.source(field);
             }
@@ -423,6 +548,115 @@ impl Config {
     }
 }
 
+/// The fields of a config that are checked, not followed.
+#[derive(Default)]
+struct Declared {
+    model_type: Option<String>,
+    class_name: Option<String>,
+    head_dim: Option<usize>,
+    attention_bias: Option<bool>,
+    use_sliding_window: Option<bool>,
+    rope_scaling: bool,
+    rope_parameters_scaled: bool,
+    other_layer_types: bool,
+}
+
+/// Consume a `null` and say so, or leave any other value in place.
+fn skip_null(scanner: &mut Scanner<'_>) -> Result<bool> {
+    scanner.skip_whitespace();
+    let null = scanner.peek() == Some(b'n');
+    scanner.skip_value()?;
+    Ok(null)
+}
+
+/// Parse a string that the file may spell `null`.
+fn parse_optional_string(scanner: &mut Scanner<'_>) -> Result<Option<String>> {
+    scanner.skip_whitespace();
+    if scanner.peek() == Some(b'n') {
+        scanner.skip_value()?;
+        return Ok(None);
+    }
+    scanner.parse_string().map(Some)
+}
+
+/// Read `layer_types` and say whether it names a layer that is not a full
+/// attention one. A value that is not an array of strings counts as one.
+fn has_other_layer_type(scanner: &mut Scanner<'_>) -> Result<bool> {
+    scanner.skip_whitespace();
+    if scanner.peek() != Some(b'[') {
+        return Ok(!skip_null(scanner)?);
+    }
+    scanner.expect(b'[')?;
+    scanner.skip_whitespace();
+    if scanner.peek() == Some(b']') {
+        scanner.expect(b']')?;
+        return Ok(false);
+    }
+    let mut other = false;
+    loop {
+        scanner.skip_whitespace();
+        if scanner.peek() == Some(b'"') {
+            other |= scanner.parse_string()? != "full_attention";
+        } else {
+            scanner.skip_value()?;
+            other = true;
+        }
+        scanner.skip_whitespace();
+        match scanner.bump()? {
+            b',' => continue,
+            b']' => return Ok(other),
+            _ => return Err(Error::new("config: expected ',' or ']' in layer_types")),
+        }
+    }
+}
+
+/// Parse a boolean that the file may spell `null`.
+fn parse_optional_bool(scanner: &mut Scanner<'_>) -> Result<Option<bool>> {
+    scanner.skip_whitespace();
+    if scanner.peek() == Some(b'n') {
+        scanner.skip_value()?;
+        return Ok(None);
+    }
+    scanner.parse_bool().map(Some)
+}
+
+/// Parse an integer that the file may spell `null`.
+fn parse_optional_usize(scanner: &mut Scanner<'_>) -> Result<Option<usize>> {
+    scanner.skip_whitespace();
+    if scanner.peek() == Some(b'n') {
+        scanner.skip_value()?;
+        return Ok(None);
+    }
+    scanner.parse_usize().map(Some)
+}
+
+/// Parse an array of strings and return its first entry, if any.
+fn parse_first_string(scanner: &mut Scanner<'_>) -> Result<Option<String>> {
+    scanner.skip_whitespace();
+    if scanner.peek() == Some(b'n') {
+        scanner.skip_value()?;
+        return Ok(None);
+    }
+    scanner.expect(b'[')?;
+    scanner.skip_whitespace();
+    if scanner.peek() == Some(b']') {
+        scanner.expect(b']')?;
+        return Ok(None);
+    }
+    let mut first = None;
+    loop {
+        scanner.skip_whitespace();
+        let entry = scanner.parse_string()?;
+        first.get_or_insert(entry);
+        scanner.skip_whitespace();
+        match scanner.bump()? {
+            b',' => continue,
+            b']' => return Ok(first),
+            _ => return Err(Error::new("config: expected ',' or ']' in architectures")),
+        }
+    }
+}
+
 /// Parse one array of token ids.
 fn parse_id_array(scanner: &mut Scanner<'_>) -> Result<Vec<u32>> {
     let values = scanner.parse_usize_array()?;
@@ -436,10 +670,14 @@ fn parse_id_array(scanner: &mut Scanner<'_>) -> Result<Vec<u32>> {
 }
 
 /// Read the nested `rope_parameters` object.
+///
+/// `scaled` is set when it asks for a RoPE other than the plain one: a
+/// `rope_type` other than `default` or a `factor` other than one.
 fn parse_rope_parameters(
     scanner: &mut Scanner<'_>,
     theta: &mut Option<f32>,
     interleaved: &mut Option<bool>,
+    scaled: &mut bool,
 ) -> Result<()> {
     scanner.skip_whitespace();
     if scanner.peek() != Some(b'{') {
@@ -460,6 +698,18 @@ fn parse_rope_parameters(
         match key.as_str() {
             "rope_theta" => *theta = Some(scanner.parse_number()? as f32),
             "rope_interleaved" => *interleaved = Some(scanner.parse_bool()?),
+            "rope_type" | "type" => match scanner.peek() {
+                Some(b'"') => *scaled |= scanner.parse_string()? != "default",
+                _ => *scaled |= !skip_null(scanner)?,
+            },
+            "factor" => match scanner.peek() {
+                Some(b'n') => scanner.skip_value()?,
+                Some(b'0'..=b'9' | b'-' | b'+' | b'.') => *scaled |= scanner.parse_number()? != 1.0,
+                _ => {
+                    scanner.skip_value()?;
+                    *scaled = true;
+                }
+            },
             _ => scanner.skip_value()?,
         }
         scanner.skip_whitespace();
@@ -482,7 +732,7 @@ fn format_ids(ids: Option<&[u32]>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, Field, Source, DEFAULT_HIDDEN_SIZE, DEFAULT_NUM_HIDDEN_LAYERS,
+        Architecture, Config, Field, Source, DEFAULT_HIDDEN_SIZE, DEFAULT_NUM_HIDDEN_LAYERS,
         DEFAULT_RMS_NORM_EPS, DEFAULT_ROPE_THETA, DEFAULT_VOCAB_SIZE,
     };
 
@@ -510,6 +760,7 @@ mod tests {
         assert!(config.tie_word_embeddings);
         assert_eq!(config.eos_token_id, 0);
         assert!(!config.rope_interleaved);
+        assert_eq!(config.architecture, Architecture::Llama);
         assert_eq!(
             config.prompt_ids.as_deref(),
             Some(&[504, 3575, 282, 4649, 314][..])
@@ -594,6 +845,261 @@ mod tests {
     fn accepts_an_empty_object() {
         let config = Config::parse(b"{}").unwrap();
         assert_eq!(config, Config::defaults());
+    }
+
+    // Qwen/Qwen3-1.7B config.json at revision
+    // 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e, sha256
+    // 1ddb5b89ebc90dcb417a45c213d818577e65976454d29385c8f6140771d95197.
+    const QWEN3_1_7B: &str = r#"{
+  "architectures": [
+    "Qwen3ForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 151643,
+  "eos_token_id": 151645,
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 2048,
+  "initializer_range": 0.02,
+  "intermediate_size": 6144,
+  "max_position_embeddings": 40960,
+  "max_window_layers": 28,
+  "model_type": "qwen3",
+  "num_attention_heads": 16,
+  "num_hidden_layers": 28,
+  "num_key_value_heads": 8,
+  "rms_norm_eps": 1e-06,
+  "rope_scaling": null,
+  "rope_theta": 1000000,
+  "sliding_window": null,
+  "tie_word_embeddings": true,
+  "torch_dtype": "bfloat16",
+  "transformers_version": "4.51.0",
+  "use_cache": true,
+  "use_sliding_window": false,
+  "vocab_size": 151936
+}"#;
+
+    /// The Qwen3-1.7B config with one `"key": value` pair added last, so that
+    /// it wins over the same key of the file.
+    fn qwen3_with(extra: &str) -> Vec<u8> {
+        let end = QWEN3_1_7B.rfind('}').unwrap();
+        format!("{},{extra}}}", &QWEN3_1_7B[..end]).into_bytes()
+    }
+
+    fn error_of(bytes: &[u8]) -> String {
+        Config::parse(bytes).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn parses_the_qwen3_1_7b_config() {
+        let config = Config::parse(QWEN3_1_7B.as_bytes()).unwrap();
+        assert_eq!(config.architecture, Architecture::Qwen3);
+        assert_eq!(config.hidden_size, 2048);
+        assert_eq!(config.num_hidden_layers, 28);
+        assert_eq!(config.num_attention_heads, 16);
+        assert_eq!(config.num_key_value_heads, 8);
+        assert_eq!(config.hidden_size / config.num_attention_heads, 128);
+        assert_eq!(config.intermediate_size, 6144);
+        assert_eq!(config.rms_norm_eps, 1e-6);
+        assert_eq!(config.rope_theta, 1_000_000.0);
+        assert_eq!(config.vocab_size, 151_936);
+        assert!(config.tie_word_embeddings);
+        assert_eq!(config.eos_token_id, 151_645);
+        assert!(!config.rope_interleaved);
+    }
+
+    #[test]
+    fn a_config_that_names_no_architecture_is_a_llama() {
+        assert_eq!(
+            Config::parse(b"{}").unwrap().architecture,
+            Architecture::Llama
+        );
+        assert_eq!(Config::defaults().architecture, Architecture::Llama);
+    }
+
+    #[test]
+    fn reads_the_architecture_from_either_field() {
+        for (json, expected) in [
+            (r#"{"model_type":"llama"}"#, Architecture::Llama),
+            (r#"{"model_type":"qwen3"}"#, Architecture::Qwen3),
+            (
+                r#"{"architectures":["LlamaForCausalLM"]}"#,
+                Architecture::Llama,
+            ),
+            (
+                r#"{"architectures":["Qwen3ForCausalLM"]}"#,
+                Architecture::Qwen3,
+            ),
+            (
+                r#"{"model_type":"llama","architectures":["LlamaForCausalLM"]}"#,
+                Architecture::Llama,
+            ),
+            (r#"{"architectures":[]}"#, Architecture::Llama),
+        ] {
+            let config = Config::parse(json.as_bytes()).unwrap();
+            assert_eq!(config.architecture, expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_unknown_or_contradictory_architecture() {
+        let message = error_of(br#"{"model_type":"mistral"}"#);
+        assert!(message.contains("mistral"), "{message}");
+        let message = error_of(br#"{"architectures":["MistralForCausalLM"]}"#);
+        assert!(message.contains("MistralForCausalLM"), "{message}");
+        let message = error_of(br#"{"model_type":"llama","architectures":["Qwen3ForCausalLM"]}"#);
+        assert!(
+            message.contains("llama") && message.contains("qwen3"),
+            "{message}"
+        );
+        assert!(Config::parse(br#"{"architectures":"LlamaForCausalLM"}"#).is_err());
+        assert!(Config::parse(br#"{"architectures":[1]}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_a_head_dim_that_the_runtime_would_not_derive() {
+        let message = error_of(br#"{"hidden_size":576,"num_attention_heads":9,"head_dim":128}"#);
+        assert!(
+            message.contains("128") && message.contains("64"),
+            "{message}"
+        );
+        let config =
+            Config::parse(br#"{"hidden_size":576,"num_attention_heads":9,"head_dim":64}"#).unwrap();
+        assert_eq!(config.hidden_size / config.num_attention_heads, 64);
+        assert!(
+            Config::parse(br#"{"hidden_size":576,"num_attention_heads":9,"head_dim":null}"#)
+                .is_ok()
+        );
+        let message = error_of(&qwen3_with(r#""head_dim":64"#));
+        assert!(
+            message.contains("64") && message.contains("128"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn rejects_what_qwen3_would_silently_lose() {
+        for (extra, name) in [
+            (r#""attention_bias":true"#, "attention_bias"),
+            (
+                r#""rope_scaling":{"rope_type":"yarn","factor":4.0}"#,
+                "rope_scaling",
+            ),
+            (r#""use_sliding_window":true"#, "use_sliding_window"),
+            (r#""rope_interleaved":true"#, "rope_interleaved"),
+            (
+                r#""rope_parameters":{"rope_theta":1000000.0,"rope_interleaved":true}"#,
+                "rope_interleaved",
+            ),
+        ] {
+            let message = error_of(&qwen3_with(extra));
+            assert!(message.contains(name), "{extra}: {message}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_nested_rope_scaling_for_qwen3() {
+        for extra in [
+            r#""rope_parameters":{"rope_type":"yarn","factor":4.0,"rope_theta":1000000.0}"#,
+            r#""rope_parameters":{"rope_type":"linear","factor":2.0}"#,
+            r#""rope_parameters":{"rope_type":"default","factor":2.0}"#,
+            r#""rope_parameters":{"factor":4}"#,
+            r#""rope_parameters":{"type":"yarn"}"#,
+        ] {
+            let message = error_of(&qwen3_with(extra));
+            assert!(message.contains("rope_scaling"), "{extra}: {message}");
+        }
+        for extra in [
+            r#""rope_parameters":{"rope_type":"default","rope_theta":1000000.0}"#,
+            r#""rope_parameters":{"rope_type":"default","factor":1.0}"#,
+            r#""rope_parameters":{"rope_type":null,"factor":null}"#,
+            r#""rope_parameters":{}"#,
+        ] {
+            let config = Config::parse(&qwen3_with(extra)).unwrap();
+            assert_eq!(config.architecture, Architecture::Qwen3, "{extra}");
+        }
+        let config = Config::parse(
+            br#"{"model_type":"llama",
+                 "rope_parameters":{"rope_type":"yarn","factor":4.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.architecture, Architecture::Llama);
+    }
+
+    #[test]
+    fn rejects_a_qwen3_layer_that_is_not_full_attention() {
+        let message = error_of(&qwen3_with(
+            r#""layer_types":["full_attention","sliding_attention"]"#,
+        ));
+        assert!(message.contains("layer_types"), "{message}");
+        assert!(Config::parse(&qwen3_with(r#""layer_types":"full_attention""#)).is_err());
+        assert!(Config::parse(&qwen3_with(r#""layer_types":[1]"#)).is_err());
+        for extra in [
+            r#""layer_types":["full_attention","full_attention"]"#,
+            r#""layer_types":[]"#,
+            r#""layer_types":null"#,
+        ] {
+            assert!(Config::parse(&qwen3_with(extra)).is_ok(), "{extra}");
+        }
+        let config =
+            Config::parse(br#"{"model_type":"llama","layer_types":["sliding_attention"]}"#)
+                .unwrap();
+        assert_eq!(config.architecture, Architecture::Llama);
+    }
+
+    #[test]
+    fn a_null_architecture_or_model_type_is_absent() {
+        for json in [
+            r#"{"architectures":null}"#,
+            r#"{"model_type":null}"#,
+            r#"{"model_type":null,"architectures":null}"#,
+        ] {
+            let config = Config::parse(json.as_bytes()).unwrap();
+            assert_eq!(config.architecture, Architecture::Llama, "{json}");
+        }
+        let config =
+            Config::parse(br#"{"model_type":null,"architectures":["Qwen3ForCausalLM"]}"#).unwrap();
+        assert_eq!(config.architecture, Architecture::Qwen3);
+        let config = Config::parse(br#"{"model_type":"qwen3","architectures":null}"#).unwrap();
+        assert_eq!(config.architecture, Architecture::Qwen3);
+    }
+
+    #[test]
+    fn accepts_the_neutral_spelling_of_what_qwen3_rejects() {
+        for extra in [
+            r#""attention_bias":false"#,
+            r#""rope_scaling":null"#,
+            r#""use_sliding_window":false"#,
+            r#""rope_interleaved":false"#,
+            r#""attention_bias":null"#,
+        ] {
+            let config = Config::parse(&qwen3_with(extra)).unwrap();
+            assert_eq!(config.architecture, Architecture::Qwen3, "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_llama_keeps_the_fields_a_qwen3_may_not_have() {
+        let config = Config::parse(
+            br#"{"model_type":"llama","attention_bias":true,"use_sliding_window":true,
+                 "rope_scaling":{"rope_type":"linear","factor":2.0},
+                 "rope_interleaved":true}"#,
+        )
+        .unwrap();
+        assert_eq!(config.architecture, Architecture::Llama);
+        assert!(config.rope_interleaved);
+    }
+
+    #[test]
+    fn a_gguf_run_does_not_read_the_architecture_of_config_json() {
+        let merged = gguf_metadata()
+            .with_run_fields(Some(
+                br#"{"model_type":"qwen3","head_dim":3,"prompt_ids":[1]}"#,
+            ))
+            .unwrap();
+        assert_eq!(merged.architecture, Architecture::Llama);
     }
 
     #[test]
