@@ -453,7 +453,9 @@ with the published reference run, so this was checked on every path:
   whose emulated processor offers AVX2 and in one without AVX2 and FMA, where it
   is required to check the scalar and SSE2 paths and says that it skipped AVX2.
   The CI guest runs under the emulator, so that shows that the kernels give the
-  right bits and not how fast they are.
+  right bits and not how fast they are. The gate requires the exact list of the
+  paths checked and skipped, so a processor flag that stops taking effect fails
+  it.
 - Changing the reduction tree of an AVX2 kernel, or the order of the nibbles,
   makes the check fail. That was tried by hand, and it is the evidence that
   the check can fail.
@@ -463,6 +465,31 @@ with the published reference run, so this was checked on every path:
   on every path; the logits of Q8 and Q4 are bit for bit equal; those of
   bfloat16 differ by 2e-6 at most; no step is closer than twice the largest
   difference.
+- The CI also compares the two boots with each other: the 64 tokens of every
+  prompt and format on the best path of the boot with AVX2 and FMA are the same
+  as in the boot without them.
+
+**The logits of the real checkpoint, without an emulator.** A separate workflow
+([`smollm2-paths.yml`](.github/workflows/smollm2-paths.yml)) decodes the
+checkpoint of the reference run on the scalar, SSE2 and AVX2 paths, on the
+processor of a GitHub Actions runner. That is a Linux virtual machine and not
+Rabbit, and it says nothing about speed. It runs the reference prompt for 64
+tokens and compares every logit of every step with the scalar path. These are
+the values of
+[the run of 2026-12-01](https://github.com/NicolasBecasAzagra/Rabbit/actions/runs/46704252254),
+on an Intel Xeon 6975P-C:
+
+| Format | Tokens against scalar | Largest logit difference, SSE2 | Largest logit difference, AVX2 | Smallest margin of the scalar run |
+|---|---|---|---|---|
+| bfloat16 | equal | 8.70e-5 | 8.80e-5 | 0.0518 |
+| Q8B32 | equal | 0, bit for bit | 0, bit for bit | 0.190 |
+| Q4B32 | equal | 0, bit for bit | 0, bit for bit | 0.00127 |
+
+The margin is the distance between the two best logits of a step. For bfloat16
+no step has a margin of twice its largest difference or less. The first eight
+tokens of bfloat16 and Q8B32 are the reference ones on every path, and those of
+Q4B32 are the ones given above. The difference of bfloat16 is about forty times
+the one of the synthetic model.
 
 **Where the time goes.** On the AVX2 path, 95 to 97 per cent of the time of a run
 is in the matrix products (the share outside them is 4.5 per cent for bfloat16,
@@ -474,15 +501,16 @@ with it.
 
 **What was not shown.**
 
-- Not another processor. The host is a Zen 2 and the guest model is an Intel
-  one, so QEMU masks five features of it (the dataset records them), and a
+- No speed on another processor. The host is a Zen 2 and the guest model is an
+  Intel one, so QEMU masks five features of it (the dataset records them), and a
   processor with wider vector units could give other ratios.
 - Not the whole decoder. Only the matrix by vector products change by path.
   The norms, the attention, the softmax and the activation are the same code
   on every path, so equal tokens do not test them.
 - Not the quality of the quantization. Each format is compared with its own
   scalar kernel for the paths, and with the float reference for the tokens, on
-  one prompt of five tokens and eight generated ones.
+  one prompt of five tokens and eight generated ones. The 64 tokens of the run
+  without an emulator are compared between paths only.
 - Not a long context, not more than one virtual processor, and not the instruct
   checkpoint.
 - No AVX-512. It cannot run on the only host for the rig (a Zen 2 processor)
@@ -851,6 +879,14 @@ python3 bench/reference/reference_tokens.py --out reference.json
 # the vector kernels of Q8 and Q4 on every path, in the guest
 make matvec-check
 make matvec-check-run MATVEC_CPU="Skylake-Client,-avx2,-fma" MATVEC_REQUIRE="scalar sse2"
+
+# the real checkpoint on every path, on an x86_64 host with AVX2 and FMA. The
+# directory holds model.safetensors and config.json at the revision and with the
+# digests of bench/reference/reference.json
+RABBIT_INFER_REFERENCE_DIR=<directory> cargo test --release \
+    --manifest-path rabbit-infer/Cargo.toml --target x86_64-unknown-linux-gnu \
+    --target-dir ~/.cache/rabbit/target/infer-host \
+    --test real_checkpoint_paths -- --ignored --nocapture
 
 # tokens per second per path, on a host with KVM (see bench/kvm/README.md)
 bench/kvm/paths.sh --accel kvm
