@@ -18,7 +18,7 @@ versions, commands and the SHA-256 of every file are in
 | `llama_golden.cpp` | the harness: loads a GGUF with llama.cpp on the CPU with one thread and the plain kernels (`use_extra_bufts = false`, no repacked layouts), decodes 32 greedy tokens after each prompt of a list of token ids, and prints the token, the best and the second best logit of each step |
 | `dump_reference.py` | reads GGUF files with the `gguf` package of the same llama.cpp checkout and writes the type of every tensor, the SHA-256 of the raw bytes and of the dequantised float32 values of each quantized tensor, and a few whole blocks of each type as test vectors (the bytes and the bits of the float32 values) |
 | `smollm2/` | the real model: `HuggingFaceTB/SmolLM2-135M` at revision `93efa2f`, converted to F16 by `convert_hf_to_gguf.py` and quantized to `Q8_0` and `Q4_K_M` by `llama-quantize`: eight prompts, the golden tokens of each of the three files, the logs of the quantizer, and `ref/` |
-| `synthetic/` | the small model that the repository generates (`rabbit-infer-gen --gguf --hidden 256 --ffn 384 --heads 4 --kv-heads 2 --vocab 512 --layers 4`), quantized by `llama-quantize` to `Q8_0` and `Q4_K_M` (the two files are committed, 2.2 and 1.4 MB), six prompts, the golden tokens of the F32, the Q8_0 and the Q4_K_M files, and `ref/` |
+| `synthetic/` | the small model that the repository generates (`rabbit-infer-gen --gguf --hidden 256 --ffn 384 --heads 4 --kv-heads 2 --vocab 512 --layers 4`), converted by `llama-quantize` to `F16`, `Q8_0` and `Q4_K_M` (the three files are committed, 4.2, 2.2 and 1.4 MB), six prompts, the golden tokens of the F32, F16, Q8_0 and Q4_K_M files, and `ref/` (of the quantized files) |
 
 The files of the real model (145 and 105 MB) are not committed. Their SHA-256 is
 in `provenance.json`, and `ref/tensors-*.json` has the hash of every tensor.
@@ -54,6 +54,7 @@ the files with `gguf-py`:
 |---|---|
 | SmolLM2 `Q8_0` | 61 `F32` (the norms), 211 `Q8_0` |
 | SmolLM2 `Q4_K_M` | 61 `F32`, 15 `Q8_0` (the embedding and 14 of `attn_v`), 166 `Q5_0`, 14 `Q6_K` (of `ffn_down`), 16 `Q4_K` (of `ffn_down`) |
+| synthetic `F16` | 9 `F32`, 29 `F16` |
 | synthetic `Q8_0` | 9 `F32`, 29 `Q8_0` |
 | synthetic `Q4_K_M` | 9 `F32`, 22 `Q4_K`, 3 `Q6_K`, 2 `Q5_0`, 2 `Q8_0` |
 
@@ -115,6 +116,8 @@ are what that Mac gave, and the unit tests assert invariants, not these counts:
 | SmolLM2 `F16` | 0.0085 (8 equal) | 0.0046 (8 equal) |
 | SmolLM2 `Q8_0` | 0.61 (7 equal, 1 near tie) | 0.82 (6 equal, 2 near ties) |
 | SmolLM2 `Q4_K_M` | 1.54 (4 equal, 4 near ties) | 1.12 (4 equal, 4 near ties) |
+| synthetic `F32` | 0.00053 (6 equal) | 0.00015 (6 equal) |
+| synthetic `F16` | 0.00053 (6 equal) | 0.00015 (6 equal) |
 | synthetic `Q8_0` | 0.027 (5 equal, 1 near tie) | 0.028 (4 equal, 2 near ties) |
 | synthetic `Q4_K_M` | 0.028 (6 equal) | 0.033 (5 equal, 1 near tie) |
 
@@ -187,14 +190,24 @@ cp DIR/model.gguf synth-f32.gguf
 
 A unit test of `rabbit-infer` (`cargo test`) builds the same file in memory,
 checks that hash and compares Rabbit's tokens on it with
-`synthetic/golden-f32.json`.
-
-The command of `synthetic/golden-f32.json` was not recorded when the file was made.
-This one is **UNVERIFIED**: it has not been reproduced yet.
+`synthetic/golden-f32.json`. The other synthetic files come from it:
 
 ```sh
-llama_golden synth-f32.gguf 32 synthetic/prompts.txt > golden-f32.json
+llama-quantize synth-f32.gguf synth-F16.gguf F16
+llama-quantize synth-f32.gguf synth-Q8_0.gguf Q8_0
+llama-quantize synth-f32.gguf synth-Q4_K_M.gguf Q4_K_M
+llama_golden synth-f32.gguf 32 prompts.txt > golden-f32.json
+llama_golden synth-F16.gguf 32 prompts.txt > golden-F16.json
 ```
+
+The workflow [`gguf-goldens.yml`](../../.github/workflows/gguf-goldens.yml) runs
+the generator and these commands with the pinned llama.cpp and compares the F16,
+Q8_0 and Q4_K_M files and the four goldens byte for byte with the committed ones
+(it does not rebuild `ref/`). In its first run, on another processor than the
+one of the original goldens (`synthetic_rebuild` in `provenance.json`), the two
+quantized files and the F32, Q8_0 and Q4_K_M goldens came out with the same bytes.
+That run made the F16 file and its golden, which were not committed yet and so
+were not compared.
 
 ## What this does not show
 

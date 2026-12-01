@@ -38,20 +38,25 @@
   "rabbit-infer-gen --gguf --hidden 256 --ffn 384 --heads 4 --kv-heads 2 --vocab 512 --layers 4 --out DIR && cp DIR/model.gguf synth-f32.gguf",
   "llama-quantize synth-f32.gguf synth-Q8_0.gguf Q8_0",
   "llama-quantize synth-f32.gguf synth-Q4_K_M.gguf Q4_K_M",
+  "llama-quantize synth-f32.gguf synth-F16.gguf F16",
+  "llama_golden synth-f32.gguf 32 prompts.txt > golden-f32.json",
+  "llama_golden synth-F16.gguf 32 prompts.txt > golden-F16.json",
   "python dump_reference.py --gguf-py llama.cpp/gguf-py --out ref FILES"
  ],
- "unverified_commands": [
-  {
-   "output": "synthetic/golden-f32.json",
-   "command": "llama_golden synth-f32.gguf 32 synthetic/prompts.txt > golden-f32.json",
-   "status": "UNVERIFIED: the command was not recorded when the file was made, and it has not been reproduced yet"
-  }
- ],
+ "synthetic_rebuild": {
+  "workflow": ".github/workflows/gguf-goldens.yml",
+  "run": "https://github.com/NicolasBecasAzagra/Rabbit/actions/runs/46664673561",
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "same_bytes_as_committed": ["synth-Q8_0.gguf", "synth-Q4_K_M.gguf", "golden-f32.json", "golden-Q8_0.json", "golden-Q4_K_M.json"],
+  "first_made_by_this_run": ["synth-F16.gguf", "golden-F16.json"]
+ },
  "sha256_of_gguf_files": {
   "smollm2-135m-f16.gguf": "9609650ae534c9294ae4853fb10c8332db98181373067cbd7bd366126acb6463",
   "smollm2-135m-Q8_0.gguf": "8a7bd5f03ded081cd8e04d13b3b3dcdc54c57e0827acfa05098eee11af1d5658",
   "smollm2-135m-Q4_K_M.gguf": "1fcb37a1f06c8b2e3b42d56a73b8695895e7143efc935fbe015c121fa7e15710",
   "synth-f32.gguf": "31abc80b7425207d154cb3148e02aec3bd2ee5ef766dce54c97e59453fdfd10a",
+  "synth-F16.gguf": "6c3f787046897ca58d4cc7b51e8049c87bba438238f6cccc9c7171b6d9b7d73a",
   "synth-Q8_0.gguf": "4b019333f81755c9058ac75be2ae1ed6c021ed7e98304934da343b0d7e2b333d",
   "synth-Q4_K_M.gguf": "4eda99cc90175d99232716740f2c5092bef6c46db6724dd086968268ddcdab21"
  }
