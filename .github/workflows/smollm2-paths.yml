@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: SmolLM2 paths
+
+# Decodes the real SmolLM2-135M checkpoint on every x86_64 code path, natively on
+# the processor of the runner and not under emulation. It downloads the
+# checkpoint, so it runs on demand and when one of its own inputs changes, not on
+# every change.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/smollm2-paths.yml
+      - rabbit-infer/**
+      - rust-toolchain.toml
+      - bench/reference/reference.json
+
+permissions:
+  contents: read
+
+jobs:
+  paths:
+    name: same tokens on every path of the real checkpoint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src
+
+      - name: Record the processor
+        run: |
+          set -o pipefail
+          lscpu | grep -E '^Model name' | tee "$RUNNER_TEMP/lscpu.log"
+          flags="$(grep -m 1 '^flags' /proc/cpuinfo)"
+          for flag in avx2 fma; do
+            if ! grep -qw "$flag" <<< "$flags"; then
+              echo "the processor of the runner does not report $flag"
+              exit 1
+            fi
+          done
+
+      - name: Download the checkpoint of reference.json
+        run: |
+          revision="$(jq -er .revision bench/reference/reference.json)"
+          dir="$RUNNER_TEMP/reference"
+          mkdir -p "$dir"
+          for file in model.safetensors config.json; do
+            expected="$(jq -er --arg file "$file" '.files[$file]' \
+              bench/reference/reference.json)"
+            curl --fail --location --retry 3 -o "$dir/$file" \
+              "https://huggingface.co/HuggingFaceTB/SmolLM2-135M/resolve/$revision/$file"
+            echo "$expected  $dir/$file" | sha256sum -c -
+          done
+
+      - name: Same tokens on every path
+        env:
+          RABBIT_INFER_REFERENCE_DIR: ${{ runner.temp }}/reference
+          # The quantized copies are written under the temporary directory.
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          # The default shell has no pipefail, and without it a failed test
+          # would be lost in the pipe.
+          set -o pipefail
+          cargo test --release --manifest-path rabbit-infer/Cargo.toml \
+            --target "$(rustc -vV | sed -n 's/^host: //p')" \
+            --target-dir "$RUNNER_TEMP/target" \
+            --test real_checkpoint_paths -- --ignored --nocapture --test-threads=1 \
+            | tee "$RUNNER_TEMP/real.log"
+          # The step fails unless every format, path and length printed its
+          # summary, so a test that is removed or filtered out does not pass.
+          for format in bf16 q8 q4; do
+            for path in scalar sse2 avx2; do
+              for steps in 8 64; do
+                line="REAL format=$format path=$path steps=$steps tokens_equal=true "
+                if ! grep -qF "$line" "$RUNNER_TEMP/real.log"; then
+                  echo "no summary line starts with: $line"
+                  exit 1
+                fi
+              done
+            done
+          done
+
+      - name: Show the summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/lscpu.log" 2>/dev/null || true
+            # The first line the test prints follows its name on the same line.
+            grep -o 'REAL .*' "$RUNNER_TEMP/real.log" 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
