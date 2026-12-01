@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: GGUF goldens
+
+# Rebuilds the synthetic goldens of bench/gguf with the llama.cpp commit of
+# provenance.json and compares them byte for byte with the committed files. It
+# also writes the F16 file and its golden. It builds llama.cpp, so it runs on
+# demand and when one of its own inputs changes, not on every change.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/gguf-goldens.yml
+      - bench/gguf/llama_golden.cpp
+      - bench/gguf/provenance.json
+      - bench/gguf/synthetic/**
+
+permissions:
+  contents: read
+
+jobs:
+  goldens:
+    name: rebuild the synthetic goldens
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src
+
+      - name: Build llama.cpp at the pinned commit
+        run: |
+          commit="$(jq -er .llama_cpp.commit bench/gguf/provenance.json)"
+          src="$RUNNER_TEMP/llama.cpp"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 \
+            https://github.com/ggml-org/llama.cpp "$commit"
+          git -C "$src" checkout -q FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+          # The options of `llama_cpp.cmake` in provenance.json.
+          cmake -S "$src" -B "$src/build" -DGGML_NATIVE=OFF -DGGML_CUDA=OFF \
+            -DGGML_BLAS=OFF -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$src/build" -j "$(nproc)" --target llama llama-quantize
+          g++ -O2 -std=c++17 -Wno-deprecated-declarations \
+            -I"$src/include" -I"$src/ggml/include" \
+            bench/gguf/llama_golden.cpp -o "$RUNNER_TEMP/llama_golden" \
+            -L"$src/build/bin" -lllama -lggml -lggml-base -lggml-cpu
+
+      - name: Rebuild the synthetic files and goldens
+        run: |
+          out="$RUNNER_TEMP/goldens"
+          mkdir -p "$out"
+          cargo run --release --manifest-path rabbit-infer/Cargo.toml \
+            --target "$(rustc -vV | sed -n 's/^host: //p')" \
+            --target-dir "$RUNNER_TEMP/target" --bin rabbit-infer-gen -- \
+            --gguf --hidden 256 --ffn 384 --heads 4 --kv-heads 2 \
+            --vocab 512 --layers 4 --out "$RUNNER_TEMP/gen"
+          cp "$RUNNER_TEMP/gen/model.gguf" "$out/synth-f32.gguf"
+          expected="$(jq -er '.sha256_of_gguf_files["synth-f32.gguf"]' \
+            bench/gguf/provenance.json)"
+          echo "$expected  $out/synth-f32.gguf" | sha256sum -c -
+
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/llama.cpp/build/bin"
+          quantize="$LD_LIBRARY_PATH/llama-quantize"
+          cp bench/gguf/synthetic/prompts.txt "$out/prompts.txt"
+          cd "$out"
+          for type in Q8_0 Q4_K_M F16; do
+            "$quantize" synth-f32.gguf "synth-$type.gguf" "$type" \
+              2>&1 | tee "quantize-$type.log"
+          done
+          golden() {
+            "$RUNNER_TEMP/llama_golden" "$1" 32 prompts.txt > "$2"
+          }
+          golden synth-f32.gguf golden-f32.json
+          for type in Q8_0 Q4_K_M F16; do
+            golden "synth-$type.gguf" "golden-$type.json"
+          done
+
+      - name: Compare with the committed files
+        run: |
+          out="$RUNNER_TEMP/goldens"
+          report="$out/report.txt"
+          different=0
+          {
+            lscpu | grep -E '^(Model name|Architecture)'
+            g++ --version | head -1
+            for file in synth-Q8_0.gguf synth-Q4_K_M.gguf golden-f32.json \
+              golden-Q8_0.json golden-Q4_K_M.json; do
+              if cmp -s "$out/$file" "bench/gguf/synthetic/$file"; then
+                echo "SAME      $file"
+              else
+                echo "DIFFERENT $file"
+                different=1
+              fi
+            done
+            (cd "$out" && sha256sum ./*.gguf ./golden-*.json)
+          } > "$report"
+          cat "$report"
+          {
+            echo '```'
+            cat "$report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$different" -eq 0
+
+      - name: Upload the rebuilt files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gguf-goldens
+          path: ${{ runner.temp }}/goldens
+          if-no-files-found: warn
