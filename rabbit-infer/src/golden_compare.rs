@@ -1061,6 +1061,11 @@ mod tests {
     const SYNTH_Q8_GOLDEN: &str = include_str!("../../bench/gguf/synthetic/golden-Q8_0.json");
     const SYNTH_Q4KM_GOLDEN: &str = include_str!("../../bench/gguf/synthetic/golden-Q4_K_M.json");
     const SYNTH_F32_GOLDEN: &str = include_str!("../../bench/gguf/synthetic/golden-f32.json");
+    const SYNTH_F16_GGUF: &[u8] = include_bytes!("../../bench/gguf/synthetic/synth-F16.gguf");
+    const SYNTH_F16_GOLDEN: &str = include_str!("../../bench/gguf/synthetic/golden-F16.json");
+    /// `synth-F16.gguf` in `bench/gguf/provenance.json`.
+    const SYNTH_F16_SHA256: &str =
+        "6c3f787046897ca58d4cc7b51e8049c87bba438238f6cccc9c7171b6d9b7d73a";
     /// `synth-f32.gguf` in `bench/gguf/provenance.json`.
     const SYNTH_F32_SHA256: &str =
         "31abc80b7425207d154cb3148e02aec3bd2ee5ef766dce54c97e59453fdfd10a";
@@ -1202,9 +1207,14 @@ mod tests {
 
     #[test]
     fn the_committed_goldens_parse_and_print_back_byte_for_byte() {
-        let texts = [SYNTH_F32_GOLDEN, SYNTH_Q8_GOLDEN, SYNTH_Q4KM_GOLDEN]
-            .into_iter()
-            .chain(SMOLLM2_GOLDENS);
+        let texts = [
+            SYNTH_F32_GOLDEN,
+            SYNTH_F16_GOLDEN,
+            SYNTH_Q8_GOLDEN,
+            SYNTH_Q4KM_GOLDEN,
+        ]
+        .into_iter()
+        .chain(SMOLLM2_GOLDENS);
         for text in texts {
             let document = Document::parse(text).unwrap();
             assert_eq!(document.steps, STEPS);
@@ -1529,6 +1539,31 @@ mod tests {
         let golden = Document::parse(SYNTH_F32_GOLDEN).unwrap();
         let rabbit = rabbit_run(&gguf, true, false);
         let report = compare("synth-f32.gguf", &golden, &rabbit).unwrap();
+        for line in std::iter::once(report.summary()).chain(report.details()) {
+            println!("{line}");
+        }
+        assert_eq!(rabbit.weights, Some(Weights::Float));
+        assert_eq!(report.noise_cap, NOISE_CAP_FLOAT);
+        assert_invariants(&report, &golden, &rabbit);
+    }
+
+    #[test]
+    fn the_synthetic_f16_file_decodes_the_golden_tokens_of_llama_cpp() {
+        assert_eq!(
+            crate::sha256::hex(&crate::sha256::digest(SYNTH_F16_GGUF)),
+            SYNTH_F16_SHA256
+        );
+        // `llama-quantize` keeps the vectors in `F32`, and every matrix must be
+        // `F16` or this would not test the type.
+        let parsed = crate::gguf::Gguf::parse(SYNTH_F16_GGUF).unwrap();
+        assert_eq!(parsed.tensors().len(), 38);
+        for tensor in parsed.tensors() {
+            let expected = if tensor.dims.len() == 1 { 0 } else { 1 };
+            assert_eq!(tensor.ggml_type, expected, "{}", tensor.name);
+        }
+        let golden = Document::parse(SYNTH_F16_GOLDEN).unwrap();
+        let rabbit = rabbit_run(SYNTH_F16_GGUF, true, false);
+        let report = compare("synth-F16.gguf", &golden, &rabbit).unwrap();
         for line in std::iter::once(report.summary()).chain(report.details()) {
             println!("{line}");
         }

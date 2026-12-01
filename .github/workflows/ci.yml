@@ -60,7 +60,7 @@ jobs:
           # The first line a test prints follows its name on the same line. The
           # step fails unless every synthetic file printed its summary, so a
           # test that is removed, ignored or filtered out does not go unseen.
-          for file in synth-f32 synth-Q8_0 synth-Q4_K_M; do
+          for file in synth-f32 synth-F16 synth-Q8_0 synth-Q4_K_M; do
             grep -q "GOLDEN file=$file\.gguf prompts=" "$RUNNER_TEMP/golden.log"
           done
           grep 'GOLDEN ' "$RUNNER_TEMP/golden.log" \
