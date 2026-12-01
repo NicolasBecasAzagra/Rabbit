@@ -136,6 +136,19 @@ rounding decisions that cannot be reproduced bit for bit by emulating the values
 Not measured: where in the model that sensitivity sits, and any other processor or
 build. The quantization of the activations *may* flip a near tie; it was not shown.
 
+**The near tie of the synthetic `Q8_0` file** (prompt 2, step 12, counting from 0;
+the golden token is 15 and Rabbit takes 181) was decoded once more by a separate
+decoder in Python, with its own GGUF reader, the dequantised weights, activations
+that are not quantised and `f64` arithmetic (`math.fsum` in the products). As a
+control it gave the golden token in all 192 steps of the `F32` and of the `F16`
+files, fed with the golden tokens. At the near tie it also takes 181, over 15, by
+0.0012125 (Rabbit: 0.0012133; `llama.cpp` prefers 15 by 0.0138). So Rabbit's
+choice there is the one of this arithmetic, and nothing points to a decoding error
+at that step. It does **not** show what makes `llama.cpp` choose the other token,
+and the 13 steps that were decoded of that prompt are not a proof about the rest.
+The script was written for this one run, by someone who had read Rabbit's code,
+and it is not in the tree.
+
 The rule of `golden_compare.rs` (module documentation) follows from it: tokens must
 be equal except at a near tie, which is a swap of the two best candidates (the golden
 token is Rabbit's second best token, which the run document carries as `second_id`)
