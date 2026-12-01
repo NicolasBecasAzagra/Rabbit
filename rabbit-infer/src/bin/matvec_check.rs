@@ -31,6 +31,16 @@
 //! same input, that is up to and including the first step whose token differs.
 //! A token that differs is printed on a `MATVEC model MISMATCH` line.
 //!
+//! For every format and prompt, the tokens of the run on the detected path, the
+//! best one the processor offers on this boot, are printed whole:
+//!
+//! ```text
+//! MATVEC tokens format=<bf16|q8|q4> prompt=<i> ids=<64 comma separated ids>
+//! ```
+//!
+//! `make matvec-check` writes these lines to a file, so that two boots with
+//! different processor flags can be compared with each other.
+//!
 //! The third part is the proof of the GGUF reader (`rabbit_infer::gguf_twin`).
 //! `/model.safetensors` and `/model.gguf` hold the same synthetic weights, the
 //! second as the `llama.cpp` converter writes them, with the rows of the query
@@ -505,6 +515,19 @@ mod model_check {
                 } else {
                     Some(decode(&model, prompt, path)?)
                 };
+                if path == detected() {
+                    let ids: Vec<String> = run
+                        .as_ref()
+                        .unwrap_or(&reference)
+                        .tokens
+                        .iter()
+                        .map(u32::to_string)
+                        .collect();
+                    println!(
+                        "MATVEC tokens format={name} prompt={index} ids={}",
+                        ids.join(",")
+                    );
+                }
                 let site = Site {
                     format: name,
                     path: path.name(),
