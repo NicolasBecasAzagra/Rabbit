@@ -3,8 +3,8 @@ name: GGUF goldens
 
 # Rebuilds the synthetic goldens of bench/gguf with the llama.cpp commit of
 # provenance.json and compares them byte for byte with the committed files. It
-# also writes the F16 file and its golden. It builds llama.cpp, so it runs on
-# demand and when one of its own inputs changes, not on every change.
+# builds llama.cpp, so it runs on demand and when one of its own inputs changes,
+# not on every change.
 on:
   workflow_dispatch:
   pull_request:
@@ -88,8 +88,9 @@ jobs:
           {
             lscpu | grep -E '^(Model name|Architecture)'
             g++ --version | head -1
-            for file in synth-Q8_0.gguf synth-Q4_K_M.gguf golden-f32.json \
-              golden-Q8_0.json golden-Q4_K_M.json; do
+            for file in synth-F16.gguf synth-Q8_0.gguf synth-Q4_K_M.gguf \
+              golden-f32.json golden-F16.json golden-Q8_0.json \
+              golden-Q4_K_M.json; do
               if cmp -s "$out/$file" "bench/gguf/synthetic/$file"; then
                 echo "SAME      $file"
               else
