@@ -7,6 +7,12 @@
 //! the embedding matrix is reused as the output projection when the checkpoint
 //! has no separate `lm_head.weight`.
 //!
+//! A Qwen3 layer (`config.architecture`) also has `self_attn.q_norm.weight` and
+//! `self_attn.k_norm.weight`, each an RMSNorm weight over `head_dim`. Every head
+//! of the query and of the key goes through it after its projection and before
+//! RoPE. The weights are required for a Qwen3 and refused in a Llama, so that a
+//! file is never run without the norm it carries.
+//!
 //! `bfloat16` is converted at read time with
 //! `f32::from_bits((bits as u32) << 16)`. The conversion is exact: a `bfloat16`
 //! is the top half of an `f32`, so the shifted bits reproduce the original
@@ -60,7 +66,7 @@
 
 use std::time::Instant;
 
-use crate::config::Config;
+use crate::config::{Architecture, Config};
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, GgufError};
 use crate::gguf_model::{self, GgufModel, GgufModelError};
@@ -663,6 +669,10 @@ struct Layer<'a> {
     gate_proj: Tensor<'a>,
     up_proj: Tensor<'a>,
     down_proj: Tensor<'a>,
+    /// The weight of the RMSNorm over every query head, which a Qwen3 layer has.
+    q_norm: Option<Tensor<'a>>,
+    /// The weight of the RMSNorm over every key head, which a Qwen3 layer has.
+    k_norm: Option<Tensor<'a>>,
 }
 
 /// The decoder weights and the dimensions they imply.
@@ -719,6 +729,20 @@ impl<'a> Model<'a> {
             let gate_proj = layer_tensor(file, index, "mlp.gate_proj.weight")?;
             let up_proj = layer_tensor(file, index, "mlp.up_proj.weight")?;
             let down_proj = layer_tensor(file, index, "mlp.down_proj.weight")?;
+            let q_norm = head_norm_tensor(
+                file,
+                config.architecture,
+                index,
+                "self_attn.q_norm.weight",
+                head_dim,
+            )?;
+            let k_norm = head_norm_tensor(
+                file,
+                config.architecture,
+                index,
+                "self_attn.k_norm.weight",
+                head_dim,
+            )?;
 
             require_matrix(&q_proj, hidden, hidden, "q_proj")?;
             require_matrix(&k_proj, kv_dim, hidden, "k_proj")?;
@@ -740,6 +764,8 @@ impl<'a> Model<'a> {
                 gate_proj,
                 up_proj,
                 down_proj,
+                q_norm,
+                k_norm,
             });
         }
 
@@ -1009,6 +1035,25 @@ impl Session<'_> {
                     &mut self.v,
                 )
             })?;
+
+            if let Some(weight) = &layer.q_norm {
+                norm_heads(
+                    weight,
+                    &mut self.q,
+                    dims,
+                    &mut self.norm_weight,
+                    &mut self.norm,
+                )?;
+            }
+            if let Some(weight) = &layer.k_norm {
+                norm_heads(
+                    weight,
+                    &mut self.k,
+                    dims,
+                    &mut self.norm_weight,
+                    &mut self.norm,
+                )?;
+            }
 
             for head in 0..dims.q_heads {
                 let start = head * dims.head_dim;
@@ -1383,6 +1428,60 @@ fn count_layers(file: &ModelFile) -> Result<usize> {
 fn layer_tensor<'a>(file: &'a ModelFile, index: usize, suffix: &str) -> Result<Tensor<'a>> {
     let name = format!("model.layers.{index}.{suffix}");
     file.tensor(&name)
+}
+
+/// The weight of the RMSNorm over the heads of a query or a key.
+///
+/// A Qwen3 layer has it and a Llama layer does not. The architecture the config
+/// names decides which, and the file has to agree: a missing weight or one that
+/// is not `head_dim` long is an error, and so is a weight in a file that the
+/// config calls a Llama, which would otherwise be skipped and run a different
+/// model.
+fn head_norm_tensor<'a>(
+    file: &'a ModelFile,
+    architecture: Architecture,
+    index: usize,
+    suffix: &str,
+    head_dim: usize,
+) -> Result<Option<Tensor<'a>>> {
+    let name = format!("model.layers.{index}.{suffix}");
+    match architecture {
+        Architecture::Qwen3 => {
+            let tensor = file.tensor(&name)?;
+            require_vector(&tensor, head_dim, &name)?;
+            Ok(Some(tensor))
+        }
+        Architecture::Llama => {
+            if file.header.find(&name).is_some() {
+                return Err(Error::new(format!(
+                    "model: tensor {name} is in the file but the config architecture is {}, \
+                     which has no query or key norm",
+                    architecture.name()
+                )));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// RMSNorm every head of `values` over `head_dim`, with the weight of the layer.
+///
+/// `gain` and `scratch` are buffers of at least `head_dim` elements.
+fn norm_heads(
+    weight: &Tensor<'_>,
+    values: &mut [f32],
+    dims: Dims,
+    gain: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<()> {
+    let gain = &mut gain[..dims.head_dim];
+    let scratch = &mut scratch[..dims.head_dim];
+    weight.read_vector(gain)?;
+    for head in values.chunks_exact_mut(dims.head_dim) {
+        rms_norm(head, gain, dims.eps, scratch)?;
+        head.copy_from_slice(scratch);
+    }
+    Ok(())
 }
 
 fn require_matrix(tensor: &Tensor<'_>, rows: usize, cols: usize, name: &str) -> Result<()> {
@@ -2120,5 +2219,374 @@ mod tests {
         model_file.validate_quantization().unwrap();
         let norm = model_file.tensor("norm.weight").unwrap();
         assert!(require_vector(&norm, 256, "norm.weight").is_err());
+    }
+
+    /// A model of one layer with two query heads, one key value head and heads of
+    /// four elements, whose weights are exact in `bfloat16`.
+    mod head_norms {
+        use super::*;
+        use crate::synthetic::{safetensors_bytes, to_bf16, Tensor as Part};
+
+        const HIDDEN: usize = 8;
+        const HEAD_DIM: usize = 4;
+        const KV_DIM: usize = 4;
+        const VOCAB: usize = 4;
+        const EPS: f64 = 1e-5;
+        const THETA: f64 = 10_000.0;
+        const Q_NORM: [f32; HEAD_DIM] = [0.5, 1.5, 2.0, 1.0];
+        const K_NORM: [f32; HEAD_DIM] = [2.0, 0.5, 1.0, 1.5];
+
+        fn embed(token: usize, column: usize) -> f32 {
+            ((token * 5 + column * 3) % 9) as f32 * 0.25 - 1.0
+        }
+
+        fn q_proj(row: usize, column: usize) -> f32 {
+            (((row * 7 + column * 3) % 11) as f32 - 5.0) * 0.25
+        }
+
+        fn k_proj(row: usize, column: usize) -> f32 {
+            (((row * 5 + column * 2) % 7) as f32 - 3.0) * 0.5
+        }
+
+        fn matrix(name: &str, rows: usize, columns: usize, value: fn(usize, usize) -> f32) -> Part {
+            let mut data = Vec::new();
+            for row in 0..rows {
+                for column in 0..columns {
+                    data.push(to_bf16(value(row, column)));
+                }
+            }
+            Part {
+                name: name.into(),
+                shape: vec![rows, columns],
+                data,
+            }
+        }
+
+        fn vector(name: &str, values: &[f32]) -> Part {
+            Part {
+                name: name.into(),
+                shape: vec![values.len()],
+                data: values.iter().map(|&value| to_bf16(value)).collect(),
+            }
+        }
+
+        /// The checkpoint, with the query and key norm weights when they are given.
+        fn tensors(q_norm: Option<&[f32]>, k_norm: Option<&[f32]>) -> Vec<Part> {
+            let layer = "model.layers.0";
+            let mut parts = vec![
+                matrix("model.embed_tokens.weight", VOCAB, HIDDEN, embed),
+                vector(&format!("{layer}.input_layernorm.weight"), &[1.0; HIDDEN]),
+                matrix(
+                    &format!("{layer}.self_attn.q_proj.weight"),
+                    HIDDEN,
+                    HIDDEN,
+                    q_proj,
+                ),
+                matrix(
+                    &format!("{layer}.self_attn.k_proj.weight"),
+                    KV_DIM,
+                    HIDDEN,
+                    k_proj,
+                ),
+                matrix(
+                    &format!("{layer}.self_attn.v_proj.weight"),
+                    KV_DIM,
+                    HIDDEN,
+                    |row, column| ((row + column) % 5) as f32 * 0.25 - 0.5,
+                ),
+                matrix(
+                    &format!("{layer}.self_attn.o_proj.weight"),
+                    HIDDEN,
+                    HIDDEN,
+                    |row, column| ((row * column) % 3) as f32 * 0.25,
+                ),
+                vector(
+                    &format!("{layer}.post_attention_layernorm.weight"),
+                    &[1.0; HIDDEN],
+                ),
+                matrix(
+                    &format!("{layer}.mlp.gate_proj.weight"),
+                    HIDDEN,
+                    HIDDEN,
+                    |_, _| 0.0,
+                ),
+                matrix(
+                    &format!("{layer}.mlp.up_proj.weight"),
+                    HIDDEN,
+                    HIDDEN,
+                    |_, _| 0.0,
+                ),
+                matrix(
+                    &format!("{layer}.mlp.down_proj.weight"),
+                    HIDDEN,
+                    HIDDEN,
+                    |_, _| 0.0,
+                ),
+                vector("model.norm.weight", &[1.0; HIDDEN]),
+            ];
+            if let Some(weight) = q_norm {
+                parts.push(vector(&format!("{layer}.self_attn.q_norm.weight"), weight));
+            }
+            if let Some(weight) = k_norm {
+                parts.push(vector(&format!("{layer}.self_attn.k_norm.weight"), weight));
+            }
+            parts
+        }
+
+        fn config(model_type: &str) -> Config {
+            config_with_eps(model_type, "1e-5")
+        }
+
+        fn config_with_eps(model_type: &str, eps: &str) -> Config {
+            Config::parse(
+                format!(
+                    "{{\"model_type\":\"{model_type}\",\"hidden_size\":8,\
+                     \"num_hidden_layers\":1,\"num_attention_heads\":2,\
+                     \"num_key_value_heads\":1,\"head_dim\":4,\"intermediate_size\":8,\
+                     \"rms_norm_eps\":{eps},\"rope_theta\":10000.0,\"vocab_size\":4,\
+                     \"tie_word_embeddings\":true,\"eos_token_id\":0}}"
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        }
+
+        fn file(parts: &[Part]) -> ModelFile {
+            ModelFile::from_bytes(safetensors_bytes(parts)).unwrap()
+        }
+
+        /// The query and key of the second token, after the two tokens `1, 2`
+        /// went through the layer, and the logits.
+        fn run(file: &ModelFile, config: &Config) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let model = Model::new(file, config).unwrap();
+            let mut session = model.session(4).unwrap();
+            session.forward(1).unwrap();
+            session.forward(2).unwrap();
+            (
+                session.q.clone(),
+                session.k.clone(),
+                session.logits().to_vec(),
+            )
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Order {
+            NormThenRope,
+            RopeThenNorm,
+            NoNorm,
+        }
+
+        /// The query and key of `token` at `position`, written out in `f64` from
+        /// the formulas and nothing else:
+        ///
+        /// * `n = x / sqrt(mean(x^2) + eps)` for the input norm, whose weight is 1;
+        /// * `q = Wq n` and `k = Wk n`;
+        /// * per head `h` of four elements, `h / sqrt(mean(h^2) + eps) * w`;
+        /// * RoPE of a head on the pairs `(i, i + 2)` with the angle
+        ///   `position * theta^(-2 i / 4)`: `(a, b)` becomes
+        ///   `(a cos - b sin, a sin + b cos)`.
+        fn reference(
+            token: usize,
+            position: usize,
+            order: Order,
+            eps: f64,
+        ) -> (Vec<f64>, Vec<f64>) {
+            let x: Vec<f64> = (0..HIDDEN).map(|c| f64::from(embed(token, c))).collect();
+            let mean = x.iter().map(|v| v * v).sum::<f64>() / HIDDEN as f64;
+            let n: Vec<f64> = x.iter().map(|v| v / (mean + eps).sqrt()).collect();
+            let project = |rows: usize, weight: fn(usize, usize) -> f32| -> Vec<f64> {
+                (0..rows)
+                    .map(|r| (0..HIDDEN).map(|c| f64::from(weight(r, c)) * n[c]).sum())
+                    .collect()
+            };
+            let norm = |head: &mut [f64], gain: &[f32; HEAD_DIM]| {
+                let mean = head.iter().map(|v| v * v).sum::<f64>() / HEAD_DIM as f64;
+                for (value, &g) in head.iter_mut().zip(gain) {
+                    *value = *value / (mean + eps).sqrt() * f64::from(g);
+                }
+            };
+            let rotate = |head: &mut [f64]| {
+                for i in 0..HEAD_DIM / 2 {
+                    let angle = position as f64 * THETA.powf(-2.0 * i as f64 / HEAD_DIM as f64);
+                    let (a, b) = (head[i], head[i + HEAD_DIM / 2]);
+                    head[i] = a * angle.cos() - b * angle.sin();
+                    head[i + HEAD_DIM / 2] = a * angle.sin() + b * angle.cos();
+                }
+            };
+            let finish = |mut values: Vec<f64>, gain: &[f32; HEAD_DIM]| {
+                for head in values.as_chunks_mut::<HEAD_DIM>().0.iter_mut() {
+                    match order {
+                        Order::NormThenRope => {
+                            norm(head, gain);
+                            rotate(head);
+                        }
+                        Order::RopeThenNorm => {
+                            rotate(head);
+                            norm(head, gain);
+                        }
+                        Order::NoNorm => rotate(head),
+                    }
+                }
+                values
+            };
+            (
+                finish(project(HIDDEN, q_proj), &Q_NORM),
+                finish(project(KV_DIM, k_proj), &K_NORM),
+            )
+        }
+
+        fn distance(actual: &[f32], expected: &[f64]) -> f64 {
+            assert_eq!(actual.len(), expected.len());
+            actual
+                .iter()
+                .zip(expected)
+                .map(|(a, e)| (f64::from(*a) - e).abs())
+                .fold(0.0, f64::max)
+        }
+
+        #[test]
+        fn a_qwen3_layer_norms_every_head_before_rope() {
+            let parts = tensors(Some(&Q_NORM), Some(&K_NORM));
+            let (q, k, _) = run(&file(&parts), &config("qwen3"));
+            let (expected_q, expected_k) = reference(2, 1, Order::NormThenRope, EPS);
+            assert!(distance(&q, &expected_q) < 1e-4, "{q:?} {expected_q:?}");
+            assert!(distance(&k, &expected_k) < 1e-4, "{k:?} {expected_k:?}");
+            // The test can tell the order, and the norm, apart.
+            for order in [Order::RopeThenNorm, Order::NoNorm] {
+                let (wrong_q, wrong_k) = reference(2, 1, order, EPS);
+                assert!(distance(&q, &wrong_q) > 0.1);
+                assert!(distance(&k, &wrong_k) > 0.1);
+            }
+            // The Llama layer of the same weights keeps what it always computed.
+            let (q, k, _) = run(&file(&tensors(None, None)), &config("llama"));
+            let (expected_q, expected_k) = reference(2, 1, Order::NoNorm, EPS);
+            assert!(distance(&q, &expected_q) < 1e-4);
+            assert!(distance(&k, &expected_k) < 1e-4);
+        }
+
+        /// With an epsilon of four, larger than the mean square of a head, the
+        /// norm is a different scale than with the usual epsilon, in the input
+        /// norm and in the heads.
+        #[test]
+        fn a_qwen3_layer_norms_with_the_epsilon_of_the_config() {
+            let parts = tensors(Some(&Q_NORM), Some(&K_NORM));
+            let (q, k, _) = run(&file(&parts), &config_with_eps("qwen3", "4.0"));
+            let (expected_q, expected_k) = reference(2, 1, Order::NormThenRope, 4.0);
+            assert!(distance(&q, &expected_q) < 1e-4, "{q:?} {expected_q:?}");
+            assert!(distance(&k, &expected_k) < 1e-4, "{k:?} {expected_k:?}");
+            let (small_q, small_k) = reference(2, 1, Order::NormThenRope, EPS);
+            assert!(distance(&q, &small_q) > 0.1);
+            assert!(distance(&k, &small_k) > 0.1);
+        }
+
+        #[test]
+        fn a_qwen3_model_without_its_query_and_key_norms_is_refused() {
+            let config = config("qwen3");
+            for (q_norm, k_norm, missing) in [
+                (
+                    None,
+                    Some(&K_NORM[..]),
+                    "model.layers.0.self_attn.q_norm.weight",
+                ),
+                (
+                    Some(&Q_NORM[..]),
+                    None,
+                    "model.layers.0.self_attn.k_norm.weight",
+                ),
+                (None, None, "model.layers.0.self_attn.q_norm.weight"),
+            ] {
+                let parts = tensors(q_norm, k_norm);
+                let message = Model::new(&file(&parts), &config)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(message.contains(missing), "{message}");
+            }
+        }
+
+        #[test]
+        fn a_query_or_key_norm_of_the_wrong_length_is_refused() {
+            let config = config("qwen3");
+            let short = [1.0f32; HEAD_DIM - 1];
+            let long = [1.0f32; HIDDEN];
+            for (q_norm, k_norm, name) in [
+                (&short[..], &K_NORM[..], "q_norm"),
+                (&long[..], &K_NORM[..], "q_norm"),
+                (&Q_NORM[..], &short[..], "k_norm"),
+                (&Q_NORM[..], &long[..], "k_norm"),
+            ] {
+                let parts = tensors(Some(q_norm), Some(k_norm));
+                let message = Model::new(&file(&parts), &config)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(message.contains(name), "{message}");
+            }
+        }
+
+        #[test]
+        fn a_llama_model_with_a_query_or_key_norm_is_refused() {
+            let config = config("llama");
+            for (q_norm, k_norm, present) in [
+                (
+                    Some(&Q_NORM[..]),
+                    None,
+                    "model.layers.0.self_attn.q_norm.weight",
+                ),
+                (
+                    None,
+                    Some(&K_NORM[..]),
+                    "model.layers.0.self_attn.k_norm.weight",
+                ),
+                (
+                    Some(&Q_NORM[..]),
+                    Some(&K_NORM[..]),
+                    "model.layers.0.self_attn.q_norm.weight",
+                ),
+            ] {
+                let parts = tensors(q_norm, k_norm);
+                let message = Model::new(&file(&parts), &config)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(message.contains(present), "{message}");
+            }
+            assert!(Model::new(&file(&tensors(None, None)), &config).is_ok());
+        }
+
+        #[test]
+        fn norm_weights_of_one_change_the_result_only_by_the_norm() {
+            let ones = [1.0f32; HEAD_DIM];
+            let (llama_q, llama_k, llama_logits) =
+                run(&file(&tensors(None, None)), &config("llama"));
+            let parts = tensors(Some(&ones), Some(&ones));
+            let (qwen_q, qwen_k, qwen_logits) = run(&file(&parts), &config("qwen3"));
+            // With a weight of one the norm is a scale of each head by
+            // `1 / sqrt(mean(h^2) + eps)`, and RoPE keeps the length of a head.
+            let scaled = |heads: &[f32]| -> Vec<f64> {
+                heads
+                    .as_chunks::<HEAD_DIM>()
+                    .0
+                    .iter()
+                    .flat_map(|head| {
+                        let mean =
+                            head.iter().map(|v| f64::from(v * v)).sum::<f64>() / HEAD_DIM as f64;
+                        head.iter()
+                            .map(move |v| f64::from(*v) / (mean + EPS).sqrt())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            };
+            assert!(distance(&qwen_q, &scaled(&llama_q)) < 1e-5);
+            assert!(distance(&qwen_k, &scaled(&llama_k)) < 1e-5);
+            // Only the scale differs, and it is not the identity here.
+            assert!(
+                distance(
+                    &qwen_q,
+                    &llama_q.iter().map(|v| f64::from(*v)).collect::<Vec<_>>()
+                ) > 0.1
+            );
+            assert_ne!(qwen_logits, llama_logits);
+        }
     }
 }
