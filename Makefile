@@ -290,10 +290,21 @@ run-infer: infer-initramfs build
 # outputs live outside the repository. MATVEC_CPU picks the processor model, for
 # example `Skylake-Client,-avx2,-fma` to leave the AVX2 path out; then pass
 # MATVEC_REQUIRE="scalar sse2" too, or the gate fails on the missing avx2 lines.
+# The OK line of the log must be exactly the one MATVEC_REQUIRE implies: the
+# required paths as checked and every other path of MATVEC_ALL_PATHS as skipped,
+# so a CPU flag that stops taking effect fails the gate in either direction.
 MATVEC_CPU ?= Skylake-Client
 # The paths that must appear as exact, so a path the guest does not offer is a
 # failure and not a silent skip. Use `scalar sse2` with a CPU model without AVX2.
 MATVEC_REQUIRE ?= scalar sse2 avx2
+# Every path of the check, in the order the OK line lists them.
+MATVEC_ALL_PATHS := scalar sse2 avx2
+MATVEC_EMPTY :=
+MATVEC_SPACE := $(MATVEC_EMPTY) $(MATVEC_EMPTY)
+MATVEC_COMMA := ,
+MATVEC_CHECKED := $(subst $(MATVEC_SPACE),$(MATVEC_COMMA),$(strip $(filter $(MATVEC_REQUIRE),$(MATVEC_ALL_PATHS))))
+MATVEC_SKIPPED := $(subst $(MATVEC_SPACE),$(MATVEC_COMMA),$(strip $(filter-out $(MATVEC_REQUIRE),$(MATVEC_ALL_PATHS))))
+MATVEC_OK_LINE := MATVEC OK checked=$(MATVEC_CHECKED) skipped=$(or $(MATVEC_SKIPPED),none)
 MATVEC_DIR := $(TARGET_DIR)/matvec-check
 MATVEC_ELF := $(MATVEC_DIR)/rabbit-infer-matvec-check.elf
 MATVEC_INITRAMFS := $(MATVEC_DIR)/initramfs.cpio
@@ -337,8 +348,8 @@ matvec-check-run:
 	if [ $$status -ne 33 ]; then \
 		echo "unexpected QEMU exit status $$status"; exit 1; \
 	fi; \
-	if ! tr -d '\r' < $(MATVEC_LOG) | grep -q '^MATVEC OK checked='; then \
-		echo "matvec-check: no MATVEC OK line"; exit 1; \
+	if ! tr -d '\r' < $(MATVEC_LOG) | grep -qxF '$(MATVEC_OK_LINE)'; then \
+		echo "matvec-check: no line equal to '$(MATVEC_OK_LINE)'"; exit 1; \
 	fi; \
 	for path in $(MATVEC_REQUIRE); do \
 		for format in q8 q4; do \
