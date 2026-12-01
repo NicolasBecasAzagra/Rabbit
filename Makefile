@@ -293,6 +293,10 @@ run-infer: infer-initramfs build
 # The OK line of the log must be exactly the one MATVEC_REQUIRE implies: the
 # required paths as checked and every other path of MATVEC_ALL_PATHS as skipped,
 # so a CPU flag that stops taking effect fails the gate in either direction.
+# The `MATVEC tokens` lines hold the tokens each prompt decodes to on the best
+# path of the boot: one per format and prompt, 64 ids each. A run passes only
+# after it replaced MATVEC_TOKENS with the complete lines of its own log, so the
+# files of two passing boots with different CPU flags can be compared.
 MATVEC_CPU ?= Skylake-Client
 # The paths that must appear as exact, so a path the guest does not offer is a
 # failure and not a silent skip. Use `scalar sse2` with a CPU model without AVX2.
@@ -311,6 +315,10 @@ MATVEC_INITRAMFS := $(MATVEC_DIR)/initramfs.cpio
 MATVEC_MODEL := $(MATVEC_DIR)/model
 MATVEC_STAGE := $(MATVEC_DIR)/stage
 MATVEC_LOG := $(MATVEC_DIR)/serial.log
+MATVEC_TOKENS := $(MATVEC_DIR)/tokens.txt
+# Three formats by seven prompts.
+MATVEC_TOKEN_LINES := 21
+MATVEC_TOKEN_LINE := ^MATVEC tokens format=(bf16|q8|q4) prompt=[0-6] ids=[0-9]+(,[0-9]+){63}$$
 
 matvec-check-initramfs: musl-std
 	RUSTFLAGS="$(USERLAND_RUSTFLAGS)" $(CARGO) build --release $(INFER_FLAGS) \
@@ -377,6 +385,16 @@ matvec-check-run:
 			done; \
 		done; \
 	done; \
+	if ! tr -d '\r' < $(MATVEC_LOG) | grep '^MATVEC tokens ' > $(MATVEC_TOKENS).tmp; then \
+		echo "matvec-check: no MATVEC tokens line"; exit 1; \
+	fi; \
+	total=$$(grep -c '' $(MATVEC_TOKENS).tmp); \
+	formed=$$(grep -Ec '$(MATVEC_TOKEN_LINE)' $(MATVEC_TOKENS).tmp); \
+	unique=$$(sed 's/ ids=.*//' $(MATVEC_TOKENS).tmp | sort -u | grep -c ''); \
+	if [ "$$total" -ne $(MATVEC_TOKEN_LINES) ] || [ "$$formed" -ne $(MATVEC_TOKEN_LINES) ] || [ "$$unique" -ne $(MATVEC_TOKEN_LINES) ]; then \
+		echo "matvec-check: expected $(MATVEC_TOKEN_LINES) token lines of 64 ids, one per format and prompt, got lines=$$total well_formed=$$formed unique=$$unique"; exit 1; \
+	fi; \
+	mv $(MATVEC_TOKENS).tmp $(MATVEC_TOKENS) || exit 1; \
 	$(MAKE) --no-print-directory matvec-check-gguf-gate || exit 1; \
 	echo "matvec-check OK (cpu $(MATVEC_CPU), QEMU exit status 33)"
 
