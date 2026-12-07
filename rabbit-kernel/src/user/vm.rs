@@ -1174,7 +1174,6 @@ fn split_partial_leaves(address: u64, end: u64) -> Result<(), i64> {
             continue;
         }
         let block = paging::split_large_page(point).ok_or(ENOMEM)?;
-        let _ = memory::with(|manager| manager.split_block(block, LARGE_PAGE_ORDER));
         pins::split_block(point & !(LARGE_PAGE_SIZE - 1), block);
     }
     Ok(())

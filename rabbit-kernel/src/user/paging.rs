@@ -19,7 +19,7 @@
 use core::ptr::addr_of;
 
 use rabbit_mm::paging;
-use rabbit_mm::{phys_to_virt, FRAME_SIZE};
+use rabbit_mm::{phys_to_virt, FRAME_SIZE, LARGE_PAGE_ORDER};
 
 use crate::memory;
 
@@ -225,13 +225,19 @@ pub fn unmap(address: u64) -> Option<Unmapped> {
 /// Replace the 2 MiB leaf that maps `address` with 4 KiB leaves of the same
 /// frames and protection, and return the physical base of the block.
 ///
-/// Returns `None`, with the leaf untouched, when there is no large leaf or no
-/// frame for the page table.
+/// The allocator block is split with it, so each frame can be freed on its own.
+/// Returns `None`, with both untouched, when there is no large leaf, no frame
+/// for the page table or no allocated block behind the leaf.
 pub fn split_large_page(address: u64) -> Option<u64> {
     let block = large_page_at(address)?;
     let directory = directory_entry(address)?;
     let writable = read_entry(directory, 0) & paging::WRITABLE != 0;
     let fresh = allocate_table()?;
+    let split = memory::with(|manager| manager.split_block(block, LARGE_PAGE_ORDER));
+    if !matches!(split, Some(Ok(()))) {
+        let _ = memory::with(|manager| manager.free_frame(fresh));
+        return None;
+    }
     let table = table_pointer(fresh);
     for index in 0..paging::ENTRIES {
         let physical = block + index as u64 * paging::PAGE_SIZE;
