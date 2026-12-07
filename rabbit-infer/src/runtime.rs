@@ -262,16 +262,16 @@ fn load_model<'a>(
     config: &Config,
     paths: &Paths,
 ) -> Result<(Vocab, Model<'a>)> {
+    let model = Model::new(file, config)?;
+    let dims = model.dims();
     let vocab = {
         let bytes = read_file(&paths.vocab)?;
         let mut vocab = Vocab::parse(&bytes)?;
         if config.architecture == Architecture::Qwen3 {
-            vocab.add_tokens(&read_file(&paths.tokenizer_config)?)?;
+            vocab.add_tokens(&read_file(&paths.tokenizer_config)?, dims.vocab)?;
         }
         vocab
     };
-    let model = Model::new(file, config)?;
-    let dims = model.dims();
     // A Qwen3 model has more rows than its tokenizer has tokens.
     let covered = match config.architecture {
         Architecture::Llama => vocab.covers(dims.vocab),

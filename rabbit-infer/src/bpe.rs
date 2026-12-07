@@ -790,7 +790,10 @@ mod tests {
     fn an_added_token_is_one_id_and_splits_the_text() {
         let mut vocab = synthetic_vocab(&[]);
         vocab
-            .add_tokens(br#"{"added_tokens_decoder":{"256":{"content":"<s>"}}}"#)
+            .add_tokens(
+                br#"{"added_tokens_decoder":{"256":{"content":"<s>"}}}"#,
+                257,
+            )
             .expect("the added token parses");
         let bpe = Bpe::new(b"a b\n").expect("the merges parse");
         assert_eq!(
@@ -923,7 +926,9 @@ mod tests {
         let merges = std::fs::read(directory.join("merges.txt")).ok()?;
         let config = std::fs::read(directory.join("tokenizer_config.json")).ok()?;
         let mut vocab = Vocab::parse(&vocab).expect("the Qwen3 vocabulary parses");
-        vocab.add_tokens(&config).expect("the added tokens parse");
+        vocab
+            .add_tokens(&config, 151_936)
+            .expect("the added tokens parse");
         let bpe = Bpe::new(&merges).expect("the Qwen3 merges parse");
         Some((vocab, bpe.with_pre_tokenizer(PreTokenizer::Qwen2)))
     }
