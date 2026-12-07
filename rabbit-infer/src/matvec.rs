@@ -15,8 +15,8 @@
 //! weight and no extra memory traffic. A cached `f32` copy would double the
 //! weight footprint from 269 MB to 538 MB for the reference model and double
 //! the bytes streamed per token; the conversion instructions are cheaper than
-//! that traffic, and the model is never copied out of the initramfs. The price
-//! is that the arithmetic units do the conversion on every token instead of
+//! that traffic, and the runtime makes no converted copy of the model. The
+//! price is that the arithmetic units do the conversion on every token instead of
 //! once at load.
 //!
 //! Three vector paths exist. `x86_64` uses AVX2 and FMA when the processor and

@@ -55,9 +55,9 @@ export const layers: Layer[] = [
     id: 'runtime',
     name: 'The runtime',
     role: 'A runtime that serves a model',
-    body: 'The weights are mapped from the initramfs without being copied, kept resident, and read by a decoder written from scratch: RMSNorm, rotary embeddings, grouped query attention, the gated feed forward block and a key value cache. It generates the same tokens as the reference implementation, one for one.',
+    body: 'The weights are mapped from the initramfs, kept resident, and read by a decoder written from scratch: RMSNorm, rotary embeddings, grouped query attention, the gated feed forward block and a key value cache. It generates the same tokens as the reference implementation, one for one. While enough memory is free, each whole 2 MiB block of the weights is copied once into a large page, so a copied file takes twice its memory; a small model stays on the pages of the archive. The published figures were measured before this change.',
     crates: ['rabbit-infer', 'rabbit-initramfs'],
-    differentiator: 'No dependency outside the Rust standard library, and no copy of the weights.',
+    differentiator: 'No dependency outside the Rust standard library.',
   },
   {
     id: 'agent',

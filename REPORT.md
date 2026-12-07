@@ -57,10 +57,13 @@ publish the losses as carefully as the wins. Four findings came out of it:
   mappings with 2 MiB pages, serves 59 Linux system calls, exposes the
   initramfs as a read only file system, and runs preemptive kernel threads.
 - **A runtime** (`rabbit-infer`): reads a model in the `safetensors` format,
-  maps it through the initramfs without copying it, and generates tokens with
-  a Llama-style forward pass: RMSNorm, rotary embeddings, grouped query
-  attention, the gated feed forward block, a key value cache and greedy
-  sampling. It also holds a byte pair merge encoder, written from scratch, so
+  maps it through the initramfs, and generates tokens. When it pins the
+  weights, each whole 2 MiB block of them is copied once into a large page
+  while enough memory is free, so a copied file takes twice its memory; a small
+  model stays on the pages of the archive. The figures of this report were
+  measured before this change. The runtime runs a Llama-style forward pass:
+  RMSNorm, rotary embeddings, grouped query attention, the gated feed forward
+  block, a key value cache and greedy sampling. It also holds a byte pair merge encoder, written from scratch, so
   a prompt built at run time reaches the model as the token ids it was
   trained with, and a byte level grammar that forces the answer to be a well
   formed tool call. No dependency outside the Rust standard library.
@@ -247,7 +250,9 @@ for file mappings it takes 791, of which 127 are large pages: a factor of
 eighty three, and the same on every run. The runtime now also pins the
 weights, and the kernel confirms it: 65688 pages of 269058048 bytes are
 resident, pinned in about 96 milliseconds, and that cost is inside the time to
-the first token.
+the first token. The figures of this section were measured before the current
+pin, which reads one byte of every 2 MiB block ahead of `mlock` so that the
+block is copied into a large page.
 
 **The timings do not support a ratio.** Under emulation the same build
 measures between 9.8 and 22.2 seconds to the first token depending on where
@@ -604,6 +609,9 @@ below.
   kernel, and 36 of the 37 ms by which the first token was late. Mapping the pages
   where the archive holds them takes 1.3 ms. The price is that those pages are 4
   KiB, and the multiplication is 5% slower for it (0.255 against 0.242 s).
+  Since these measurements the runtime reads one byte of each 2 MiB block before
+  it calls `mlock`, which copies the weights into large pages again while enough
+  memory is free. No figure of this section was measured with that copy.
 * **The fault path.** A cycle counter built into the fault path showed about 1825
   cycles in the handler, 308 of them an `invlpg` that a not present page does not
   need, and 579 for the lock and the allocation. Removing the invalidation, giving

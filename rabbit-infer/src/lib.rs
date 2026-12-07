@@ -2,10 +2,11 @@
 //! A dependency free Llama-style inference runtime.
 //!
 //! The runtime reads a `safetensors` model and a vocabulary from the
-//! initramfs, maps the weights read only instead of copying them, and runs the
-//! decoder one token at a time against a key value cache. The dimensions are
-//! parameters: a bigger model is a change of shape in the config file and the
-//! tensor names, not a change of architecture.
+//! initramfs, maps the weights read only ([`mapping`] says when the kernel
+//! copies them into large pages), and runs the decoder one token at a time
+//! against a key value cache. The dimensions are parameters: a bigger model is
+//! a change of shape in the config file and the tensor names, not a change of
+//! architecture.
 //!
 //! ## Layout of this crate
 //!
