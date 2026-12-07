@@ -28,8 +28,8 @@ pub struct Pin {
     pub length: u64,
     /// Physical base of the allocation behind the range.
     ///
-    /// For an order 0 pin this is the frame itself. For a pin taken from a
-    /// large page it is the base of the 2 MiB block, even when the pin covers
+    /// For an order 0 pin this is the first of the contiguous frames behind the
+    /// range. For a pin taken from a large page it is the base of the 2 MiB block, even when the pin covers
     /// only a page of it.
     pub physical: u64,
     /// Buddy order the allocation was taken at.
@@ -57,7 +57,23 @@ impl Pin {
 
     /// Size in bytes of the physical allocation behind the pin.
     pub const fn allocation_size(&self) -> u64 {
-        PAGE_SIZE << self.order
+        if self.order == 0 {
+            self.length
+        } else {
+            PAGE_SIZE << self.order
+        }
+    }
+
+    /// The part `[base, end)` of the pin. An order 0 pin names the frame of its
+    /// first page, so the frame moves with the base; a block keeps its head.
+    fn part(self, base: u64, end: u64) -> Self {
+        let skipped = if self.order == 0 { base - self.base } else { 0 };
+        Self {
+            base,
+            length: end - base,
+            physical: self.physical + skipped,
+            ..self
+        }
     }
 
     /// `true` when the physical allocation of the pin overlaps `[base, base + size)`.
@@ -197,41 +213,28 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
             let Some(free) = self.slots.iter().position(|slot| slot.is_none()) else {
                 return Err(PinError::Full);
             };
-            self.slots[index] = Some(Pin {
-                length: base - pin.base,
-                ..pin
-            });
-            self.slots[free] = Some(Pin {
-                base: end,
-                length: pin_end - end,
-                ..pin
-            });
-            return Ok(Some(Pin {
-                base,
-                length: end - base,
-                ..pin
-            }));
+            self.slots[index] = Some(pin.part(pin.base, base));
+            self.slots[free] = Some(pin.part(end, pin_end));
+            return Ok(Some(pin.part(base, end)));
         }
         if pin.base < base {
-            self.slots[index] = Some(Pin {
-                length: base - pin.base,
-                ..pin
-            });
-            return Ok(Some(Pin {
-                base,
-                length: pin_end - base,
-                ..pin
-            }));
+            self.slots[index] = Some(pin.part(pin.base, base));
+            return Ok(Some(pin.part(base, pin_end)));
         }
-        self.slots[index] = Some(Pin {
-            base: end,
-            length: pin_end - end,
-            ..pin
-        });
-        Ok(Some(Pin {
-            length: end - pin.base,
-            ..pin
-        }))
+        self.slots[index] = Some(pin.part(end, pin_end));
+        Ok(Some(pin.part(pin.base, end)))
+    }
+
+    /// Follow the split of the `order` block at `physical`, mapped at `base`,
+    /// into single frames: every pin of the block now holds only the frames
+    /// behind its own pages.
+    pub fn split_block(&mut self, base: u64, physical: u64, order: u8) {
+        for pin in self.slots.iter_mut().flatten() {
+            if pin.order == order && pin.physical == physical {
+                pin.physical = physical + (pin.base - base);
+                pin.order = 0;
+            }
+        }
     }
 
     /// Start a pin transaction and return its token.
@@ -475,6 +478,30 @@ mod tests {
         assert!(table.holds_physical(0x41_0000, PAGE_SIZE));
         assert!(!table.holds_physical(0x60_0000, PAGE_SIZE));
         assert!(!table.holds_physical(0x40_0000, 0));
+    }
+
+    #[test]
+    fn a_split_block_leaves_each_pin_with_its_own_frames() {
+        let mut table = PinTable::<4>::new();
+        table
+            .insert(Pin {
+                base: 0x20_0000 + 3 * PAGE_SIZE,
+                length: 2 * PAGE_SIZE,
+                ..block(0x20_0000, 0x40_0000)
+            })
+            .expect("pin fits");
+        table.split_block(0x20_0000, 0x40_0000, crate::LARGE_PAGE_ORDER);
+        assert!(!table.holds_physical(0x40_0000, 3 * PAGE_SIZE));
+        assert!(table.holds_physical(0x40_0000 + 4 * PAGE_SIZE, PAGE_SIZE));
+        assert!(!table.holds_physical(0x40_0000 + 5 * PAGE_SIZE, PAGE_SIZE));
+        assert_eq!(table.locked_pages(), 2);
+
+        let second = table
+            .claim(0x20_0000 + 4 * PAGE_SIZE, 0x20_0000 + 5 * PAGE_SIZE)
+            .expect("range fits")
+            .expect("the page is pinned");
+        assert_eq!(second.order, 0);
+        assert_eq!(second.physical, 0x40_0000 + 4 * PAGE_SIZE);
     }
 
     #[test]

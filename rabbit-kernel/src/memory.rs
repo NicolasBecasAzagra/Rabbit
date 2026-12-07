@@ -236,6 +236,14 @@ impl MemoryManager {
         self.frames.deallocate(frame, order)
     }
 
+    /// Turn a block obtained from [`MemoryManager::alloc_block`] into frames
+    /// that are returned one by one with [`MemoryManager::free_frame`].
+    pub fn split_block(&mut self, physical: u64, order: u8) -> Result<(), FrameError> {
+        let frame = usize::try_from(physical / FRAME_SIZE as u64)
+            .map_err(|_| FrameError::OutOfRange { frame: usize::MAX })?;
+        self.frames.split_allocated(frame, order)
+    }
+
     /// Number of free physical frames.
     pub fn free_frames(&self) -> usize {
         self.frames.free_frames()

@@ -182,10 +182,20 @@ impl<S: BlockStore> BuddyAllocator<S> {
     /// cannot be freed at `order`: the allocator no longer knows it as a block.
     pub fn allocate_split(&mut self, order: u8) -> Result<usize, FrameError> {
         let head = self.allocate(order)?;
-        for offset in 0..(1usize << order) {
-            self.store.set(head + offset, OWNED);
-        }
+        self.split_allocated(head, order)?;
         Ok(head)
+    }
+
+    /// Turn the allocated block of `order` at `frame` into separate order 0
+    /// frames, each freed on its own from then on.
+    pub fn split_allocated(&mut self, frame: usize, order: u8) -> Result<(), FrameError> {
+        if frame >= self.managed_frames || self.store.get(frame) != OWNED | order {
+            return Err(FrameError::NotAllocated { frame });
+        }
+        for offset in 0..(1usize << order) {
+            self.store.set(frame + offset, OWNED);
+        }
+        Ok(())
     }
 
     /// Free a block of `1 << order` frames that starts at `frame`.

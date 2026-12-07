@@ -92,8 +92,9 @@ fn present_entries(table: *mut u64, count: usize) -> impl Iterator<Item = (u64, 
     })
 }
 
-/// Call `visit` with the address and the size of every present user leaf.
-pub fn for_each_leaf(mut visit: impl FnMut(u64, u64)) {
+/// Call `visit` with the address and the size of every present user leaf, and
+/// whether it is a 2 MiB leaf or a frame of one that was split.
+pub fn for_each_leaf(mut visit: impl FnMut(u64, u64, bool)) {
     let root = addr_of!(mm_pml4) as *mut u64;
     // The lower half of the PML4 is the user half.
     for (first, entry) in present_entries(root, paging::ENTRIES / 2) {
@@ -103,12 +104,13 @@ pub fn for_each_leaf(mut visit: impl FnMut(u64, u64)) {
             for (third, entry) in present_entries(directory, paging::ENTRIES) {
                 let span = (first << 39) | (second << 30) | (third << 21);
                 if entry & paging::LARGE_PAGE != 0 {
-                    visit(span, paging::LARGE_PAGE_SIZE);
+                    visit(span, paging::LARGE_PAGE_SIZE, true);
                     continue;
                 }
                 let table = table_pointer(entry_address(entry));
-                for (fourth, _) in present_entries(table, paging::ENTRIES) {
-                    visit(span | (fourth << 12), paging::PAGE_SIZE);
+                for (fourth, entry) in present_entries(table, paging::ENTRIES) {
+                    let split = entry & paging::SPLIT != 0;
+                    visit(span | (fourth << 12), paging::PAGE_SIZE, split);
                 }
             }
         }
@@ -187,8 +189,8 @@ pub fn large_page_at(address: u64) -> Option<u64> {
 /// One leaf removed from the page tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unmapped {
-    /// One 4 KiB frame.
-    Page(u64),
+    /// One 4 KiB frame; `split` when it came out of a 2 MiB leaf.
+    Page { frame: u64, split: bool },
     /// One 2 MiB block, allocated at [`rabbit_mm::LARGE_PAGE_ORDER`].
     LargePage(u64),
 }
@@ -214,7 +216,31 @@ pub fn unmap(address: u64) -> Option<Unmapped> {
     }
     write_entry(table, 0, 0);
     rabbit_arch::cpu::invalidate_page(address);
-    Some(Unmapped::Page(entry_address(entry)))
+    Some(Unmapped::Page {
+        frame: entry_address(entry),
+        split: entry & paging::SPLIT != 0,
+    })
+}
+
+/// Replace the 2 MiB leaf that maps `address` with 4 KiB leaves of the same
+/// frames and protection, and return the physical base of the block.
+///
+/// Returns `None`, with the leaf untouched, when there is no large leaf or no
+/// frame for the page table.
+pub fn split_large_page(address: u64) -> Option<u64> {
+    let block = large_page_at(address)?;
+    let directory = directory_entry(address)?;
+    let writable = read_entry(directory, 0) & paging::WRITABLE != 0;
+    let fresh = allocate_table()?;
+    let table = table_pointer(fresh);
+    for index in 0..paging::ENTRIES {
+        let physical = block + index as u64 * paging::PAGE_SIZE;
+        let entry = paging::user_page_entry(physical, writable) | paging::SPLIT;
+        write_entry(table, index, entry);
+    }
+    write_entry(directory, 0, paging::user_table_entry(fresh));
+    rabbit_arch::cpu::invalidate_page(address & !(paging::LARGE_PAGE_SIZE - 1));
+    Some(block)
 }
 
 /// Make a mapped user page writable or read only.
