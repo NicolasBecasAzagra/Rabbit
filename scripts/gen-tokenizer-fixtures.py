@@ -9,11 +9,15 @@ once, outside the repository, and refused when their SHA-256 differs.
     python3 -m venv ~/.cache/rabbit/venv-tokenizers
     ~/.cache/rabbit/venv-tokenizers/bin/pip install --no-deps tokenizers==0.23.3
     ~/.cache/rabbit/venv-tokenizers/bin/python -I scripts/gen-tokenizer-fixtures.py
+
+With `--rust-tables` it prints the `\\p{L}` and `\\p{N}` tables of
+`rabbit-infer/src/bpe.rs` instead.
 """
 
 import hashlib
 import json
 import pathlib
+import sys
 import urllib.request
 
 import tokenizers
@@ -109,7 +113,22 @@ def class_sha256(pattern):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def print_rust_tables():
+    for name, letter in (("LETTERS", "L"), ("NUMBERS", "N")):
+        ranges = class_ranges(rf"\p{{{letter}}}")
+        print(f"/// `\\p{{{letter}}}` of the reference tokenizer, as ranges of code points.")
+        print("#[rustfmt::skip]")
+        print(f"const {name}: [(u32, u32); {len(ranges)}] = [")
+        for start in range(0, len(ranges), 5):
+            row = " ".join(f"({a:#x}, {b:#x})," for a, b in ranges[start : start + 5])
+            print(f"    {row}")
+        print("];")
+
+
 def main():
+    if sys.argv[1:] == ["--rust-tables"]:
+        print_rust_tables()
+        return
     fetch()
     path = DIRECTORY / "tokenizer.json"
     document = json.loads(path.read_text(encoding="utf-8"))
