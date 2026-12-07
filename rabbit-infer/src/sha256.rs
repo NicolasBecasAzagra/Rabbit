@@ -86,34 +86,69 @@ const INITIAL: [u32; 8] = [
 
 /// SHA-256 of `bytes`.
 pub fn digest(bytes: &[u8]) -> [u8; 32] {
-    let mut state = INITIAL;
-    let mut block = [0u8; 64];
-    let mut offset = 0;
-    while offset + 64 <= bytes.len() {
-        block.copy_from_slice(&bytes[offset..offset + 64]);
-        compress(&mut state, &block);
-        offset += 64;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finish()
+}
+
+/// SHA-256 of a message that arrives in pieces.
+pub struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    length: usize,
+}
+
+impl Sha256 {
+    /// The state of the empty message.
+    pub fn new() -> Self {
+        Self {
+            state: INITIAL,
+            block: [0u8; 64],
+            length: 0,
+        }
     }
 
-    // The last block carries the remainder, a 0x80 byte, zero padding and the
-    // bit length of the message, big endian.
-    let remainder = bytes.len() - offset;
-    block = [0u8; 64];
-    block[..remainder].copy_from_slice(&bytes[offset..]);
-    block[remainder] = 0x80;
-    if remainder >= 56 {
-        compress(&mut state, &block);
-        block = [0u8; 64];
+    /// Append `bytes` to the message.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let filled = self.length % 64;
+            let take = bytes.len().min(64 - filled);
+            self.block[filled..filled + take].copy_from_slice(&bytes[..take]);
+            self.length += take;
+            bytes = &bytes[take..];
+            if filled + take == 64 {
+                compress(&mut self.state, &self.block);
+            }
+        }
     }
-    let bits = (bytes.len() as u64).wrapping_mul(8);
-    block[56..].copy_from_slice(&bits.to_be_bytes());
-    compress(&mut state, &block);
 
-    let mut out = [0u8; 32];
-    for (index, word) in state.iter().enumerate() {
-        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    /// The digest of everything appended.
+    pub fn finish(mut self) -> [u8; 32] {
+        // The last block carries the remainder, a 0x80 byte, zero padding and
+        // the bit length of the message, big endian.
+        let remainder = self.length % 64;
+        self.block[remainder..].fill(0);
+        self.block[remainder] = 0x80;
+        if remainder >= 56 {
+            compress(&mut self.state, &self.block);
+            self.block = [0u8; 64];
+        }
+        let bits = (self.length as u64).wrapping_mul(8);
+        self.block[56..].copy_from_slice(&bits.to_be_bytes());
+        compress(&mut self.state, &self.block);
+
+        let mut out = [0u8; 32];
+        for (index, word) in self.state.iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
     }
-    out
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Lower case hexadecimal form of a digest.
@@ -175,7 +210,19 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{digest, hex};
+    use super::{digest, hex, Sha256};
+
+    #[test]
+    fn pieces_hash_like_the_whole_message() {
+        let message: Vec<u8> = (0..200u8).collect();
+        for size in [1, 55, 63, 64, 65, 130] {
+            let mut hasher = Sha256::new();
+            for piece in message.chunks(size) {
+                hasher.update(piece);
+            }
+            assert_eq!(hasher.finish(), digest(&message), "{size}");
+        }
+    }
 
     #[test]
     fn the_published_vectors_match() {

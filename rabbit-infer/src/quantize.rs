@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Rewrite a `safetensors` checkpoint in the `Q4B32` block format.
 //!
-//! The function reads the tensor directory of `input/model.safetensors`,
-//! quantizes every two dimensional matrix into blocks of thirty-two weights,
-//! keeps the one dimensional norm weights in the type they were written with,
-//! and writes the result as another `safetensors` file. It copies the
+//! The function reads the tensor directory of `input/model.safetensors`, or of
+//! every shard `input/model.safetensors.index.json` names when that file is
+//! absent, quantizes every two dimensional matrix into blocks of thirty-two
+//! weights, keeps the one dimensional norm weights in the type they were
+//! written with, and writes the result as one `safetensors` file. The tensors
+//! keep the order of their header, shard after shard by file name. One tensor
+//! at a time is held in memory. It copies the
 //! `config.json`, the vocabulary and the merges next to it when they are there,
 //! so the output directory is a model root the runtime opens as it is.
 //!
@@ -13,12 +16,15 @@
 //! that the quantized development model answers like the floating point one. It
 //! has no dependency: the digest uses [`crate::sha256`].
 
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::json::Scanner;
 use crate::quant;
-use crate::safetensors::{self, DType};
+use crate::safetensors::{self, DType, Header, TensorInfo};
 use crate::sha256;
 
 /// Files the runtime reads from the model root, copied next to the weights.
@@ -131,74 +137,56 @@ impl Report {
     }
 }
 
-/// Quantize `input/model.safetensors` into `output/model.safetensors`.
+/// Quantize the checkpoint in `input` into `output/model.safetensors`.
 pub fn checkpoint(input: &Path, output: &Path, width: Width) -> Result<Report> {
-    let source = input.join("model.safetensors");
-    let bytes = fs::read(&source)
-        .map_err(|error| Error::new(format!("cannot read {}: {error}", source.display())))?;
-    let (header_len, header, data) = split(&bytes)?;
-    let directory = safetensors::parse(header, data.len())
-        .map_err(|error| Error::new(format!("{}: {error}", source.display())))?;
+    let mut shards = open_checkpoint(input)?;
 
     fs::create_dir_all(output)
         .map_err(|error| Error::new(format!("cannot create {}: {error}", output.display())))?;
 
-    let mut out_data = Vec::new();
+    // Every size follows from the source headers, so the output header is
+    // complete before the first tensor is read.
     let mut out_header = String::from("{\"__metadata__\":{\"format\":\"");
     out_header.push_str(width.format());
     out_header.push_str("\",\"block\":\"32\",\"scale\":\"");
     out_header.push_str(quant::SCALE_NAME);
     out_header.push_str("\"}");
+    let mut offset = 0usize;
+    let mut tensors = 0usize;
     let mut quantized = 0usize;
     let mut kept = 0usize;
 
-    for info in directory.tensors() {
-        let name = directory.name(info);
-        let body = data
-            .get(info.start..info.end)
-            .ok_or_else(|| Error::new(format!("{name}: data offsets are outside the file")))?;
-        out_header.push_str(",\"");
-        out_header.push_str(&escape(name));
-        out_header.push_str("\":{\"dtype\":\"");
-        let payload;
-        if info.shape().len() == 2 {
-            let values = decode_elements(body, info.dtype, name)?;
-            let rows = info.shape()[0];
-            let columns = info.shape()[1];
-            let row_bytes = width.row_bytes(columns)?;
-            let mut packed = vec![0u8; row_bytes * rows];
-            for row in 0..rows {
-                for block in 0..quant::blocks(columns) {
-                    let value_start = row * columns + block * quant::BLOCK;
-                    let byte_start = row * row_bytes + block * width.block_bytes();
-                    width.quantize_block(
-                        &values[value_start..value_start + quant::BLOCK],
-                        &mut packed[byte_start..byte_start + width.block_bytes()],
-                    )?;
+    for shard in &shards {
+        for info in shard.directory.tensors() {
+            let name = shard.directory.name(info);
+            out_header.push_str(",\"");
+            out_header.push_str(&escape(name));
+            out_header.push_str("\":{\"dtype\":\"");
+            let size;
+            if info.shape().len() == 2 {
+                size = width.row_bytes(info.shape()[1])? * info.shape()[0];
+                out_header.push_str(width.dtype());
+                quantized += 1;
+            } else {
+                size = info.byte_len();
+                out_header.push_str(info.dtype.name());
+                kept += 1;
+            }
+            out_header.push_str("\",\"shape\":[");
+            for (index, dimension) in info.shape().iter().enumerate() {
+                if index != 0 {
+                    out_header.push(',');
                 }
+                out_header.push_str(&dimension.to_string());
             }
-            out_header.push_str(width.dtype());
-            payload = packed;
-            quantized += 1;
-        } else {
-            out_header.push_str(info.dtype.name());
-            payload = body.to_vec();
-            kept += 1;
+            out_header.push_str("],\"data_offsets\":[");
+            out_header.push_str(&offset.to_string());
+            out_header.push(',');
+            out_header.push_str(&(offset + size).to_string());
+            out_header.push_str("]}");
+            offset += size;
+            tensors += 1;
         }
-        out_header.push_str("\",\"shape\":[");
-        for (index, dimension) in info.shape().iter().enumerate() {
-            if index != 0 {
-                out_header.push(',');
-            }
-            out_header.push_str(&dimension.to_string());
-        }
-        out_header.push_str("],\"data_offsets\":[");
-        let offset = out_data.len();
-        out_header.push_str(&offset.to_string());
-        out_header.push(',');
-        out_header.push_str(&(offset + payload.len()).to_string());
-        out_header.push_str("]}");
-        out_data.extend_from_slice(&payload);
     }
     out_header.push('}');
     // Safetensors pads the JSON so the data starts on an eight byte boundary.
@@ -206,13 +194,17 @@ pub fn checkpoint(input: &Path, output: &Path, width: Width) -> Result<Report> {
         out_header.push(' ');
     }
 
-    let mut file = Vec::with_capacity(8 + out_header.len() + out_data.len());
-    file.extend_from_slice(&(out_header.len() as u64).to_le_bytes());
-    file.extend_from_slice(out_header.as_bytes());
-    file.extend_from_slice(&out_data);
-
     let destination = output.join("model.safetensors");
-    fs::write(&destination, &file)
+    let partial = output.join("model.safetensors.partial");
+    let digest = match write_checkpoint(&mut shards, &partial, &out_header, width) {
+        Ok(digest) => digest,
+        Err(error) => {
+            // The conversion error is the one to report.
+            let _ = fs::remove_file(&partial);
+            return Err(error);
+        }
+    };
+    fs::rename(&partial, &destination)
         .map_err(|error| Error::new(format!("cannot write {}: {error}", destination.display())))?;
     for companion in COMPANIONS {
         let from = input.join(companion);
@@ -230,33 +222,207 @@ pub fn checkpoint(input: &Path, output: &Path, width: Width) -> Result<Report> {
 
     Ok(Report {
         model: destination.display().to_string(),
-        bytes: file.len(),
-        source_bytes: header_len + data.len(),
-        tensors: directory.tensors().len(),
+        bytes: 8 + out_header.len() + offset,
+        source_bytes: shards.iter().map(|shard| shard.bytes).sum(),
+        tensors,
         quantized,
         kept,
         width,
-        digest: sha256::digest(&file),
+        digest,
     })
 }
 
-/// Split a `safetensors` file into its header length, its header and its data.
-fn split(bytes: &[u8]) -> Result<(usize, &[u8], &[u8])> {
-    if bytes.len() < 8 {
+/// Write the header and then one converted tensor at a time, returning the
+/// digest of everything written.
+fn write_checkpoint(
+    shards: &mut [Shard],
+    path: &Path,
+    header: &str,
+    width: Width,
+) -> Result<[u8; 32]> {
+    let failed =
+        |error: std::io::Error| Error::new(format!("cannot write {}: {error}", path.display()));
+    let mut file = File::create(path).map_err(failed)?;
+    let mut hasher = sha256::Sha256::new();
+    let mut write = |bytes: &[u8]| {
+        hasher.update(bytes);
+        file.write_all(bytes).map_err(failed)
+    };
+    write(&(header.len() as u64).to_le_bytes())?;
+    write(header.as_bytes())?;
+    for shard in shards {
+        for info in shard.directory.tensors() {
+            let name = shard.directory.name(info);
+            let body = read_tensor(&mut shard.file, shard.data_start, info).map_err(|error| {
+                Error::new(format!("cannot read {}: {error}", shard.path.display()))
+            })?;
+            if info.shape().len() != 2 {
+                write(&body)?;
+                continue;
+            }
+            let values = decode_elements(&body, info.dtype, name)?;
+            drop(body);
+            if values.len() != info.element_count() {
+                return Err(Error::new(format!(
+                    "{name}: the data does not match the shape"
+                )));
+            }
+            let rows = info.shape()[0];
+            let columns = info.shape()[1];
+            let row_bytes = width.row_bytes(columns)?;
+            let mut packed = vec![0u8; row_bytes * rows];
+            for row in 0..rows {
+                for block in 0..quant::blocks(columns) {
+                    let value_start = row * columns + block * quant::BLOCK;
+                    let byte_start = row * row_bytes + block * width.block_bytes();
+                    width.quantize_block(
+                        &values[value_start..value_start + quant::BLOCK],
+                        &mut packed[byte_start..byte_start + width.block_bytes()],
+                    )?;
+                }
+            }
+            write(&packed)?;
+        }
+    }
+    Ok(hasher.finish())
+}
+
+/// One `safetensors` file of the source, with its data left on disk.
+struct Shard {
+    path: PathBuf,
+    file: File,
+    directory: Header,
+    data_start: u64,
+    /// Header and data bytes, without the header length.
+    bytes: usize,
+}
+
+/// Open `model.safetensors`, or else every shard the index names.
+fn open_checkpoint(input: &Path) -> Result<Vec<Shard>> {
+    let single = input.join("model.safetensors");
+    let index = input.join("model.safetensors.index.json");
+    if single.exists() || !index.exists() {
+        return Ok(vec![open_shard(single)?]);
+    }
+    let text = fs::read(&index)
+        .map_err(|error| Error::new(format!("cannot read {}: {error}", index.display())))?;
+    let mut weights = parse_weight_map(&text)
+        .map_err(|error| Error::new(format!("{}: {error}", index.display())))?;
+    let names: BTreeSet<String> = weights.values().cloned().collect();
+    let mut shards = Vec::new();
+    for file_name in names {
+        if Path::new(&file_name).file_name() != Some(file_name.as_ref()) {
+            return Err(Error::new(format!(
+                "{}: {file_name} is not a file name",
+                index.display()
+            )));
+        }
+        let shard = open_shard(input.join(&file_name))?;
+        for info in shard.directory.tensors() {
+            let name = shard.directory.name(info);
+            if weights.remove(name).as_ref() != Some(&file_name) {
+                return Err(Error::new(format!(
+                    "{}: the index does not place {name} there",
+                    shard.path.display()
+                )));
+            }
+        }
+        shards.push(shard);
+    }
+    if let Some((name, file_name)) = weights.first_key_value() {
+        return Err(Error::new(format!(
+            "{}: {name} is not in {file_name}",
+            index.display()
+        )));
+    }
+    if shards.is_empty() {
+        return Err(Error::new(format!(
+            "{}: the weight map is empty",
+            index.display()
+        )));
+    }
+    Ok(shards)
+}
+
+/// Read the header of one `safetensors` file.
+fn open_shard(path: PathBuf) -> Result<Shard> {
+    let failed =
+        |error: std::io::Error| Error::new(format!("cannot read {}: {error}", path.display()));
+    let mut file = File::open(&path).map_err(failed)?;
+    let length = file.metadata().map_err(failed)?.len();
+    if length < 8 {
         return Err(Error::new("the file is shorter than the header length"));
     }
-    let header_len = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let header_len = usize::try_from(header_len)
-        .map_err(|_| Error::new("the header length does not fit this target"))?;
-    let data_start = 8usize
-        .checked_add(header_len)
-        .ok_or_else(|| Error::new("the header length overflows"))?;
-    if data_start > bytes.len() {
+    let mut prefix = [0u8; 8];
+    file.read_exact(&mut prefix).map_err(failed)?;
+    let header_len = u64::from_le_bytes(prefix);
+    if header_len > length - 8 {
         return Err(Error::new("the header is longer than the file"));
     }
-    Ok((header_len, &bytes[8..data_start], &bytes[data_start..]))
+    let too_large = |_| Error::new("the file does not fit this target");
+    let mut header = vec![0u8; usize::try_from(header_len).map_err(too_large)?];
+    file.read_exact(&mut header).map_err(failed)?;
+    let data_len = usize::try_from(length - 8 - header_len).map_err(too_large)?;
+    let directory = safetensors::parse(&header, data_len)
+        .map_err(|error| Error::new(format!("{}: {error}", path.display())))?;
+    Ok(Shard {
+        path,
+        file,
+        directory,
+        data_start: 8 + header_len,
+        bytes: header.len() + data_len,
+    })
+}
+
+/// Read the bytes of one tensor.
+fn read_tensor(file: &mut File, data_start: u64, info: &TensorInfo) -> std::io::Result<Vec<u8>> {
+    let mut body = vec![0u8; info.byte_len()];
+    file.seek(SeekFrom::Start(data_start + info.start as u64))?;
+    file.read_exact(&mut body)?;
+    Ok(body)
+}
+
+/// Read the `weight_map` object of a shard index: tensor name to file name.
+fn parse_weight_map(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+    let mut scanner = Scanner::new(bytes);
+    let mut weights = BTreeMap::new();
+    scanner.skip_whitespace();
+    scanner.expect(b'{')?;
+    loop {
+        scanner.skip_whitespace();
+        let key = scanner.parse_string()?;
+        scanner.skip_whitespace();
+        scanner.expect(b':')?;
+        scanner.skip_whitespace();
+        if key == "weight_map" {
+            scanner.expect(b'{')?;
+            loop {
+                scanner.skip_whitespace();
+                let name = scanner.parse_string()?;
+                scanner.skip_whitespace();
+                scanner.expect(b':')?;
+                scanner.skip_whitespace();
+                let file_name = scanner.parse_string()?;
+                if weights.insert(name, file_name).is_some() {
+                    return Err(Error::new("the weight map repeats a tensor"));
+                }
+                scanner.skip_whitespace();
+                match scanner.bump()? {
+                    b',' => continue,
+                    b'}' => break,
+                    _ => return Err(Error::new("expected ',' or '}' in the weight map")),
+                }
+            }
+        } else {
+            scanner.skip_value()?;
+        }
+        scanner.skip_whitespace();
+        match scanner.bump()? {
+            b',' => continue,
+            b'}' => return Ok(weights),
+            _ => return Err(Error::new("expected ',' or '}' in the index")),
+        }
+    }
 }
 
 /// Decode a tensor body into `f32`, refusing a type the format cannot read.
@@ -306,4 +472,252 @@ fn escape(name: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::{checkpoint, decode_elements, escape, Width};
+    use crate::config::Config;
+    use crate::model::{Model, ModelFile};
+    use crate::quant;
+    use crate::safetensors::{self, DType};
+    use crate::sha256;
+
+    /// The conversion as it was when it held the whole checkpoint in memory.
+    fn in_memory(bytes: &[u8], width: Width) -> Vec<u8> {
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let (header, data) = bytes[8..].split_at(header_len);
+        let directory = safetensors::parse(header, data.len()).unwrap();
+        let mut out_data = Vec::new();
+        let mut out_header = String::from("{\"__metadata__\":{\"format\":\"");
+        out_header.push_str(width.format());
+        out_header.push_str("\",\"block\":\"32\",\"scale\":\"");
+        out_header.push_str(quant::SCALE_NAME);
+        out_header.push_str("\"}");
+        for info in directory.tensors() {
+            let name = directory.name(info);
+            let body = &data[info.start..info.end];
+            out_header.push_str(",\"");
+            out_header.push_str(&escape(name));
+            out_header.push_str("\":{\"dtype\":\"");
+            let payload = if info.shape().len() == 2 {
+                let values = decode_elements(body, info.dtype, name).unwrap();
+                let rows = info.shape()[0];
+                let columns = info.shape()[1];
+                let row_bytes = width.row_bytes(columns).unwrap();
+                let mut packed = vec![0u8; row_bytes * rows];
+                for row in 0..rows {
+                    for block in 0..quant::blocks(columns) {
+                        let value_start = row * columns + block * quant::BLOCK;
+                        let byte_start = row * row_bytes + block * width.block_bytes();
+                        width
+                            .quantize_block(
+                                &values[value_start..value_start + quant::BLOCK],
+                                &mut packed[byte_start..byte_start + width.block_bytes()],
+                            )
+                            .unwrap();
+                    }
+                }
+                out_header.push_str(width.dtype());
+                packed
+            } else {
+                out_header.push_str(info.dtype.name());
+                body.to_vec()
+            };
+            out_header.push_str("\",\"shape\":[");
+            for (index, dimension) in info.shape().iter().enumerate() {
+                if index != 0 {
+                    out_header.push(',');
+                }
+                out_header.push_str(&dimension.to_string());
+            }
+            out_header.push_str("],\"data_offsets\":[");
+            let offset = out_data.len();
+            out_header.push_str(&offset.to_string());
+            out_header.push(',');
+            out_header.push_str(&(offset + payload.len()).to_string());
+            out_header.push_str("]}");
+            out_data.extend_from_slice(&payload);
+        }
+        out_header.push('}');
+        while !out_header.len().is_multiple_of(8) {
+            out_header.push(' ');
+        }
+        let mut file = Vec::new();
+        file.extend_from_slice(&(out_header.len() as u64).to_le_bytes());
+        file.extend_from_slice(out_header.as_bytes());
+        file.extend_from_slice(&out_data);
+        file
+    }
+
+    type Tensor = (&'static str, DType, Vec<usize>);
+
+    /// A one layer Qwen3 checkpoint, with the `lm_head.weight` the published one
+    /// carries, in an order that is not the order of the names.
+    fn qwen3() -> Vec<Tensor> {
+        use DType::{Bf16, F32};
+        vec![
+            ("model.norm.weight", Bf16, vec![64]),
+            ("model.embed_tokens.weight", Bf16, vec![4, 64]),
+            ("model.layers.0.self_attn.q_proj.weight", Bf16, vec![64, 64]),
+            ("model.layers.0.self_attn.k_proj.weight", F32, vec![32, 64]),
+            ("model.layers.0.self_attn.v_proj.weight", Bf16, vec![32, 64]),
+            ("model.layers.0.self_attn.o_proj.weight", Bf16, vec![64, 64]),
+            ("model.layers.0.self_attn.q_norm.weight", Bf16, vec![32]),
+            ("model.layers.0.self_attn.k_norm.weight", Bf16, vec![32]),
+            ("model.layers.0.mlp.gate_proj.weight", Bf16, vec![64, 64]),
+            ("model.layers.0.mlp.up_proj.weight", Bf16, vec![64, 64]),
+            ("model.layers.0.mlp.down_proj.weight", Bf16, vec![64, 64]),
+            ("model.layers.0.input_layernorm.weight", F32, vec![64]),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                Bf16,
+                vec![64],
+            ),
+            ("lm_head.weight", Bf16, vec![4, 64]),
+        ]
+    }
+
+    /// The bytes of one tensor, different for every name.
+    fn body(tensor: &Tensor) -> Vec<u8> {
+        let (name, dtype, shape) = tensor;
+        let seed: usize = name.bytes().map(usize::from).sum();
+        (0..shape.iter().product())
+            .flat_map(|index: usize| {
+                let value = ((index * 7 + seed) % 23) as f32 * 0.125 - 1.25;
+                match dtype {
+                    DType::F32 => value.to_le_bytes().to_vec(),
+                    _ => ((value.to_bits() >> 16) as u16).to_le_bytes().to_vec(),
+                }
+            })
+            .collect()
+    }
+
+    fn file(tensors: &[Tensor]) -> Vec<u8> {
+        let mut header = String::from("{\"__metadata__\":{\"format\":\"pt\"}");
+        let mut data = Vec::new();
+        for tensor in tensors {
+            let start = data.len();
+            data.extend(body(tensor));
+            header.push_str(&format!(
+                ",\"{}\":{{\"dtype\":\"{}\",\"shape\":{:?},\"data_offsets\":[{start},{}]}}",
+                tensor.0,
+                tensor.1.name(),
+                tensor.2,
+                data.len()
+            ));
+        }
+        header.push('}');
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend(data);
+        bytes
+    }
+
+    fn directory(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("rabbit-quantize-{}-{name}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// Write the tensors as two shards with their index.
+    fn shards(root: &Path, tensors: &[Tensor]) {
+        let (first, second) = tensors.split_at(tensors.len() - 1);
+        let mut map = Vec::new();
+        for (file_name, part) in [
+            ("model-00001-of-00002.safetensors", first),
+            ("model-00002-of-00002.safetensors", second),
+        ] {
+            fs::write(root.join(file_name), file(part)).unwrap();
+            map.extend(
+                part.iter()
+                    .map(|tensor| format!("\"{}\":\"{file_name}\"", tensor.0)),
+            );
+        }
+        map.reverse();
+        let index = format!(
+            "{{\"metadata\":{{\"total_size\":1}},\"weight_map\":{{{}}}}}",
+            map.join(",")
+        );
+        fs::write(root.join("model.safetensors.index.json"), index).unwrap();
+    }
+
+    #[test]
+    fn one_file_and_shards_write_the_bytes_of_the_in_memory_conversion() {
+        let tensors = qwen3();
+        let single = directory("single");
+        fs::write(single.join("model.safetensors"), file(&tensors)).unwrap();
+        let sharded = directory("sharded");
+        shards(&sharded, &tensors);
+        for width in [Width::Four, Width::Eight] {
+            let expected = in_memory(&file(&tensors), width);
+            for input in [&single, &sharded] {
+                let output = input.join(width.dtype());
+                let report = checkpoint(input, &output, width).unwrap();
+                assert_eq!(
+                    fs::read(output.join("model.safetensors")).unwrap(),
+                    expected
+                );
+                assert_eq!(report.bytes, expected.len());
+                assert_eq!(report.digest, sha256::digest(&expected));
+                assert_eq!((report.quantized, report.kept), (9, 5));
+                assert!(!output.join("model.safetensors.partial").exists());
+            }
+        }
+        fs::remove_dir_all(single).unwrap();
+        fs::remove_dir_all(sharded).unwrap();
+    }
+
+    #[test]
+    fn a_quantized_qwen3_keeps_the_query_and_key_norms() {
+        let tensors = qwen3();
+        let input = directory("qwen3");
+        shards(&input, &tensors);
+        let output = input.join("q8");
+        checkpoint(&input, &output, Width::Eight).unwrap();
+        let bytes = fs::read(output.join("model.safetensors")).unwrap();
+        fs::remove_dir_all(input).unwrap();
+
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let data = &bytes[8 + header_len..];
+        let header = safetensors::parse(&bytes[8..8 + header_len], data.len()).unwrap();
+        for name in ["q_norm", "k_norm"] {
+            let name = format!("model.layers.0.self_attn.{name}.weight");
+            let info = header.find(&name).unwrap();
+            assert_eq!((info.dtype, info.shape()), (DType::Bf16, &[32][..]));
+            let source = tensors.iter().find(|tensor| tensor.0 == name).unwrap();
+            assert_eq!(&data[info.start..info.end], body(source));
+        }
+
+        let config = Config::parse(
+            br#"{"model_type":"qwen3","hidden_size":64,"num_hidden_layers":1,
+                 "num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,
+                 "intermediate_size":64,"vocab_size":4,"tie_word_embeddings":true,
+                 "eos_token_id":0}"#,
+        )
+        .unwrap();
+        let file = ModelFile::from_bytes(bytes).unwrap();
+        let model = Model::new(&file, &config).unwrap();
+        assert_eq!(model.weight_dtype(), "Q8B32");
+        model.session(1).unwrap().forward(1).unwrap();
+    }
+
+    #[test]
+    fn an_index_that_disagrees_with_its_shards_is_refused() {
+        let tensors = qwen3();
+        let input = directory("disagree");
+        shards(&input, &tensors);
+        fs::write(
+            input.join("model-00002-of-00002.safetensors"),
+            file(&tensors[..1]),
+        )
+        .unwrap();
+        assert!(checkpoint(&input, &input.join("out"), Width::Eight).is_err());
+        assert!(!input.join("out").join("model.safetensors").exists());
+        fs::remove_dir_all(input).unwrap();
+    }
 }
