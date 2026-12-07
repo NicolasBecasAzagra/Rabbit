@@ -326,8 +326,8 @@ pub fn mmap(
         if end > size {
             return Err(EINVAL);
         }
-        let physical = physical.checked_add(offset).ok_or(EINVAL)?;
-        if !physical.is_multiple_of(PAGE_SIZE) {
+        let first = physical.checked_add(offset).ok_or(EINVAL)?;
+        if !first.is_multiple_of(PAGE_SIZE) {
             return Err(EINVAL);
         }
         Some((physical, offset))

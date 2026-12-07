@@ -11,7 +11,9 @@
 //! After the greeting the program checks the memory calls that cut a 2 MiB
 //! page, where what they leave alone keeps its content and its protection, and
 //! that the break stops at a fixed mapping. It prints `VM OK`, or `VM FAIL` and
-//! exits 1.
+//! exits 1. In a boot with an initramfs it also checks that a file mapping at an
+//! offset shows the file from there, and prints `VM FILE OK`; without one it
+//! prints `VM FILE SKIP no-initramfs`.
 //!
 //! Then it checks the private system call that installs
 //! a capability policy: garbage is refused, a valid policy is accepted once,
@@ -24,6 +26,9 @@
 //! `EACCES` and did not refuse the second. A guest with no network card cannot
 //! run the checks that need a socket, so it prints `POLICY ENFORCE SKIP no-nic`
 //! instead, and a check that fails prints `POLICY ENFORCE FAIL` and exits 1.
+
+use std::io::Read;
+use std::os::fd::AsRawFd;
 
 use rabbit_policy::{Capabilities, Capability, Endpoint, Policy, Protocol, MAX_ENCODED_LEN};
 
@@ -55,6 +60,7 @@ const SYS_MLOCK: i64 = 149;
 const SYS_MUNLOCK: i64 = 150;
 const PROT_READ: usize = 1;
 const PROT_READ_WRITE: usize = 3;
+const MAP_PRIVATE: usize = 0x2;
 const MAP_PRIVATE_ANONYMOUS: usize = 0x22;
 const MAP_FIXED: usize = 0x10;
 const MADV_HUGEPAGE: usize = 14;
@@ -199,6 +205,32 @@ fn break_meets_mapping() -> Option<()> {
     let grown = memory(SYS_BRK, page + PAGE, 0, 0);
     (grown != (page + PAGE) as i64 && byte(page) == 42).then_some(())?;
     (memory(SYS_MUNMAP, page, PAGE, 0) == 0).then_some(())
+}
+
+/// A file mapping at an offset shows the file from that offset on. It needs a
+/// file, so a boot with no initramfs does not run it and gets `Some(false)`.
+fn file_mapping_offset() -> Option<bool> {
+    let mut file = match std::fs::File::open("/init") {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let expected = bytes.get(PAGE..3 * PAGE)?;
+    let descriptor = file.as_raw_fd() as usize;
+    // SAFETY: the call takes no pointer.
+    let base = unsafe {
+        syscall(
+            SYS_MMAP,
+            [0, 2 * PAGE, PROT_READ, MAP_PRIVATE, descriptor, PAGE],
+        )
+    };
+    let base = usize::try_from(base).ok()?;
+    (0..2 * PAGE)
+        .all(|index| byte(base + index) == expected[index])
+        .then_some(())?;
+    (memory(SYS_MUNMAP, base, 2 * PAGE, 0) == 0).then_some(true)
 }
 
 /// Install the policy encoded in `bytes`.
@@ -373,6 +405,14 @@ fn main() {
         std::process::exit(1);
     }
     println!("VM OK");
+    match file_mapping_offset() {
+        Some(true) => println!("VM FILE OK"),
+        Some(false) => println!("VM FILE SKIP no-initramfs"),
+        None => {
+            println!("VM FAIL file");
+            std::process::exit(1);
+        }
+    }
 
     let garbage = install(&[0xff; 16]);
 
