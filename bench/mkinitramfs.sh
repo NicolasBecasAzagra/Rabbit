@@ -110,6 +110,8 @@ chmod 666 "$work/dev/null"
 (cd "$work" && find . -print | LC_ALL=C cpio -o -H newc > "$output")
 
 python3 - "$output" <<'PY'
+import mmap
+import os
 import sys
 
 # The name of an entry, without the leading "./" that some cpio builds keep
@@ -128,7 +130,10 @@ def normalised(name):
 # shifts the next header, so the padding costs a few KiB and nothing has to
 # change in either kernel.
 path = sys.argv[1]
-data = bytearray(open(path, "rb").read())
+# The archive can hold a model of gigabytes, so it is mapped and written out
+# entry by entry instead of being held in memory.
+with open(path, "rb") as source:
+    data = memoryview(mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ))
 entries = []
 found_console = False
 offset = 0
@@ -137,7 +142,7 @@ while offset + 110 <= len(data):
     if magic not in (b"070701", b"070702"):
         raise SystemExit("mkinitramfs: bad cpio magic")
     fields = [
-        int(data[offset + 6 + 8 * i : offset + 6 + 8 * (i + 1)], 16)
+        int(bytes(data[offset + 6 + 8 * i : offset + 6 + 8 * (i + 1)]), 16)
         for i in range(13)
     ]
     name_size = fields[11]
@@ -145,7 +150,7 @@ while offset + 110 <= len(data):
     name_start = offset + 110
     name = bytes(data[name_start : name_start + name_size - 1])
     data_start = (name_start + name_size + 3) & ~3
-    body = bytes(data[data_start : data_start + file_size])
+    body = data[data_start : data_start + file_size]
     plain = normalised(name)
     if plain == b"dev/console":
         fields[1] = 0o20600  # S_IFCHR | 0600
@@ -184,7 +189,7 @@ def encode(magic, fields, name, size):
     return block
 
 
-out = bytearray()
+out = open(path + ".aligned", "wb")
 pad_index = 0
 for magic, fields, name, body in entries:
     regular = (fields[1] & 0o170000) == 0o100000
@@ -192,21 +197,22 @@ for magic, fields, name, body in entries:
         # Compute the data offset the target would get, then pick the padding
         # length that moves the next header to the page-aligned residue.
         pad_name = b"./.align%d" % pad_index
-        base = align4(len(out) + 110 + len(pad_name) + 1)
+        base = align4(out.tell() + 110 + len(pad_name) + 1)
         header = 110 + len(name) + 1
         aligned = header + (-header % 4)
         want = (-aligned) % 4096
         pad_size = (want - base) % 4096
         pad_fields = [100000 + pad_index, 0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
-        out += encode(b"070701", pad_fields, pad_name, pad_size)
-        out += b"\0" * pad_size
-        out += b"\0" * (-len(out) % 4)
+        out.write(encode(b"070701", pad_fields, pad_name, pad_size))
+        out.write(b"\0" * pad_size)
+        out.write(b"\0" * (-out.tell() % 4))
         pad_index += 1
-    out += encode(magic, fields, name, len(body))
-    out += body
-    out += b"\0" * (-len(out) % 4)
+    out.write(encode(magic, fields, name, len(body)))
+    out.write(body)
+    out.write(b"\0" * (-out.tell() % 4))
 
-open(path, "wb").write(out)
+out.close()
+os.replace(path + ".aligned", path)
 PY
 
 echo "mkinitramfs: wrote $output ($(wc -c < "$output" | tr -d ' ') bytes)"
