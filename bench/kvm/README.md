@@ -304,6 +304,11 @@ scp 'baremetal:qwen3/rabbit-kvm/bench/results/qwen3-kvm/*.tar.gz' .
 tar -xzf <UTC timestamp>.tar.gz -C bench/results/qwen3-kvm/     # in the checkout
 ```
 
+Before they are packed, the home directory is written as `~` in every file, the
+tar carries no owner and `uname` is run without the host name. git ignores
+`bench/results/qwen3-kvm/`: read the files, then remove that line of `.gitignore`
+to publish them.
+
 | file | what it is |
 |---|---|
 | `steps.csv`, `logs/` | status, seconds and log of every step |

@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import types
 import unittest
@@ -316,6 +317,23 @@ class Steps(unittest.TestCase):
                 session.boots()
         with (session.out / "boots.csv").open() as handle:
             self.assertEqual([row["qemu_status"] for row in csv.DictReader(handle)], ["error"])
+
+    def test_the_packed_results_name_neither_the_login_nor_the_host(self) -> None:
+        session = self.session("--accel", "tcg")
+        home = self.root / "home" / "someone"
+        session.steps = lambda: [
+            ("preflight", "preflight",
+             lambda: session.run(["echo", f"{home}/qwen3/x", f"{home}-else"]), [])]
+        with mock.patch.object(qwen3.Path, "home", return_value=home):
+            self.quietly(session)
+        log = (session.out / "logs" / "preflight.log").read_text()
+        self.assertIn("~/qwen3/x", log)
+        self.assertNotIn(f"{home}/", log)
+        self.assertIn(f"{home}-else", log)
+        with tarfile.open(f"{session.out}.tar.gz") as tar:
+            self.assertEqual({(m.uname, m.gname, m.uid, m.gid) for m in tar}, {("", "", 0, 0)})
+        dry = self.quietly(self.session("--dry-run"))[1]
+        self.assertNotIn("uname -a", dry)
 
     def test_one_probe_box_covers_both_quants(self) -> None:
         session = self.session()

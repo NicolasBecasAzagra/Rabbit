@@ -41,7 +41,7 @@ say() { printf '%s\n' "$*" | tee -a "$LOG"; }
 fail() { say "FAIL: $*"; failed=1; }
 
 say "== host =="
-{ uname -a; lscpu 2>/dev/null | grep -E 'Model name|Vendor ID|^CPU\(s\)|Thread|Core|MHz|Virtualization|Hypervisor' || true; } | tee -a "$LOG"
+{ uname -srvm; lscpu 2>/dev/null | grep -E 'Model name|Vendor ID|^CPU\(s\)|Thread|Core|MHz|Virtualization|Hypervisor' || true; } | tee -a "$LOG"
 
 # macOS, where the rehearsal runs, has no timeout.
 limit() {
