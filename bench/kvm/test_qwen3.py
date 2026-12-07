@@ -12,6 +12,8 @@ import contextlib
 import csv
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -256,6 +258,57 @@ class Steps(unittest.TestCase):
         status, text = self.quietly(session)
         self.assertEqual(status, 1)
         self.assertIn("time box spent", text)
+
+    def test_the_session_deadline_stops_the_step_and_skips_the_rest(self) -> None:
+        session = self.session("--accel", "tcg", "--max-minutes", "1")
+
+        def first() -> None:
+            session.session_deadline = qwen3.time.monotonic() + 0.5
+            session.arm("preflight")
+            session.run(["sh", "-c", "echo kept; sleep 30"])
+
+        session.steps = lambda: [
+            ("preflight", "preflight", first, []),
+            ("hostinfo", "hostinfo", lambda: session.run(["true"]), []),
+        ]
+        status, _ = self.quietly(session)
+        self.assertEqual(status, 1)
+        with (session.out / "steps.csv").open() as handle:
+            got = [(row["step"], row["status"], row["detail"]) for row in csv.DictReader(handle)]
+        self.assertEqual(got, [("preflight", "failed", "session deadline spent"),
+                               ("hostinfo", "skipped", "session deadline spent")])
+        self.assertIn("kept", (session.out / "logs" / "preflight.log").read_text())
+        self.assertTrue(Path(f"{session.out}.tar.gz").exists())
+
+    def test_no_boot_starts_after_the_session_deadline(self) -> None:
+        session = self.session("--accel", "tcg")
+        session.out.mkdir(parents=True)
+        (session.out / "native-decode.txt").write_text("".join(
+            f"ROOT prompt={n} prompt_ids=1 tokens=2\n" for n in range(len(qwen3.PROMPTS))))
+        session.session_deadline = 0.0
+        with mock.patch.object(qwen3.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(qwen3.StepError, "session deadline spent"):
+                session.boots()
+        popen.assert_not_called()
+
+    def test_one_probe_box_covers_both_quants(self) -> None:
+        session = self.session()
+        session.deadline = 123.0
+        seen = []
+        session.run = lambda *a, **k: seen.append(session.deadline)
+        session.args.dry_run = True
+        session.probe()
+        self.assertEqual(seen, [123.0, 123.0])
+
+    def test_the_script_passes_max_minutes_to_the_session(self) -> None:
+        script = qwen3.ROOT / "bench" / "kvm" / "run-session.sh"
+        for environment, budget in (({}, "150"), ({"MAX_MINUTES": "7"}, "7")):
+            inherited = {k: v for k, v in os.environ.items() if k != "MAX_MINUTES"}
+            done = subprocess.run(
+                [str(script), "qwen3", "--dry-run", "--out", str(self.root / "out"),
+                 "--work", str(self.root / "work")],
+                env={**inherited, **environment}, capture_output=True, text=True, check=True)
+            self.assertIn(f"budget={budget}min", done.stdout)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,9 @@ conversions that have to give the same bytes, the native decode, the archive of
 the guest, the boots, the PyTorch environment, the reference logits and the
 agent probe. Every step writes its own log as it runs and its line in
 `steps.csv` when it ends, so a step that fails or runs out of time keeps what
-the earlier ones wrote; the steps that need it are skipped. The results are
-packed even when the session is interrupted.
+the earlier ones wrote; the steps that need it are skipped. One deadline,
+`--max-minutes`, covers the whole session and cuts every time box. The results
+are packed even when the session is interrupted.
 
 `--accel tcg` rehearses the session with a synthetic model of the Qwen3 layout:
 nothing is downloaded, the guest has 3 GiB, and its numbers are no speed.
@@ -299,9 +300,20 @@ class Session:
         self.python = Path(args.torch_python) if args.torch_python else self.work / "venv" / "bin" / "python"
         self.log: Path | None = None
         self.deadline = 0.0
+        self.session_deadline = math.inf
 
     def box(self, name: str) -> int:
         return BOXES[name][1 if self.tcg else 0]
+
+    def arm(self, name: str) -> None:
+        """Start the time box `name`, cut by what is left of the session."""
+        self.deadline = min(time.monotonic() + self.box(name), self.session_deadline)
+
+    def expired(self) -> bool:
+        return time.monotonic() >= self.session_deadline
+
+    def spent(self) -> str:
+        return "session deadline spent" if self.expired() else "time box spent"
 
     def run(self, command: list, env: dict | None = None, stdout: Path | None = None,
             watch=lambda: None) -> None:
@@ -319,6 +331,8 @@ class Session:
         if self.args.dry_run:
             print(f"    $ {words}")
             return
+        if time.monotonic() >= self.deadline:
+            raise StepError(self.spent())
         with self.log.open("a") as log:
             log.write(f"$ {words}\n")
             log.flush()
@@ -335,7 +349,7 @@ class Session:
                         break
                     except subprocess.TimeoutExpired:
                         if time.monotonic() >= self.deadline:
-                            raise StepError("time box spent") from None
+                            raise StepError(self.spent()) from None
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -449,7 +463,10 @@ class Session:
             if self.args.dry_run:
                 self.run(command)
                 continue
-            self.deadline = time.monotonic() + self.box("boot")
+            if self.expired():
+                failures.append(f"boot {boot} and later: session deadline spent")
+                break
+            self.arm("boot")
             started = time.monotonic()
             status: object = 0
             # When the program started and when the weights were pinned, on the
@@ -506,7 +523,6 @@ class Session:
     def probe(self) -> None:
         outcomes = []
         for quant in ("0", "8"):
-            self.deadline = time.monotonic() + self.box("probe")
             report = self.out / f"probe-q{quant}.json"
             try:
                 self.run([self.python, ROOT / "bench" / "reference" / "agent_probe.py",
@@ -553,16 +569,19 @@ class Session:
     def main(self) -> int:
         dry = self.args.dry_run
         print(f"qwen3: accel={self.args.accel} memory={self.memory} boots={self.reps} "
+              f"budget={self.args.max_minutes}min "
               f"out={self.out} work={self.work}{' (dry run)' if dry else ''}")
         if not dry:
             (self.out / "logs").mkdir(parents=True)
             self.work.mkdir(parents=True, exist_ok=True)
+        self.session_deadline = time.monotonic() + 60 * self.args.max_minutes
         status: dict[str, str] = {}
         rows: list[dict[str, str]] = []
         try:
             for name, box, work, needs in self.steps():
                 missing = [need for need in needs if status.get(need) != "ok"]
-                print(f"qwen3: step {name}, at most {self.box(box) // 60} min"
+                at_most = min(self.box(box), max(0.0, self.session_deadline - time.monotonic()))
+                print(f"qwen3: step {name}, at most {math.ceil(at_most / 60)} min"
                       f"{' per boot' if name == 'boots' else ''}", flush=True)
                 started = time.monotonic()
                 detail = ""
@@ -571,10 +590,12 @@ class Session:
                     status[name] = "ok"
                     continue
                 self.log = self.out / "logs" / f"{name}.log"
-                if missing:
+                if self.expired():
+                    status[name], detail = "skipped", "session deadline spent"
+                elif missing:
                     status[name], detail = "skipped", f"needs {', '.join(missing)}"
                 else:
-                    self.deadline = started + self.box(box)
+                    self.arm(box)
                     try:
                         work()
                         status[name] = "ok"
@@ -609,6 +630,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--max-minutes", type=int, default=150, help="deadline of the whole session")
     parser.add_argument("--out", default="", help="directory of the results")
     parser.add_argument("--work", default="", help="directory of the model and the archives")
     parser.add_argument("--reps", type=int, default=0, help="boots, 5 under kvm and 1 under tcg")

@@ -279,9 +279,14 @@ when it leaves, and as root the host does. The native decode of the session is
 | `boots` | five boots with `-m 6G`, `-cpu Skylake-Client`, `taskset -c 2,3` | 5 to 15 min | 15 min each |
 | `venv` | `torch==2.9.1` (CPU wheels) and `transformers==4.57.6` | 3 to 5 min | 20 min |
 | `torch` | reference logits on the same tokens against the native Q8 logits | 3 to 10 min | 40 min |
-| `probe` | `bench/reference/agent_probe.py`, in float32 and with its eight bit rounding | 10 to 30 min | 60 min each |
+| `probe` | `bench/reference/agent_probe.py`, in float32 and with its eight bit rounding | 10 to 30 min | 60 min for both |
 
-In all about 30 to 90 minutes. A step that fails or runs out of time keeps the
+In all about 30 to 90 minutes. The worst case is 150 minutes: one deadline covers
+the whole session, `MAX_MINUTES=N` or `--max-minutes N` changes it, and the time
+boxes, which add up to almost 6 hours, are cut by what is left of it. At the
+deadline the running command is stopped, the boots and steps that did not start
+are not run, and the logs written so far are packed, which takes seconds more.
+The time to set up the host and copy the files is outside it. A step that fails or runs out of time keeps the
 logs of the earlier ones, the steps that need it are skipped, and the results are
 packed. Running the command again makes a new results directory and reuses the
 verified download. `--dry-run` prints every command and runs nothing.
