@@ -365,6 +365,7 @@ class Session:
         self.run(["sh", ROOT / "bench" / "kvm" / "preflight.sh", self.out / "preflight"], env={
             "STAGE": "qwen3", "ACCEL": self.args.accel, "QEMU_MEM": self.memory,
             "WORK": str(self.work), "KERNEL": str(self.kernel), "QEMU": self.args.qemu,
+            "CORES": self.cores,
         })
 
     def hostinfo(self) -> None:
