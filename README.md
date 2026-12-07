@@ -47,8 +47,8 @@ same machine, with the same binary and the same checkpoint.
    short tail, and real multiprocessing. Every number is published, including
    the losses.
 2. **A runtime that serves a model.** The weights are mapped from the
-   initramfs without being copied, kept resident, and read by a decoder
-   written from scratch: RMSNorm, rotary embeddings, grouped query attention,
+   initramfs, copied into 2 MiB pages and kept resident (so they take twice
+   their size in memory), and read by a decoder written from scratch: RMSNorm, rotary embeddings, grouped query attention,
    the gated feed forward block and a key value cache. It generates the same
    tokens as the reference implementation, one for one.
 3. **An agent that acts.** The model answers with a tool call, the kernel

@@ -20,6 +20,14 @@
 //! of the guarantee lands in the first token. The final partial page is not
 //! part of the mapping and is not pinned.
 //!
+//! On Rabbit, `mlock` alone maps a file page where the archive holds it, with
+//! 4 KiB pages. So the pin first reads one byte of every 2 MiB block that lies
+//! fully inside the mapping, which makes the kernel copy the block into a large
+//! page that `mlock` then pins. **This copies the weights: they take twice their
+//! size in memory**, because the initramfs keeps the original for the whole
+//! boot. A kernel without the memory for a copy leaves that block on 4 KiB
+//! pages of the archive.
+//!
 //! The system calls exist on Linux only. Every other host builds the same
 //! [`Mapping`] over bytes it holds in memory ([`Mapping::from_bytes`]), with the
 //! same split into whole pages and a final partial page, so the model code and
@@ -37,6 +45,9 @@ use crate::error::{Error, Result};
 
 /// Page size of the target.
 const PAGE_SIZE: usize = 4096;
+
+/// Large page size of the target.
+const LARGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 const SYS_OPENAT: u64 = 257;
@@ -130,6 +141,13 @@ fn open_descriptor(path: &str) -> core::result::Result<i32, i64> {
     } else {
         Ok(descriptor as i32)
     }
+}
+
+/// Offsets, in a mapping of `length` bytes at `base`, of the 2 MiB blocks that
+/// lie fully inside it. Only such a block can be one large page.
+fn block_offsets(base: usize, length: usize) -> impl Iterator<Item = usize> {
+    let first = base.next_multiple_of(LARGE_PAGE_SIZE) - base;
+    (first..length.saturating_sub(LARGE_PAGE_SIZE - 1)).step_by(LARGE_PAGE_SIZE)
 }
 
 /// A mapped file plus its final partial page.
@@ -258,9 +276,25 @@ impl Mapping {
         &self.prefix()[offset..]
     }
 
+    /// The 2 MiB blocks [`Mapping::pin`] reads before it pins, which is the
+    /// most large pages the mapping can get. Zero when the advice was refused.
+    ///
+    /// It is not the number the kernel gave: Rabbit reports that one in its
+    /// own log, when the program exits.
+    pub fn large_blocks(&self) -> usize {
+        self.touched_blocks().count()
+    }
+
+    fn touched_blocks(&self) -> impl Iterator<Item = usize> {
+        let length = if self.huge { self.mapped_len } else { 0 };
+        block_offsets(self.base as usize, length)
+    }
+
     /// Make every mapped page resident and pin it.
     ///
-    /// `mlock` faults the range in and records a pin per page or per large
+    /// One byte of each of the [`Mapping::large_blocks`] is read first, so a
+    /// block gets its large page, and a copy of its data, before `mlock` sees
+    /// it. `mlock` faults the range in and records a pin per page or per large
     /// block, so the weights are no longer merely mapped: the kernel will not
     /// reclaim them until the process exits or unlocks them. The address and
     /// the length are page aligned by construction, which is what the call
@@ -271,6 +305,11 @@ impl Mapping {
         }
         #[cfg(target_os = "linux")]
         {
+            for offset in self.touched_blocks() {
+                // SAFETY: the offset is inside the mapped prefix, which is
+                // readable for as long as `self` lives.
+                let _ = unsafe { core::ptr::read_volatile(self.base.add(offset)) };
+            }
             let result: i64;
             // SAFETY: the range is the successful `mmap` result, it is page
             // aligned and non-empty, and `mlock` only marks pages the process
@@ -485,4 +524,24 @@ unsafe fn unmap(address: *mut u8, length: usize) {
         );
     }
     let _ = result;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{block_offsets, LARGE_PAGE_SIZE, PAGE_SIZE};
+
+    #[test]
+    fn only_blocks_fully_inside_the_mapping_are_touched() {
+        let aligned = 4 << 30;
+        let offsets = |base, length| block_offsets(base, length).collect::<Vec<_>>();
+        assert!(offsets(0, 0).is_empty());
+        assert!(offsets(aligned, LARGE_PAGE_SIZE - PAGE_SIZE).is_empty());
+        assert_eq!(offsets(aligned, LARGE_PAGE_SIZE), [0]);
+        assert!(offsets(aligned + PAGE_SIZE, LARGE_PAGE_SIZE).is_empty());
+        let head = LARGE_PAGE_SIZE - PAGE_SIZE;
+        assert_eq!(
+            offsets(aligned + PAGE_SIZE, head + 2 * LARGE_PAGE_SIZE + PAGE_SIZE),
+            [head, head + LARGE_PAGE_SIZE]
+        );
+    }
 }

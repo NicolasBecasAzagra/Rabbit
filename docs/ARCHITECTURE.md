@@ -194,7 +194,8 @@ on mainline Linux, in the same virtual machine, with the same flags. The
 numbers are tokens per second and the time to the first token.
 
 **The runtime** (`rabbit-infer`) reads a model in the `safetensors` format,
-maps it through the file system of the initramfs without copying it, and
+maps it through the file system of the initramfs, copies it into large pages
+when it pins it (so the weights take twice their size in memory), and
 generates tokens with a Llama style forward pass: RMSNorm, rotary
 embeddings, grouped query attention, the gated feed forward block, a key
 value cache and greedy sampling. It has no dependency outside the standard
@@ -446,7 +447,14 @@ crate with one function does not exist yet.
   pages and bytes at the end of the user program, so a log says whether the
   weights of a model are resident or only mapped.
   - The limit is a fixed table of 2048 pins, and a request that does not fit
-    returns `ENOMEM` even when memory is available.
+    returns `ENOMEM` even when memory is available. A large page takes one pin,
+    so pinned large pages stop below 4 GiB.
+  - `mlock` maps a file where the archive holds it, with 4 KiB pages. The
+    inference runtime wants large pages, so it first reads one byte of every
+    2 MiB block of the weights, and each read copies its block into a large
+    page. The weights then take twice their size in memory: the initramfs keeps
+    the original for the whole boot. A copy is refused when it would leave less
+    than 256 MiB free, and that block stays on the 4 KiB pages of the archive.
   - `mlock2`, with ranges instead of lengths, is not implemented.
   - Pinning faults the pages in, so the cost of the promise is paid when the
     range is pinned. That cost is visible in the time to the first token, and
