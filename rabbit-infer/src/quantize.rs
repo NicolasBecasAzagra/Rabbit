@@ -8,7 +8,7 @@
 //! written with, and writes the result as one `safetensors` file. The tensors
 //! keep the order of their header, shard after shard by file name. One tensor
 //! at a time is held in memory. It copies the
-//! `config.json`, the vocabulary and the merges next to it when they are there,
+//! configs, the vocabulary and the merges next to it when they are there,
 //! so the output directory is a model root the runtime opens as it is.
 //!
 //! When `config.json` sets `tie_word_embeddings` and the checkpoint stores
@@ -32,8 +32,9 @@ use crate::safetensors::{self, DType, Header, TensorInfo};
 use crate::sha256;
 
 /// Files the runtime reads from the model root, copied next to the weights.
-const COMPANIONS: [&str; 4] = [
+const COMPANIONS: [&str; 5] = [
     "config.json",
+    "generation_config.json",
     "vocab.json",
     "merges.txt",
     "tokenizer_config.json",

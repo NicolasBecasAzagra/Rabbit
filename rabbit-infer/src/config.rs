@@ -229,6 +229,7 @@ pub struct Config {
     /// The runtime compares against them and fails a mismatch; the value comes
     /// from `reference.json` through the config, never from the binary.
     pub expected_tokens: Option<Vec<u32>>,
+    generation_eos: Vec<u32>,
     sources: [Source; 13],
 }
 
@@ -249,6 +250,7 @@ impl Default for Config {
             architecture: Architecture::Llama,
             prompt_ids: None,
             expected_tokens: None,
+            generation_eos: Vec::new(),
             sources: [Source::Default; 13],
         }
     }
@@ -455,6 +457,52 @@ impl Config {
             config.expected_tokens = file.expected_tokens;
         }
         Ok(config)
+    }
+
+    /// Take the end of sequence ids of a `generation_config.json`, one id or
+    /// a list of them. They end a generation as `eos_token_id` does.
+    pub fn read_generation_config(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut scanner = Scanner::new(bytes);
+        scanner.skip_whitespace();
+        scanner.expect(b'{')?;
+        loop {
+            scanner.skip_whitespace();
+            if scanner.peek() == Some(b'}') {
+                return Ok(());
+            }
+            let key = scanner.parse_string()?;
+            scanner.skip_whitespace();
+            scanner.expect(b':')?;
+            scanner.skip_whitespace();
+            if key == "eos_token_id" {
+                let ids = match scanner.peek() {
+                    Some(b'[') => scanner.parse_usize_array()?,
+                    Some(b'n') => return scanner.skip_value(),
+                    _ => vec![scanner.parse_usize()?],
+                };
+                self.generation_eos = ids
+                    .into_iter()
+                    .map(u32::try_from)
+                    .collect::<core::result::Result<_, _>>()
+                    .map_err(|_| Error::new("config: eos_token_id does not fit u32"))?;
+                return Ok(());
+            }
+            scanner.skip_value()?;
+            scanner.skip_whitespace();
+            if scanner.peek() != Some(b'}') {
+                scanner.expect(b',')?;
+            }
+        }
+    }
+
+    /// The ids `generation_config.json` added, empty without the file.
+    pub fn generation_eos(&self) -> &[u32] {
+        &self.generation_eos
+    }
+
+    /// `true` when `token` ends a generation.
+    pub fn is_eos(&self, token: u32) -> bool {
+        token == self.eos_token_id || self.generation_eos.contains(&token)
     }
 
     /// Where one field came from.
@@ -1105,6 +1153,32 @@ mod tests {
     #[test]
     fn rejects_a_head_count_that_does_not_divide_the_hidden_size() {
         assert!(Config::parse(br#"{"hidden_size":10,"num_attention_heads":3}"#).is_err());
+    }
+
+    #[test]
+    fn the_generation_config_adds_its_end_of_sequence_ids() {
+        let base = Config::parse(br#"{"eos_token_id":151645,"vocab_size":151936}"#).unwrap();
+        assert!(base.is_eos(151_645) && !base.is_eos(151_643));
+        for (json, added) in [
+            (
+                r#"{"bos_token_id":1,"eos_token_id":[151645,151643],"top_p":0.95}"#,
+                &[151_645, 151_643][..],
+            ),
+            (r#"{"eos_token_id":7}"#, &[7]),
+            (r#"{"eos_token_id":null}"#, &[]),
+            (r#"{"temperature":0.6}"#, &[]),
+        ] {
+            let mut config = base.clone();
+            config.read_generation_config(json.as_bytes()).unwrap();
+            assert_eq!(config.generation_eos(), added, "{json}");
+            assert!(config.is_eos(151_645), "{json}");
+            assert!(added.iter().all(|&id| config.is_eos(id)), "{json}");
+            assert!(!config.is_eos(0), "{json}");
+        }
+        assert!(base
+            .clone()
+            .read_generation_config(br#"{"eos_token_id":"x"}"#)
+            .is_err());
     }
 
     #[test]
