@@ -22,6 +22,8 @@ bench/initramfs.cpio
 bench/initramfs-net.cpio
 artifacts/
 __pycache__/
+# Results of the Qwen3 session, until the owner has reviewed them.
+bench/results/qwen3-kvm/
 .agents/
 skills-lock.json
 .opencode/

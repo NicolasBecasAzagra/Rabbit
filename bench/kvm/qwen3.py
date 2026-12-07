@@ -370,7 +370,7 @@ class Session:
 
     def hostinfo(self) -> None:
         script = (
-            "date -u; uname -a; lscpu 2>/dev/null || sysctl -n machdep.cpu.brand_string; "
+            "date -u; uname -srvm; lscpu 2>/dev/null || sysctl -n machdep.cpu.brand_string; "
             "free -b 2>/dev/null || sysctl -n hw.memsize; df -Pk . ; \"$0\" --version; "
             "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null | sort | uniq -c; "
             "for f in /sys/kernel/mm/transparent_hugepage/enabled /sys/module/kvm*/parameters/*; "
@@ -613,9 +613,10 @@ class Session:
                     print(f"qwen3: step {name} {status[name]} {detail}".rstrip(), flush=True)
         finally:
             if not dry:
+                scrub(self.out)
                 archive = Path(f"{self.out}.tar.gz")
                 with tarfile.open(archive, "w:gz") as tar:
-                    tar.add(self.out, arcname=self.out.name)
+                    tar.add(self.out, arcname=self.out.name, filter=anonymous)
                 print(f"qwen3: results packed in {archive}, copy it to your machine with scp")
                 if not self.tcg:
                     print("REMINDER: nothing is powered off. Copy the results, then delete the server"
@@ -623,6 +624,27 @@ class Session:
         if self.tcg:
             print("qwen3: TCG is the emulator: this run proves the machinery and is no speed")
         return 0 if all(value == "ok" for value in status.values()) else 1
+
+
+def scrub(directory: Path) -> None:
+    """Replace the home directory, which names the login, in the files of `directory`."""
+    homes = {str(Path.home()), str(Path.home().resolve())} - {"/"}
+    for path in directory.rglob("*"):
+        # The sparse file of the preflight stays at 3 GiB when it is interrupted.
+        if not path.is_file() or path.name == "initrd-probe":
+            continue
+        data = clean = path.read_bytes()
+        for home in sorted(homes, key=len, reverse=True):
+            clean = re.sub(re.escape(os.fsencode(home)) + rb"(?![\w.-])", b"~", clean)
+        if clean != data:
+            path.write_bytes(clean)
+
+
+def anonymous(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """A tar header without the login and the group that own the file."""
+    member.uid = member.gid = 0
+    member.uname = member.gname = ""
+    return member
 
 
 def write_csv(path: Path, columns: list[str], rows: list[dict[str, str]]) -> None:
