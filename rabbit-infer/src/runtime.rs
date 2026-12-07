@@ -10,8 +10,10 @@
 //! The first token is generated from the logits after the prompt. The time to
 //! the first token covers the prefill of the prompt, that first sample, and the
 //! `mlock` of the mapped weights: the pin faults every weight page in, so its
-//! cost is honestly part of the first token. The log reports the pinned bytes
-//! and the pin time separately. The tokens per second covers every token after
+//! cost is honestly part of the first token. The pin also copies the weights
+//! into large pages, which doubles the memory they take
+//! ([`crate::mapping`]). The log reports the pinned bytes, the pin time and the
+//! 2 MiB blocks the pin asked large pages for separately. The tokens per second covers every token after
 //! the first, including the forward pass that produced each one, so the two
 //! numbers describe the same pipeline the comparison measures.
 //!
@@ -340,11 +342,14 @@ fn load_model<'a>(
 }
 
 /// The `INFER pinned` line of one pin attempt.
-fn print_pin(pinned: core::result::Result<usize, i64>, pin_seconds: f64) {
+fn print_pin(pinned: core::result::Result<usize, i64>, pin_seconds: f64, large_blocks: usize) {
     match pinned {
-        Ok(bytes) => println!("INFER pinned bytes={bytes} ms={:.3}", pin_seconds * 1000.0),
+        Ok(bytes) => println!(
+            "INFER pinned bytes={bytes} ms={:.3} large_blocks={large_blocks}",
+            pin_seconds * 1000.0
+        ),
         Err(error) => println!(
-            "INFER pinned bytes=0 error={error} ms={:.3}",
+            "INFER pinned bytes=0 error={error} ms={:.3} large_blocks={large_blocks}",
             pin_seconds * 1000.0
         ),
     }
@@ -413,7 +418,7 @@ pub struct Server {
     // the whole run. The process is short lived, so the file is leaked instead
     // of building a self-referential struct: the leak is the lifetime the
     // borrow asks for, and the mapping stays alive until the process leaves.
-    _file: &'static ModelFile,
+    file: &'static ModelFile,
     config: Config,
     vocab: Vocab,
     model: Model<'static>,
@@ -471,7 +476,7 @@ impl Server {
         let pinned = file.pin();
         let pin_seconds = start.elapsed().as_secs_f64();
         let mut server = Self {
-            _file: file,
+            file,
             config,
             vocab,
             model,
@@ -487,7 +492,7 @@ impl Server {
 
     /// Print the pin line once and remember that it was printed.
     fn report_pin(&mut self) {
-        print_pin(self.pinned, self.pin_seconds);
+        print_pin(self.pinned, self.pin_seconds, self.file.large_blocks());
         self.pin_reported = true;
     }
 
@@ -559,7 +564,7 @@ fn generate_with_prompt(
     let start = Instant::now();
     let pinned = file.pin();
     let pin_seconds = start.elapsed().as_secs_f64();
-    print_pin(pinned, pin_seconds);
+    print_pin(pinned, pin_seconds, file.large_blocks());
     generate_session(prompt, count, grammar, config, &vocab, &model, start)
 }
 

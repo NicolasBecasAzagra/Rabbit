@@ -260,6 +260,11 @@ impl ModelFile {
         self.mapping.huge_pages_requested()
     }
 
+    /// The most large pages [`ModelFile::pin`] can get for the weights.
+    pub fn large_blocks(&self) -> usize {
+        self.mapping.large_blocks()
+    }
+
     /// Ask the kernel to make the mapped weights resident and keep them there.
     ///
     /// Returns the number of pinned bytes on success. The final partial page

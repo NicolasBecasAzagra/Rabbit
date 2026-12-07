@@ -14,7 +14,8 @@
 //! aligned, or the physical page the initramfs already holds for a file page.
 //! A file page in a large page range is different: the archive bytes are not
 //! aligned to 2 MiB, so the fault copies the file data into a fresh 2 MiB block
-//! and maps that block read only.
+//! and maps that block read only. The copy is taken only while 256 MiB stay free
+//! after it; below that the fault maps the 4 KiB archive page instead.
 //! `munmap` and a `MAP_FIXED` replacement walk the page table of the range and
 //! return anonymous memory and copied file blocks to the allocator, so a
 //! program that maps and unmaps in a loop does not leak physical memory. A
@@ -123,6 +124,12 @@ const MADV_HUGEPAGE: u64 = 14;
 
 /// `MADV_NOHUGEPAGE`: go back to 4 KiB pages in the range.
 const MADV_NOHUGEPAGE: u64 = 15;
+
+/// Free frames a copied file block has to leave behind, 256 MiB.
+///
+/// The copy only buys a large page: the archive already holds the bytes. The
+/// memory the program still has to allocate has no such second source.
+const FILE_COPY_RESERVE_FRAMES: usize = (256 << 20) / PAGE_SIZE as usize;
 
 /// Large pages the kernel mapped for anonymous memory since boot.
 static LARGE_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -454,7 +461,8 @@ pub fn mremap(
 /// The hint is not an order. A fault inside a hinted range still falls back to
 /// a 4 KiB page when the aligned chunk is not fully inside the mapping, when the
 /// page directory entry is already in use, or when no 2 MiB block is free. For
-/// a file mapping the block is a copy of the file data. Any other advice is
+/// a file mapping the block is a copy of the file data, which is also refused
+/// when it would leave less than [`FILE_COPY_RESERVE_FRAMES`] free. Any other advice is
 /// accepted and ignored, so a program that only asks for an optimisation is not
 /// broken by the refusal.
 pub fn madvise(address: u64, length: u64, advice: u64) -> Result<(), i64> {
@@ -858,7 +866,13 @@ pub fn locked_bytes() -> u64 {
 /// provide the large page; the caller then installs a 4 KiB archive page.
 fn map_file_large_page(mapping: &Mapping, address: u64) -> Option<()> {
     let source = mapping.file_physical(address)?;
-    let block = memory::with(|manager| manager.alloc_block(LARGE_PAGE_ORDER)).flatten()?;
+    let block = memory::with(|manager| {
+        let spare = manager.free_frames() >= FILE_COPY_RESERVE_FRAMES + (1 << LARGE_PAGE_ORDER);
+        spare
+            .then(|| manager.alloc_block(LARGE_PAGE_ORDER))
+            .flatten()
+    })
+    .flatten()?;
     // SAFETY: the mapping guarantees `source` is the first byte of 2 MiB of
     // file data inside the reserved initramfs, and `block` is a 2 MiB block the
     // allocator just removed from its free lists. Both are translated by the
