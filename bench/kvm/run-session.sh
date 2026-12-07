@@ -13,7 +13,9 @@
 # Environment:
 #   ACCEL         kvm (default). `tcg` rehearses the whole script on any Linux
 #                 host, for free, and writes a dataset that says tcg.
-#   MAX_MINUTES   stop starting new datasets after this long (default 150)
+#   MAX_MINUTES   stop starting new datasets after this long (default 150); for
+#                 qwen3 it is the deadline of the whole session, running step
+#                 included
 #   CORES         cores the guest and QEMU may use (default 2,3)
 #   CPU           the guest model (default Skylake-Client)
 #   OUT           where the results go (default results/<accel>-<UTC date>)
@@ -24,7 +26,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ROOT" || exit 1
 if [ "${1:-}" = qwen3 ]; then
     shift
-    exec python3 bench/kvm/qwen3.py "$@"
+    exec python3 bench/kvm/qwen3.py --max-minutes "${MAX_MINUTES:-150}" "$@"
 fi
 ACCEL=${ACCEL:-kvm}
 MAX_MINUTES=${MAX_MINUTES:-150}
