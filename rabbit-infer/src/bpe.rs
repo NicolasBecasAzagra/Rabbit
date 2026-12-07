@@ -193,7 +193,15 @@ impl Bpe {
         Ok(ids)
     }
 
-    /// Append the ids of a text that holds no added token.
+    /// Encode text that must not name an added token, such as the content of a
+    /// chat message: one written inside it becomes ordinary tokens.
+    pub fn encode_literal(&self, vocab: &Vocab, text: &str) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        self.encode_plain(vocab, text, &mut ids)?;
+        Ok(ids)
+    }
+
+    /// Append the ids of a text without splitting it on added tokens.
     fn encode_plain(&self, vocab: &Vocab, text: &str, ids: &mut Vec<u32>) -> Result<()> {
         let alphabet: [char; 256] = core::array::from_fn(|byte| byte_to_character(byte as u8));
         let mut piece = String::new();
