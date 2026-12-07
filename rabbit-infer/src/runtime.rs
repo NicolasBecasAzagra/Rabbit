@@ -30,7 +30,8 @@
 //! `safetensors` file ([`choose_model`]). A `safetensors` model takes its
 //! architecture from `config.json`. A GGUF model takes it from its own metadata,
 //! and an optional `config.json` adds only `prompt_ids` and `expected_tokens`.
-//! The vocabulary is `vocab.json` for both: the GGUF tokenizer is not read.
+//! The vocabulary is `vocab.json` for both: the GGUF tokenizer is not read. A
+//! Qwen3 model adds the tokens of its `tokenizer_config.json`.
 //!
 //! The files live at the initramfs root in the guest. A native run sets
 //! `RABBIT_INFER_ROOT` to the directory that holds them, and the
@@ -46,7 +47,7 @@
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use crate::config::{Architecture, Config};
 use crate::error::{Error, Result};
 use crate::grammar::{Grammar, State};
 use crate::mapping::{open_readonly, open_readonly_optional};
@@ -263,11 +264,22 @@ fn load_model<'a>(
 ) -> Result<(Vocab, Model<'a>)> {
     let vocab = {
         let bytes = read_file(&paths.vocab)?;
-        Vocab::parse(&bytes)?
+        let mut vocab = Vocab::parse(&bytes)?;
+        if config.architecture == Architecture::Qwen3 {
+            vocab.add_tokens(&read_file(&paths.tokenizer_config)?)?;
+        }
+        vocab
     };
     let model = Model::new(file, config)?;
     let dims = model.dims();
-    if !vocab.covers(dims.vocab) {
+    // A Qwen3 model has more rows than its tokenizer has tokens.
+    let covered = match config.architecture {
+        Architecture::Llama => vocab.covers(dims.vocab),
+        Architecture::Qwen3 => {
+            vocab.token_count() <= dims.vocab && vocab.covers(vocab.token_count())
+        }
+    };
+    if !covered {
         return Err(Error::new(format!(
             "runtime: vocab.json does not cover the {} ids the model expects",
             dims.vocab
@@ -426,6 +438,11 @@ impl Server {
     /// The vocabulary of the model, for the caller that encodes prompts.
     pub fn vocab(&self) -> &Vocab {
         &self.vocab
+    }
+
+    /// The architecture of the model, which decides how a prompt is encoded.
+    pub fn architecture(&self) -> Architecture {
+        self.config.architecture
     }
 
     /// The shared open path. `report_pin` is false only for the one-shot

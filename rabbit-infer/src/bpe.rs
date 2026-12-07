@@ -27,9 +27,10 @@
 //! ```
 //!
 //! whose `\p{L}` and `\p{N}` are the tables at the end of this file, taken from
-//! the regex engine of the reference tokenizer. The reference also applies NFC
-//! to the text and reads added tokens such as `<|im_start|>` as one id; the
-//! encoder does neither.
+//! the regex engine of the reference tokenizer. The added tokens of the
+//! vocabulary, such as `<|im_start|>`, are one id each: the text is split on
+//! them before the pattern runs. The reference also applies NFC to the text; the
+//! encoder does not.
 //!
 //! Every piece is then written in the byte level alphabet of the runtime
 //! ([`crate::vocab::byte_to_character`]), a byte that is printable stays
@@ -175,14 +176,26 @@ impl Bpe {
 
     /// Encode text into the token ids of `vocab`.
     ///
-    /// The text is split by the pre-tokenizer, every piece is written in the
-    /// byte level alphabet, the merge loop joins symbols while a pair has a
+    /// The text is split on the added tokens of `vocab`, then by the
+    /// pre-tokenizer, every piece is written in the byte level alphabet, the merge loop joins symbols while a pair has a
     /// rank, and every symbol that is left is looked up in the vocabulary. A
     /// vocabulary without the token of a final symbol is an error: the model
     /// would read a conversation the caller never wrote.
     pub fn encode(&self, vocab: &Vocab, text: &str) -> Result<Vec<u32>> {
-        let alphabet: [char; 256] = core::array::from_fn(|byte| byte_to_character(byte as u8));
         let mut ids = Vec::new();
+        let mut rest = text;
+        while let Some((start, end, id)) = vocab.next_added(rest) {
+            self.encode_plain(vocab, &rest[..start], &mut ids)?;
+            ids.push(id);
+            rest = &rest[end..];
+        }
+        self.encode_plain(vocab, rest, &mut ids)?;
+        Ok(ids)
+    }
+
+    /// Append the ids of a text that holds no added token.
+    fn encode_plain(&self, vocab: &Vocab, text: &str, ids: &mut Vec<u32>) -> Result<()> {
+        let alphabet: [char; 256] = core::array::from_fn(|byte| byte_to_character(byte as u8));
         let mut piece = String::new();
         let mut symbols = Vec::new();
 
@@ -201,7 +214,7 @@ impl Bpe {
                 ids.push(id);
             }
         }
-        Ok(ids)
+        Ok(())
     }
 
     /// The rank of a pair, when the table holds it.
@@ -766,6 +779,19 @@ mod tests {
     }
 
     #[test]
+    fn an_added_token_is_one_id_and_splits_the_text() {
+        let mut vocab = synthetic_vocab(&[]);
+        vocab
+            .add_tokens(br#"{"added_tokens_decoder":{"256":{"content":"<s>"}}}"#)
+            .expect("the added token parses");
+        let bpe = Bpe::new(b"a b\n").expect("the merges parse");
+        assert_eq!(
+            bpe.encode(&vocab, "<s>c<s><s>").expect("the text encodes"),
+            [256, u32::from(b'c'), 256, 256]
+        );
+    }
+
+    #[test]
     fn a_symbol_outside_the_vocabulary_is_refused() {
         let vocab = synthetic_vocab(&[]);
         let bpe = Bpe::new(b"a b\n").expect("the merges parse");
@@ -861,12 +887,16 @@ mod tests {
             // Written to the stream itself, which the test harness does not capture.
             writeln!(
                 std::io::stderr(),
-                "SKIP the_qwen2_ids_equal_the_reference_ids: no Qwen3 vocab.json and merges.txt"
+                "SKIP the_qwen2_ids_equal_the_reference_ids: no Qwen3 tokenizer files"
             )
             .expect("stderr is writable");
             return;
         };
-        for case in fixtures().cases.iter().filter(|case| !case.added_tokens) {
+        assert_eq!(vocab.find_token("<|im_end|>"), Some(151_645));
+        assert_eq!(vocab.token(151_643), Some("<|endoftext|>"));
+        assert_eq!(vocab.token(151_668), Some("</think>"));
+        assert!(vocab.covers(151_669));
+        for case in &fixtures().cases {
             let ids = bpe.encode(&vocab, &case.text).expect("the text encodes");
             let ids: Vec<usize> = ids.into_iter().map(|id| id as usize).collect();
             assert_eq!(ids, case.ids, "{}", case.name);
@@ -883,7 +913,9 @@ mod tests {
             })?;
         let vocab = std::fs::read(directory.join("vocab.json")).ok()?;
         let merges = std::fs::read(directory.join("merges.txt")).ok()?;
-        let vocab = Vocab::parse(&vocab).expect("the Qwen3 vocabulary parses");
+        let config = std::fs::read(directory.join("tokenizer_config.json")).ok()?;
+        let mut vocab = Vocab::parse(&vocab).expect("the Qwen3 vocabulary parses");
+        vocab.add_tokens(&config).expect("the added tokens parse");
         let bpe = Bpe::new(&merges).expect("the Qwen3 merges parse");
         Some((vocab, bpe.with_pre_tokenizer(PreTokenizer::Qwen2)))
     }
