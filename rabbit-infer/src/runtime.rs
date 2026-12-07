@@ -376,11 +376,14 @@ pub fn generate_with(count: usize, grammar: Option<&Grammar>) -> Result<Generati
     apply_path_request(&paths)?;
     println!("INFER root source={} path={}", root_source, paths.root);
     let (file, config) = open_model(&paths)?;
+    // As in [`Server`], the weights stay mapped until the process leaves, so the
+    // memory the kernel reports at exit holds them.
+    let file = Box::leak(Box::new(file));
     let (prompt, source) = match config.prompt_ids.as_deref() {
         Some(ids) => (ids, "config"),
         None => (BAKED_PROMPT_IDS.as_slice(), "baked"),
     };
-    generate_with_prompt(prompt, source, count, &config, &file, &paths, grammar)
+    generate_with_prompt(prompt, source, count, &config, file, &paths, grammar)
 }
 
 /// Generate from a prompt the caller built, optionally constrained by a

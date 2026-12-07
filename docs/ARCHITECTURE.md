@@ -459,6 +459,27 @@ crate with one function does not exist yet.
   - Pinning faults the pages in, so the cost of the promise is paid when the
     range is pinned. That cost is visible in the time to the first token, and
     it is the price of the guarantee.
+- **Memory at exit:** when the user program leaves, the kernel prints
+  `[user] resident bytes:` and `[user] free memory:`. The first is a walk of the
+  user page tables at that moment, in three parts: anonymous memory (image,
+  break, stack and anonymous mappings), the 2 MiB copies of file data, and the
+  4 KiB pages of a file mapped where the initramfs holds them. It is close to
+  `VmRSS` of Linux, and differs from it:
+  - It is one reading at exit, with no peak like `VmHWM`. What the program
+    unmapped before is not in it. A pin outlives `munmap` here, unlike on Linux,
+    so those frames are still taken: they show in the free memory only.
+  - A copy of file data counts, but not the original it was copied from, which
+    stays in the initramfs. The initramfs is in the line only where it is mapped.
+  - The image is a private copy, so it counts as anonymous, where Linux counts
+    unwritten program text as file memory.
+  - A read of untouched anonymous memory takes a real frame, and a fault can map
+    pages ahead of the program. Linux maps its zero page for such a read and does
+    not count it.
+  - Like `VmRSS`, it leaves out page tables and kernel memory.
+
+  The free memory is what the frame allocator holds free, like `MemFree` and not
+  like `MemAvailable`. It leaves out the initramfs, the kernel and the frames in
+  the per processor caches.
 - **Panic:** print the faulting RIP, the saved registers and the fault address,
   then halt. Do not attempt to kill a single thread.
 - **Exceptions are fatal by default.** The only recoverable exception is the

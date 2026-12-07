@@ -182,5 +182,18 @@ pub fn run(program: &Program) -> u64 {
         vm::locked_pages(),
         vm::locked_bytes()
     );
+    let resident = vm::resident();
+    crate::kprintln!(
+        "[user] resident bytes: {} (anonymous {}, copied file blocks {}, archive pages {})",
+        resident.total(),
+        resident.anonymous,
+        resident.file_blocks,
+        resident.archive_pages
+    );
+    let free = crate::memory::with(|manager| manager.free_frames()).unwrap_or(0);
+    crate::kprintln!(
+        "[user] free memory: {} bytes",
+        free as u64 * rabbit_mm::FRAME_SIZE as u64
+    );
     status
 }
