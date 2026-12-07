@@ -8,6 +8,8 @@
 # destroy.
 #
 # Usage: bench/kvm/run-session.sh        (from the unpacked bundle)
+#        bench/kvm/run-session.sh qwen3 [--accel kvm|tcg] [--dry-run] [...]
+#                 the Qwen3-1.7B session of issue 31, see bench/kvm/qwen3.py
 # Environment:
 #   ACCEL         kvm (default). `tcg` rehearses the whole script on any Linux
 #                 host, for free, and writes a dataset that says tcg.
@@ -20,6 +22,10 @@ set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ROOT" || exit 1
+if [ "${1:-}" = qwen3 ]; then
+    shift
+    exec python3 bench/kvm/qwen3.py "$@"
+fi
 ACCEL=${ACCEL:-kvm}
 MAX_MINUTES=${MAX_MINUTES:-150}
 CORES=${CORES:-2,3}

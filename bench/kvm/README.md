@@ -17,6 +17,7 @@ and it never powers the machine off.
 | `repeat.sh` | the rented host | repeats the session for one or more guest CPU models, each repetition in its own directory |
 | `paths.sh` | the rented host | tokens per second per code path and per weight format, one boot per run, with the path asked for in `/infer.path` |
 | `paths.py` | the rented host (`paths.sh` calls it at the end); the owner can rerun it later on a copy of the directory | derives `runs`, `table` and `ratios` from the logs of `paths.sh`, counting each run under the path the guest reported |
+| `qwen3.py` | the rented host (`run-session.sh qwen3` calls it); `--dry-run` and the rehearsal also on the machine of the owner | the Qwen3-1.7B session of issue 31, one time boxed step after another |
 | `stages.py` | the machine of the owner | derives the progress of the kernel, stage by stage, from the runs of `bench/results/kvm/stages/`, and refuses a stage that does not match its manifest |
 
 ## What is measured
@@ -220,3 +221,132 @@ PY
 ```
 
 The tests of the deriver run with `python3 -m unittest discover -s bench/kvm`.
+
+## The Qwen3 session
+
+Issue 31: Qwen3-1.7B in the Q8 format on Rabbit under KVM, its weights mapped
+with large pages and locked, and the agent probe of issue 14. One session on one
+rented host. All the durations and sizes in this section are estimates: none of
+it has run on a KVM host yet.
+
+### What the owner does
+
+1. Rent a bare metal x86_64 host with KVM, like the Scaleway Elastic Metal of the
+   earlier sessions (Ryzen 5 PRO 3600). It needs VT-x or AMD-V with `/dev/kvm`,
+   not a virtual machine, Ubuntu 24.04 (QEMU 8.2 and Python 3.12), at least 8 GB
+   of memory and 25 GB of free disk. Take 16 GB or more: below 12 GB the PyTorch
+   reference falls back to `bfloat16` and the probe, in `float32`, may not fit.
+2. Put it in `~/.ssh/config` under the alias `baremetal` (key based SSH only) and
+   say that it is up.
+3. When the session ends and the results are on your machine, delete the server
+   in the panel of the provider and check that it no longer runs. Nothing powers
+   it off.
+
+### What runs
+
+On the machine with the toolchain, from a clean checkout:
+
+```sh
+make build        # kernel, runtime, and the static x86_64 quantizer and decoder
+M=$HOME/.cache/rabbit/target/infer/x86_64-unknown-linux-musl/release
+bench/kvm/bundle.sh qwen3 "$(make -s print-kernel-path)" rabbit-infer/rabbit-infer.elf \
+    $M/rabbit-infer-quantize $M/rabbit-infer-golden $HOME/.cache/rabbit/rabbit-qwen3.tar
+scp $HOME/.cache/rabbit/rabbit-qwen3.tar baremetal:
+```
+
+On the host. The session runs under `nohup`, so a dropped connection does not
+end it:
+
+```sh
+sudo apt-get update && sudo apt-get install -y qemu-system-x86 python3 python3-venv cpio curl
+mkdir -p ~/qwen3 && tar -xf rabbit-qwen3.tar -C ~/qwen3 && cd ~/qwen3/rabbit-kvm
+nohup bench/kvm/run-session.sh qwen3 > session.log 2>&1 &
+tail -f session.log
+```
+
+Never run `rabbit-infer.elf` on the host itself: it asks the machine to power off
+when it leaves, and as root the host does. The native decode of the session is
+`rabbit-infer-golden`, which does not.
+
+| step | what it does | estimate | time box |
+|---|---|---|---|
+| `preflight` | KVM, memory, disk, QEMU version, the initrd limit of QEMU, a boot | 1 min | 10 min |
+| `hostinfo` | `host-info.txt` and the digests of the programs | 1 min | 2 min |
+| `model` | `bench/fetch-qwen3.sh`, about 4.1 GB, every file verified | 2 to 10 min | 60 min |
+| `quantize` | Q8 twice, the second over the first; the two SHA-256 have to be equal | 3 to 10 min | 40 min |
+| `native` | `rabbit-infer-golden` decodes eight tokens after three prompts and keeps the logits | 1 to 5 min | 30 min |
+| `initramfs` | the archive, with the native tokens of the first prompt in `config.json` | 2 to 5 min | 15 min |
+| `boots` | five boots with `-m 6G`, `-cpu Skylake-Client`, `taskset -c 2,3` | 5 to 15 min | 15 min each |
+| `venv` | `torch==2.9.1` (CPU wheels) and `transformers==4.57.6` | 3 to 5 min | 20 min |
+| `torch` | reference logits on the same tokens against the native Q8 logits | 3 to 10 min | 40 min |
+| `probe` | `bench/reference/agent_probe.py`, in float32 and with its eight bit rounding | 10 to 30 min | 60 min each |
+
+In all about 30 to 90 minutes. A step that fails or runs out of time keeps the
+logs of the earlier ones, the steps that need it are skipped, and the results are
+packed. Running the command again makes a new results directory and reuses the
+verified download. `--dry-run` prints every command and runs nothing.
+
+Disk: 4.1 GB of checkpoint, 1.8 GB of Q8 (twice that while the second conversion
+writes), an archive of 1.8 GB (about 5.5 GB while it is built) and about 2 GB of
+Python packages: about 13 GB at the peak. Memory: the guest has 6 GiB and the
+weights take twice their size in it, once in the archive and once in the large
+pages.
+
+### How the results come back
+
+```sh
+scp 'baremetal:qwen3/rabbit-kvm/bench/results/qwen3-kvm/*.tar.gz' .
+tar -xzf <UTC timestamp>.tar.gz -C bench/results/qwen3-kvm/     # in the checkout
+```
+
+| file | what it is |
+|---|---|
+| `steps.csv`, `logs/` | status, seconds and log of every step |
+| `preflight/`, `host-info.txt`, `binaries.sha256`, `pip-freeze.txt` | what the numbers were produced on |
+| `quantize-*.txt`, `q8-*.sha256` | the two conversions |
+| `native-decode.txt`, `prompts.txt`, `guest-config.json` | the golden tokens and what the guest was given |
+| `boot-*.serial.log`, `boots.csv`, `summary.csv` | per boot: exit status, load time, tokens, time to first token, tokens per second, pin, large blocks and large pages, resident and free bytes; then median and range of the boots that count |
+| `torch.json` | per step: first choice of each side, rank, logit differences, cosine, divergence |
+| `probe-q0.*`, `probe-q8.*` | the transcript and the outcome of the probe |
+
+A boot counts when QEMU left with status 33, the log has `INFER OK`, the tokens
+equal the native ones and `large_blocks` is above zero. `large_blocks` is what
+the pin asked for; `file_large_pages` is what the kernel gave. `ttft_ms` does not
+include the load: the runtime checks every quantized block when it binds the
+model, which fills the large pages before its clock starts. `load_s`, on the clock
+of the host with a resolution of about 0.2 s, covers it, from the first line of
+the runtime to the pin. `resident_bytes` is the memory of the program and leaves
+out the original of the weights in the initramfs. The tokens per
+second cover seven tokens, which is what a guest without arguments generates.
+`torch` compares a Q8 decode with a floating point reference, so a difference is
+expected; the step fails below half equal first choices, a floor for a broken
+decoder and not a statement of accuracy.
+
+What the session does not cover:
+
+* The probe is the host side one: PyTorch runs the checkpoint, not Rabbit. The
+  agent loop inside the guest with this model, and the measurement of issue 14 on
+  both kernels, have no stage here. Missing: an agent archive with the Qwen3
+  model root and `merges.txt`, the HTTP server of the run, and the rig rows for
+  that archive.
+* SmolLM3-3B, the other candidate of issue 31: no fetch script and no support in
+  the runtime.
+* Mainline: the boots are Rabbit only.
+
+### Rehearsal on this machine
+
+```sh
+make infer-big-dummy       # the kernel, the programs, the model and one boot
+D=$HOME/.cache/rabbit/target/infer-big-dummy
+bench/kvm/run-session.sh qwen3 --accel tcg --dummy $D/bf16 --work $D
+```
+
+It uses a synthetic model of the Qwen3 layout (16 of the 28 layers, about 1.2 GB
+in Q8) with the tokenizer files of `~/.cache/rabbit/qwen3-tokenizer`, a guest of
+3 GiB, one boot, and writes its results under `~/.cache/rabbit/qwen3-rehearsal/`. It
+downloads and installs nothing, so it has no `venv`, `torch` or `probe` step
+(`--torch-python` adds `torch` with an environment that exists). Without
+`--dummy` and `--work` it writes its own copy under
+`~/.cache/rabbit/qwen3-rehearsal/work` and needs about 6 GB of free disk.
+`make infer-big-dummy` leaves about 4.7 GB in `~/.cache/rabbit/target/infer-big-dummy`.
+Its numbers are no speed.
