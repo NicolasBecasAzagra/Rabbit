@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The SmolLM2 chat prompt, built from plain strings.
+//! The SmolLM2 and Qwen3 chat prompts, built from plain strings.
 //!
 //! The runtime does not tokenize prompts; it receives token ids. This module
 //! covers the other half of a tool loop: it writes the text of a chat turn with
@@ -20,11 +20,17 @@
 //! continues as the assistant. That is the shape the template produces for a
 //! generation request.
 //!
+//! A Qwen3 prompt differs in two places, both from the chat template of the
+//! checkpoint with `enable_thinking` false: the closing marker follows the text
+//! of a turn without a newline, and the assistant turn opens with an empty
+//! reasoning block, [`NO_THINKING`].
+//!
 //! [`missing_markers`] checks that the vocabulary carries the two marker
 //! strings as single tokens. A tokenizer that splits a marker into several
 //! tokens is not detectable here, and a vocabulary that lacks a marker makes
 //! the prompt ambiguous; the caller reports the missing names before it runs.
 
+use crate::config::Architecture;
 use crate::vocab::Vocab;
 
 /// Opening marker of one chat turn.
@@ -35,6 +41,12 @@ pub const IM_END: &str = "<|im_end|>";
 
 /// The markers a SmolLM2 chat prompt needs in the vocabulary.
 pub const MARKERS: [&str; 2] = [IM_START, IM_END];
+
+/// The tokens around the reasoning of a Qwen3 turn.
+pub const THINK_MARKERS: [&str; 2] = ["<think>", "</think>"];
+
+/// The empty reasoning block that opens a Qwen3 answer without reasoning.
+pub const NO_THINKING: &str = "<think>\n\n</think>\n\n";
 
 /// Who wrote one turn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,16 +80,28 @@ impl Role {
 ///
 /// The function is pure string assembly: it does not escape the text, so the
 /// caller must not put a chat marker inside a message.
-pub fn tool_prompt(system: &str, user: &str, tools: &[&str], history: &[(Role, String)]) -> String {
+pub fn tool_prompt(
+    architecture: Architecture,
+    system: &str,
+    user: &str,
+    tools: &[&str],
+    history: &[(Role, String)],
+) -> String {
+    let (end_of_text, opening) = match architecture {
+        Architecture::Llama => ("\n", ""),
+        Architecture::Qwen3 => ("", NO_THINKING),
+    };
     let mut prompt = String::new();
-    push_block(&mut prompt, Role::System, &system_text(system, tools));
+    let system = system_text(system, tools);
+    push_block(&mut prompt, Role::System, &system, end_of_text);
     for (role, text) in history {
-        push_block(&mut prompt, *role, text);
+        push_block(&mut prompt, *role, text, end_of_text);
     }
-    push_block(&mut prompt, Role::User, user);
+    push_block(&mut prompt, Role::User, user, end_of_text);
     prompt.push_str(IM_START);
     prompt.push_str(Role::Assistant.name());
     prompt.push('\n');
+    prompt.push_str(opening);
     prompt
 }
 
@@ -94,12 +118,12 @@ pub fn missing_markers(vocab: &Vocab) -> Vec<&'static str> {
 }
 
 /// Append one `role` block, including its closing marker and newline.
-fn push_block(prompt: &mut String, role: Role, text: &str) {
+fn push_block(prompt: &mut String, role: Role, text: &str, end_of_text: &str) {
     prompt.push_str(IM_START);
     prompt.push_str(role.name());
     prompt.push('\n');
     prompt.push_str(text);
-    prompt.push('\n');
+    prompt.push_str(end_of_text);
     prompt.push_str(IM_END);
     prompt.push('\n');
 }
@@ -121,6 +145,7 @@ fn system_text(system: &str, tools: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{missing_markers, tool_prompt, Role, IM_END, IM_START};
+    use crate::config::Architecture;
     use crate::vocab::Vocab;
 
     #[test]
@@ -130,6 +155,7 @@ mod tests {
             (Role::Assistant, String::from("hi")),
         ];
         let prompt = tool_prompt(
+            Architecture::Llama,
             "You are a tool user.",
             "read the file",
             &["read", "write"],
@@ -148,8 +174,40 @@ mod tests {
 
     #[test]
     fn an_empty_tool_list_leaves_the_system_text_alone() {
-        let prompt = tool_prompt("", "go", &[], &[]);
+        let prompt = tool_prompt(Architecture::Llama, "", "go", &[], &[]);
         assert!(prompt.starts_with(&format!("{IM_START}system\n\n{IM_END}\n")));
+    }
+
+    /// The expected strings are the render of the `chat_template` of
+    /// Qwen/Qwen3-1.7B `tokenizer_config.json` at revision
+    /// 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e, with `add_generation_prompt`
+    /// true and `enable_thinking` false.
+    #[test]
+    fn the_qwen3_prompt_equals_the_render_of_its_template() {
+        let history = [
+            (Role::Assistant, String::from(r#"{"tool":"read"}"#)),
+            (Role::User, String::from("hello")),
+        ];
+        let prompt = tool_prompt(
+            Architecture::Qwen3,
+            "You are a tool user.",
+            "read the file",
+            &["read", "write"],
+            &history,
+        );
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nYou are a tool user.\nAvailable tools: read, write<|im_end|>\n\
+             <|im_start|>assistant\n{\"tool\":\"read\"}<|im_end|>\n\
+             <|im_start|>user\nhello<|im_end|>\n\
+             <|im_start|>user\nread the file<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        assert_eq!(
+            tool_prompt(Architecture::Qwen3, "", "go", &[], &[]),
+            "<|im_start|>system\n<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
     }
 
     #[test]

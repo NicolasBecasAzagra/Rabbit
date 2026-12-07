@@ -72,7 +72,14 @@ impl Encoder {
         architecture: Architecture,
         merges: Option<&[u8]>,
     ) -> Result<Self> {
-        let missing = chat::missing_markers(vocab);
+        let mut missing = chat::missing_markers(vocab);
+        if architecture == Architecture::Qwen3 {
+            missing.extend(
+                chat::THINK_MARKERS
+                    .into_iter()
+                    .filter(|marker| vocab.find_token(marker).is_none()),
+            );
+        }
         if !missing.is_empty() {
             if architecture == Architecture::Qwen3 {
                 return Err(Error::new(format!(
@@ -251,6 +258,16 @@ mod tests {
         out.push('"');
     }
 
+    /// The vocabulary with the reasoning tokens of Qwen3 at ids 300 and 301.
+    fn with_think(mut vocab: Vocab) -> Vocab {
+        vocab
+            .add_tokens(
+                br#"{"added_tokens_decoder":{"300":{"content":"<think>"},"301":{"content":"</think>"}}}"#,
+            )
+            .expect("the added tokens parse");
+        vocab
+    }
+
     fn byte_id(byte: u8) -> u32 {
         let mut tokens: Vec<String> = (0..=255u8).map(token_for_byte).collect();
         tokens.sort();
@@ -347,14 +364,16 @@ mod tests {
             (true, false, Some(MERGES)),
             (true, true, None),
         ] {
-            let vocab = synthetic_vocab(start, end);
+            let vocab = with_think(synthetic_vocab(start, end));
             assert!(Encoder::from_merges(&vocab, Architecture::Qwen3, merges).is_err());
         }
+        let vocab = synthetic_vocab(true, true);
+        assert!(Encoder::from_merges(&vocab, Architecture::Qwen3, Some(MERGES)).is_err());
     }
 
     #[test]
     fn qwen3_splits_with_the_qwen2_pre_tokenizer() {
-        let vocab = synthetic_vocab(true, true);
+        let vocab = with_think(synthetic_vocab(true, true));
         let merges: &[u8] = b"1 1\n";
         let encoder = Encoder::from_merges(&vocab, Architecture::Qwen3, Some(merges))
             .expect("the markers and the merges exist");
