@@ -9,9 +9,10 @@
 # Usage: bench/kvm/preflight.sh [OUT_DIR]      (run from the unpacked bundle)
 # Environment: CPU, the guest model, default Skylake-Client as in every dataset.
 #
-# STAGE=qwen3 adds what the Qwen3 session needs: memory, free disk, the version
-# of QEMU and room for its initramfs below the limit of QEMU. It reads WORK (the
-# directory of the model), KERNEL, QEMU_MEM (6G) and ACCEL; ACCEL=tcg is the
+# STAGE=qwen3 adds what the Qwen3 session needs: its tools, the CPUs it pins the
+# guest to, memory, free disk, the version of QEMU and room for its initramfs
+# below the limit of QEMU. It reads WORK (the directory of the model), KERNEL,
+# QEMU_MEM (6G), CORES (2,3, none under tcg) and ACCEL; ACCEL=tcg is the
 # rehearsal and skips the checks of KVM.
 
 set -u
@@ -25,6 +26,7 @@ ACCEL=${ACCEL:-kvm}
 KERNEL=${KERNEL:-"$ROOT/artifacts/rabbit-kernel"}
 WORK=${WORK:-$ROOT}
 QEMU_MEM=${QEMU_MEM:-6G}
+if [ "$ACCEL" = tcg ]; then CORES=${CORES-}; else CORES=${CORES-2,3}; fi
 # The initramfs of the Q8 checkpoint stays under this: 1828227072 bytes of
 # weights, computed from the shapes of the pinned config, and the files around.
 INITRD_BYTES=1850000000
@@ -80,6 +82,15 @@ tools="python3"
 [ "$ACCEL" = kvm ] && tools="$tools taskset sha256sum timeout"
 [ -n "$STAGE" ] && tools="$tools cpio find"
 [ "$STAGE" = qwen3 ] && [ "$ACCEL" = kvm ] && tools="$tools curl"
+if [ "$STAGE" = qwen3 ]; then
+    tools="$tools sh awk sed grep head cut tee df uname date cat sort uniq"
+    tools="$tools mktemp cp mv rm chmod mkdir wc tr dirname ls"
+    if [ "$ACCEL" = tcg ]; then
+        [ -n "$CORES" ] && tools="$tools taskset"
+        command -v sha256sum >/dev/null 2>&1 || tools="$tools shasum"
+        command -v timeout >/dev/null 2>&1 || tools="$tools perl"
+    fi
+fi
 # shellcheck disable=SC2086
 for tool in "$QEMU" $tools; do
     if command -v "$tool" >/dev/null 2>&1; then
@@ -91,7 +102,15 @@ done
 command -v "$QEMU" >/dev/null 2>&1 && "$QEMU" --version | head -1 | tee -a "$LOG"
 
 if [ "$STAGE" = qwen3 ]; then
-    say "== memory, disk and QEMU for the Qwen3 session =="
+    say "== CPUs, memory, disk and QEMU for the Qwen3 session =="
+    # One at a time: taskset accepts a list when any CPU of it exists.
+    for cpu in $(printf '%s' "$CORES" | tr ',-' '  '); do
+        if taskset -c "$cpu" true >/dev/null 2>&1; then
+            say "ok: CPU $cpu"
+        else
+            fail "CPU $cpu cannot be pinned with taskset (CORES=$CORES)"
+        fi
+    done
     ram=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null)
     [ -n "$ram" ] || ram=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1024 ))
     if [ "$ram" -ge "$MIN_RAM_KIB" ]; then

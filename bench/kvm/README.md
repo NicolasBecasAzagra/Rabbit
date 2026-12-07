@@ -270,7 +270,7 @@ when it leaves, and as root the host does. The native decode of the session is
 
 | step | what it does | estimate | time box |
 |---|---|---|---|
-| `preflight` | KVM, memory, disk, QEMU version, the initrd limit of QEMU, a boot | 1 min | 10 min |
+| `preflight` | KVM, the tools, CPUs 2 and 3, memory, disk, QEMU version, the initrd limit of QEMU, a boot | 1 min | 10 min |
 | `hostinfo` | `host-info.txt` and the digests of the programs | 1 min | 2 min |
 | `model` | `bench/fetch-qwen3.sh`, about 4.1 GB, every file verified | 2 to 10 min | 60 min |
 | `quantize` | Q8 twice, the second over the first; the two SHA-256 have to be equal | 3 to 10 min | 40 min |

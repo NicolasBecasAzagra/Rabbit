@@ -311,5 +311,30 @@ class Steps(unittest.TestCase):
             self.assertIn(f"budget={budget}min", done.stdout)
 
 
+class Preflight(unittest.TestCase):
+    def test_a_missing_cpu_and_a_missing_tool_fail_before_any_download(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            programs = {
+                # A host with CPUs 0 to 2.
+                "taskset": '[ "$2" != 3 ]',
+                "qemu": 'echo "initrd is too large (max: 1)"',
+            }
+            for name, body in programs.items():
+                (root / name).write_text(f"#!/bin/sh\n{body}\n")
+                (root / name).chmod(0o755)
+            done = subprocess.run(
+                ["sh", str(qwen3.ROOT / "bench" / "kvm" / "preflight.sh"), str(root / "out")],
+                env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                     "STAGE": "qwen3", "ACCEL": "tcg", "CORES": "2,3",
+                     "QEMU": str(root / "qemu"), "WORK": str(root / "work")},
+                capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("ok: CPU 2", done.stdout)
+            self.assertIn("FAIL: CPU 3 cannot be pinned", done.stdout)
+            for tool in ("cpio", "mktemp", "uniq"):
+                self.assertRegex(done.stdout, rf"(ok|FAIL: missing): {tool}\b")
+
+
 if __name__ == "__main__":
     unittest.main()
