@@ -52,9 +52,8 @@ task for the next milestone:
 - The file system is the initramfs, and it is read only. There is no writable
   file system, no directories to list and no `getdents`, so a program that
   wants to enumerate a directory gets nothing.
-- `mmap` serves anonymous memory only. A file backed mapping is not
-  implemented yet, and that is what stops the inference runtime from mapping
-  the weights instead of copying them.
+- A file mapping is read only: `PROT_WRITE` is refused with `EROFS`, and the
+  range must end inside the file.
 - `mprotect` toggles write permission only. The `NXE` bit is not enabled and
   `PROT_NONE` is not enforced.
 - Pipes are 4 KiB buffers that return `EAGAIN` instead of blocking, and
@@ -194,13 +193,15 @@ on mainline Linux, in the same virtual machine, with the same flags. The
 numbers are tokens per second and the time to the first token.
 
 **The runtime** (`rabbit-infer`) reads a model in the `safetensors` format,
-maps it through the file system of the initramfs, copies it into large pages
-when it pins it (so the weights take twice their size in memory), and
-generates tokens with a Llama style forward pass: RMSNorm, rotary
-embeddings, grouped query attention, the gated feed forward block, a key
-value cache and greedy sampling. It has no dependency outside the standard
-library, and the vocabulary and the configuration are read from the files of
-the model rather than written into the binary.
+maps it through the file system of the initramfs, and generates tokens. When it
+pins the weights, each whole 2 MiB block of them is copied once into a large
+page while enough memory is free, so a copied file takes twice its memory; a
+small model stays on the pages of the archive. The published figures were
+measured before this change. The runtime runs a Llama style forward pass:
+RMSNorm, rotary embeddings, grouped query attention, the gated feed forward
+block, a key value cache and greedy sampling. It has no dependency outside the
+standard library, and the vocabulary and the configuration are read from the
+files of the model rather than written into the binary.
 
 The weights are bfloat16 and the conversion to `f32` is a single shift, which
 is exact. The prompt is pre-encoded, so the runtime does not implement a
@@ -455,6 +456,7 @@ crate with one function does not exist yet.
     page. The weights then take twice their size in memory: the initramfs keeps
     the original for the whole boot. A copy is refused when it would leave less
     than 256 MiB free, and that block stays on the 4 KiB pages of the archive.
+    So does a model with no whole 2 MiB block inside its mapping.
   - `mlock2`, with ranges instead of lengths, is not implemented.
   - Pinning faults the pages in, so the cost of the promise is paid when the
     range is pinned. That cost is visible in the time to the first token, and

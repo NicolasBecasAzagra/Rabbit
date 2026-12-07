@@ -8,14 +8,17 @@
 //! text at run time.
 //!
 //! The first token is generated from the logits after the prompt. The time to
-//! the first token covers the prefill of the prompt, that first sample, and the
-//! `mlock` of the mapped weights: the pin faults every weight page in, so its
-//! cost is honestly part of the first token. The pin also copies the weights
-//! into large pages, which doubles the memory they take
-//! ([`crate::mapping`]). The log reports the pinned bytes, the pin time and the
-//! 2 MiB blocks the pin asked large pages for separately. The tokens per second covers every token after
-//! the first, including the forward pass that produced each one, so the two
-//! numbers describe the same pipeline the comparison measures.
+//! the first token covers the prefill of the prompt and that first sample. A
+//! one-shot [`generate`] also covers the `mlock` of the mapped weights; a
+//! [`Server`], and so [`generate_from`], pins before its clock starts. The pin
+//! copies into large pages the 2 MiB blocks that nothing has read before it
+//! ([`crate::mapping`]). Binding a quantized model reads every block of its
+//! quantized tensors, so that copy is made before the clock and is not part of
+//! the time to the first token. The log reports the pinned bytes, the pin time
+//! and the 2 MiB blocks the pin asked large pages for separately. The tokens
+//! per second covers every token after the first, including the forward pass
+//! that produced each one, so the two numbers describe the same pipeline the
+//! comparison measures.
 //!
 //! Generation stops at `eos_token_id` or at the requested count, which is the
 //! reference implementation's contract: the end of sequence token is part of
@@ -79,9 +82,10 @@ pub struct Generation {
     pub full_bytes: Vec<u8>,
     /// Time to the first token.
     ///
-    /// A one-shot run measures from before the pin, so this includes the cost
-    /// of the promise. A [`Server`] pins once at open and its steps start
-    /// after that, so a step reports only the prompt and the sample.
+    /// A one-shot [`generate`] measures from before the pin, so this includes
+    /// the cost of the pin. A [`Server`] pins once at open and its steps start
+    /// after that, so a step, like [`generate_from`], reports only the prompt
+    /// and the sample.
     pub first_token: Duration,
     /// Tokens per second after the first token.
     pub tokens_per_second: f64,
@@ -392,7 +396,8 @@ pub fn generate_with(count: usize, grammar: Option<&Grammar>) -> Result<Generati
 /// The prompt is a list of token ids, so a caller that builds a conversation
 /// at run time (the agent loop) can serve the model without a pre-tokenizer
 /// in the runtime. The rest of the pipeline is the one [`generate_with`] uses:
-/// the same model, the same timing and the same log lines.
+/// the same model and the same log lines. The pin runs at open, so unlike
+/// there it is outside the timing.
 ///
 /// The call is a one-shot [`Server`]: the model is mapped and pinned for this
 /// one request, exactly as it was before the server existed. The pin is
@@ -514,9 +519,8 @@ impl Server {
             return Err(Error::new("runtime: the prompt is empty"));
         }
         println!("INFER prompt={} tokens source=caller", prompt.len());
-        // The one-shot server has not reported the pin yet, and the historical
-        // timing charges it to the first token. The long-lived server reported
-        // it at open, so a step starts after the pin.
+        // The one-shot server reports its pin here, after the prompt line. The
+        // pin itself ran at open, so the clock starts after it for either one.
         let start = Instant::now();
         if !self.pin_reported {
             self.report_pin();
@@ -573,10 +577,10 @@ fn generate_with_prompt(
 
 /// Run the prompt and the sampled tokens through one session.
 ///
-/// `start` is the instant the caller wants the timings measured from. A
-/// one-shot run passes the instant before the pin, so the first token still
-/// includes the promise; a server passes the instant after its pin, because
-/// the pin belongs to the open.
+/// `start` is the instant the caller wants the timings measured from.
+/// [`generate_with`] passes the instant before the pin, so the first token
+/// includes it; a server passes the instant after its pin, because the pin
+/// belongs to the open.
 fn generate_session(
     prompt: &[u32],
     count: usize,

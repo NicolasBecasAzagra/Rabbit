@@ -18,10 +18,14 @@ The first run on hardware acceleration agrees with that. On one host, some
 operations of the kernel are 1.2 to 2.3 times cheaper than the reference (7.4 times
 for the tail of a 2 MiB fault), the model and the agent loop are level with it, and
 the cost of a fault in memory is 0.73 times. The calculation is where the time goes, and it is the same code on
-both sides. Rabbit can only win where the system decides: mapping
-the weights without a copy, large pages, a scheduler that does not disturb the
+both sides. Rabbit can only win where the system decides: how the
+weights are mapped, large pages, a scheduler that does not disturb the
 thread that decodes, the time to the first token from a cold boot, and idle
 power. The roadmap measures those, and it has a stop rule (see the end).
+
+Today large pages for the weights cost a second copy: each whole 2 MiB block is
+copied once while enough memory is free, and a small model stays on the pages of
+the archive. The figures above were measured before this change.
 
 ## The ladder
 

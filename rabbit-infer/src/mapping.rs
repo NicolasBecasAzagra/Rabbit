@@ -16,9 +16,9 @@
 //!
 //! [`Mapping::pin`] asks `mlock` for the mapped range after the model is
 //! mapped and before the first token. `mlock` faults every page in, so the
-//! weights become resident and pinned instead of merely mapped, and the cost
-//! of the guarantee lands in the first token. The final partial page is not
-//! part of the mapping and is not pinned.
+//! weights become resident and pinned instead of merely mapped;
+//! [`crate::runtime`] says which time to the first token covers that cost. The
+//! final partial page is not part of the mapping and is not pinned.
 //!
 //! On Rabbit, `mlock` alone maps a file page where the archive holds it, with
 //! 4 KiB pages. So the pin first reads one byte of every 2 MiB block that lies
