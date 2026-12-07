@@ -30,6 +30,10 @@ use std::collections::BTreeSet;
 use crate::error::{Error, Result};
 use crate::json::Scanner;
 
+/// Ids a `vocab.json` may use. The map is an array indexed by id, so an id has to
+/// be bounded before it sizes the array.
+const MAX_TOKEN_IDS: usize = 1 << 20;
+
 /// The vocabulary, indexed by token id.
 #[derive(Debug, Default)]
 pub struct Vocab {
@@ -67,6 +71,9 @@ impl Vocab {
             scanner.expect(b':')?;
             scanner.skip_whitespace();
             let id = scanner.parse_usize()?;
+            if id >= MAX_TOKEN_IDS {
+                return Err(Error::new(format!("vocab: token id {id} is too large")));
+            }
             let start = text.len();
             text.push_str(token);
             if tokens.len() <= id {
@@ -493,6 +500,16 @@ mod tests {
     #[test]
     fn rejects_a_duplicate_id() {
         assert!(Vocab::parse(br#"{"a":0,"b":0}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_an_id_too_large_to_index() {
+        for id in [super::MAX_TOKEN_IDS, usize::MAX] {
+            let json = format!(r#"{{"a":{id}}}"#);
+            assert!(Vocab::parse(json.as_bytes()).is_err(), "{id}");
+        }
+        let json = format!(r#"{{"a":{}}}"#, super::MAX_TOKEN_IDS - 1);
+        assert!(Vocab::parse(json.as_bytes()).is_ok());
     }
 
     #[test]
