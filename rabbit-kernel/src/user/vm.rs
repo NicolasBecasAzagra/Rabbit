@@ -1019,6 +1019,41 @@ fn map_anonymous_run(
     PageFaultOutcome::Resolved
 }
 
+/// Bytes the user page tables map, by what holds them.
+#[derive(Clone, Copy, Default)]
+pub struct Resident {
+    /// Memory of the program itself: image, break, stack and anonymous mappings.
+    pub anonymous: u64,
+    /// 2 MiB blocks that hold a copy of file data.
+    pub file_blocks: u64,
+    /// 4 KiB pages of a file mapped where the initramfs holds them.
+    pub archive_pages: u64,
+}
+
+impl Resident {
+    /// All of it together.
+    pub const fn total(&self) -> u64 {
+        self.anonymous + self.file_blocks + self.archive_pages
+    }
+}
+
+/// Count what is mapped now. A page that was unmapped is not in it, even when a
+/// pin still holds its frame.
+pub fn resident() -> Resident {
+    let mut resident = Resident::default();
+    paging::for_each_leaf(|address, size| {
+        let bytes = if !mappings::find(address).is_some_and(|mapping| mapping.is_file()) {
+            &mut resident.anonymous
+        } else if size == LARGE_PAGE_SIZE {
+            &mut resident.file_blocks
+        } else {
+            &mut resident.archive_pages
+        };
+        *bytes += size;
+    });
+    resident
+}
+
 /// Number of 2 MiB pages the kernel mapped for anonymous memory since boot.
 pub fn large_pages() -> u64 {
     LARGE_PAGES.load(Ordering::Relaxed)

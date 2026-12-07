@@ -84,6 +84,37 @@ fn next_table(table: *mut u64, index: usize) -> Option<*mut u64> {
     Some(table_pointer(fresh))
 }
 
+/// Index and value of every present entry among the first `count` of a table.
+fn present_entries(table: *mut u64, count: usize) -> impl Iterator<Item = (u64, u64)> {
+    (0..count).filter_map(move |index| {
+        let entry = read_entry(table, index);
+        (entry & paging::PRESENT != 0).then_some((index as u64, entry))
+    })
+}
+
+/// Call `visit` with the address and the size of every present user leaf.
+pub fn for_each_leaf(mut visit: impl FnMut(u64, u64)) {
+    let root = addr_of!(mm_pml4) as *mut u64;
+    // The lower half of the PML4 is the user half.
+    for (first, entry) in present_entries(root, paging::ENTRIES / 2) {
+        let pdpt = table_pointer(entry_address(entry));
+        for (second, entry) in present_entries(pdpt, paging::ENTRIES) {
+            let directory = table_pointer(entry_address(entry));
+            for (third, entry) in present_entries(directory, paging::ENTRIES) {
+                let span = (first << 39) | (second << 30) | (third << 21);
+                if entry & paging::LARGE_PAGE != 0 {
+                    visit(span, paging::LARGE_PAGE_SIZE);
+                    continue;
+                }
+                let table = table_pointer(entry_address(entry));
+                for (fourth, _) in present_entries(table, paging::ENTRIES) {
+                    visit(span | (fourth << 12), paging::PAGE_SIZE);
+                }
+            }
+        }
+    }
+}
+
 /// Pointer to the page directory entry that maps the 2 MiB span of `address`.
 fn directory_entry(address: u64) -> Option<*mut u64> {
     let indices = paging::Indices::of(address);
