@@ -85,6 +85,11 @@ pub fn holds_physical(physical: u64, size: u64) -> bool {
     with(|table| table.holds_physical(physical, size))
 }
 
+/// Follow the split of the block at `physical`, mapped at `base`.
+pub fn split_block(base: u64, physical: u64) {
+    with(|table| table.split_block(base, physical, rabbit_mm::LARGE_PAGE_ORDER));
+}
+
 /// Number of pages the program pinned.
 pub fn locked_pages() -> u64 {
     with(|table| table.locked_pages())

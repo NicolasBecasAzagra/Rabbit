@@ -591,3 +591,18 @@ fn a_split_run_fails_when_no_block_is_large_enough() {
     assert!(allocator.allocate_split(3).is_err());
     assert_eq!(allocator.free_frames(), 4);
 }
+
+#[test]
+fn only_an_allocated_block_can_be_split() {
+    let mut allocator = released(64);
+    let base = allocator.allocate(3).expect("a block of 8 frames");
+    assert!(allocator.split_allocated(base, 2).is_err());
+    assert!(allocator.split_allocated(base + 1, 3).is_err());
+    allocator
+        .split_allocated(base, 3)
+        .expect("the block is owned");
+    allocator
+        .deallocate(base + 5, 0)
+        .expect("a frame of its own");
+    assert_eq!(allocator.free_frames(), 64 - 7);
+}

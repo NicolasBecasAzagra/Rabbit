@@ -47,6 +47,10 @@ pub const DIRTY: u64 = 1 << 6;
 /// Entry flag: a page directory entry maps a 2 MiB page instead of a table.
 pub const LARGE_PAGE: u64 = 1 << 7;
 
+/// Entry flag, ignored by the CPU: the 4 KiB page is a frame of a split 2 MiB
+/// leaf, so the mapping owns it even when a file backs the range.
+pub const SPLIT: u64 = 1 << 9;
+
 /// Bits of an entry that hold the physical address it points at.
 pub const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 

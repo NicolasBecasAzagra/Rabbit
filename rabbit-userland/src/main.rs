@@ -8,7 +8,11 @@
 //! `println!` therefore reaches the serial console through `write`, and the
 //! explicit `exit` leaves the program through `exit_group`.
 //!
-//! After the greeting the program checks the private system call that installs
+//! After the greeting the program checks the memory calls that cut a 2 MiB
+//! page: what they leave alone keeps its content. It prints `VM OK`, or
+//! `VM FAIL` and exits 1.
+//!
+//! Then it checks the private system call that installs
 //! a capability policy: garbage is refused, a valid policy is accepted once,
 //! and a second install is refused. The garbage goes first because the answer
 //! for it could not be told apart from the answer of a policy that is already
@@ -41,6 +45,17 @@ const AT_FDCWD: usize = -100i64 as usize;
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
 const AF_INET: usize = 2;
+const SYS_MMAP: i64 = 9;
+const SYS_MUNMAP: i64 = 11;
+const SYS_MADVISE: i64 = 28;
+const SYS_MLOCK: i64 = 149;
+const SYS_MUNLOCK: i64 = 150;
+const PROT_READ_WRITE: usize = 3;
+const MAP_PRIVATE_ANONYMOUS: usize = 0x22;
+const MAP_FIXED: usize = 0x10;
+const MADV_HUGEPAGE: usize = 14;
+const PAGE: usize = 4096;
+const HUGE: usize = 2 << 20;
 const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
 
@@ -73,6 +88,88 @@ unsafe fn syscall(number: i64, arguments: [usize; 6]) -> i64 {
         );
     }
     result
+}
+
+/// A memory call: none of the ones used here reads a pointer.
+fn memory(number: i64, address: usize, length: usize, third: usize) -> i64 {
+    // SAFETY: the callers only pass ranges they mapped themselves.
+    unsafe { syscall(number, [address, length, third, 0, 0, 0]) }
+}
+
+/// Anonymous private memory, at `address` when `flags` holds `MAP_FIXED`.
+fn map(address: usize, length: usize, flags: usize) -> i64 {
+    let flags = MAP_PRIVATE_ANONYMOUS | flags;
+    // SAFETY: the call takes no pointer, and the fixed addresses of the callers
+    // are inside mappings they own.
+    unsafe {
+        syscall(
+            SYS_MMAP,
+            [address, length, PROT_READ_WRITE, flags, usize::MAX, 0],
+        )
+    }
+}
+
+fn byte(address: usize) -> u8 {
+    // SAFETY: the callers only read pages they have mapped.
+    unsafe { std::ptr::read_volatile(address as *const u8) }
+}
+
+fn set_byte(address: usize, value: u8) {
+    // SAFETY: the callers only write pages they have mapped writable.
+    unsafe { std::ptr::write_volatile(address as *mut u8, value) }
+}
+
+fn mark(page: usize) -> u8 {
+    (page % 251) as u8 + 1
+}
+
+/// A mapping with one 2 MiB page at the returned address, every 4 KiB of it
+/// marked. The mapping starts at the first value and is `2 * HUGE` long.
+fn large_page() -> Option<(usize, usize)> {
+    let base = usize::try_from(map(0, 2 * HUGE, 0)).ok()?;
+    if memory(SYS_MADVISE, base, 2 * HUGE, MADV_HUGEPAGE) != 0 {
+        return None;
+    }
+    let chunk = base.next_multiple_of(HUGE);
+    for page in 0..HUGE / PAGE {
+        set_byte(chunk + page * PAGE, mark(page));
+    }
+    Some((base, chunk))
+}
+
+/// Every page of the chunk but `skipped` still holds its mark.
+fn marked_except(chunk: usize, skipped: usize) -> bool {
+    (0..HUGE / PAGE)
+        .filter(|page| *page != skipped)
+        .all(|page| byte(chunk + page * PAGE) == mark(page))
+}
+
+/// `munmap` and `MAP_FIXED` of one page of a 2 MiB page leave the rest alone.
+fn cut_large_pages() -> Option<()> {
+    let (base, chunk) = large_page()?;
+    (memory(SYS_MLOCK, chunk + 3 * PAGE, 2 * PAGE, 0) == 0).then_some(())?;
+    (memory(SYS_MUNMAP, chunk + 8 * PAGE, PAGE, 0) == 0).then_some(())?;
+    marked_except(chunk, 8).then_some(())?;
+    (memory(SYS_MUNLOCK, chunk + 3 * PAGE, 2 * PAGE, 0) == 0).then_some(())?;
+    marked_except(chunk, 8).then_some(())?;
+    (memory(SYS_MUNMAP, base, 2 * HUGE, 0) == 0).then_some(())?;
+
+    let (base, chunk) = large_page()?;
+    let hole = chunk + 8 * PAGE;
+    (map(hole, PAGE, MAP_FIXED) == hole as i64).then_some(())?;
+    (byte(hole) == 0 && marked_except(chunk, 8)).then_some(())?;
+    (memory(SYS_MUNMAP, base, 2 * HUGE, 0) == 0).then_some(())?;
+
+    // More blocks than the guest has memory for: frames that a cut, a pin or an
+    // unmap lost would run the machine out before the last round.
+    for _ in 0..300 {
+        let (base, chunk) = large_page()?;
+        (memory(SYS_MLOCK, chunk, HUGE, 0) == 0).then_some(())?;
+        (memory(SYS_MUNMAP, chunk + PAGE, PAGE, 0) == 0).then_some(())?;
+        (memory(SYS_MUNMAP, base, 2 * HUGE, 0) == 0).then_some(())?;
+        (memory(SYS_MUNLOCK, chunk, HUGE, 0) == 0).then_some(())?;
+    }
+    Some(())
 }
 
 /// Install the policy encoded in `bytes`.
@@ -233,6 +330,12 @@ fn enforcement() -> (Vec<(&'static str, i64, bool)>, bool) {
 
 fn main() {
     println!("Hello from Rabbit userland");
+
+    if cut_large_pages().is_none() {
+        println!("VM FAIL cut");
+        std::process::exit(1);
+    }
+    println!("VM OK");
 
     let garbage = install(&[0xff; 16]);
 

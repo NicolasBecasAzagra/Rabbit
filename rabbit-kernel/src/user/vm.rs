@@ -20,7 +20,8 @@
 //! return anonymous memory and copied file blocks to the allocator, so a
 //! program that maps and unmaps in a loop does not leak physical memory. A
 //! 4 KiB file page is unmapped without a free: those archive frames belong to
-//! the initramfs, not to the mapping.
+//! the initramfs, not to the mapping. A range that only partly covers a 2 MiB
+//! leaf splits it into 4 KiB pages first, so the rest of the leaf stays.
 //!
 //! ## Resident ranges
 //!
@@ -353,6 +354,7 @@ pub fn mmap(
         // table walk runs first, while the records still name the old kind of
         // each page, because a file page is unmapped without freeing the
         // archive memory behind it.
+        split_partial_leaves(base, base + length)?;
         unmap_region(base, length, Backing::Records);
         mappings::replace(base, length, mapping).map_err(|_| ENOMEM)?;
     } else {
@@ -394,6 +396,7 @@ pub fn munmap(address: u64, length: u64) -> Result<(), i64> {
     // The walk runs before the table forgets the range: it has to know whether
     // a present page belongs to a file mapping, whose frames stay with the
     // archive instead of going back to the allocator.
+    split_partial_leaves(address, end)?;
     unmap_region(address, length, Backing::Records);
     mappings::remove(address, length).map_err(|_| ENOMEM)?;
     Ok(())
@@ -568,12 +571,30 @@ pub fn munlock(address: u64, length: u64) -> Result<(), i64> {
             Ok(None) => return Ok(()),
             Err(_) => return Err(ENOMEM),
         };
-        if pin.owned
-            && !pins::holds_physical(pin.physical, pin.allocation_size())
-            && !pin_is_mapped(&pin)
-        {
-            release_pin(&pin);
+        if !pin.owned {
+            continue;
         }
+        if pin.order != 0 {
+            release_unused(&pin);
+            continue;
+        }
+        // The frames of a split block are returned one by one: some of the
+        // run can still be mapped.
+        for offset in (0..pin.length).step_by(PAGE_SIZE as usize) {
+            release_unused(&Pin {
+                base: pin.base + offset,
+                length: PAGE_SIZE,
+                physical: pin.physical + offset,
+                ..pin
+            });
+        }
+    }
+}
+
+/// Free the allocation of `pin` when neither a pin nor the page table holds it.
+fn release_unused(pin: &Pin) {
+    if !pins::holds_physical(pin.physical, pin.allocation_size()) && !pin_is_mapped(pin) {
+        release_pin(pin);
     }
 }
 
@@ -1041,10 +1062,10 @@ impl Resident {
 /// pin still holds its frame.
 pub fn resident() -> Resident {
     let mut resident = Resident::default();
-    paging::for_each_leaf(|address, size| {
+    paging::for_each_leaf(|address, size, copied| {
         let bytes = if !mappings::find(address).is_some_and(|mapping| mapping.is_file()) {
             &mut resident.anonymous
-        } else if size == LARGE_PAGE_SIZE {
+        } else if copied {
             &mut resident.file_blocks
         } else {
             &mut resident.archive_pages
@@ -1135,12 +1156,30 @@ fn map_region_eager(address: u64, length: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// Split the 2 MiB leaves that `[address, end)` covers only in part.
+///
+/// Only the two ends of a range can cut a leaf. It runs before the call changes
+/// anything, so a failure for lack of a page table frame leaves the program as
+/// it was.
+fn split_partial_leaves(address: u64, end: u64) -> Result<(), i64> {
+    for point in [address, end] {
+        if point.is_multiple_of(LARGE_PAGE_SIZE) || paging::large_page_at(point).is_none() {
+            continue;
+        }
+        let block = paging::split_large_page(point).ok_or(ENOMEM)?;
+        let _ = memory::with(|manager| manager.split_block(block, LARGE_PAGE_ORDER));
+        pins::split_block(point & !(LARGE_PAGE_SIZE - 1), block);
+    }
+    Ok(())
+}
+
 /// Remove every present leaf of `[address, address + length)` and return memory
 /// to the allocator at the order it was taken.
 ///
 /// `backing` says where the walk learns whether a page is file backed. A 4 KiB
 /// page that belongs to a file mapping is unmapped without a free: the archive
-/// frames are reserved and were never allocated to this mapping. A 2 MiB block
+/// frames are reserved and were never allocated to this mapping. A page of a
+/// split block is owned whatever backs the range. A 2 MiB block
 /// under a file mapping is different: it is the copy the fault handler built,
 /// so it goes back to the buddy allocator like an anonymous block. A frame that
 /// a pin still holds is unmapped but not freed: the pin owns it until `munlock`,
@@ -1160,7 +1199,7 @@ fn unmap_region(address: u64, length: u64, backing: Backing) {
         let file_backed = matches!(backing, Backing::Records)
             && mappings::find(page).is_some_and(|mapping| mapping.is_file());
         match paging::unmap(page) {
-            Some(paging::Unmapped::Page(frame)) if !file_backed => {
+            Some(paging::Unmapped::Page { frame, split }) if split || !file_backed => {
                 if !pins::holds_physical(frame, PAGE_SIZE) {
                     let _ = memory::with(|manager| manager.free_frame(frame));
                 }
