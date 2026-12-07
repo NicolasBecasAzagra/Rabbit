@@ -576,7 +576,8 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     };
 
     for step in 1..=MAX_STEPS {
-        let prompt = chat::tool_prompt(SYSTEM, task, &tools::NAMES, &history);
+        let prompt =
+            chat::tool_prompt(server.architecture(), SYSTEM, task, &tools::NAMES, &history);
         let ids = encoder.encode(server.vocab(), &prompt)?;
         let generation = server.generate(&ids, MAX_NEW_TOKENS, Some(&grammar))?;
         tokens = tokens.saturating_add(generation.tokens.len());
