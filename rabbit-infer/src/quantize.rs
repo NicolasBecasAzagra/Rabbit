@@ -11,6 +11,10 @@
 //! `config.json`, the vocabulary and the merges next to it when they are there,
 //! so the output directory is a model root the runtime opens as it is.
 //!
+//! When `config.json` sets `tie_word_embeddings` and the checkpoint stores
+//! `lm_head.weight` all the same, the tensor is left out after its bytes are
+//! compared with `model.embed_tokens.weight`. A head that differs is an error.
+//!
 //! The format is described in `docs/QUANTIZATION.md`. The code is a host tool,
 //! shared by the `rabbit-infer-quantize` binary and by the gate that checks
 //! that the quantized development model answers like the floating point one. It
@@ -34,6 +38,12 @@ const COMPANIONS: [&str; 4] = [
     "merges.txt",
     "tokenizer_config.json",
 ];
+
+const LM_HEAD: &str = "lm_head.weight";
+const EMBEDDINGS: &str = "model.embed_tokens.weight";
+
+/// Bytes of each tensor held while two of them are compared.
+const COMPARE_BYTES: usize = 1 << 16;
 
 /// How many bits per weight the output holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +150,7 @@ impl Report {
 /// Quantize the checkpoint in `input` into `output/model.safetensors`.
 pub fn checkpoint(input: &Path, output: &Path, width: Width) -> Result<Report> {
     let mut shards = open_checkpoint(input)?;
+    let drop_head = stores_tied_head(input, &shards)?;
 
     fs::create_dir_all(output)
         .map_err(|error| Error::new(format!("cannot create {}: {error}", output.display())))?;
@@ -159,6 +170,9 @@ pub fn checkpoint(input: &Path, output: &Path, width: Width) -> Result<Report> {
     for shard in &shards {
         for info in shard.directory.tensors() {
             let name = shard.directory.name(info);
+            if drop_head && name == LM_HEAD {
+                continue;
+            }
             out_header.push_str(",\"");
             out_header.push_str(&escape(name));
             out_header.push_str("\":{\"dtype\":\"");
@@ -196,7 +210,7 @@ pub fn checkpoint(input: &Path, output: &Path, width: Width) -> Result<Report> {
 
     let destination = output.join("model.safetensors");
     let partial = output.join("model.safetensors.partial");
-    let digest = match write_checkpoint(&mut shards, &partial, &out_header, width) {
+    let digest = match write_checkpoint(&mut shards, &partial, &out_header, width, drop_head) {
         Ok(digest) => digest,
         Err(error) => {
             // The conversion error is the one to report.
@@ -239,6 +253,7 @@ fn write_checkpoint(
     path: &Path,
     header: &str,
     width: Width,
+    drop_head: bool,
 ) -> Result<[u8; 32]> {
     let failed =
         |error: std::io::Error| Error::new(format!("cannot write {}: {error}", path.display()));
@@ -253,6 +268,9 @@ fn write_checkpoint(
     for shard in shards {
         for info in shard.directory.tensors() {
             let name = shard.directory.name(info);
+            if drop_head && name == LM_HEAD {
+                continue;
+            }
             let body = read_tensor(&mut shard.file, shard.data_start, info).map_err(|error| {
                 Error::new(format!("cannot read {}: {error}", shard.path.display()))
             })?;
@@ -285,6 +303,93 @@ fn write_checkpoint(
         }
     }
     Ok(hasher.finish())
+}
+
+/// Whether the checkpoint stores, as `lm_head.weight`, a copy of the
+/// embeddings that `config.json` ties it to.
+fn stores_tied_head(input: &Path, shards: &[Shard]) -> Result<bool> {
+    let config = input.join("config.json");
+    if !config.is_file() {
+        return Ok(false);
+    }
+    let failed =
+        |error: &dyn core::fmt::Display| Error::new(format!("{}: {error}", config.display()));
+    let text = fs::read(&config).map_err(|error| failed(&error))?;
+    if !ties_embeddings(&text).map_err(|error| failed(&error))? {
+        return Ok(false);
+    }
+    let find = |name| {
+        shards
+            .iter()
+            .find_map(|shard| Some((shard, shard.directory.find(name)?)))
+    };
+    let Some((head_shard, head)) = find(LM_HEAD) else {
+        return Ok(false);
+    };
+    let Some((shard, embeddings)) = find(EMBEDDINGS) else {
+        return Err(Error::new(format!(
+            "the checkpoint has {LM_HEAD} but no {EMBEDDINGS} to tie it to"
+        )));
+    };
+    let same = head.dtype == embeddings.dtype
+        && head.shape() == embeddings.shape()
+        && head.byte_len() == embeddings.byte_len()
+        && same_bytes((head_shard, head), (shard, embeddings))
+            .map_err(|error| Error::new(format!("cannot compare {LM_HEAD}: {error}")))?;
+    if !same {
+        return Err(Error::new(format!(
+            "config.json sets tie_word_embeddings but {LM_HEAD} differs from {EMBEDDINGS}"
+        )));
+    }
+    Ok(true)
+}
+
+/// The `tie_word_embeddings` of a `config.json`, `false` when it is not there.
+fn ties_embeddings(config: &[u8]) -> Result<bool> {
+    let mut scanner = Scanner::new(config);
+    scanner.skip_whitespace();
+    scanner.expect(b'{')?;
+    loop {
+        scanner.skip_whitespace();
+        if scanner.peek() == Some(b'}') {
+            return Ok(false);
+        }
+        let key = scanner.parse_string()?;
+        scanner.skip_whitespace();
+        scanner.expect(b':')?;
+        scanner.skip_whitespace();
+        if key == "tie_word_embeddings" {
+            return Ok(scanner.peek() == Some(b't') && scanner.parse_bool()?);
+        }
+        scanner.skip_value()?;
+        scanner.skip_whitespace();
+        if scanner.peek() != Some(b'}') {
+            scanner.expect(b',')?;
+        }
+    }
+}
+
+/// Compare the bytes of two tensors of one length, a chunk at a time.
+fn same_bytes(left: (&Shard, &TensorInfo), right: (&Shard, &TensorInfo)) -> std::io::Result<bool> {
+    let open = |(shard, info): (&Shard, &TensorInfo)| -> std::io::Result<File> {
+        let mut file = File::open(&shard.path)?;
+        file.seek(SeekFrom::Start(shard.data_start + info.start as u64))?;
+        Ok(file)
+    };
+    let mut remaining = left.1.byte_len();
+    let (mut left, mut right) = (open(left)?, open(right)?);
+    let mut first = vec![0u8; COMPARE_BYTES];
+    let mut second = vec![0u8; COMPARE_BYTES];
+    while remaining > 0 {
+        let count = remaining.min(COMPARE_BYTES);
+        left.read_exact(&mut first[..count])?;
+        right.read_exact(&mut second[..count])?;
+        if first[..count] != second[..count] {
+            return Ok(false);
+        }
+        remaining -= count;
+    }
+    Ok(true)
 }
 
 /// One `safetensors` file of the source, with its data left on disk.
@@ -704,6 +809,74 @@ mod tests {
         let model = Model::new(&file, &config).unwrap();
         assert_eq!(model.weight_dtype(), "Q8B32");
         model.session(1).unwrap().forward(1).unwrap();
+    }
+
+    /// The Qwen3 checkpoint with embeddings longer than one compared chunk and
+    /// a head that holds their bytes, written in `root` as one file or as
+    /// shards. The last byte of the head is flipped when `differs`.
+    fn tied(root: &Path, config: &str, sharded: bool, differs: bool) -> Vec<Tensor> {
+        let mut tensors = qwen3();
+        for tensor in &mut tensors {
+            if tensor.0 == "model.embed_tokens.weight" || tensor.0 == "lm_head.weight" {
+                tensor.2 = vec![1024, 64];
+            }
+        }
+        let name = if sharded {
+            shards(root, &tensors);
+            "model-00002-of-00002.safetensors"
+        } else {
+            fs::write(root.join("model.safetensors"), file(&tensors)).unwrap();
+            "model.safetensors"
+        };
+        let embeddings = body(&tensors[1]);
+        let mut bytes = fs::read(root.join(name)).unwrap();
+        let start = bytes.len() - embeddings.len();
+        bytes[start..].copy_from_slice(&embeddings);
+        *bytes.last_mut().unwrap() ^= u8::from(differs);
+        fs::write(root.join(name), bytes).unwrap();
+        fs::write(root.join("config.json"), config).unwrap();
+        tensors
+    }
+
+    const TIED: &str = r#"{"rms_norm_eps":1e-06,"rope_scaling":null,"tie_word_embeddings":true}"#;
+
+    #[test]
+    fn a_tied_head_that_repeats_the_embeddings_is_left_out() {
+        for (name, sharded) in [("tied-single", false), ("tied-sharded", true)] {
+            let input = directory(name);
+            let mut tensors = tied(&input, TIED, sharded, false);
+            assert_eq!(tensors.pop().unwrap().0, "lm_head.weight");
+            let output = input.join("out");
+            let report = checkpoint(&input, &output, Width::Eight).unwrap();
+            assert_eq!(
+                fs::read(output.join("model.safetensors")).unwrap(),
+                in_memory(&file(&tensors), Width::Eight)
+            );
+            assert_eq!((report.tensors, report.quantized, report.kept), (13, 8, 5));
+            fs::remove_dir_all(input).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tied_head_that_differs_is_refused() {
+        let input = directory("tied-differs");
+        tied(&input, TIED, true, true);
+        let output = input.join("out");
+        let error = checkpoint(&input, &output, Width::Eight).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("lm_head.weight differs from model.embed_tokens.weight"));
+        assert!(!output.exists());
+
+        // The same two tensors of an untied checkpoint are both kept.
+        fs::write(
+            input.join("config.json"),
+            r#"{"tie_word_embeddings":false}"#,
+        )
+        .unwrap();
+        let report = checkpoint(&input, &output, Width::Eight).unwrap();
+        assert_eq!(report.tensors, 14);
+        fs::remove_dir_all(input).unwrap();
     }
 
     #[test]
