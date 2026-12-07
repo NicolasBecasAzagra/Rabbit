@@ -236,6 +236,11 @@ pub fn sys_brk(requested: u64) -> u64 {
     let old_end = mapped_break_end(floor);
     let new_end = page_up(requested);
     if new_end > old_end {
+        // `MAP_FIXED` can put a mapping above the break. Growing into it would
+        // write fresh frames over its pages, so the request is refused.
+        if mappings::overlaps(old_end, new_end - old_end) {
+            return floor;
+        }
         if let Err(error) = map_region_eager(old_end, new_end - old_end) {
             // The program asked for more memory and the kernel could not
             // give it: the reason is in the log, because the program only

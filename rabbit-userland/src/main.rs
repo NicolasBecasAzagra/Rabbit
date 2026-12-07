@@ -9,8 +9,9 @@
 //! explicit `exit` leaves the program through `exit_group`.
 //!
 //! After the greeting the program checks the memory calls that cut a 2 MiB
-//! page: what they leave alone keeps its content and its protection. It prints `VM OK`, or
-//! `VM FAIL` and exits 1.
+//! page, where what they leave alone keeps its content and its protection, and
+//! that the break stops at a fixed mapping. It prints `VM OK`, or `VM FAIL` and
+//! exits 1.
 //!
 //! Then it checks the private system call that installs
 //! a capability policy: garbage is refused, a valid policy is accepted once,
@@ -48,6 +49,7 @@ const AF_INET: usize = 2;
 const SYS_MMAP: i64 = 9;
 const SYS_MPROTECT: i64 = 10;
 const SYS_MUNMAP: i64 = 11;
+const SYS_BRK: i64 = 12;
 const SYS_MADVISE: i64 = 28;
 const SYS_MLOCK: i64 = 149;
 const SYS_MUNLOCK: i64 = 150;
@@ -186,6 +188,17 @@ fn protect_in_large_page() -> Option<()> {
     (memory(SYS_MPROTECT, page, PAGE, PROT_READ_WRITE) == 0).then_some(())?;
     set_byte(page, mark(8));
     (memory(SYS_MUNMAP, base, 2 * HUGE, 0) == 0).then_some(())
+}
+
+/// The break does not grow over a mapping that `MAP_FIXED` put in its way.
+fn break_meets_mapping() -> Option<()> {
+    let start = usize::try_from(memory(SYS_BRK, 0, 0, 0)).ok()?;
+    let page = (start + HUGE).next_multiple_of(PAGE);
+    (map(page, PAGE, MAP_FIXED) == page as i64).then_some(())?;
+    set_byte(page, 42);
+    let grown = memory(SYS_BRK, page + PAGE, 0, 0);
+    (grown != (page + PAGE) as i64 && byte(page) == 42).then_some(())?;
+    (memory(SYS_MUNMAP, page, PAGE, 0) == 0).then_some(())
 }
 
 /// Install the policy encoded in `bytes`.
@@ -353,6 +366,10 @@ fn main() {
     }
     if protect_in_large_page().is_none() {
         println!("VM FAIL protect");
+        std::process::exit(1);
+    }
+    if break_meets_mapping().is_none() {
+        println!("VM FAIL break");
         std::process::exit(1);
     }
     println!("VM OK");
