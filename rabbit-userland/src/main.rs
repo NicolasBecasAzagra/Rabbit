@@ -9,7 +9,7 @@
 //! explicit `exit` leaves the program through `exit_group`.
 //!
 //! After the greeting the program checks the memory calls that cut a 2 MiB
-//! page: what they leave alone keeps its content. It prints `VM OK`, or
+//! page: what they leave alone keeps its content and its protection. It prints `VM OK`, or
 //! `VM FAIL` and exits 1.
 //!
 //! Then it checks the private system call that installs
@@ -46,10 +46,12 @@ const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
 const AF_INET: usize = 2;
 const SYS_MMAP: i64 = 9;
+const SYS_MPROTECT: i64 = 10;
 const SYS_MUNMAP: i64 = 11;
 const SYS_MADVISE: i64 = 28;
 const SYS_MLOCK: i64 = 149;
 const SYS_MUNLOCK: i64 = 150;
+const PROT_READ: usize = 1;
 const PROT_READ_WRITE: usize = 3;
 const MAP_PRIVATE_ANONYMOUS: usize = 0x22;
 const MAP_FIXED: usize = 0x10;
@@ -170,6 +172,20 @@ fn cut_large_pages() -> Option<()> {
         (memory(SYS_MUNLOCK, chunk, HUGE, 0) == 0).then_some(())?;
     }
     Some(())
+}
+
+/// `mprotect` of one page of a 2 MiB page leaves the others writable. A kernel
+/// that protects the whole of it stops the program with a page fault here.
+fn protect_in_large_page() -> Option<()> {
+    let (base, chunk) = large_page()?;
+    let page = chunk + 8 * PAGE;
+    (memory(SYS_MPROTECT, page, PAGE, PROT_READ) == 0).then_some(())?;
+    set_byte(chunk + 9 * PAGE, mark(9));
+    set_byte(chunk + 7 * PAGE, mark(7));
+    marked_except(chunk, HUGE / PAGE).then_some(())?;
+    (memory(SYS_MPROTECT, page, PAGE, PROT_READ_WRITE) == 0).then_some(())?;
+    set_byte(page, mark(8));
+    (memory(SYS_MUNMAP, base, 2 * HUGE, 0) == 0).then_some(())
 }
 
 /// Install the policy encoded in `bytes`.
@@ -333,6 +349,10 @@ fn main() {
 
     if cut_large_pages().is_none() {
         println!("VM FAIL cut");
+        std::process::exit(1);
+    }
+    if protect_in_large_page().is_none() {
+        println!("VM FAIL protect");
         std::process::exit(1);
     }
     println!("VM OK");

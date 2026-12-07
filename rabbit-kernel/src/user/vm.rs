@@ -421,6 +421,8 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
         return Err(ENOMEM);
     }
 
+    split_partial_leaves(address, end)?;
+
     // Ranges outside the table belong to the image or to the break; their
     // present pages still change, and a missing page needs no record.
     match mappings::protect(address, page_up(length), protection) {
