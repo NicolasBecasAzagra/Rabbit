@@ -38,6 +38,9 @@ pub const MERGES_PATH: &str = "/merges.txt";
 /// Tokenizer config path in the initramfs root, read for a Qwen3 model.
 pub const TOKENIZER_CONFIG_PATH: &str = "/tokenizer_config.json";
 
+/// Optional generation config path in the initramfs root.
+pub const GENERATION_CONFIG_PATH: &str = "/generation_config.json";
+
 /// Optional file that holds the one word of a requested code path.
 pub const INFER_PATH_PATH: &str = "/infer.path";
 
@@ -61,6 +64,8 @@ pub struct Paths {
     pub merges: String,
     /// `tokenizer_config.json` under the root.
     pub tokenizer_config: String,
+    /// `generation_config.json` under the root, optional.
+    pub generation_config: String,
     /// `infer.path` under the root, the optional request of a code path.
     pub infer_path: String,
 }
@@ -76,6 +81,7 @@ impl Paths {
             config: CONFIG_PATH.to_string(),
             merges: MERGES_PATH.to_string(),
             tokenizer_config: TOKENIZER_CONFIG_PATH.to_string(),
+            generation_config: GENERATION_CONFIG_PATH.to_string(),
             infer_path: INFER_PATH_PATH.to_string(),
         }
     }
@@ -90,6 +96,7 @@ impl Paths {
             config: format!("{root}{separator}config.json"),
             merges: format!("{root}{separator}merges.txt"),
             tokenizer_config: format!("{root}{separator}tokenizer_config.json"),
+            generation_config: format!("{root}{separator}generation_config.json"),
             infer_path: format!("{root}{separator}infer.path"),
             root,
         }
@@ -189,7 +196,8 @@ fn resolve_from(value: Option<OsString>) -> Result<(Paths, &'static str)> {
 mod tests {
     use super::{
         choose_model, parse_path_request, resolve_from, ModelChoice, NoModel, Paths, CONFIG_PATH,
-        GGUF_PATH, INFER_PATH_PATH, MERGES_PATH, MODEL_PATH, TOKENIZER_CONFIG_PATH, VOCAB_PATH,
+        GENERATION_CONFIG_PATH, GGUF_PATH, INFER_PATH_PATH, MERGES_PATH, MODEL_PATH,
+        TOKENIZER_CONFIG_PATH, VOCAB_PATH,
     };
     use crate::matvec::Path;
     use std::ffi::OsString;
@@ -230,6 +238,7 @@ mod tests {
         assert_eq!(paths.config, CONFIG_PATH);
         assert_eq!(paths.merges, MERGES_PATH);
         assert_eq!(paths.tokenizer_config, TOKENIZER_CONFIG_PATH);
+        assert_eq!(paths.generation_config, GENERATION_CONFIG_PATH);
     }
 
     #[test]

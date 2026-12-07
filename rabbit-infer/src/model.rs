@@ -1183,7 +1183,14 @@ impl Session<'_> {
 
     /// Greedy sample: the largest logit wins, the first index wins a tie.
     pub fn sample(&self) -> Result<u32> {
-        let index = argmax(&self.logits).ok_or_else(|| Error::new("model: no logits to sample"))?;
+        self.sample_below(self.logits.len())
+    }
+
+    /// [`Self::sample`] over the ids below `bound`. A model may have more rows
+    /// than its vocabulary has tokens, and such an id cannot be decoded.
+    pub fn sample_below(&self, bound: usize) -> Result<u32> {
+        let logits = &self.logits[..bound.min(self.logits.len())];
+        let index = argmax(logits).ok_or_else(|| Error::new("model: no logits to sample"))?;
         u32::try_from(index).map_err(|_| Error::new("model: sampled token does not fit u32"))
     }
 
@@ -1531,6 +1538,21 @@ mod tests {
             eps: 1e-5,
             theta: 10_000.0,
         }
+    }
+
+    #[test]
+    fn a_bounded_sample_never_reaches_the_ids_past_the_bound() {
+        let spec = spec();
+        let config = crate::synthetic::config(&spec, false).unwrap();
+        let bytes = crate::synthetic::safetensors_bytes(&weights(&spec));
+        let file = ModelFile::from_bytes(bytes).unwrap();
+        let model = Model::new(&file, &config).unwrap();
+        let mut session = model.session(1).unwrap();
+        session.forward(1).unwrap();
+        let best = session.sample().unwrap() as usize;
+        assert_eq!(session.sample_below(spec.vocab).unwrap() as usize, best);
+        assert!((session.sample_below(best).unwrap() as usize) < best);
+        assert!(session.sample_below(0).is_err());
     }
 
     fn builder() -> GgufBuilder {

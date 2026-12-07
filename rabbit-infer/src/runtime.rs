@@ -17,7 +17,9 @@
 //!
 //! Generation stops at `eos_token_id` or at the requested count, which is the
 //! reference implementation's contract: the end of sequence token is part of
-//! the generated list.
+//! the generated list. Every id of the `eos_token_id` of a
+//! `generation_config.json` in the model root stops it too. Only an id with a
+//! token is sampled.
 //!
 //! [`generate_with`] optionally takes a byte grammar. The sample is then the
 //! largest logit among the tokens the grammar allows, applied as whole tokens,
@@ -242,17 +244,26 @@ fn load_gguf_config(file: &ModelFile, path: &str) -> Result<Config> {
 fn open_model(paths: &Paths) -> Result<(ModelFile, Config)> {
     let safetensors = open_readonly_optional(&paths.model)?.is_some();
     let gguf = !safetensors && open_readonly_optional(&paths.gguf)?.is_some();
-    match choose_model(safetensors, gguf).map_err(Error::new)? {
+    let (file, mut config) = match choose_model(safetensors, gguf).map_err(Error::new)? {
         ModelChoice::Safetensors => {
             let config = load_config(&paths.config)?;
-            Ok((ModelFile::open(&paths.model)?, config))
+            (ModelFile::open(&paths.model)?, config)
         }
         ModelChoice::Gguf => {
             let file = ModelFile::open_gguf(&paths.gguf)?;
             let config = load_gguf_config(&file, &paths.config)?;
-            Ok((file, config))
+            (file, config)
         }
+    };
+    if let Some(bytes) = read_optional(&paths.generation_config)? {
+        config.read_generation_config(&bytes)?;
+        println!(
+            "INFER generation_config={} eos={}",
+            paths.generation_config,
+            ids(config.generation_eos())
+        );
     }
+    Ok((file, config))
 }
 
 /// Load the vocabulary and the model over an open file, then log what was
@@ -594,10 +605,10 @@ fn generate_session(
                 Some(token)
             }
         }
-        None => Some(session.sample()?),
+        None => Some(session.sample_below(vocab.token_count())?),
     };
     if let Some(token) = first {
-        eos_reached = token == dims.eos_token_id;
+        eos_reached = config.is_eos(token);
         tokens.push(token);
     }
     let first_token = start.elapsed();
@@ -627,9 +638,9 @@ fn generate_session(
                 }
                 next
             }
-            None => session.sample()?,
+            None => session.sample_below(vocab.token_count())?,
         };
-        eos_reached = next == dims.eos_token_id;
+        eos_reached = config.is_eos(next);
         tokens.push(next);
     }
     let total = start.elapsed();
