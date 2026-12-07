@@ -487,6 +487,9 @@ class Session:
             except StepError as error:
                 found = re.search(r"status (-?\d+)$", str(error))
                 status = int(found.group(1)) if found else "timeout"
+            except OSError as error:
+                status = "error"
+                self.note(f"boot {boot}: {error}")
             row = parse_boot_log(serial.read_text(errors="replace") if serial.exists() else "")
             row.update(boot=str(boot), qemu_status=str(status),
                        wall_s=f"{time.monotonic() - started:.1f}",
@@ -591,21 +594,23 @@ class Session:
                     status[name] = "ok"
                     continue
                 self.log = self.out / "logs" / f"{name}.log"
-                if self.expired():
-                    status[name], detail = "skipped", "session deadline spent"
-                elif missing:
-                    status[name], detail = "skipped", f"needs {', '.join(missing)}"
-                else:
-                    self.arm(box)
-                    try:
+                status[name] = "interrupted"
+                try:
+                    if self.expired():
+                        status[name], detail = "skipped", "session deadline spent"
+                    elif missing:
+                        status[name], detail = "skipped", f"needs {', '.join(missing)}"
+                    else:
+                        self.arm(box)
                         work()
                         status[name] = "ok"
-                    except (StepError, OSError, ValueError) as error:
-                        status[name], detail = "failed", str(error)
-                rows.append({"step": name, "status": status[name],
-                             "seconds": f"{time.monotonic() - started:.0f}", "detail": detail})
-                write_csv(self.out / "steps.csv", ["step", "status", "seconds", "detail"], rows)
-                print(f"qwen3: step {name} {status[name]} {detail}".rstrip(), flush=True)
+                except (StepError, OSError, ValueError) as error:
+                    status[name], detail = "failed", str(error)
+                finally:
+                    rows.append({"step": name, "status": status[name],
+                                 "seconds": f"{time.monotonic() - started:.0f}", "detail": detail})
+                    write_csv(self.out / "steps.csv", ["step", "status", "seconds", "detail"], rows)
+                    print(f"qwen3: step {name} {status[name]} {detail}".rstrip(), flush=True)
         finally:
             if not dry:
                 archive = Path(f"{self.out}.tar.gz")

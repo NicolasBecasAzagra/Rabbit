@@ -291,6 +291,32 @@ class Steps(unittest.TestCase):
                 session.boots()
         popen.assert_not_called()
 
+    def test_an_interrupted_step_still_has_its_row(self) -> None:
+        session = self.session("--accel", "tcg")
+
+        def interrupt() -> None:
+            raise KeyboardInterrupt
+
+        session.steps = lambda: [("preflight", "preflight", interrupt, [])]
+        with self.assertRaises(KeyboardInterrupt):
+            self.quietly(session)
+        with (session.out / "steps.csv").open() as handle:
+            got = [(row["step"], row["status"]) for row in csv.DictReader(handle)]
+        self.assertEqual(got, [("preflight", "interrupted")])
+        self.assertTrue(Path(f"{session.out}.tar.gz").exists())
+
+    def test_a_qemu_that_cannot_start_is_a_failed_boot_row(self) -> None:
+        session = self.session("--accel", "tcg", "--qemu", str(self.root / "no-qemu"))
+        session.out.mkdir(parents=True)
+        session.log = session.out / "boots.log"
+        (session.out / "native-decode.txt").write_text("".join(
+            f"ROOT prompt={n} prompt_ids=1 tokens=2\n" for n in range(len(qwen3.PROMPTS))))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(qwen3.StepError, "boot 1: QEMU status error"):
+                session.boots()
+        with (session.out / "boots.csv").open() as handle:
+            self.assertEqual([row["qemu_status"] for row in csv.DictReader(handle)], ["error"])
+
     def test_one_probe_box_covers_both_quants(self) -> None:
         session = self.session()
         session.deadline = 123.0
