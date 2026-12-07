@@ -25,6 +25,7 @@
 //! exhaust a kernel's fixed user mapping table long before the model runs.
 
 use core::cmp::Reverse;
+use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
 use crate::json::Scanner;
@@ -96,9 +97,11 @@ impl Vocab {
     /// `tokenizer_config.json`.
     ///
     /// Each one takes its own id, and the encoder splits a text on it before
-    /// the merges run. A config without any, or one that gives a taken id
-    /// another string, is an error.
-    pub fn add_tokens(&mut self, tokenizer_config: &[u8]) -> Result<()> {
+    /// the merges run. A config without any, one with an id at or above
+    /// `vocab_size`, one that gives a taken id another string, or one that
+    /// gives a string a second id is an error, and the vocabulary is left as
+    /// it was.
+    pub fn add_tokens(&mut self, tokenizer_config: &[u8], vocab_size: usize) -> Result<()> {
         let mut added = Vec::new();
         members(&mut Scanner::new(tokenizer_config), |key, scanner| {
             if key != "added_tokens_decoder" {
@@ -125,24 +128,34 @@ impl Vocab {
                 "vocab: tokenizer_config.json has no added token",
             ));
         }
-        for (id, content) in added {
+        // Everything is checked before the first edit.
+        let mut ids = BTreeSet::new();
+        let mut contents = BTreeSet::new();
+        for (id, content) in &added {
             if content.is_empty() {
                 return Err(Error::new(format!("vocab: added token {id} is empty")));
             }
+            if *id as usize >= vocab_size {
+                return Err(Error::new(format!(
+                    "vocab: added token id {id} is outside the {vocab_size} ids of the model"
+                )));
+            }
+            if !ids.insert(*id) || self.token(*id).is_some_and(|token| token != content) {
+                return Err(Error::new(format!("vocab: duplicate token id {id}")));
+            }
+            if !contents.insert(content) || self.find_token(content).is_some_and(|at| at != *id) {
+                return Err(Error::new(format!("vocab: duplicate token {content:?}")));
+            }
+        }
+        for (id, content) in added {
             let index = id as usize;
             if self.tokens.len() <= index {
                 self.tokens.resize(index + 1, None);
             }
-            match self.token(id) {
-                Some(token) if token != content => {
-                    return Err(Error::new(format!("vocab: duplicate token id {id}")));
-                }
-                Some(_) => {}
-                None => {
-                    let start = self.text.len();
-                    self.text.push_str(&content);
-                    self.tokens[index] = Some((start, self.text.len()));
-                }
+            if self.tokens[index].is_none() {
+                let start = self.text.len();
+                self.text.push_str(&content);
+                self.tokens[index] = Some((start, self.text.len()));
             }
             self.added.push(id);
         }
@@ -488,6 +501,7 @@ mod tests {
         vocab
             .add_tokens(
                 br#"{"x":[1],"added_tokens_decoder":{"2":{"content":"<s>","special":true}}}"#,
+                3,
             )
             .unwrap();
         assert!(vocab.covers(3));
@@ -505,7 +519,29 @@ mod tests {
             br#"{"added_tokens_decoder":{"1":{"special":true}}}"#,
         ] {
             let mut vocab = Vocab::parse(br#"{"a":0}"#).unwrap();
-            assert!(vocab.add_tokens(config).is_err(), "{config:?}");
+            assert!(vocab.add_tokens(config, 8).is_err(), "{config:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_config_leaves_the_vocabulary_as_it_was() {
+        for second in [
+            r#""8":{"content":"y"}"#,
+            r#""4294967295":{"content":"y"}"#,
+            r#""2":{"content":"x"}"#,
+            r#""2":{"content":"a"}"#,
+            r#""1":{"content":"y"}"#,
+            r#""0":{"content":"y"}"#,
+            r#""2":{"content":""}"#,
+        ] {
+            let config =
+                format!(r#"{{"added_tokens_decoder":{{"1":{{"content":"x"}},{second}}}}}"#);
+            let mut vocab = Vocab::parse(br#"{"a":0}"#).unwrap();
+            let before = vocab.fingerprint();
+            assert!(vocab.add_tokens(config.as_bytes(), 8).is_err(), "{second}");
+            assert_eq!(vocab.token_count(), 1, "{second}");
+            assert_eq!(vocab.fingerprint(), before, "{second}");
+            assert_eq!(vocab.next_added("x"), None, "{second}");
         }
     }
 
