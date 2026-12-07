@@ -190,10 +190,12 @@ pub fn run(program: &Program) -> u64 {
         resident.file_blocks,
         resident.archive_pages
     );
-    let free = crate::memory::with(|manager| manager.free_frames()).unwrap_or(0);
+    // The frames in the per processor caches are free too: no program has them.
+    let free = crate::memory::with(|manager| manager.free_frames()).unwrap_or(0) as u64
+        + crate::memory::cached_frames();
     crate::kprintln!(
         "[user] free memory: {} bytes",
-        free as u64 * rabbit_mm::FRAME_SIZE as u64
+        free * rabbit_mm::FRAME_SIZE as u64
     );
     status
 }
