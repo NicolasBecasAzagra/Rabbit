@@ -692,7 +692,9 @@ def main(argv: list[str]) -> int:
         raise KeyboardInterrupt(number)
 
     signal.signal(signal.SIGTERM, interrupted)
-    signal.signal(signal.SIGHUP, interrupted)
+    # nohup ignores SIGHUP so a dropped connection does not end the session.
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, interrupted)
     try:
         return Session(parse_args(argv)).main()
     except KeyboardInterrupt:
