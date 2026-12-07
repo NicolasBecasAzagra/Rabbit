@@ -32,7 +32,7 @@ use super::paging;
 ///
 /// The same value the previous `ET_EXEC` images were linked at, so the log and
 /// the debugger keep showing the same picture. The image is well below the
-/// anonymous mapping area at 256 MiB.
+/// mapping area at 4 GiB.
 pub const LOAD_BASE: u64 = 0x0040_0000;
 
 /// User address of the page that holds the copied program header table.
