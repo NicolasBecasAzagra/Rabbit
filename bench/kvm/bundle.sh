@@ -8,6 +8,10 @@
 # compiler, which is most of the paid time that a first run would otherwise take.
 #
 # Usage: bench/kvm/bundle.sh RABBIT_KERNEL VMLINUX OPS_CPIO INFER_CPIO AGENT_CPIO OUT.tar
+#        bench/kvm/bundle.sh qwen3 RABBIT_KERNEL INFER_ELF QUANTIZE GOLDEN OUT.tar
+# The second form packs the Qwen3 session: the runtime of the guest and the two
+# host tools, static x86_64 programs of `make infer`. The host downloads the
+# model itself.
 #
 # Run it from a clean checkout: the commit it records is the one the rig was
 # taken from, and a dirty tree would make that commit a lie.
@@ -16,9 +20,19 @@ set -eu
 
 if [ "$#" -ne 6 ]; then
     echo "usage: $0 RABBIT_KERNEL VMLINUX OPS_CPIO INFER_CPIO AGENT_CPIO OUT.tar" >&2
+    echo "       $0 qwen3 RABBIT_KERNEL INFER_ELF QUANTIZE GOLDEN OUT.tar" >&2
     exit 2
 fi
-KERNEL=$1 VMLINUX=$2 OPS=$3 INFER=$4 AGENT=$5 OUT=$6
+if [ "$1" = qwen3 ]; then
+    # What goes into artifacts/, as name=source.
+    set -- "rabbit-kernel=$2" "rabbit-infer.elf=$3" "rabbit-infer-quantize=$4" \
+        "rabbit-infer-golden=$5" "$6"
+    # The agent probe reads the prompt and the tools of the agent.
+    SOURCES="bench rabbit-agent/src/main.rs rabbit-agent/src/tools.rs"
+else
+    set -- "rabbit-kernel=$1" "vmlinux=$2" "ops.cpio=$3" "infer.cpio=$4" "agent.cpio=$5" "$6"
+    SOURCES=bench
+fi
 
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$REPO"
@@ -28,9 +42,13 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 fi
 COMMIT=$(git rev-parse HEAD)
 
-for file in "$KERNEL" "$VMLINUX" "$OPS" "$INFER" "$AGENT"; do
-    if [ ! -f "$file" ]; then
-        echo "bundle: not a file: $file" >&2
+count=0
+for pair in "$@"; do
+    count=$((count + 1))
+    if [ "$count" -eq "$#" ]; then
+        OUT=$pair
+    elif [ ! -f "${pair#*=}" ]; then
+        echo "bundle: not a file: ${pair#*=}" >&2
         exit 1
     fi
 done
@@ -48,13 +66,13 @@ ROOT="$STAGE/rabbit-kvm"
 mkdir -p "$ROOT/artifacts"
 # The rig and its helpers, without the published datasets: they are large and
 # the server does not need them.
-git archive --format=tar HEAD bench | tar -x -C "$ROOT"
+# shellcheck disable=SC2086
+git archive --format=tar HEAD $SOURCES | tar -x -C "$ROOT"
 rm -rf "$ROOT/bench/results"
-cp "$KERNEL" "$ROOT/artifacts/rabbit-kernel"
-cp "$VMLINUX" "$ROOT/artifacts/vmlinux"
-cp "$OPS" "$ROOT/artifacts/ops.cpio"
-cp "$INFER" "$ROOT/artifacts/infer.cpio"
-cp "$AGENT" "$ROOT/artifacts/agent.cpio"
+while [ "$#" -gt 1 ]; do
+    cp "${1#*=}" "$ROOT/artifacts/${1%%=*}"
+    shift
+done
 printf '%s\n' "$COMMIT" > "$ROOT/COMMIT"
 (cd "$ROOT" && sum artifacts/* > SHA256SUMS)
 
