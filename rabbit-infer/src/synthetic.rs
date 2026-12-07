@@ -427,6 +427,112 @@ pub fn safetensors_q8_bytes(spec: &Spec, tensors: &[Tensor]) -> Vec<u8> {
     safetensors_file(&parts, true)
 }
 
+/// The end of sequence ids of the Qwen3-1.7B checkpoint, the first one in
+/// `config.json` and both in `generation_config.json`.
+pub const QWEN3_EOS: [u32; 2] = [151_645, 151_643];
+
+/// Prompt of the Qwen3 shaped model: the ids of `The capital of France is` in
+/// the Qwen3 tokenizer, as in `tests/fixtures/qwen3_tokenizer.json`.
+pub const QWEN3_PROMPT: [u32; 5] = [785, 6722, 315, 9625, 374];
+
+/// Elements [`write_qwen3`] holds at a time.
+const CHUNK: usize = 1 << 16;
+
+/// The `config.json` of the checkpoint [`write_qwen3`] writes.
+pub fn qwen3_config_json(spec: &Spec) -> String {
+    let prompt = QWEN3_PROMPT.map(|id| id.to_string()).join(",");
+    format!(
+        "{{\"architectures\":[\"Qwen3ForCausalLM\"],\"model_type\":\"qwen3\",\"hidden_size\":{},\"num_hidden_layers\":{},\"num_attention_heads\":{},\"num_key_value_heads\":{},\"head_dim\":{},\"intermediate_size\":{},\"rms_norm_eps\":1e-06,\"vocab_size\":{},\"tie_word_embeddings\":true,\"eos_token_id\":{},\"rope_theta\":1000000,\"prompt_ids\":[{}]}}",
+        spec.hidden,
+        spec.layers,
+        spec.heads,
+        spec.kv_heads,
+        spec.head_dim(),
+        spec.ffn,
+        spec.vocab,
+        QWEN3_EOS[0],
+        prompt
+    )
+}
+
+/// Write a checkpoint of the Qwen3 layout, in `BF16`, with values from [`SEED`].
+///
+/// The model can be larger than the memory of the host, so the values are
+/// written as they are drawn. The vocabulary has to hold the ids of
+/// [`QWEN3_EOS`]; `eps` and `theta` of `spec` are not used.
+pub fn write_qwen3(spec: &Spec, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    let kv_dim = spec.kv_dim();
+    let hidden = spec.hidden;
+    let scale = 1.0 / (hidden as f32).sqrt();
+    let mut tensors = vec![(
+        "model.embed_tokens.weight".to_string(),
+        vec![spec.vocab, hidden],
+        1.0,
+    )];
+    for layer in 0..spec.layers {
+        let shapes: [(&str, Vec<usize>, f32); 11] = [
+            ("input_layernorm", vec![hidden], 0.0),
+            ("self_attn.q_proj", vec![hidden, hidden], scale),
+            ("self_attn.k_proj", vec![kv_dim, hidden], scale),
+            ("self_attn.v_proj", vec![kv_dim, hidden], scale),
+            ("self_attn.o_proj", vec![hidden, hidden], scale),
+            ("self_attn.q_norm", vec![spec.head_dim()], 0.0),
+            ("self_attn.k_norm", vec![spec.head_dim()], 0.0),
+            ("post_attention_layernorm", vec![hidden], 0.0),
+            ("mlp.gate_proj", vec![spec.ffn, hidden], scale),
+            ("mlp.up_proj", vec![spec.ffn, hidden], scale),
+            ("mlp.down_proj", vec![hidden, spec.ffn], scale),
+        ];
+        for (name, shape, scale) in shapes {
+            let name = format!("model.layers.{layer}.{name}.weight");
+            tensors.push((name, shape, scale));
+        }
+    }
+    // Both signs in the output norm: with weights near one the tied head and
+    // random layers give the same token whatever the prompt is.
+    tensors.push(("model.norm.weight".to_string(), vec![hidden], 1.0));
+
+    let mut entries = Vec::with_capacity(tensors.len());
+    let mut offset = 0usize;
+    for (name, shape, _) in &tensors {
+        let end = offset + 2 * shape.iter().product::<usize>();
+        let shape = shape.iter().map(usize::to_string).collect::<Vec<_>>();
+        entries.push(format!(
+            "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{}],\"data_offsets\":[{offset},{end}]}}",
+            shape.join(",")
+        ));
+        offset = end;
+    }
+    let mut header = format!("{{{}}}", entries.join(","));
+    while !header.len().is_multiple_of(8) {
+        header.push(' ');
+    }
+    out.write_all(&(header.len() as u64).to_le_bytes())?;
+    out.write_all(header.as_bytes())?;
+
+    let mut rng = Rng::new(SEED);
+    let mut bytes = Vec::with_capacity(2 * CHUNK);
+    for (_, shape, scale) in &tensors {
+        let mut remaining = shape.iter().product::<usize>();
+        while remaining > 0 {
+            let count = remaining.min(CHUNK);
+            bytes.clear();
+            for _ in 0..count {
+                // As in `Tensor::random`: a scale of zero is a norm weight.
+                let value = if *scale == 0.0 {
+                    1.0 + 0.01 * rng.next_f32()
+                } else {
+                    scale * rng.next_f32()
+                };
+                bytes.extend_from_slice(&to_bf16(value).to_le_bytes());
+            }
+            out.write_all(&bytes)?;
+            remaining -= count;
+        }
+    }
+    Ok(())
+}
+
 /// The permutation of `LlamaModel.permute` in `conversion/llama.py`.
 ///
 /// For a matrix of `rows` rows and `columns` columns, `heads` the number of
@@ -747,6 +853,38 @@ mod tests {
             eps: 1e-5,
             theta: 10_000.0,
         }
+    }
+
+    #[test]
+    fn the_qwen3_checkpoint_binds_after_the_quantizer() {
+        let spec = Spec {
+            hidden: 64,
+            layers: 2,
+            heads: 2,
+            kv_heads: 1,
+            ffn: 64,
+            vocab: 151_936,
+            ..Spec::default()
+        };
+        let root = std::env::temp_dir().join(format!("rabbit-qwen3-{}", std::process::id()));
+        let (source, output) = (root.join("bf16"), root.join("q8"));
+        std::fs::create_dir_all(&source).unwrap();
+        let mut bytes = Vec::new();
+        write_qwen3(&spec, &mut bytes).unwrap();
+        std::fs::write(source.join("model.safetensors"), bytes).unwrap();
+        std::fs::write(source.join("config.json"), qwen3_config_json(&spec)).unwrap();
+        crate::quantize::checkpoint(&source, &output, crate::quantize::Width::Eight).unwrap();
+        let quantized = std::fs::read(output.join("model.safetensors")).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let config = Config::parse(qwen3_config_json(&spec).as_bytes()).unwrap();
+        assert_eq!(config.architecture, crate::config::Architecture::Qwen3);
+        let file = crate::model::ModelFile::from_bytes(quantized).unwrap();
+        let model = crate::model::Model::new(&file, &config).unwrap();
+        assert!(model.has_quantized_matrix());
+        let mut session = model.session(1).unwrap();
+        session.forward(QWEN3_PROMPT[0]).unwrap();
+        assert!(session.logits().iter().all(|value| value.is_finite()));
     }
 
     #[test]

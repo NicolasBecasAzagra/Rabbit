@@ -24,6 +24,11 @@
 //! must be multiples of the 32 weights of a block. The files the generator wrote
 //! before these flags existed are unchanged, byte for byte.
 //!
+//! `--qwen3` writes the Qwen3 layout instead, one value at a time, so the model
+//! can be larger than the memory of the host: `model.safetensors`, `config.json`
+//! and `generation_config.json`. The tokenizer files are those of the real
+//! checkpoint and are not written here.
+//!
 //! This binary is not part of the runtime: it is built on the host by
 //! `make infer-model` and its output is packed into the test initramfs.
 
@@ -45,6 +50,7 @@ struct Args {
     gguf: bool,
     gguf_unpermuted: bool,
     gguf_q8: bool,
+    qwen3: bool,
     out: PathBuf,
 }
 
@@ -56,6 +62,7 @@ impl Default for Args {
             gguf: false,
             gguf_unpermuted: false,
             gguf_q8: false,
+            qwen3: false,
             out: PathBuf::from("rabbit-infer-model"),
         }
     }
@@ -74,6 +81,10 @@ fn run() -> Result<(), String> {
     let spec = args.spec;
 
     fs::create_dir_all(&args.out).map_err(|error| format!("cannot create output: {error}"))?;
+
+    if args.qwen3 {
+        return write_qwen3(&args);
+    }
 
     let tensors = synthetic::weights(&spec);
 
@@ -149,6 +160,47 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Write the Qwen3 shaped checkpoint and its two configs.
+fn write_qwen3(args: &Args) -> Result<(), String> {
+    let spec = args.spec;
+    if args.gguf || args.gguf_unpermuted || args.gguf_q8 || args.interleaved {
+        return Err("--qwen3 takes no GGUF or RoPE flag".to_string());
+    }
+    if spec.vocab <= synthetic::QWEN3_EOS[0] as usize {
+        return Err(format!(
+            "--qwen3 needs --vocab above {}",
+            synthetic::QWEN3_EOS[0]
+        ));
+    }
+    let failed = |error: std::io::Error| format!("cannot write the Qwen3 model: {error}");
+    let file = fs::File::create(args.out.join("model.safetensors")).map_err(failed)?;
+    let mut file = std::io::BufWriter::new(file);
+    synthetic::write_qwen3(&spec, &mut file).map_err(failed)?;
+    std::io::Write::flush(&mut file).map_err(failed)?;
+    fs::write(
+        args.out.join("config.json"),
+        synthetic::qwen3_config_json(&spec),
+    )
+    .map_err(failed)?;
+    let [eos, end_of_text] = synthetic::QWEN3_EOS;
+    fs::write(
+        args.out.join("generation_config.json"),
+        format!("{{\"eos_token_id\":[{eos},{end_of_text}]}}"),
+    )
+    .map_err(failed)?;
+    println!(
+        "rabbit-infer-gen: wrote a qwen3 model, hidden={} layers={} q_heads={} kv_heads={} head_dim={} ffn={} vocab={}",
+        spec.hidden,
+        spec.layers,
+        spec.heads,
+        spec.kv_heads,
+        spec.head_dim(),
+        spec.ffn,
+        spec.vocab
+    );
+    Ok(())
+}
+
 /// Write the GGUF twin of the checkpoint, with the matrices stored as `storage`.
 fn write_gguf(
     path: &PathBuf,
@@ -178,6 +230,7 @@ fn parse_args() -> Result<Args, String> {
             "--gguf" => args.gguf = true,
             "--gguf-unpermuted" => args.gguf_unpermuted = true,
             "--gguf-q8" => args.gguf_q8 = true,
+            "--qwen3" => args.qwen3 = true,
             "--out" => {
                 args.out = PathBuf::from(
                     iterator
@@ -189,7 +242,7 @@ fn parse_args() -> Result<Args, String> {
                 println!(
                     "usage: rabbit-infer-gen [--hidden N] [--layers N] [--heads N] \
                      [--kv-heads N] [--ffn N] [--vocab N] [--eps F] [--theta F] \
-                     [--interleaved] [--gguf] [--gguf-unpermuted] [--gguf-q8] [--out DIR]"
+                     [--interleaved] [--gguf] [--gguf-unpermuted] [--gguf-q8] [--qwen3] [--out DIR]"
                 );
                 std::process::exit(0);
             }
