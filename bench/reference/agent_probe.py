@@ -75,17 +75,19 @@ def tool_names(source: str) -> list:
     return re.findall(r'"([a-z_]+)"', match.group(1))
 
 
-def block(role: str, text: str) -> str:
-    return f"{IM_START}{role}\n{text}\n{IM_END}\n"
+def block(role: str, text: str, end: str) -> str:
+    return f"{IM_START}{role}\n{text}{end}{IM_END}\n"
 
 
-def tool_prompt(system: str, task: str, tools: list, history: list) -> str:
+def tool_prompt(system: str, task: str, tools: list, history: list, qwen3: bool) -> str:
     """The same assembly as `chat::tool_prompt`."""
-    prompt = block("system", f"{system}\nAvailable tools: {', '.join(tools)}")
+    end = "" if qwen3 else "\n"
+    prompt = block("system", f"{system}\nAvailable tools: {', '.join(tools)}", end)
     for role, text in history:
-        prompt += block(role, text)
-    prompt += block("user", task)
-    return prompt + f"{IM_START}assistant\n"
+        prompt += block(role, text, end)
+    prompt += block("user", task, end)
+    prompt += f"{IM_START}assistant\n"
+    return prompt + "<think>\n\n</think>\n\n" if qwen3 else prompt
 
 
 def quantize_linear(model, bits: int) -> int:
@@ -189,6 +191,7 @@ VARIANTS = {
 
 
 def run_variant(model, tokenizer, system, task, tools, end_ids, frame):
+    qwen3 = model.config.model_type == "qwen3"
     """Run the loop of the agent once and say how it ended."""
     history = []
     previous = None
@@ -196,7 +199,7 @@ def run_variant(model, tokenizer, system, task, tools, end_ids, frame):
     outcome = "ran out of steps"
 
     for step in range(1, MAX_STEPS + 1):
-        prompt = tool_prompt(system, task, tools, history)
+        prompt = tool_prompt(system, task, tools, history, qwen3)
         tool, scores = choose_tool(model, tokenizer, prompt, tools)
         call_args = write_args(model, tokenizer, prompt, tool, end_ids)
         written = f'{PREFIX}{tool}","args":{call_args}}}'
