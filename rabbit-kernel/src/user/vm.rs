@@ -5,7 +5,7 @@
 //! The kernel owns the whole user half of the address space and there is one
 //! user context, so the mapping bookkeeping is a pair of statics: the program
 //! break grows the image upwards, and the mappings come from a bump allocator
-//! that starts at 256 MiB.
+//! that starts at 4 GiB.
 //!
 //! Mappings reserve address space, they do not allocate it. `mmap` records the
 //! range in [`super::mappings`]; the page fault handler in
@@ -46,13 +46,20 @@
 //!
 //! | Range | Use |
 //! |-------|-----|
-//! | `0x0000_0000_0040_0000` | loaded image, then the program break |
-//! | `0x0000_0000_1000_0000` | mappings |
+//! | `0x0000_0000_0040_0000` | loaded image, then the program break, below 256 MiB |
+//! | `0x0000_0000_6000_0000` | copied program headers of an `ET_EXEC` image |
 //! | `0x0000_0000_8000_0000` | top of the user stack; it grows downwards |
+//! | `0x0000_0001_0000_0000..0x0000_0040_0000_0000` | mappings, 4 GiB to 256 GiB |
 //!
 //! The running program never sees an overlap: the loader maps the image, the
-//! stack builder maps the top of the user half, and the two regions in between
-//! are handed out by this module.
+//! stack builder maps the stack, and the break and the mappings are handed out
+//! by this module. All of it sits under PML4 entry 0, which covers 512 GiB.
+//!
+//! Page table pages are never given back, and the bump allocator never hands an
+//! address out twice. A mapping touched with 4 KiB pages therefore keeps one
+//! frame per 2 MiB of it, and one per GiB, after it is gone: 1/512 of the
+//! address space a program has used up. A range that only holds 2 MiB leaves
+//! costs one frame per GiB.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -82,14 +89,19 @@ enum Backing {
     Records,
 }
 
-/// First address handed out by `mmap`.
-const MMAP_BASE: u64 = 0x0000_0000_1000_0000;
-
-/// One past the last address `mmap` may hand out.
+/// One past the last address the program break may reach.
 ///
 /// It stays below the copied program header page at 1.5 GiB and the stack at
-/// 2 GiB, so an anonymous mapping can never reach either of them.
-const MMAP_LIMIT: u64 = 0x0000_0000_5000_0000;
+/// 2 GiB, so the break can never reach either of them.
+const BREAK_LIMIT: u64 = 0x0000_0000_1000_0000;
+
+/// First address handed out by `mmap`, 4 GiB.
+///
+/// It is above the image, the break, the program header page and the stack.
+const MMAP_BASE: u64 = 0x0000_0001_0000_0000;
+
+/// One past the last address `mmap` may hand out, 256 GiB.
+const MMAP_LIMIT: u64 = 0x0000_0040_0000_0000;
 
 /// Next address the bump allocator of anonymous mappings hands out.
 static NEXT_MAPPING: AtomicU64 = AtomicU64::new(MMAP_BASE);
@@ -209,7 +221,7 @@ pub fn sys_brk(requested: u64) -> u64 {
     if requested == floor {
         return floor;
     }
-    if requested >= MMAP_BASE {
+    if requested >= BREAK_LIMIT {
         return floor;
     }
 
@@ -410,6 +422,10 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
     let writable = protection & PROT_WRITE != 0;
     let mut page = address;
     while page < end {
+        if let Some(next) = skip_empty_span(page) {
+            page = next;
+            continue;
+        }
         // A page that was never faulted has no entry to update; the record now
         // carries the new protection and the fault handler will use it.
         let _ = paging::set_writable(page, writable);
@@ -1019,6 +1035,15 @@ pub fn mapping_usage() -> (usize, usize) {
     mappings::usage()
 }
 
+/// Where a walk over a range continues when the 2 MiB span of `page` has no page
+/// directory entry, and therefore no present page.
+///
+/// A mapping can reserve many GiB it never touches, and a walk that visits each
+/// of those pages runs with interrupts masked.
+fn skip_empty_span(page: u64) -> Option<u64> {
+    paging::large_page_slot_free(page).then(|| (page | (LARGE_PAGE_SIZE - 1)) + 1)
+}
+
 /// `true` when no page of `[address, address + length)` is mapped.
 fn region_is_free(address: u64, length: u64) -> bool {
     if mappings::overlaps(address, length) {
@@ -1026,6 +1051,10 @@ fn region_is_free(address: u64, length: u64) -> bool {
     }
     let mut page = address;
     while page < address + length {
+        if let Some(next) = skip_empty_span(page) {
+            page = next;
+            continue;
+        }
         if paging::frame_at(page).is_some() {
             return false;
         }
@@ -1075,6 +1104,10 @@ fn map_region_eager(address: u64, length: u64) -> Result<(), i64> {
 fn unmap_region(address: u64, length: u64, backing: Backing) {
     let mut page = address;
     while page < address + length {
+        if let Some(next) = skip_empty_span(page) {
+            page = next;
+            continue;
+        }
         let file_backed = matches!(backing, Backing::Records)
             && mappings::find(page).is_some_and(|mapping| mapping.is_file());
         match paging::unmap(page) {
