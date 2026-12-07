@@ -4,8 +4,8 @@
 //! The agent builds its conversation at run time, so it has to produce the
 //! token ids the checkpoint was trained to read. When the model root holds a
 //! `merges.txt`, the encoder is the byte pair merge encoder of
-//! [`rabbit_infer::bpe`]: the GPT-2 pre-tokenizer, the byte level alphabet and
-//! the merges of the checkpoint, which is the same path the reference
+//! [`rabbit_infer::bpe`]: the pre-tokenizer of the architecture, the byte level
+//! alphabet and the merges of the checkpoint, which is the same path the reference
 //! tokenizer takes. A model without the file, such as the synthetic
 //! development model of `rabbit-infer-gen`, falls back to
 //! [`rabbit_infer::prompt::ByteTokens`], one token per byte: the vocabulary of
@@ -24,10 +24,14 @@
 //! the marker's plain bytes and says so on one log line. The real run pays one
 //! token per marker; the development run pays a few bytes and the log explains
 //! why.
+//!
+//! Neither fallback applies to a Qwen3 model: a missing marker or a missing
+//! `merges.txt` is an error.
 
 use rabbit_infer::bpe::Bpe;
 use rabbit_infer::chat;
-use rabbit_infer::error::Result;
+use rabbit_infer::config::Architecture;
+use rabbit_infer::error::{Error, Result};
 #[cfg(target_os = "linux")]
 use rabbit_infer::paths;
 use rabbit_infer::prompt::ByteTokens;
@@ -57,15 +61,25 @@ impl Encoder {
     /// encoder is the byte per byte one, which refuses a vocabulary that has no
     /// token for every byte. The mode appears on one log line, so a run says
     /// which path it took.
-    pub fn new(vocab: &Vocab) -> Result<Self> {
-        Self::from_merges(vocab, read_merges().as_deref())
+    pub fn new(vocab: &Vocab, architecture: Architecture) -> Result<Self> {
+        Self::from_merges(vocab, architecture, read_merges().as_deref())
     }
 
     /// The pure half of [`new`](Self::new), so both modes are tested without a
     /// file system.
-    fn from_merges(vocab: &Vocab, merges: Option<&[u8]>) -> Result<Self> {
+    fn from_merges(
+        vocab: &Vocab,
+        architecture: Architecture,
+        merges: Option<&[u8]>,
+    ) -> Result<Self> {
         let missing = chat::missing_markers(vocab);
         if !missing.is_empty() {
+            if architecture == Architecture::Qwen3 {
+                return Err(Error::new(format!(
+                    "encoder: the vocabulary has no token for {}",
+                    missing.join(", ")
+                )));
+            }
             println!(
                 "AGENT encoder markers={} as=bytes reason=vocabulary has no token",
                 missing.join(", ")
@@ -74,7 +88,10 @@ impl Encoder {
         let text = match merges {
             Some(bytes) => {
                 println!("AGENT encoder mode=merge source=merges.txt");
-                Text::Merge(Bpe::new(bytes)?)
+                Text::Merge(Bpe::new(bytes)?.with_pre_tokenizer(architecture.into()))
+            }
+            None if architecture == Architecture::Qwen3 => {
+                return Err(Error::new("encoder: a qwen3 model needs merges.txt"));
             }
             None => {
                 println!("AGENT encoder mode=bytes reason=no merges.txt");
@@ -193,6 +210,7 @@ fn read_merges() -> Option<Vec<u8>> {
 mod tests {
     use super::Encoder;
     use rabbit_infer::chat::{IM_END, IM_START};
+    use rabbit_infer::config::Architecture;
     use rabbit_infer::vocab::{token_for_byte, Vocab};
 
     /// A byte level vocabulary with ids 0 to 255, plus the chat markers the
@@ -248,7 +266,8 @@ mod tests {
     #[test]
     fn without_merges_the_encoder_is_one_token_per_byte() {
         let vocab = synthetic_vocab(true, true);
-        let encoder = Encoder::from_merges(&vocab, None).expect("the markers exist");
+        let encoder =
+            Encoder::from_merges(&vocab, Architecture::Llama, None).expect("the markers exist");
         let ids = encoder
             .encode(&vocab, "ab c")
             .expect("every byte has a token");
@@ -264,13 +283,14 @@ mod tests {
         // The guest root of a host run has no merges file, so the constructor
         // falls back; when RABBIT_INFER_ROOT names a checkpoint it selects the
         // merge encoder instead. Both are a valid encoder for this vocabulary.
-        assert!(Encoder::new(&vocab).is_ok());
+        assert!(Encoder::new(&vocab, Architecture::Llama).is_ok());
     }
 
     #[test]
     fn with_merges_the_encoder_uses_the_merge_table() {
         let vocab = synthetic_vocab(true, true);
-        let encoder = Encoder::from_merges(&vocab, Some(MERGES)).expect("the merges parse");
+        let encoder = Encoder::from_merges(&vocab, Architecture::Llama, Some(MERGES))
+            .expect("the merges parse");
         let ids = encoder
             .encode(&vocab, "ab c")
             .expect("every piece has a token");
@@ -280,7 +300,8 @@ mod tests {
     #[test]
     fn puts_the_marker_ids_where_the_text_has_the_markers() {
         let vocab = synthetic_vocab(true, true);
-        let encoder = Encoder::from_merges(&vocab, None).expect("the markers exist");
+        let encoder =
+            Encoder::from_merges(&vocab, Architecture::Llama, None).expect("the markers exist");
         let ids = encoder
             .encode(&vocab, &format!("a{IM_START}b{IM_END}c"))
             .expect("the prompt encodes");
@@ -295,7 +316,8 @@ mod tests {
     #[test]
     fn a_missing_marker_is_encoded_as_its_bytes() {
         let vocab = synthetic_vocab(true, false);
-        let encoder = Encoder::from_merges(&vocab, None).expect("the byte table is complete");
+        let encoder = Encoder::from_merges(&vocab, Architecture::Llama, None)
+            .expect("the byte table is complete");
         let ids = encoder
             .encode(&vocab, &format!("a{IM_END}b"))
             .expect("the prompt encodes");
@@ -310,11 +332,37 @@ mod tests {
     #[test]
     fn the_merge_encoder_keeps_the_marker_ids_between_merged_pieces() {
         let vocab = synthetic_vocab(true, true);
-        let encoder = Encoder::from_merges(&vocab, Some(MERGES)).expect("the merges parse");
+        let encoder = Encoder::from_merges(&vocab, Architecture::Llama, Some(MERGES))
+            .expect("the merges parse");
         let ids = encoder
             .encode(&vocab, &format!("ab{IM_START} c"))
             .expect("the prompt encodes");
         assert_eq!(ids, [258, 256, 259]);
+    }
+
+    #[test]
+    fn qwen3_refuses_a_missing_marker_or_merges() {
+        for (start, end, merges) in [
+            (false, true, Some(MERGES)),
+            (true, false, Some(MERGES)),
+            (true, true, None),
+        ] {
+            let vocab = synthetic_vocab(start, end);
+            assert!(Encoder::from_merges(&vocab, Architecture::Qwen3, merges).is_err());
+        }
+    }
+
+    #[test]
+    fn qwen3_splits_with_the_qwen2_pre_tokenizer() {
+        let vocab = synthetic_vocab(true, true);
+        let merges: &[u8] = b"1 1\n";
+        let encoder = Encoder::from_merges(&vocab, Architecture::Qwen3, Some(merges))
+            .expect("the markers and the merges exist");
+        // Qwen2 splits every digit, so the merge never joins the two.
+        let ids = encoder
+            .encode(&vocab, &format!("{IM_START}11"))
+            .expect("the prompt encodes");
+        assert_eq!(ids, [256, byte_id(b'1'), byte_id(b'1')]);
     }
 
     #[test]
@@ -324,7 +372,8 @@ mod tests {
             rabbit_infer::chat::missing_markers(&vocab),
             vec![IM_START, IM_END]
         );
-        let encoder = Encoder::from_merges(&vocab, None).expect("the byte table is complete");
+        let encoder = Encoder::from_merges(&vocab, Architecture::Llama, None)
+            .expect("the byte table is complete");
         let ids = encoder
             .encode(&vocab, &format!("x{IM_START}{IM_END}"))
             .expect("the prompt encodes");

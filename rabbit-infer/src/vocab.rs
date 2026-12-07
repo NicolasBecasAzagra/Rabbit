@@ -17,9 +17,14 @@
 //! bytes and counted in [`Decoded::outside_alphabet`], which keeps a special
 //! token visible and makes the fallback explicit in the log.
 //!
+//! A Qwen3 checkpoint keeps its added tokens, such as `<|im_start|>`, out of
+//! `vocab.json`: [`Vocab::add_tokens`] reads them from `tokenizer_config.json`.
+//!
 //! Token strings live in one buffer with `(start, end)` offsets. A real
 //! vocabulary has tens of thousands of entries; one allocation per string would
 //! exhaust a kernel's fixed user mapping table long before the model runs.
+
+use core::cmp::Reverse;
 
 use crate::error::{Error, Result};
 use crate::json::Scanner;
@@ -29,6 +34,7 @@ use crate::json::Scanner;
 pub struct Vocab {
     text: String,
     tokens: Vec<Option<(usize, usize)>>,
+    added: Vec<u32>,
 }
 
 impl Vocab {
@@ -44,7 +50,11 @@ impl Vocab {
         scanner.skip_whitespace();
         if scanner.peek() == Some(b'}') {
             scanner.expect(b'}')?;
-            return Ok(Self { text, tokens });
+            return Ok(Self {
+                text,
+                tokens,
+                added: Vec::new(),
+            });
         }
 
         loop {
@@ -75,7 +85,81 @@ impl Vocab {
         if !scanner.at_end() {
             return Err(Error::new("vocab: trailing bytes after the object"));
         }
-        Ok(Self { text, tokens })
+        Ok(Self {
+            text,
+            tokens,
+            added: Vec::new(),
+        })
+    }
+
+    /// Add the tokens of the `added_tokens_decoder` of a
+    /// `tokenizer_config.json`.
+    ///
+    /// Each one takes its own id, and the encoder splits a text on it before
+    /// the merges run. A config without any, or one that gives a taken id
+    /// another string, is an error.
+    pub fn add_tokens(&mut self, tokenizer_config: &[u8]) -> Result<()> {
+        let mut added = Vec::new();
+        members(&mut Scanner::new(tokenizer_config), |key, scanner| {
+            if key != "added_tokens_decoder" {
+                return scanner.skip_value();
+            }
+            members(scanner, |id, scanner| {
+                let id: u32 = id
+                    .parse()
+                    .map_err(|_| Error::new(format!("vocab: added token id {id:?}")))?;
+                let mut content = String::new();
+                members(scanner, |key, scanner| {
+                    if key != "content" {
+                        return scanner.skip_value();
+                    }
+                    content = scanner.parse_string()?;
+                    Ok(())
+                })?;
+                added.push((id, content));
+                Ok(())
+            })
+        })?;
+        if added.is_empty() {
+            return Err(Error::new(
+                "vocab: tokenizer_config.json has no added token",
+            ));
+        }
+        for (id, content) in added {
+            if content.is_empty() {
+                return Err(Error::new(format!("vocab: added token {id} is empty")));
+            }
+            let index = id as usize;
+            if self.tokens.len() <= index {
+                self.tokens.resize(index + 1, None);
+            }
+            match self.token(id) {
+                Some(token) if token != content => {
+                    return Err(Error::new(format!("vocab: duplicate token id {id}")));
+                }
+                Some(_) => {}
+                None => {
+                    let start = self.text.len();
+                    self.text.push_str(&content);
+                    self.tokens[index] = Some((start, self.text.len()));
+                }
+            }
+            self.added.push(id);
+        }
+        Ok(())
+    }
+
+    /// The first added token in `text`, as its byte range and its id. The
+    /// longest one wins at one position.
+    pub(crate) fn next_added(&self, text: &str) -> Option<(usize, usize, u32)> {
+        self.added
+            .iter()
+            .filter_map(|&id| {
+                let token = self.token(id)?;
+                let start = text.find(token)?;
+                Some((start, start + token.len(), id))
+            })
+            .min_by_key(|&(start, end, _)| (start, Reverse(end)))
     }
 
     /// Number of ids the map covers, including a gap for a missing id.
@@ -196,6 +280,34 @@ impl Vocab {
             }
         }
         true
+    }
+}
+
+/// Read one JSON object and hand every member to `member`, which has to
+/// consume the value.
+fn members(
+    scanner: &mut Scanner<'_>,
+    mut member: impl FnMut(&str, &mut Scanner<'_>) -> Result<()>,
+) -> Result<()> {
+    scanner.skip_whitespace();
+    scanner.expect(b'{')?;
+    scanner.skip_whitespace();
+    if scanner.peek() == Some(b'}') {
+        return scanner.expect(b'}');
+    }
+    loop {
+        scanner.skip_whitespace();
+        let key = scanner.parse_string()?;
+        scanner.skip_whitespace();
+        scanner.expect(b':')?;
+        scanner.skip_whitespace();
+        member(&key, scanner)?;
+        scanner.skip_whitespace();
+        match scanner.bump()? {
+            b',' => continue,
+            b'}' => return Ok(()),
+            _ => return Err(Error::new("vocab: expected ',' or '}'")),
+        }
     }
 }
 
@@ -368,6 +480,33 @@ mod tests {
     #[test]
     fn rejects_a_duplicate_id() {
         assert!(Vocab::parse(br#"{"a":0,"b":0}"#).is_err());
+    }
+
+    #[test]
+    fn an_added_token_has_an_id_a_text_and_its_bytes() {
+        let mut vocab = Vocab::parse(br#"{"a":0,"b":1}"#).unwrap();
+        vocab
+            .add_tokens(
+                br#"{"x":[1],"added_tokens_decoder":{"2":{"content":"<s>","special":true}}}"#,
+            )
+            .unwrap();
+        assert!(vocab.covers(3));
+        assert_eq!(vocab.find_token("<s>"), Some(2));
+        assert_eq!(vocab.decode(&[0, 2]).unwrap().bytes, b"a<s>");
+        assert_eq!(vocab.next_added("ab<s>"), Some((2, 5, 2)));
+    }
+
+    #[test]
+    fn rejects_added_tokens_that_are_missing_or_clash() {
+        for config in [
+            &br#"{}"#[..],
+            br#"{"added_tokens_decoder":{}}"#,
+            br#"{"added_tokens_decoder":{"0":{"content":"b"}}}"#,
+            br#"{"added_tokens_decoder":{"1":{"special":true}}}"#,
+        ] {
+            let mut vocab = Vocab::parse(br#"{"a":0}"#).unwrap();
+            assert!(vocab.add_tokens(config).is_err(), "{config:?}");
+        }
     }
 
     #[test]

@@ -537,7 +537,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     let (policy, wire) = manifest_of(endpoint)?;
 
     let mut server = Server::open()?;
-    let encoder = encode::Encoder::new(server.vocab())?;
+    let encoder = encode::Encoder::new(server.vocab(), server.architecture())?;
     // The policy goes in here, the earliest safe point. The kernel refuses
     // every open outside the read root `/agent` once it has the policy, and
     // the startup opens files elsewhere: `/net.conf` was read before `run`,

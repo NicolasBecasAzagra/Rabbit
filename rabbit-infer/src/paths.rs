@@ -35,6 +35,9 @@ pub const CONFIG_PATH: &str = "/config.json";
 /// Merges path in the initramfs root.
 pub const MERGES_PATH: &str = "/merges.txt";
 
+/// Tokenizer config path in the initramfs root, read for a Qwen3 model.
+pub const TOKENIZER_CONFIG_PATH: &str = "/tokenizer_config.json";
+
 /// Optional file that holds the one word of a requested code path.
 pub const INFER_PATH_PATH: &str = "/infer.path";
 
@@ -56,6 +59,8 @@ pub struct Paths {
     pub config: String,
     /// `merges.txt` under the root.
     pub merges: String,
+    /// `tokenizer_config.json` under the root.
+    pub tokenizer_config: String,
     /// `infer.path` under the root, the optional request of a code path.
     pub infer_path: String,
 }
@@ -70,6 +75,7 @@ impl Paths {
             vocab: VOCAB_PATH.to_string(),
             config: CONFIG_PATH.to_string(),
             merges: MERGES_PATH.to_string(),
+            tokenizer_config: TOKENIZER_CONFIG_PATH.to_string(),
             infer_path: INFER_PATH_PATH.to_string(),
         }
     }
@@ -83,6 +89,7 @@ impl Paths {
             vocab: format!("{root}{separator}vocab.json"),
             config: format!("{root}{separator}config.json"),
             merges: format!("{root}{separator}merges.txt"),
+            tokenizer_config: format!("{root}{separator}tokenizer_config.json"),
             infer_path: format!("{root}{separator}infer.path"),
             root,
         }
@@ -182,7 +189,7 @@ fn resolve_from(value: Option<OsString>) -> Result<(Paths, &'static str)> {
 mod tests {
     use super::{
         choose_model, parse_path_request, resolve_from, ModelChoice, NoModel, Paths, CONFIG_PATH,
-        GGUF_PATH, INFER_PATH_PATH, MERGES_PATH, MODEL_PATH, VOCAB_PATH,
+        GGUF_PATH, INFER_PATH_PATH, MERGES_PATH, MODEL_PATH, TOKENIZER_CONFIG_PATH, VOCAB_PATH,
     };
     use crate::matvec::Path;
     use std::ffi::OsString;
@@ -222,6 +229,7 @@ mod tests {
         assert_eq!(paths.vocab, VOCAB_PATH);
         assert_eq!(paths.config, CONFIG_PATH);
         assert_eq!(paths.merges, MERGES_PATH);
+        assert_eq!(paths.tokenizer_config, TOKENIZER_CONFIG_PATH);
     }
 
     #[test]
@@ -231,6 +239,10 @@ mod tests {
         assert_eq!(paths.vocab, "/models/smollm2/vocab.json");
         assert_eq!(paths.config, "/models/smollm2/config.json");
         assert_eq!(paths.merges, "/models/smollm2/merges.txt");
+        assert_eq!(
+            paths.tokenizer_config,
+            "/models/smollm2/tokenizer_config.json"
+        );
         let trailing = Paths::under("/models/smollm2/".to_string());
         assert_eq!(trailing.model, "/models/smollm2/model.safetensors");
     }
