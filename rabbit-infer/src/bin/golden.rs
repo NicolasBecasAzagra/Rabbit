@@ -5,7 +5,17 @@
 //! rabbit-infer-golden [--emulate-llama] MODEL.gguf STEPS PROMPTS.txt [GOLDEN.json]
 //! rabbit-infer-golden --compare RUN.json GOLDEN.json [--cap float|quantized]
 //! rabbit-infer-golden --verify-tensors MODEL.gguf REFERENCE.json
+//! rabbit-infer-golden --root MODEL_DIR STEPS [--prompts PROMPTS.txt] [--logits OUT.bin]
 //! ```
+//!
+//! The last form decodes a model root with `model.safetensors` as the runtime
+//! does, for a golden value made on the host: the same files, the prompt of
+//! `config.json` (or the prompts of `--prompts`), at most `STEPS` greedy tokens,
+//! stopped by an end of sequence id. It prints one
+//! `ROOT prompt=<n> prompt_ids=<ids> tokens=<ids>` line per prompt, and with
+//! `--logits` writes the logits each token was chosen from, one row of the
+//! vocabulary of the model per token as little endian `f32`. It never asks the
+//! machine to power off, which the runtime does when it leaves.
 //!
 //! The first form loads the GGUF file, decodes `STEPS` greedy tokens after each
 //! prompt of `PROMPTS.txt` (one prompt per line, the token ids separated by
@@ -57,15 +67,19 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use rabbit_infer::config::{Architecture, Config};
 use rabbit_infer::error::{Error, Result};
 use rabbit_infer::golden_compare::{self, Document, Report, Weights};
 use rabbit_infer::model::{Model, ModelFile};
+use rabbit_infer::paths::Paths;
 use rabbit_infer::tensor_verify;
+use rabbit_infer::vocab::Vocab;
 
 const USAGE: &str =
     "usage: rabbit-infer-golden [--emulate-llama] MODEL.gguf STEPS PROMPTS.txt [GOLDEN.json]\n       \
                      rabbit-infer-golden --compare RUN.json GOLDEN.json [--cap float|quantized]\n       \
-                     rabbit-infer-golden --verify-tensors MODEL.gguf REFERENCE.json";
+                     rabbit-infer-golden --verify-tensors MODEL.gguf REFERENCE.json\n       \
+                     rabbit-infer-golden --root MODEL_DIR STEPS [--prompts PROMPTS.txt] [--logits OUT.bin]";
 
 /// The last component of a path, for the summary line.
 fn base_name(path: &str) -> &str {
@@ -152,6 +166,76 @@ fn verify_tensors(model_path: &str, reference_path: &str) -> Result<ExitCode> {
     })
 }
 
+fn join(ids: &[u32]) -> String {
+    ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// Decode the model root `root` as the runtime does.
+fn decode_root(
+    root: &str,
+    steps: usize,
+    prompts_path: Option<&str>,
+    logits_path: Option<&str>,
+) -> Result<()> {
+    let paths = Paths::under(root.to_string());
+    let mut config = Config::parse(read(&paths.config)?.as_bytes())?;
+    if std::path::Path::new(&paths.generation_config).exists() {
+        config.read_generation_config(read(&paths.generation_config)?.as_bytes())?;
+    }
+    let file = ModelFile::open(&paths.model)?;
+    let model = Model::new(&file, &config)?;
+    let mut vocab = Vocab::parse(read(&paths.vocab)?.as_bytes())?;
+    if config.architecture == Architecture::Qwen3 {
+        vocab.add_tokens(
+            read(&paths.tokenizer_config)?.as_bytes(),
+            model.dims().vocab,
+        )?;
+    }
+    let prompts = match prompts_path {
+        Some(path) => golden_compare::parse_prompts(&read(path)?)?,
+        None => vec![config
+            .prompt_ids
+            .clone()
+            .ok_or_else(|| Error::new("config.json has no prompt_ids, give --prompts"))?],
+    };
+    if prompts.is_empty() {
+        return Err(Error::new("no prompt to decode"));
+    }
+    let mut logits = match logits_path {
+        Some(path) => Some(std::io::BufWriter::new(std::fs::File::create(path)?)),
+        None => None,
+    };
+    for (index, prompt) in prompts.iter().enumerate() {
+        let mut session = model.session(prompt.len() + steps)?;
+        for &token in prompt {
+            session.forward(token)?;
+        }
+        let mut tokens = Vec::with_capacity(steps);
+        loop {
+            let token = session.sample_below(vocab.token_count())?;
+            if let Some(out) = logits.as_mut() {
+                for value in session.logits() {
+                    out.write_all(&value.to_le_bytes())?;
+                }
+            }
+            tokens.push(token);
+            if tokens.len() == steps || config.is_eos(token) {
+                break;
+            }
+            session.forward(token)?;
+        }
+        println!(
+            "ROOT prompt={index} prompt_ids={} tokens={}",
+            join(prompt),
+            join(&tokens)
+        );
+    }
+    if let Some(mut out) = logits {
+        out.flush()?;
+    }
+    Ok(())
+}
+
 fn run(arguments: &[String]) -> Result<ExitCode> {
     let emulate = arguments
         .iter()
@@ -170,6 +254,20 @@ fn run(arguments: &[String]) -> Result<ExitCode> {
     };
     if cap.is_some() && arguments.first().map(String::as_str) != Some("--compare") {
         return Err(Error::new(format!("--cap is only for --compare\n{USAGE}")));
+    }
+    if arguments.first().map(String::as_str) == Some("--root") && !emulate {
+        let prompts = take_option(&mut arguments, "--prompts")?;
+        let logits = take_option(&mut arguments, "--logits")?;
+        let [_, root, steps] = arguments.as_slice() else {
+            return Err(Error::new(USAGE));
+        };
+        let steps = steps
+            .parse::<usize>()
+            .ok()
+            .filter(|&steps| steps > 0)
+            .ok_or_else(|| Error::new("STEPS must be a positive number"))?;
+        decode_root(root, steps, prompts.as_deref(), logits.as_deref())?;
+        return Ok(ExitCode::SUCCESS);
     }
     match arguments.as_slice() {
         [flag, model_path, reference_path] if flag == "--verify-tensors" && !emulate => {

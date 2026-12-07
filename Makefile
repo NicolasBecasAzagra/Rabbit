@@ -128,13 +128,15 @@ HTTP_DIR := rabbit-http
 QEMU ?= qemu-system-x86_64
 # Number of processors for the multiprocessor boot.
 SMP ?= 4
-QEMU_FLAGS := -M q35 -m 512M \
+# Memory of the guest. Empty means the default of the boot target.
+QEMU_MEM ?=
+QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-kernel $(KERNEL) \
 	-display none -monitor none -no-reboot \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-smp test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-smp test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -261,7 +263,7 @@ agent-net-initramfs: agent
 	EXTRA_DIR=$(AGENT_NET_STAGE) bench/mkinitramfs.sh $(AGENT_NET_INITRAMFS) $(AGENT_ELF)
 
 run-infer: infer-initramfs build
-	@$(QEMU) -M q35 -m 512M \
+	@$(QEMU) -M q35 -m $(or $(QEMU_MEM),512M) \
 		-kernel $(KERNEL) -initrd $(INFER_INITRAMFS) \
 		-append console=ttyS0 \
 		-display none -monitor none -no-reboot \
@@ -272,6 +274,82 @@ run-infer: infer-initramfs build
 	else \
 		echo "unexpected QEMU exit status $$status"; exit $$status; \
 	fi
+
+# The runtime with a Qwen3 model root in the Q8 format, which `make quantize`
+# writes from the checkpoint of bench/fetch-qwen3.sh. The archive holds a copy
+# of the weights, so it and its temporary files stay under TARGET_DIR.
+QWEN3_MODEL_DIR ?= $(TARGET_DIR)/model-qwen3-q8
+QWEN3_TOKENIZER_DIR ?= $(HOME)/.cache/rabbit/qwen3-tokenizer
+QWEN3_DIR ?= $(TARGET_DIR)/infer-qwen3
+QWEN3_CPU ?= Skylake-Client
+QWEN3_INITRAMFS = $(QWEN3_DIR)/initramfs.cpio
+QWEN3_LOG = $(QWEN3_DIR)/serial.log
+QWEN3_FILES := config.json generation_config.json vocab.json tokenizer_config.json model.safetensors
+
+infer-qwen3-initramfs: infer
+	@$(MAKE) --no-print-directory infer-qwen3-archive
+
+# The archive alone, with the runtime that is already built.
+infer-qwen3-archive:
+	@for file in $(QWEN3_FILES); do \
+		test -f "$(QWEN3_MODEL_DIR)/$$file" || { echo "infer-qwen3: $(QWEN3_MODEL_DIR)/$$file is missing"; exit 1; }; \
+	done
+	mkdir -p "$(QWEN3_DIR)/stage" "$(QWEN3_DIR)/tmp"
+	for file in $(QWEN3_FILES); do ln -sf "$(abspath $(QWEN3_MODEL_DIR))/$$file" "$(QWEN3_DIR)/stage/$$file"; done
+	TMPDIR="$(QWEN3_DIR)/tmp" EXTRA_DIR="$(QWEN3_DIR)/stage" bench/mkinitramfs.sh $(QWEN3_INITRAMFS) $(INFER_ELF)
+
+infer-qwen3: build infer-qwen3-initramfs
+	@$(MAKE) --no-print-directory infer-qwen3-run
+
+# The boot and its gates alone, on the archive that was built. The weights have
+# to be pinned, with large pages.
+infer-qwen3-run:
+	@$(QEMU) -M q35 -cpu $(QWEN3_CPU) -m $(or $(QEMU_MEM),6G) \
+		-kernel $(KERNEL) -initrd $(QWEN3_INITRAMFS) \
+		-append console=ttyS0 \
+		-display none -monitor none -no-reboot \
+		-serial file:$(QWEN3_LOG) \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	tr -d '\r' < $(QWEN3_LOG); \
+	if [ $$status -ne 33 ]; then \
+		echo "unexpected QEMU exit status $$status"; exit 1; \
+	fi; \
+	if ! tr -d '\r' < $(QWEN3_LOG) | grep -qx 'INFER OK'; then \
+		echo "infer-qwen3: no INFER OK line"; exit 1; \
+	fi; \
+	if ! tr -d '\r' < $(QWEN3_LOG) | grep -Eq '^INFER pinned bytes=[1-9][0-9]* .*large_blocks=[1-9]'; then \
+		echo "infer-qwen3: the weights were not pinned with large blocks"; exit 1; \
+	fi; \
+	echo "infer-qwen3 OK (QEMU exit status 33)"
+
+# The same boot with a synthetic model of the Qwen3 layout, 16 of the 28 layers,
+# about 1.2 GB in Q8, and the real tokenizer files. The golden tokens are decoded
+# on the host from the same files and written into config.json, so the guest
+# fails on any other token. The BF16 source of about 2.3 GB stays in BIG_DIR.
+BIG_DIR ?= $(TARGET_DIR)/infer-big-dummy
+BIG_SHAPE := --hidden 2048 --layers 16 --heads 16 --kv-heads 8 --ffn 6144 --vocab 151936
+
+infer-big-dummy: build
+	$(CARGO) run --release --manifest-path $(INFER_DIR)/Cargo.toml \
+		--target $(HOST_TARGET) --target-dir $(TARGET_DIR)/infer-host \
+		--bin rabbit-infer-gen -- --out $(BIG_DIR)/bf16 --qwen3 $(BIG_SHAPE)
+	cp $(QWEN3_TOKENIZER_DIR)/vocab.json $(QWEN3_TOKENIZER_DIR)/merges.txt \
+		$(QWEN3_TOKENIZER_DIR)/tokenizer_config.json $(BIG_DIR)/bf16/
+	$(MAKE) --no-print-directory quantize QUANT_BITS=8 QUANT_IN=$(BIG_DIR)/bf16 QUANT_OUT=$(BIG_DIR)/q8
+	$(CARGO) run --release --manifest-path $(INFER_DIR)/Cargo.toml \
+		--target $(HOST_TARGET) --target-dir $(TARGET_DIR)/infer-host \
+		--bin rabbit-infer-golden -- --root $(BIG_DIR)/q8 8 > $(BIG_DIR)/golden.txt
+	tokens=$$(sed -n 's/^ROOT .* tokens=//p' $(BIG_DIR)/golden.txt); test -n "$$tokens" && \
+		sed "s/}$$/,\"expected_tokens\":[$$tokens]}/" $(BIG_DIR)/q8/config.json > $(BIG_DIR)/config.json && \
+		mv $(BIG_DIR)/config.json $(BIG_DIR)/q8/config.json
+	$(MAKE) --no-print-directory infer-qwen3-archive QWEN3_MODEL_DIR=$(BIG_DIR)/q8 QWEN3_DIR=$(BIG_DIR)
+	$(MAKE) --no-print-directory infer-qwen3-run QWEN3_DIR=$(BIG_DIR) QEMU_MEM=$(or $(QEMU_MEM),3G)
+	@native=$$(sed -n 's/^ROOT .* tokens=//p' $(BIG_DIR)/golden.txt); \
+	guest=$$(tr -d '\r' < $(BIG_DIR)/serial.log | sed -n 's/^INFER tokens //p' | tr ' ' ','); \
+	if [ "$$guest" != "$$native" ]; then \
+		echo "infer-big-dummy: guest tokens $$guest differ from native tokens $$native"; exit 1; \
+	fi; \
+	echo "infer-big-dummy OK: guest tokens equal native tokens $$native"
 
 # The self-check of the vector kernels and of the decoder on every path. It is
 # a second program of the inference crate, packed alone into an initramfs of
@@ -534,7 +612,7 @@ run-uefi: uefi
 # The multiprocessor boot. The kernel finds the processors in the ACPI table
 # and starts them, so this is the only way to exercise that path.
 run-smp: build
-	@$(QEMU) -M q35 -cpu Skylake-Client -smp $(SMP) -m 512M \
+	@$(QEMU) -M q35 -cpu Skylake-Client -smp $(SMP) -m $(or $(QEMU_MEM),512M) \
 		-kernel $(KERNEL) \
 		-display none -monitor none -no-reboot \
 		-serial stdio \
