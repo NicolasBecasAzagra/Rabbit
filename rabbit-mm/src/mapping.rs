@@ -115,6 +115,17 @@ impl Mapping {
             .checked_add(offset)?
             .checked_add(address.checked_sub(self.base)?)
     }
+
+    /// The part of the record from `base` on, which must lie inside it. A file
+    /// record starts that much further into its file.
+    fn tail(mut self, base: u64) -> Self {
+        if let MappingKind::File { offset, .. } = &mut self.kind {
+            *offset = offset.saturating_add(base - self.base);
+        }
+        self.length = self.end() - base;
+        self.base = base;
+        self
+    }
 }
 
 /// Why the table refused an edit.
@@ -239,11 +250,7 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
                     length: base - mapping.base,
                     ..mapping
                 };
-                let right = Mapping {
-                    base: end,
-                    length: mapping_end - end,
-                    ..mapping
-                };
+                let right = mapping.tail(end);
                 self.slots[index] = Some(left);
                 let Some(free_index) = self.slots.iter().position(|slot| slot.is_none()) else {
                     // The capacity check above guarantees a slot; keeping the
@@ -258,11 +265,7 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
                     ..mapping
                 });
             } else {
-                self.slots[index] = Some(Mapping {
-                    base: end,
-                    length: mapping_end - end,
-                    ..mapping
-                });
+                self.slots[index] = Some(mapping.tail(end));
             }
         }
         Ok(())
@@ -340,12 +343,7 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
             let Some(free_slot) = self.slots.iter_mut().find(|slot| slot.is_none()) else {
                 return Err(MappingError::Full);
             };
-            let right = Mapping {
-                base: point,
-                length: mapping.end() - point,
-                ..mapping
-            };
-            *free_slot = Some(right);
+            *free_slot = Some(mapping.tail(point));
             self.slots[index] = Some(Mapping {
                 length: point - mapping.base,
                 ..mapping
@@ -536,6 +534,30 @@ mod tests {
         table
             .protect(0x1000, 0x2000, 0x1)
             .expect("read stays valid");
+    }
+
+    #[test]
+    fn a_cut_file_mapping_keeps_the_file_offset_of_each_page() {
+        let file = Mapping::file(0x4000, 6 * PAGE, 0x1, 0x20_0000, 0x3000);
+        type Cut = fn(&mut MappingTable<8>) -> Result<(), MappingError>;
+        let cuts: [(Cut, u64); 4] = [
+            (|table| table.remove_range(0x4000, 0x6000), 0x6000),
+            (|table| table.remove_range(0x5000, 0x6000), 0x7000),
+            (|table| table.protect(0x6000, 0x8000, 0x1), 0x8000),
+            (|table| table.advise(0x6000, 0x8000, true), 0x6000),
+        ];
+        for (cut, address) in cuts {
+            let mut table = MappingTable::<8>::new();
+            table.insert(file).expect("record fits");
+            cut(&mut table).expect("range fits");
+            assert_eq!(
+                table
+                    .find(address)
+                    .and_then(|mapping| mapping.file_physical(address)),
+                file.file_physical(address),
+                "{address:#x}"
+            );
+        }
     }
 
     #[test]
