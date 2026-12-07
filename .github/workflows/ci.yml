@@ -653,6 +653,28 @@ jobs:
           grep -qxF "USER OK exit=0" initramfs-boot.log
           grep -qxF "Rabbit: boot OK" initramfs-boot.log
 
+      - name: Boot the user program from the initramfs
+        run: |
+          # The check of the user program on a file mapping needs a file, so
+          # the program boots here from an archive that holds it.
+          sh bench/mkinitramfs.sh "$RUNNER_TEMP/userland.cpio" \
+            rabbit-userland/rabbit-userland.elf
+          set +e
+          timeout 60 qemu-system-x86_64 -M q35 -m 512M \
+            -kernel "$(make -s print-kernel-path)" \
+            -initrd "$RUNNER_TEMP/userland.cpio" \
+            -display none -monitor none -no-reboot \
+            -serial file:userland.log \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          status=$?
+          echo "QEMU exit status: $status"
+          set -e
+          cat userland.log
+          test "$status" -eq 33
+          tr -d '\r' < userland.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > userland-boot.log
+          grep -qxF "VM FILE OK" userland-boot.log
+          grep -qxF "USER OK exit=0" userland-boot.log
+
       - name: Boot the inference runtime in the guest
         run: |
           # The runtime serves a model from the initramfs and prints the
