@@ -28,6 +28,10 @@ output=${1:-"$repo/artifacts"}
 mkdir -p "$output"
 # The build runs inside the tree, so a relative directory is resolved here.
 output=$(CDPATH= cd -- "$output" && pwd)
+# The banner of the kernel carries who built it and where, and it is in every
+# serial log that is published.
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-rabbit}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-rig}"
 ref=${LINUX_REF:-v7.3}
 tree=${LINUX_TREE:-"$repo/artifacts/linux"}
 
