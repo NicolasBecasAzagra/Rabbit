@@ -226,8 +226,10 @@ The tests of the deriver run with `python3 -m unittest discover -s bench/kvm`.
 
 Issue 31: Qwen3-1.7B in the Q8 format on Rabbit under KVM, its weights mapped
 with large pages and locked, and the agent probe of issue 14. One session on one
-rented host. All the durations and sizes in this section are estimates: none of
-it has run on a KVM host yet.
+rented host. It ran once, on 2026-12-13, and
+[its results](../results/qwen3-kvm/README.md) took a few minutes of session time.
+The durations and sizes in this section are the estimates and time boxes written
+before that run.
 
 ### What the owner does
 

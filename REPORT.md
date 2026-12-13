@@ -643,6 +643,51 @@ below.
 * **The runtime was written for the kernel to be measured.** The tokens per second
   that a real inference stack reaches on this processor are not measured here.
 
+## Results: a model of 1.7 billion parameters, under KVM
+
+Issue 31 asked for a model of at least one billion parameters, its weights
+mapped with large pages and locked, and for the probe of issue 14 with it. The
+data and the raw logs are in
+[`bench/results/qwen3-kvm/`](bench/results/qwen3-kvm/README.md).
+
+`Qwen/Qwen3-1.7B` in the Q8 format (1.83 GB) boots on Rabbit on one bare metal
+AMD Ryzen 5 PRO 3600 host, one virtual processor, 6 GiB, five boots of five:
+
+| measure | median | range |
+|---|---|---|
+| tokens per second, over seven tokens | 4.74 | 4.68 to 4.74 |
+| time to the first token | 1062 ms | 1059 to 1073 ms |
+| load, first line of the runtime to the pin, host clock | 1.2 s | 1.2 s |
+| resident memory of the runtime | 1.83 GB | same in every boot |
+| large pages that hold the weights | 870 | same in every boot |
+
+The weights are not used in place. The runtime maps the file and locks it, and
+the kernel copies each whole 2 MiB block once into a large page. The original
+stays in the initramfs, so the weights take twice their size in the guest, and
+the resident memory above does not count the original.
+
+The tokens of the guest equal those of the same runtime code run natively on the
+host, which is not an independent check. Against PyTorch with the checkpoint in
+`float32`, the first choice of the Q8 decode is the same in 23 of 24 steps.
+
+**The probe.** It runs in PyTorch on the host, not on Rabbit, and the answer of
+the tool is a fixture:
+
+| weights | step 1 | step 2 | outcome |
+|---|---|---|---|
+| `float32` | `http_get` | `done` with the status and the body | done |
+| linear layers rounded to 8 bits | `http_get` | `done` with the status and the body | done |
+
+The 135 million parameter model repeated its call and never reached `done`. This
+probe says that Qwen3-1.7B chooses `done`; it does not say that the agent
+completes a task on Rabbit, which issue 14 still asks for.
+
+**What this does not show.** There is no reference kernel in this session, so
+nothing here ranks Rabbit against Linux. It is one host, one session, one virtual
+processor and seven generated tokens. The governor of the host was `schedutil`,
+not the `performance` of the earlier KVM datasets, so the absolute figures are not
+comparable with them.
+
 ## The tool policy enforced by the kernel
 
 ### The question and the setup
