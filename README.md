@@ -201,8 +201,9 @@ the milestone v0.8.
 Everything in the table is implemented, verified on the host and asserted in
 the continuous integration. One commit per milestone. What is not in the table
 is in [the open milestones](https://github.com/NicolasBecasAzagra/Rabbit/milestones),
-and the agent does not close a task yet: the model of 135 million parameters
-repeats a call it has already made ([issue 14](https://github.com/NicolasBecasAzagra/Rabbit/issues/14)).
+and the agent closes one task with Qwen3-1.7B, calling a tool and then `done`
+([issue 14](https://github.com/NicolasBecasAzagra/Rabbit/issues/14)): under KVM on one host, about 3%
+slower than on Linux ([the report](REPORT.md#results-the-agent-finishes-a-task-under-kvm)).
 
 | Milestone | What it delivers | State |
 |---|---|---|
@@ -241,7 +242,7 @@ criteria.
 | Milestone | Issues | Why it is next |
 |---|---|---|
 | **v0.8 Policy hardening** | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21), [#22](https://github.com/NicolasBecasAzagra/Rabbit/issues/22), [#23](https://github.com/NicolasBecasAzagra/Rabbit/issues/23), [#24](https://github.com/NicolasBecasAzagra/Rabbit/issues/24), [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25) | The gaps the policy report names: `bind`, the copies of user memory, the descriptors open before the install, the log of denials, and the same tables on a kernel with Landlock ABI 10. |
-| **v0.5 An agent that finishes** | [#14](https://github.com/NicolasBecasAzagra/Rabbit/issues/14), [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) | A checkpoint that closes the conversation, and the tools that need a writable file system: `write_file` and `list_dir`. |
+| **v0.5 An agent that finishes** | [#14](https://github.com/NicolasBecasAzagra/Rabbit/issues/14), [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) | A checkpoint that closes the conversation (done, on one task), and the tools that need a writable file system: `write_file` and `list_dir`. |
 | **v0.6 Reach the world** | [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18), [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19) | The model context protocol, so the agent works with the clients people already have, and TLS, because almost every API people call is HTTPS. |
 | **v0.9 Real hardware** | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) | Every number so far comes from an emulator. A UEFI entry, a disk driver and a first boot on a named machine are what turn the kernel from an experiment into an operating system. |
 | **v0.10 Fast on the CPU** | [#29](https://github.com/NicolasBecasAzagra/Rabbit/issues/29), [#30](https://github.com/NicolasBecasAzagra/Rabbit/issues/30), [#31](https://github.com/NicolasBecasAzagra/Rabbit/issues/31) | SSE2 and AVX2 kernels for the Q8 and Q4 formats, checked bit for bit against the scalar path (written, tested and measured on KVM on one host: 2.8 to 5.6 times the scalar path, and a tie with mainline on the same path; AVX-512 is [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39)), the GGUF format and models of one billion parameters or more, which are the smallest that may finish the tasks of the agent (Qwen3-1.7B runs under KVM on one host, its weights copied into large pages and locked, and a probe in PyTorch on that host says it calls `done`: [the dataset](bench/results/qwen3-kvm/README.md)). |
