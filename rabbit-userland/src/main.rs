@@ -13,7 +13,10 @@
 //! that the break stops at a fixed mapping. It prints `VM OK`, or `VM FAIL` and
 //! exits 1. In a boot with an initramfs it also checks that a file mapping at an
 //! offset shows the file from there, and prints `VM FILE OK`; without one it
-//! prints `VM FILE SKIP no-initramfs`.
+//! prints `VM FILE SKIP no-initramfs`. With a file of at least 6 MiB at
+//! `/large` it checks that a mapping of it with large pages keeps its content
+//! when pages of it are cut out and when it is mapped again, and prints
+//! `VM LARGE OK`; without one it prints `VM LARGE SKIP no-file`.
 //!
 //! Then it checks the private system call that installs
 //! a capability policy: garbage is refused, a valid policy is accepted once,
@@ -43,6 +46,8 @@ const SYS_NEWFSTATAT: i64 = 262;
 const EPERM: i64 = -1;
 /// `EACCES`, negated as the kernel returns it.
 const EACCES: i64 = -13;
+/// `EROFS`, negated as the kernel returns it.
+const EROFS: i64 = -30;
 /// `EINVAL`, negated as the kernel returns it.
 const EINVAL: i64 = -22;
 /// `ENOSYS`, negated as the kernel returns it.
@@ -233,6 +238,109 @@ fn file_mapping_offset() -> Option<bool> {
     (memory(SYS_MUNMAP, base, 2 * PAGE, 0) == 0).then_some(true)
 }
 
+/// A read only mapping of `length` bytes of `descriptor` from `offset` on, with
+/// large pages asked for. Rabbit puts it where `base - offset` is a multiple of
+/// the large page.
+fn map_large_file(descriptor: usize, length: usize, offset: usize) -> Option<usize> {
+    // SAFETY: the call takes no pointer.
+    let base = unsafe {
+        syscall(
+            SYS_MMAP,
+            [0, length, PROT_READ, MAP_PRIVATE, descriptor, offset],
+        )
+    };
+    let base = usize::try_from(base).ok()?;
+    (base.wrapping_sub(offset) % HUGE == 0).then_some(())?;
+    (memory(SYS_MADVISE, base, length, MADV_HUGEPAGE) == 0).then_some(base)
+}
+
+/// The mapping at `base` shows `expected`, leaving out the page at `skipped`.
+fn shows(base: usize, expected: &[u8], skipped: Option<usize>) -> bool {
+    expected
+        .chunks(PAGE)
+        .enumerate()
+        .filter(|(page, _)| Some(*page) != skipped)
+        .all(|(page, bytes)| {
+            // SAFETY: the callers map `expected.len()` bytes at `base`, and the
+            // one page they unmapped is skipped.
+            let mapped = unsafe {
+                std::slice::from_raw_parts((base + page * PAGE) as *const u8, bytes.len())
+            };
+            mapped == bytes
+        })
+}
+
+/// Cutting pages out of the large pages of a file mapping leaves the rest of it,
+/// and mapping the file again shows the same bytes. It needs a file at `/large`,
+/// so a boot without one does not run it and gets `Some(false)`.
+fn large_file_mapping() -> Option<bool> {
+    let mut file = match std::fs::File::open("/large") {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let length = bytes.len() / PAGE * PAGE;
+    (length >= 3 * HUGE).then_some(())?;
+    let expected = &bytes[..length];
+    let descriptor = file.as_raw_fd() as usize;
+    // A page in the middle of the second large page of a mapping of the file.
+    let cut = HUGE / PAGE + 8;
+
+    // Faults map the large pages, then a pin and a cut split one of them.
+    let base = map_large_file(descriptor, length, 0)?;
+    shows(base, expected, None).then_some(())?;
+    (memory(SYS_MPROTECT, base + 3 * PAGE, PAGE, PROT_READ_WRITE) == EROFS).then_some(())?;
+    (memory(SYS_MLOCK, base + HUGE, HUGE, 0) == 0).then_some(())?;
+    (memory(SYS_MLOCK, base + 3 * PAGE, 2 * PAGE, 0) == 0).then_some(())?;
+    (memory(SYS_MUNMAP, base + cut * PAGE, PAGE, 0) == 0).then_some(())?;
+    shows(base, expected, Some(cut)).then_some(())?;
+    (memory(SYS_MUNLOCK, base, length, 0) == 0).then_some(())?;
+    shows(base, expected, Some(cut)).then_some(())?;
+    (memory(SYS_MUNMAP, base, length, 0) == 0).then_some(())?;
+
+    // `mlock` maps the large pages itself, and the cut splits one it pinned.
+    let base = map_large_file(descriptor, length, 0)?;
+    (memory(SYS_MLOCK, base, length, 0) == 0).then_some(())?;
+    (memory(SYS_MUNMAP, base + cut * PAGE, PAGE, 0) == 0).then_some(())?;
+    shows(base, expected, Some(cut)).then_some(())?;
+    (memory(SYS_MUNMAP, base, length, 0) == 0).then_some(())?;
+    (memory(SYS_MUNLOCK, base, length, 0) == 0).then_some(())?;
+
+    // A mapping at an offset, beside a second one of the same bytes.
+    let shifted = map_large_file(descriptor, length - PAGE, PAGE)?;
+    let whole = map_large_file(descriptor, length, 0)?;
+    shows(shifted, &expected[PAGE..], None).then_some(())?;
+    (memory(SYS_MLOCK, shifted, length - PAGE, 0) == 0).then_some(())?;
+    shows(whole, expected, None).then_some(())?;
+    (memory(SYS_MLOCK, whole, length, 0) == 0).then_some(())?;
+    (memory(SYS_MUNMAP, shifted + cut * PAGE, PAGE, 0) == 0).then_some(())?;
+    (memory(SYS_MUNLOCK, shifted, length - PAGE, 0) == 0).then_some(())?;
+    (memory(SYS_MUNMAP, shifted, length - PAGE, 0) == 0).then_some(())?;
+    shows(whole, expected, None).then_some(())?;
+    (memory(SYS_MUNMAP, whole, length, 0) == 0).then_some(())?;
+    (memory(SYS_MUNLOCK, whole, length, 0) == 0).then_some(())?;
+
+    // Memory taken after the cuts must not be memory of the file.
+    let filler = usize::try_from(map(0, 32 * HUGE, 0)).ok()?;
+    for page in 0..32 * HUGE / PAGE {
+        set_byte(filler + page * PAGE, mark(page));
+    }
+    let base = map_large_file(descriptor, length, 0)?;
+    shows(base, expected, None).then_some(())?;
+    (memory(SYS_MUNMAP, base, length, 0) == 0).then_some(())?;
+    (memory(SYS_MUNMAP, filler, 32 * HUGE, 0) == 0).then_some(())?;
+
+    // The bytes `read` copies out of the archive are still the same.
+    let mut again = Vec::new();
+    std::fs::File::open("/large")
+        .ok()?
+        .read_to_end(&mut again)
+        .ok()?;
+    (again == bytes).then_some(true)
+}
+
 /// Install the policy encoded in `bytes`.
 fn install(bytes: &[u8]) -> i64 {
     // SAFETY: the call reads `bytes.len()` bytes from a slice that is valid.
@@ -410,6 +518,15 @@ fn main() {
         Some(false) => println!("VM FILE SKIP no-initramfs"),
         None => {
             println!("VM FAIL file");
+            std::process::exit(1);
+        }
+    }
+
+    match large_file_mapping() {
+        Some(true) => println!("VM LARGE OK"),
+        Some(false) => println!("VM LARGE SKIP no-file"),
+        None => {
+            println!("VM FAIL large");
             std::process::exit(1);
         }
     }
