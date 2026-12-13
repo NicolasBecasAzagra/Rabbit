@@ -277,7 +277,7 @@ pub fn align_initramfs(
     memmap: &[HvmMemmapEntry],
     modules: &mut [HvmModule],
 ) {
-    let is_archive = |module: &HvmModule| {
+    let starts_an_archive = |module: &HvmModule| {
         // SAFETY: the loader points `paddr` at `size` bytes of RAM, and the
         // direct map translates them.
         module.size >= 6
@@ -285,7 +285,7 @@ pub fn align_initramfs(
                 &*(phys_to_virt(module.paddr) as *const [u8; 6])
             })
     };
-    let Some(index) = modules.iter().position(is_archive) else {
+    let Some(index) = modules.iter().position(starts_an_archive) else {
         return;
     };
     let module = modules[index];
@@ -322,9 +322,7 @@ pub fn align_initramfs(
             .enumerate()
             .filter(|(other, _)| *other != index)
             .map(|(_, other)| span(other.paddr, other.size)),
-    )
-    // A record that holds no address names nothing.
-    .filter(|range| range.start != 0 || range.end == LOW_MEMORY_END);
+    );
 
     let in_ram = memmap
         .iter()
