@@ -75,6 +75,17 @@ MODEL_FILES = [
     "config.json", "generation_config.json", "vocab.json", "tokenizer_config.json",
     "model.safetensors",
 ]
+# The archive of the agent is built here and the server of the rig binds the
+# ports it names. The selftest gives the rig a datagram and a request on every
+# run, whatever the model decides to call.
+AGENT_PORTS = (43512, 43513)
+AGENT_NET_CONF = (
+    "address=10.0.2.2\n"
+    f"port={AGENT_PORTS[0]}\n"
+    f"http_port={AGENT_PORTS[1]}\n"
+    "scheme=http\npath=/agent\nselftest=1\n"
+)
+AGENT_RUNS = 3
 BIG_SHAPE = ["--hidden", "2048", "--layers", "16", "--heads", "16",
              "--kv-heads", "8", "--ffn", "6144", "--vocab", "151936"]
 
@@ -87,6 +98,8 @@ BOXES = {
     "native": (1800, 1800),
     "initramfs": (900, 900),
     "boot": (900, 1800),
+    "agent-archive": (900, 900),
+    "agent": (2700, 10800),
     "venv": (1200, 1200),
     "torch": (2400, 2400),
     "probe": (3600, 3600),
@@ -294,6 +307,9 @@ class Session:
         self.infer = pick(args.infer, "rabbit-infer.elf", ROOT / "rabbit-infer" / "rabbit-infer.elf")
         self.quantizer = pick(args.quantize, "rabbit-infer-quantize", host / "rabbit-infer-quantize")
         self.golden = pick(args.golden, "rabbit-infer-golden", host / "rabbit-infer-golden")
+        self.agent = pick(args.agent, "rabbit-agent.elf", ROOT / "rabbit-agent" / "rabbit-agent.elf")
+        self.mainline = pick(args.mainline, "vmlinux", ROOT / "artifacts" / "vmlinux")
+        self.agent_initramfs = self.work / "agent.cpio"
         self.gen = Path(args.gen).resolve() if args.gen else host / "rabbit-infer-gen"
         self.tokenizer = Path(args.tokenizer_dir or cache / "qwen3-tokenizer")
         self.model = self.work / ("model-dummy-bf16" if self.tcg else "model-qwen3")
@@ -518,6 +534,40 @@ class Session:
         if failures:
             raise StepError("; ".join(failures))
 
+    def agent_archive(self) -> None:
+        """The agent, the Q8 files with their merges and the endpoints."""
+        stage = self.work / "agent-stage"
+        if not self.args.dry_run:
+            stage.mkdir(parents=True, exist_ok=True)
+            (self.work / "tmp").mkdir(exist_ok=True)
+            for name in [*MODEL_FILES, "merges.txt"]:
+                target = stage / name
+                if target.is_symlink() or target.exists():
+                    target.unlink()
+                target.symlink_to(self.q8 / name)
+            (stage / "net.conf").write_text(AGENT_NET_CONF)
+        self.run(["sh", ROOT / "bench" / "mkinitramfs.sh", self.agent_initramfs, self.agent],
+                 env={"EXTRA_DIR": str(stage), "TMPDIR": str(self.work / "tmp")})
+
+    def agent_runs(self) -> None:
+        """The agent on Rabbit and on mainline, with the same archive."""
+        ports = ",".join(map(str, AGENT_PORTS))
+        for number in range(1, (1 if self.tcg else AGENT_RUNS) + 1):
+            command = ["taskset", "-c", self.cores] if self.cores else []
+            out = self.out / f"agent-{number}"
+            command = [*command, "python3", ROOT / "bench" / "run.py", "--no-build",
+                       "--rabbit", self.kernel, "--mainline", self.mainline,
+                       "--mainline-variant", "nomitig=mitigations=off",
+                       "--only", "agent-net", "--agent-net-initrd", self.agent_initramfs,
+                       "--net-ports", ports, "--memory", self.memory,
+                       "--accel", self.args.accel, "--cpu", self.args.cpu,
+                       "--qemu", self.args.qemu,
+                       "--timeout", "3600" if self.tcg else "900", "--out", out]
+            try:
+                self.run(command)
+            finally:
+                drop_hostname(out / "summary.json")
+
     def venv(self) -> None:
         self.run(["python3", "-m", "venv", self.work / "venv"])
         self.run([self.python, "-m", "pip", "install", TORCH, "--index-url", TORCH_INDEX])
@@ -565,6 +615,10 @@ class Session:
             ("initramfs", "initramfs", self.archive, ["native"]),
             ("boots", "boot", self.boots, ["initramfs"]),
         ]
+        # Both images have to be there: a bundle without them has no agent run.
+        if self.agent.is_file() and self.mainline.is_file():
+            steps.append(("agent-archive", "agent-archive", self.agent_archive, ["quantize"]))
+            steps.append(("agent", "agent", self.agent_runs, ["agent-archive"]))
         if not self.tcg:
             steps.append(("venv", "venv", self.venv, ["preflight"]))
         # The rehearsal installs and downloads nothing, so it runs the two
@@ -646,6 +700,15 @@ def scrub(directory: Path) -> None:
             path.write_bytes(clean)
 
 
+def drop_hostname(path: Path) -> None:
+    """Take the name of the host out of a summary of the rig."""
+    if not path.is_file():
+        return
+    summary = json.loads(path.read_text(), object_hook=lambda entry: {
+        key: value for key, value in entry.items() if key != "hostname"})
+    path.write_text(json.dumps(summary, indent=2) + "\n")
+
+
 def anonymous(member: tarfile.TarInfo) -> tarfile.TarInfo:
     """A tar header without the login and the group that own the file."""
     member.uid = member.gid = 0
@@ -672,7 +735,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--cores", default=None, help="taskset list, 2,3 under kvm")
     parser.add_argument("--cpu", default="Skylake-Client")
     parser.add_argument("--qemu", default=os.environ.get("QEMU", "qemu-system-x86_64"))
-    for name in ("kernel", "infer", "quantize", "golden", "gen"):
+    for name in ("kernel", "infer", "quantize", "golden", "gen", "agent", "mainline"):
         parser.add_argument(f"--{name}", default="", help="path of the program or the image")
     parser.add_argument("--dummy", default="", help="rehearsal: a synthetic checkpoint already written")
     parser.add_argument("--tokenizer-dir", default="")
