@@ -20,10 +20,11 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::ptr::NonNull;
 
-use rabbit_bootinfo::{BootInfo, HvmMemmapEntry};
+use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo};
 use rabbit_mm::buddy::BuddyAllocator;
 use rabbit_mm::heap::{HeapError, SizeClassHeap, MIN_ALIGN, SIZE_CLASSES};
 use rabbit_mm::store::SliceStore;
+use rabbit_mm::paging::LARGE_PAGE_SIZE;
 use rabbit_mm::{phys_to_virt, FrameError, DIRECT_MAP_SPAN, FRAME_SIZE};
 
 use crate::percpu;
@@ -50,7 +51,7 @@ const KERNEL_PHYSICAL_BASE: u64 = 0x10_0000;
 /// The benchmark rig passes one initramfs module. The bound keeps the reserved
 /// range list a fixed size array, so the memory manager never allocates while
 /// it is building itself.
-const MAX_MODULES: usize = 8;
+pub const MAX_MODULES: usize = 8;
 
 /// Reserved ranges: low memory, the kernel image, the modules and the metadata.
 const MAX_RESERVED: usize = 3 + MAX_MODULES;
@@ -253,6 +254,99 @@ impl MemoryManager {
     pub fn managed_frames(&self) -> usize {
         self.frames.managed_frames()
     }
+}
+
+/// Move the initramfs down to a 2 MiB boundary and update its module record.
+///
+/// The archive starts its large files on a 2 MiB boundary of itself, so their
+/// physical addresses are aligned only when the archive is, and QEMU aligns a
+/// module to a page. The archive stays where it is when it cannot move, and the
+/// kernel then copies a file into its large pages.
+///
+/// Call it before [`init`], which reserves the module where its record says, and
+/// before anything borrows the bytes of the archive.
+pub fn align_initramfs(
+    start_info_physical: u64,
+    start: &HvmStartInfo,
+    memmap: &[HvmMemmapEntry],
+    modules: &mut [HvmModule],
+) {
+    let is_archive = |module: &HvmModule| {
+        // SAFETY: the loader points `paddr` at `size` bytes of RAM, and the
+        // direct map translates them.
+        module.size >= 6
+            && crate::user::initramfs::is_cpio(unsafe {
+                &*(phys_to_virt(module.paddr) as *const [u8; 6])
+            })
+    };
+    let Some(index) = modules.iter().position(is_archive) else {
+        return;
+    };
+    let module = modules[index];
+    let target = module.paddr & !(LARGE_PAGE_SIZE - 1);
+    if target == module.paddr {
+        return;
+    }
+
+    let layout = KernelLayout::read();
+    let page = FRAME_SIZE as u64;
+    let span = |start: u64, length: u64| Range {
+        start,
+        end: start.saturating_add(length),
+    };
+    // Everything the kernel still reads from RAM. A command line has no length
+    // in the record, so a page stands for it.
+    let mut used = [
+        span(0, LOW_MEMORY_END),
+        span(
+            layout.physical_start,
+            layout.physical_end - layout.physical_start,
+        ),
+        span(start_info_physical, size_of_val(start) as u64),
+        span(start.memmap_paddr, size_of_val(memmap) as u64),
+        span(start.modlist_paddr, size_of_val(modules) as u64),
+        span(start.cmdline_paddr, page),
+        span(start.rsdp_paddr, page),
+    ]
+    .into_iter()
+    .chain(modules.iter().map(|other| span(other.cmdline_paddr, page)))
+    .chain(
+        modules
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(_, other)| span(other.paddr, other.size)),
+    )
+    // A record that holds no address names nothing.
+    .filter(|range| range.start != 0 || range.end == LOW_MEMORY_END);
+
+    let in_ram = memmap
+        .iter()
+        .any(|region| region.is_ram() && region.addr <= target && module.end() <= region.end());
+    if !in_ram || used.any(|range| target < range.end && module.paddr > range.start) {
+        crate::kprintln!(
+            "[mem] initramfs stays at 0x{:x}: the memory below is not free, large files are copied",
+            module.paddr
+        );
+        return;
+    }
+
+    // SAFETY: the checks above leave `[target, paddr)` as RAM that holds nothing
+    // the kernel reads, the rest of the destination is the archive itself, and
+    // nothing borrows those bytes yet. `copy` allows the ranges to overlap.
+    unsafe {
+        core::ptr::copy(
+            phys_to_virt(module.paddr) as *const u8,
+            phys_to_virt(target) as *mut u8,
+            module.size as usize,
+        );
+    }
+    crate::kprintln!(
+        "[mem] initramfs moved from 0x{:x} to 0x{:x}, a 2 MiB boundary",
+        module.paddr,
+        target
+    );
+    modules[index].paddr = target;
 }
 
 /// Build the physical manager from the boot memory map.

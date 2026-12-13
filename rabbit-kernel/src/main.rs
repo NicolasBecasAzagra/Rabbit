@@ -186,6 +186,24 @@ unsafe extern "C" fn _start(
         }
     };
 
+    // A copy of the list, because moving the initramfs changes its record and
+    // the loader's list may sit in memory that ignores a write. A list too long
+    // for it is refused by the memory manager.
+    let mut records = [HvmModule {
+        paddr: 0,
+        size: 0,
+        cmdline_paddr: 0,
+        reserved: 0,
+    }; memory::MAX_MODULES];
+    let modules = match records.get_mut(..modules.len()) {
+        Some(copy) => {
+            copy.copy_from_slice(modules);
+            memory::align_initramfs(start_info_physical, start, memmap, copy);
+            copy
+        }
+        None => modules,
+    };
+
     let boot_info = match BootInfo::parse(start, memmap, modules) {
         Ok(info) => info,
         Err(error) => {

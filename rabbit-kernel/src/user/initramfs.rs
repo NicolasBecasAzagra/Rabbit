@@ -158,7 +158,7 @@ fn module_bytes(module: &HvmModule) -> &'static [u8] {
 }
 
 /// `true` when `bytes` starts with one of the `newc` magics.
-fn is_cpio(bytes: &[u8]) -> bool {
+pub fn is_cpio(bytes: &[u8]) -> bool {
     bytes.starts_with(rabbit_initramfs::MAGIC_NEWC)
         || bytes.starts_with(rabbit_initramfs::MAGIC_CRC)
 }
