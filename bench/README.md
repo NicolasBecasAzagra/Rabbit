@@ -31,6 +31,9 @@ bench/run.py --rabbit target/.../rabbit-kernel --mainline /path/to/bzImage
 
 The reference image has to carry the Xen PVH note, or QEMU refuses a 64-bit
 ELF kernel. `bench/prepare-mainline.sh` builds one with `CONFIG_PVH=y`.
+It builds the tag of `LINUX_REF`, `v7.3` by default, with the virtio network
+driver, which the measurements of the agent against the network need. The
+datasets published before this were built without asking for that driver.
 
 The methodology requires the mitigation configuration of the reference kernel
 to be published next to the default one, so add it as a variant:
