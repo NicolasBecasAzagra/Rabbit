@@ -7,8 +7,12 @@ Run with `python3 -m unittest discover -s bench -p 'test_run.py'`.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import socket
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -103,6 +107,29 @@ class NoBuild(unittest.TestCase):
         message = self.refusal("--rabbit", "/nonexistent/kernel", "--initrd", "/x")
         self.assertIn("Rabbit image not found", message)
         self.assertNotIn("building", message)
+
+    def test_a_built_agent_archive_needs_its_ports(self) -> None:
+        message = self.refusal("--rabbit", "/x", "--agent-net-initrd", "/y")
+        self.assertIn("go together", message)
+
+
+class NetPorts(unittest.TestCase):
+    def test_two_ports_are_read_and_anything_else_is_refused(self) -> None:
+        self.assertEqual(run.parse_net_ports("40000,40001"), (40000, 40001))
+        for text in ("40000", "0,1", "1,70000", "a,b", "1,2,3"):
+            with self.assertRaises(SystemExit):
+                run.parse_net_ports(text)
+
+    def test_the_server_binds_the_ports_it_is_given(self) -> None:
+        wanted = []
+        for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+            with socket.socket(socket.AF_INET, kind) as free:
+                free.bind(("127.0.0.1", 0))
+                wanted.append(free.getsockname()[1])
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
+            process, udp, _, http, _ = run.start_server(Path(directory), *wanted)
+            run.stop_server(process)
+        self.assertEqual([udp, http], wanted)
 
 
 if __name__ == "__main__":
