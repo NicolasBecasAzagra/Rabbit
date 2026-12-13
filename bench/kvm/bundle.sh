@@ -8,25 +8,36 @@
 # compiler, which is most of the paid time that a first run would otherwise take.
 #
 # Usage: bench/kvm/bundle.sh RABBIT_KERNEL VMLINUX OPS_CPIO INFER_CPIO AGENT_CPIO OUT.tar
-#        bench/kvm/bundle.sh qwen3 RABBIT_KERNEL INFER_ELF QUANTIZE GOLDEN OUT.tar
+#        bench/kvm/bundle.sh qwen3 RABBIT_KERNEL INFER_ELF QUANTIZE GOLDEN [AGENT_ELF VMLINUX] OUT.tar
 # The second form packs the Qwen3 session: the runtime of the guest and the two
 # host tools, static x86_64 programs of `make infer`. The host downloads the
-# model itself.
+# model itself. With the agent and the reference image, the session runs the
+# agent on both kernels too.
 #
 # Run it from a clean checkout: the commit it records is the one the rig was
 # taken from, and a dirty tree would make that commit a lie.
 
 set -eu
 
-if [ "$#" -ne 6 ]; then
+usage() {
     echo "usage: $0 RABBIT_KERNEL VMLINUX OPS_CPIO INFER_CPIO AGENT_CPIO OUT.tar" >&2
-    echo "       $0 qwen3 RABBIT_KERNEL INFER_ELF QUANTIZE GOLDEN OUT.tar" >&2
+    echo "       $0 qwen3 RABBIT_KERNEL INFER_ELF QUANTIZE GOLDEN [AGENT_ELF VMLINUX] OUT.tar" >&2
     exit 2
+}
+if [ "${1:-}" = qwen3 ]; then
+    [ "$#" -eq 6 ] || [ "$#" -eq 8 ] || usage
+else
+    [ "$#" -eq 6 ] || usage
 fi
 if [ "$1" = qwen3 ]; then
     # What goes into artifacts/, as name=source.
-    set -- "rabbit-kernel=$2" "rabbit-infer.elf=$3" "rabbit-infer-quantize=$4" \
-        "rabbit-infer-golden=$5" "$6"
+    if [ "$#" -eq 8 ]; then
+        set -- "rabbit-kernel=$2" "rabbit-infer.elf=$3" "rabbit-infer-quantize=$4" \
+            "rabbit-infer-golden=$5" "rabbit-agent.elf=$6" "vmlinux=$7" "$8"
+    else
+        set -- "rabbit-kernel=$2" "rabbit-infer.elf=$3" "rabbit-infer-quantize=$4" \
+            "rabbit-infer-golden=$5" "$6"
+    fi
     # The agent probe reads the prompt and the tools of the agent.
     SOURCES="bench rabbit-agent/src/main.rs rabbit-agent/src/tools.rs"
 else

@@ -214,6 +214,32 @@ class Steps(unittest.TestCase):
         for step in ("fetch-qwen3.sh", "torch==2.9.1", "agent_probe.py", "mkinitramfs.sh"):
             self.assertIn(step, text)
 
+    def test_the_agent_runs_need_both_images(self) -> None:
+        _, text = self.quietly(self.session("--dry-run"))
+        self.assertNotIn("--agent-net-initrd", text)
+        image = self.root / "image"
+        image.write_bytes(b"x")
+        _, text = self.quietly(self.session(
+            "--dry-run", "--agent", str(image), "--mainline", str(image)))
+        self.assertEqual(text.count("--only agent-net --agent-net-initrd"), qwen3.AGENT_RUNS)
+        self.assertIn("--net-ports 43512,43513", text)
+        self.assertLess(text.index("--agent-net-initrd"), text.index("torch==2.9.1"))
+
+    def test_the_agent_archive_takes_the_merges_and_the_endpoints(self) -> None:
+        session = self.session("--accel", "tcg")
+        session.run = lambda *_, **__: None
+        session.q8.mkdir(parents=True)
+        session.agent_archive()
+        stage = session.work / "agent-stage"
+        self.assertTrue((stage / "merges.txt").is_symlink())
+        self.assertIn("http_port=43513\n", (stage / "net.conf").read_text())
+
+    def test_a_summary_of_the_rig_loses_the_name_of_the_host(self) -> None:
+        path = self.root / "summary.json"
+        path.write_text(json.dumps({"host": {"hostname": "secret", "machine": "x86_64"}}))
+        qwen3.drop_hostname(path)
+        self.assertEqual(json.loads(path.read_text()), {"host": {"machine": "x86_64"}})
+
     def test_a_rehearsal_downloads_and_installs_nothing(self) -> None:
         status, text = self.quietly(self.session("--dry-run", "--accel", "tcg"))
         self.assertEqual(status, 0)
