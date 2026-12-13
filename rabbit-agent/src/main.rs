@@ -77,6 +77,8 @@
 //! AGENT step=<n> tool=<name> args=<json> result=<text>
 //! AGENT selftest tool=net_send args=<json> result=<text>
 //! AGENT selftest tool=http_get args=<json> result=<text>
+//! AGENT cost step=<n> prompt_tokens=<n> new_tokens=<n> ttft_ms=<f64> seconds=<f64>
+//! AGENT outcome=<done|repeated|unparsed|max_steps>
 //! AGENT answer=<text>
 //! AGENT steps=<n> tokens=<n> seconds=<f64> tool_calls=<n> [net_us=<n> retries=<n>] [http_us=<n> http_retries=<n>]
 //! AGENT DONE
@@ -325,6 +327,47 @@ pub fn step_line(step: usize, tool: &str, args: &str, result: &str) -> String {
     )
 }
 
+/// What the model cost on one step: `seconds` covers the encoding of the prompt
+/// and the generation, and not the tool.
+pub fn cost_line(
+    step: usize,
+    prompt_tokens: usize,
+    new_tokens: usize,
+    first_token: Duration,
+    elapsed: Duration,
+) -> String {
+    format!(
+        "AGENT cost step={step} prompt_tokens={prompt_tokens} new_tokens={new_tokens} \
+         ttft_ms={:.3} seconds={:.3}",
+        first_token.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64()
+    )
+}
+
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// The model called `done`.
+    Done,
+    /// The model made the same call twice.
+    Repeated,
+    /// What the model wrote is not a call.
+    Unparsed,
+    /// The loop used every step.
+    MaxSteps,
+}
+
+/// The line that says how a run ended.
+pub fn outcome_line(ending: Ending) -> String {
+    let name = match ending {
+        Ending::Done => "done",
+        Ending::Repeated => "repeated",
+        Ending::Unparsed => "unparsed",
+        Ending::MaxSteps => "max_steps",
+    };
+    format!("AGENT outcome={name}")
+}
+
 /// The final answer line.
 pub fn answer_line(text: &str) -> String {
     format!("AGENT answer={}", sanitize(text))
@@ -372,6 +415,7 @@ pub fn summary(
     line
 }
 
+use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
@@ -561,6 +605,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     let mut steps = 0usize;
     let mut answer: Option<String> = None;
     let mut previous: Option<String> = None;
+    let mut ending = Ending::MaxSteps;
     // The clock of the run starts before the selftest, so the round trip of the
     // network is inside the seconds of the agent and not beside them.
     let mut samples = if endpoint.selftest {
@@ -572,9 +617,20 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     for step in 1..=MAX_STEPS {
         let prompt =
             chat::tool_prompt(server.architecture(), SYSTEM, task, &tools::NAMES, &history);
+        let asked = Instant::now();
         let ids = encoder.encode(server.vocab(), &prompt)?;
         let generation = server.generate(&ids, MAX_NEW_TOKENS, Some(&grammar))?;
         tokens = tokens.saturating_add(generation.tokens.len());
+        println!(
+            "{}",
+            cost_line(
+                step,
+                ids.len(),
+                generation.tokens.len(),
+                generation.first_token,
+                asked.elapsed()
+            )
+        );
 
         let written = String::from_utf8_lossy(&generation.bytes).into_owned();
         let call = match call::Call::parse(&generation.bytes) {
@@ -593,6 +649,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
                         &sanitize(&String::from_utf8_lossy(&generation.bytes)),
                     )
                 );
+                ending = Ending::Unparsed;
                 break;
             }
         };
@@ -613,6 +670,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
                     "the model repeated the call"
                 )
             );
+            ending = Ending::Repeated;
             break;
         }
         previous = Some(request);
@@ -640,6 +698,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
         }
 
         if answer.is_some() {
+            ending = Ending::Done;
             break;
         }
     }
@@ -647,6 +706,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     if let Some(answer) = answer {
         println!("{}", answer_line(&answer));
     }
+    println!("{}", outcome_line(ending));
     println!(
         "{}",
         summary(
@@ -709,10 +769,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_line, default_task, repeats, sanitize, step_line, summary, Endpoint,
-        DEFAULT_ADDRESS, DEFAULT_HTTP_PORT, DEFAULT_PORT, DEFAULT_TASK,
+        answer_line, cost_line, default_task, outcome_line, repeats, sanitize, step_line, summary,
+        Ending, Endpoint, DEFAULT_ADDRESS, DEFAULT_HTTP_PORT, DEFAULT_PORT, DEFAULT_TASK,
     };
     use crate::tools::{RoundTrip, Samples};
+
+    #[test]
+    fn a_step_says_its_cost_and_a_run_how_it_ended() {
+        use std::time::Duration;
+
+        assert_eq!(
+            cost_line(
+                2,
+                310,
+                12,
+                Duration::from_micros(65_000_500),
+                Duration::from_millis(67_250)
+            ),
+            "AGENT cost step=2 prompt_tokens=310 new_tokens=12 ttft_ms=65000.500 seconds=67.250"
+        );
+        let endings = [
+            Ending::Done,
+            Ending::Repeated,
+            Ending::Unparsed,
+            Ending::MaxSteps,
+        ];
+        assert_eq!(
+            endings.map(outcome_line),
+            ["done", "repeated", "unparsed", "max_steps"]
+                .map(|name| format!("AGENT outcome={name}"))
+        );
+    }
 
     #[test]
     fn no_argument_uses_the_default_task_with_the_endpoint() {
