@@ -4,8 +4,8 @@
 //! The PIT only interrupts at 100 Hz, so a clock built from it quantises every
 //! measurement to 10 ms. `clock_gettime` would then make the benchmark useless.
 //! The time stamp counter ticks at the CPU frequency and is readable at any
-//! moment, so the kernel calibrates it against the PIT once during boot and
-//! reports seconds and nanoseconds from it afterwards.
+//! moment, so the kernel calibrates it against channel 2 of the PIT once during
+//! boot and reports seconds and nanoseconds from it afterwards.
 //!
 //! The PIT is still the authority for scheduling and futex timeouts: those work
 //! in whole ticks. Only the clock the program reads uses the finer counter.
@@ -16,8 +16,9 @@ use rabbit_arch::cpu;
 
 use crate::pit;
 
-/// Timer ticks the calibration averages over, 100 ms at [`pit::TICK_HZ`].
-const CALIBRATION_TICKS: u64 = 10;
+/// Polled waits of the calibration. The shortest one is kept: anything that
+/// stops the processor in the middle only makes a wait look longer.
+const CALIBRATION_WAITS: u32 = 3;
 
 /// Number of nanoseconds in one second, as a `u128` for the division.
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
@@ -30,26 +31,29 @@ static BASE_TSC: AtomicU64 = AtomicU64::new(0);
 
 /// Calibrate the counter against the PIT.
 ///
-/// Called once after [`pit::init`] and before any program runs. Interrupts are
-/// enabled for the wait and left disabled afterwards, which is the state the
-/// boot path expects at that point.
+/// Called once after [`pit::init`] and before any program runs. It needs no
+/// interrupt. Returns zero when channel 2 does not answer, and the clock then
+/// counts in ticks.
 pub fn init() -> u64 {
-    let start_ticks = pit::ticks();
-    let start_tsc = cpu::read_tsc();
-
-    cpu::enable_interrupts();
-    while pit::ticks() < start_ticks + CALIBRATION_TICKS {
-        cpu::hlt();
+    let mut shortest: Option<(u64, u64)> = None;
+    for _ in 0..CALIBRATION_WAITS {
+        let Some((start, end)) = pit::timed(cpu::read_tsc) else {
+            return 0;
+        };
+        let cycles = end.wrapping_sub(start);
+        if shortest.is_none_or(|(_, best)| cycles < best) {
+            shortest = Some((start, cycles));
+        }
     }
-    let end_tsc = cpu::read_tsc();
-    cpu::disable_interrupts();
+    let Some((start, cycles)) = shortest else {
+        return 0;
+    };
 
-    let cycles = u128::from(end_tsc.wrapping_sub(start_tsc));
-    let hertz = cycles * u128::from(pit::TICK_HZ) / u128::from(CALIBRATION_TICKS);
+    let hertz = u128::from(cycles) * u128::from(pit::INPUT_HZ) / u128::from(pit::WAIT_COUNT);
     let Ok(hertz) = u64::try_from(hertz) else {
         return 0;
     };
-    BASE_TSC.store(start_tsc, Ordering::Release);
+    BASE_TSC.store(start, Ordering::Release);
     TSC_HZ.store(hertz, Ordering::Release);
     hertz
 }

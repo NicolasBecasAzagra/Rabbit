@@ -64,9 +64,6 @@ const ICR_STARTUP: u32 = 6 << 8;
 /// Timer divide configuration value for a divide by 16.
 const DIVIDE_BY_16: u32 = 0b011;
 
-/// PIC ticks the calibration averages over, 100 ms at [`pit::TICK_HZ`].
-const CALIBRATION_TICKS: u64 = 10;
-
 /// Local APIC timer ticks in one millisecond, zero before calibration.
 static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -158,24 +155,19 @@ pub fn eoi() {
 
 /// Calibrate the timer against the PIT and store the count for one millisecond.
 ///
-/// Interrupts are enabled for the wait and left disabled afterwards. The
-/// returned count is zero when the counter cannot be measured.
+/// The wait is polled, so no interrupt is needed. The returned count is zero
+/// when the counter cannot be measured.
 pub fn calibrate() -> u32 {
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
     write(REG_TIMER, u32::from(LAPIC_TIMER_VECTOR) | LVT_MASK);
     write(REG_TIMER_INITIAL, u32::MAX);
 
-    let start = pit::ticks();
-    cpu::enable_interrupts();
-    while pit::ticks() < start + CALIBRATION_TICKS {
-        cpu::hlt();
-    }
-    let remaining = read(REG_TIMER_CURRENT);
-    cpu::disable_interrupts();
-
-    let elapsed = u64::from(u32::MAX - remaining);
-    let per_tick = elapsed / CALIBRATION_TICKS;
-    let per_ms = per_tick / (pit::IRQ_HZ / pit::TICK_HZ);
+    let Some((start, end)) = pit::timed(|| read(REG_TIMER_CURRENT)) else {
+        return 0;
+    };
+    // The timer counts down.
+    let elapsed = u64::from(start.wrapping_sub(end));
+    let per_ms = elapsed * pit::INPUT_HZ / u64::from(pit::WAIT_COUNT) / 1_000;
     let count = u32::try_from(per_ms).unwrap_or(0);
     TIMER_COUNT.store(count, Ordering::Release);
     count
