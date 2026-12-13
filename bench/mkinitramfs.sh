@@ -129,6 +129,10 @@ def normalised(name):
 # aligns file data to four bytes. A hidden regular file with enough zero bytes
 # shifts the next header, so the padding costs a few KiB and nothing has to
 # change in either kernel.
+#
+# A file of 2 MiB or more starts on a 2 MiB boundary instead, counted from the
+# start of the archive, so Rabbit can map it with large pages where it is. That
+# padding costs up to 2 MiB per such file.
 path = sys.argv[1]
 # The archive can hold a model of gigabytes, so it is mapped and written out
 # entry by entry instead of being held in memory.
@@ -195,13 +199,14 @@ for magic, fields, name, body in entries:
     regular = (fields[1] & 0o170000) == 0o100000
     if regular and body and name != b"TRAILER!!!":
         # Compute the data offset the target would get, then pick the padding
-        # length that moves the next header to the page-aligned residue.
+        # length that moves the next header to the aligned residue.
+        boundary = 2 << 20 if len(body) >= 2 << 20 else 4096
         pad_name = b"./.align%d" % pad_index
         base = align4(out.tell() + 110 + len(pad_name) + 1)
         header = 110 + len(name) + 1
         aligned = header + (-header % 4)
-        want = (-aligned) % 4096
-        pad_size = (want - base) % 4096
+        want = (-aligned) % boundary
+        pad_size = (want - base) % boundary
         pad_fields = [100000 + pad_index, 0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
         out.write(encode(b"070701", pad_fields, pad_name, pad_size))
         out.write(b"\0" * pad_size)
