@@ -198,6 +198,23 @@ fn detects_a_free_of_a_non_head_frame() {
 }
 
 #[test]
+fn rejects_a_free_of_a_reserved_frame() {
+    let mut allocator = BuddyAllocator::new(VecStore::new(1024), 1024).expect("store is large");
+    allocator.release_range(0, 512).expect("release half");
+    for order in [0, LARGE_PAGE_ORDER] {
+        assert_eq!(
+            allocator.deallocate(512, order),
+            Err(FrameError::NotAllocated { frame: 512 })
+        );
+    }
+    assert_eq!(
+        allocator.split_allocated(512, LARGE_PAGE_ORDER),
+        Err(FrameError::NotAllocated { frame: 512 })
+    );
+    assert_eq!(allocator.free_frames(), 512);
+}
+
+#[test]
 fn detects_a_repeated_release() {
     let mut allocator = released(8);
     assert_eq!(

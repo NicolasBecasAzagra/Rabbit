@@ -768,15 +768,16 @@ fn pin_unit(address: u64, unit: &LockUnit, generation: u32) -> Result<(), i64> {
             }
             // A fault at a 2 MiB boundary can install a block even for a page
             // sized unit. The pin then owns that block, so it must keep the
-            // order the allocator used and give the whole block back.
+            // order the allocator used and give the whole block back. An
+            // archive frame is nobody's to give back, so its pin names the
+            // frames of its own range, whatever size the leaf is.
+            let Some(frame) = paging::frame_at(address) else {
+                return Err(ENOMEM);
+            };
+            let borrowed = memory::is_archive(frame);
             let (physical, order) = match paging::large_page_at(address) {
-                Some(block) => (block, LARGE_PAGE_ORDER),
-                None => {
-                    let Some(frame) = paging::frame_at(address) else {
-                        return Err(ENOMEM);
-                    };
-                    (frame, 0)
-                }
+                Some(block) if !borrowed => (block, LARGE_PAGE_ORDER),
+                _ => (frame, 0),
             };
             let file = mappings::find(address).is_some_and(|mapping| mapping.is_file());
             Pin {
@@ -784,7 +785,7 @@ fn pin_unit(address: u64, unit: &LockUnit, generation: u32) -> Result<(), i64> {
                 length: unit.size,
                 physical,
                 order,
-                owned: order > 0 || !file,
+                owned: !borrowed && (order > 0 || !file),
                 generation,
             }
         }
@@ -842,6 +843,19 @@ fn pin_unit(address: u64, unit: &LockUnit, generation: u32) -> Result<(), i64> {
                 generation,
             }
         }
+        LockKind::LargeLeaf(block) if memory::is_archive(block) => {
+            let Some(frame) = paging::frame_at(address) else {
+                return Err(ENOMEM);
+            };
+            Pin {
+                base: address,
+                length: unit.size,
+                physical: frame,
+                order: 0,
+                owned: false,
+                generation,
+            }
+        }
         LockKind::LargeLeaf(block) => Pin {
             base: address,
             length: unit.size,
@@ -865,6 +879,9 @@ fn pin_is_mapped(pin: &Pin) -> bool {
 
 /// Return the allocation of `pin` to the allocator at the order it was taken.
 fn release_pin(pin: &Pin) {
+    if memory::is_archive(pin.physical) {
+        return;
+    }
     if pin.order == 0 {
         let _ = memory::with(|manager| manager.free_frame(pin.physical));
     } else {
@@ -1054,7 +1071,7 @@ pub struct Resident {
     pub anonymous: u64,
     /// 2 MiB blocks that hold a copy of file data.
     pub file_blocks: u64,
-    /// 4 KiB pages of a file mapped where the initramfs holds them.
+    /// Pages of a file mapped where the initramfs holds them.
     pub archive_pages: u64,
 }
 
@@ -1182,12 +1199,12 @@ fn split_partial_leaves(address: u64, end: u64) -> Result<(), i64> {
 /// Remove every present leaf of `[address, address + length)` and return memory
 /// to the allocator at the order it was taken.
 ///
-/// `backing` says where the walk learns whether a page is file backed. A 4 KiB
-/// page that belongs to a file mapping is unmapped without a free: the archive
-/// frames are reserved and were never allocated to this mapping. A page of a
-/// split block is owned whatever backs the range. A 2 MiB block
-/// under a file mapping is different: it is the copy the fault handler built,
-/// so it goes back to the buddy allocator like an anonymous block. A frame that
+/// `backing` says where the walk learns whether a page is file backed. A frame
+/// of the initramfs archive is unmapped without a free, at either page size: it
+/// is reserved and was never allocated to this mapping. A page of a split block
+/// is owned whatever backs the range. A 2 MiB block outside the archive under a
+/// file mapping is the copy the fault handler built, so it goes back to the
+/// buddy allocator like an anonymous block. A frame that
 /// a pin still holds is unmapped but not freed: the pin owns it until `munlock`,
 /// even though the program can no longer reach it through this mapping. Pages
 /// that were never faulted have no entry, so they cost a table walk and nothing
@@ -1206,12 +1223,12 @@ fn unmap_region(address: u64, length: u64, backing: Backing) {
             && mappings::find(page).is_some_and(|mapping| mapping.is_file());
         match paging::unmap(page) {
             Some(paging::Unmapped::Page { frame, split }) if split || !file_backed => {
-                if !pins::holds_physical(frame, PAGE_SIZE) {
+                if !memory::is_archive(frame) && !pins::holds_physical(frame, PAGE_SIZE) {
                     let _ = memory::with(|manager| manager.free_frame(frame));
                 }
             }
             Some(paging::Unmapped::LargePage(block)) => {
-                if !pins::holds_physical(block, LARGE_PAGE_SIZE) {
+                if !memory::is_archive(block) && !pins::holds_physical(block, LARGE_PAGE_SIZE) {
                     let _ = memory::with(|manager| manager.free_block(block, LARGE_PAGE_ORDER));
                 }
             }
