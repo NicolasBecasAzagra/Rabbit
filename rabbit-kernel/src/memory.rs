@@ -19,12 +19,13 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo};
 use rabbit_mm::buddy::BuddyAllocator;
 use rabbit_mm::heap::{HeapError, SizeClassHeap, MIN_ALIGN, SIZE_CLASSES};
-use rabbit_mm::store::SliceStore;
 use rabbit_mm::paging::LARGE_PAGE_SIZE;
+use rabbit_mm::store::SliceStore;
 use rabbit_mm::{phys_to_virt, FrameError, DIRECT_MAP_SPAN, FRAME_SIZE};
 
 use crate::percpu;
@@ -55,6 +56,11 @@ pub const MAX_MODULES: usize = 8;
 
 /// Reserved ranges: low memory, the kernel image, the modules and the metadata.
 const MAX_RESERVED: usize = 3 + MAX_MODULES;
+
+/// First and one past the last byte of the frames of each module, written by
+/// [`init`]. An unused slot is an empty range.
+static MODULE_FRAMES: [(AtomicU64, AtomicU64); MAX_MODULES] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0)) }; MAX_MODULES];
 
 extern "C" {
     static __kernel_start__: u8;
@@ -349,6 +355,17 @@ pub fn align_initramfs(
     modules[index].paddr = target;
 }
 
+/// `true` when `physical` lies in a frame of a module, such as the initramfs
+/// archive.
+///
+/// Such a frame is reserved for the whole boot. A page table may name it, and it
+/// must never be given to the allocator.
+pub fn is_archive(physical: u64) -> bool {
+    MODULE_FRAMES.iter().any(|(start, end)| {
+        physical >= start.load(Ordering::Relaxed) && physical < end.load(Ordering::Relaxed)
+    })
+}
+
 /// Build the physical manager from the boot memory map.
 ///
 /// The frame metadata is carved from RAM: its size follows from the highest RAM
@@ -404,7 +421,14 @@ pub fn init(boot_info: &BootInfo<'_>) -> Result<(), MemoryError> {
     reserved_count += 1;
     // The loader leaves the initramfs in RAM. Its bytes are the program image,
     // so no frame the heap hands out may overlap them.
-    for module in modules.iter().filter(|module| module.size != 0) {
+    for (module, (start, end)) in modules
+        .iter()
+        .filter(|module| module.size != 0)
+        .zip(&MODULE_FRAMES)
+    {
+        let page = FRAME_SIZE as u64;
+        start.store(module.paddr / page * page, Ordering::Relaxed);
+        end.store(div_ceil(module.end(), page) * page, Ordering::Relaxed);
         reserved[reserved_count] = Range {
             start: module.paddr,
             end: module.end(),

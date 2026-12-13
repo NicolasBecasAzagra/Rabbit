@@ -93,7 +93,8 @@ fn present_entries(table: *mut u64, count: usize) -> impl Iterator<Item = (u64, 
 }
 
 /// Call `visit` with the address and the size of every present user leaf, and
-/// whether it is a 2 MiB leaf or a frame of one that was split.
+/// whether it is a 2 MiB leaf over allocated memory or a frame of one that was
+/// split.
 pub fn for_each_leaf(mut visit: impl FnMut(u64, u64, bool)) {
     let root = addr_of!(mm_pml4) as *mut u64;
     // The lower half of the PML4 is the user half.
@@ -104,7 +105,8 @@ pub fn for_each_leaf(mut visit: impl FnMut(u64, u64, bool)) {
             for (third, entry) in present_entries(directory, paging::ENTRIES) {
                 let span = (first << 39) | (second << 30) | (third << 21);
                 if entry & paging::LARGE_PAGE != 0 {
-                    visit(span, paging::LARGE_PAGE_SIZE, true);
+                    let copied = !memory::is_archive(entry_address(entry));
+                    visit(span, paging::LARGE_PAGE_SIZE, copied);
                     continue;
                 }
                 let table = table_pointer(entry_address(entry));
@@ -226,22 +228,30 @@ pub fn unmap(address: u64) -> Option<Unmapped> {
 /// frames and protection, and return the physical base of the block.
 ///
 /// The allocator block is split with it, so each frame can be freed on its own.
+/// A leaf over the initramfs archive has no block: its pages are not marked as
+/// split, so none of them is ever freed.
 /// Returns `None`, with both untouched, when there is no large leaf, no frame
-/// for the page table or no allocated block behind the leaf.
+/// for the page table or, outside the archive, no allocated block behind the
+/// leaf.
 pub fn split_large_page(address: u64) -> Option<u64> {
     let block = large_page_at(address)?;
     let directory = directory_entry(address)?;
     let writable = read_entry(directory, 0) & paging::WRITABLE != 0;
     let fresh = allocate_table()?;
-    let split = memory::with(|manager| manager.split_block(block, LARGE_PAGE_ORDER));
-    if !matches!(split, Some(Ok(()))) {
-        let _ = memory::with(|manager| manager.free_frame(fresh));
-        return None;
-    }
+    let mark = if memory::is_archive(block) {
+        0
+    } else {
+        let split = memory::with(|manager| manager.split_block(block, LARGE_PAGE_ORDER));
+        if !matches!(split, Some(Ok(()))) {
+            let _ = memory::with(|manager| manager.free_frame(fresh));
+            return None;
+        }
+        paging::SPLIT
+    };
     let table = table_pointer(fresh);
     for index in 0..paging::ENTRIES {
         let physical = block + index as u64 * paging::PAGE_SIZE;
-        let entry = paging::user_page_entry(physical, writable) | paging::SPLIT;
+        let entry = paging::user_page_entry(physical, writable) | mark;
         write_entry(table, index, entry);
     }
     write_entry(directory, 0, paging::user_table_entry(fresh));
