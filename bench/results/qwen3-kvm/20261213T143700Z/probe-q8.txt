@@ -1,0 +1,4 @@
+quantized 197 linear layers to 8 bits
+  step 1: http_get {"query": "http://10.0.2.2:8080/"}  (top3: http_get, net_send, done; done is 40.10 nats behind)
+  step 2: done {"body": "hello rabbit", "status": 200}  (top3: done, http_get, write_file; done is 0.00 nats behind)
+variant none: done

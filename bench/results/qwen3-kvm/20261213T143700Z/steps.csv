@@ -1,0 +1,11 @@
+step,status,seconds,detail
+preflight,ok,2,
+hostinfo,ok,0,
+model,ok,40,
+quantize,ok,73,
+native,ok,19,
+initramfs,ok,33,
+boots,ok,27,
+venv,ok,52,
+torch,ok,23,
+probe,ok,132,

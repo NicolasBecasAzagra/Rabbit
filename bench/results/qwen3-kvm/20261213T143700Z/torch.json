@@ -1,0 +1,325 @@
+{
+  "torch": "2.9.1+cpu",
+  "transformers": "4.57.6",
+  "dtype": "torch.float32",
+  "compared": "rabbit-infer Q8 against the checkpoint in torch.float32",
+  "agree": 23,
+  "steps": 24,
+  "prompts": [
+    {
+      "prompt": "The capital of France is",
+      "native_tokens": [
+        12095,
+        13,
+        576,
+        6722,
+        315,
+        279,
+        3639,
+        4180
+      ],
+      "reference_greedy": [
+        12095,
+        13,
+        576,
+        6722,
+        315,
+        15344,
+        374,
+        21718
+      ],
+      "steps": [
+        {
+          "native_token": 12095,
+          "reference_top1": 12095,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.4030146598815918,
+          "mean_abs_diff": 0.07336927803554082,
+          "cosine": 0.9998057989226948,
+          "kl": 0.0016529184150674628
+        },
+        {
+          "native_token": 13,
+          "reference_top1": 13,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.3725738525390625,
+          "mean_abs_diff": 0.06131881962468233,
+          "cosine": 0.9999310668652538,
+          "kl": 0.0001720741503729353
+        },
+        {
+          "native_token": 576,
+          "reference_top1": 576,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.3307504653930664,
+          "mean_abs_diff": 0.05437700284095023,
+          "cosine": 0.999935034265379,
+          "kl": 0.0014977449600481498
+        },
+        {
+          "native_token": 6722,
+          "reference_top1": 6722,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.28684329986572266,
+          "mean_abs_diff": 0.051212289664331785,
+          "cosine": 0.9999447317634547,
+          "kl": 0.000618708771119177
+        },
+        {
+          "native_token": 315,
+          "reference_top1": 315,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.39146602153778076,
+          "mean_abs_diff": 0.08139974960521909,
+          "cosine": 0.99985517798839,
+          "kl": 9.360405336089002e-06
+        },
+        {
+          "native_token": 279,
+          "reference_top1": 15344,
+          "agree": false,
+          "reference_rank": 1,
+          "max_abs_diff": 0.3284463882446289,
+          "mean_abs_diff": 0.05075330677668537,
+          "cosine": 0.9998299045975344,
+          "kl": 0.0008850340895140206
+        },
+        {
+          "native_token": 3639,
+          "reference_top1": 3639,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.38457298278808594,
+          "mean_abs_diff": 0.06496411078703826,
+          "cosine": 0.9997938703268402,
+          "kl": 0.0016286837531496756
+        },
+        {
+          "native_token": 4180,
+          "reference_top1": 4180,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.32089731097221375,
+          "mean_abs_diff": 0.05019421093157844,
+          "cosine": 0.9996801653423067,
+          "kl": 3.4391018387199854e-05
+        }
+      ]
+    },
+    {
+      "prompt": "def f(a_b, *args):\n    return [i**2 for i in range(10)]  # done\n\n\nf(__name__)",
+      "native_tokens": [
+        220,
+        671,
+        2814,
+        271,
+        750,
+        282,
+        2877,
+        880
+      ],
+      "reference_greedy": [
+        220,
+        671,
+        2814,
+        271,
+        750,
+        282,
+        2877,
+        880
+      ],
+      "steps": [
+        {
+          "native_token": 220,
+          "reference_top1": 220,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.4007692337036133,
+          "mean_abs_diff": 0.07011104201237785,
+          "cosine": 0.9999093644957356,
+          "kl": 0.00019203580394639794
+        },
+        {
+          "native_token": 671,
+          "reference_top1": 671,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.4148399829864502,
+          "mean_abs_diff": 0.06850313135732893,
+          "cosine": 0.9999080633736944,
+          "kl": 1.346965188194931e-05
+        },
+        {
+          "native_token": 2814,
+          "reference_top1": 2814,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.3595860004425049,
+          "mean_abs_diff": 0.05550466391336696,
+          "cosine": 0.9999423443471114,
+          "kl": 0.004205256908482411
+        },
+        {
+          "native_token": 271,
+          "reference_top1": 271,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.3308224678039551,
+          "mean_abs_diff": 0.05159174043587564,
+          "cosine": 0.9999403641631375,
+          "kl": 0.00022646472399542276
+        },
+        {
+          "native_token": 750,
+          "reference_top1": 750,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.3560771942138672,
+          "mean_abs_diff": 0.06348112502679704,
+          "cosine": 0.9999522710942746,
+          "kl": 0.001285319811585551
+        },
+        {
+          "native_token": 282,
+          "reference_top1": 282,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.3628690242767334,
+          "mean_abs_diff": 0.05794033547315675,
+          "cosine": 0.9999228853782985,
+          "kl": 0.001235017177402448
+        },
+        {
+          "native_token": 2877,
+          "reference_top1": 2877,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.35788679122924805,
+          "mean_abs_diff": 0.062422470231948926,
+          "cosine": 0.9998930281408822,
+          "kl": 0.0003236268503055822
+        },
+        {
+          "native_token": 880,
+          "reference_top1": 880,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.3251683712005615,
+          "mean_abs_diff": 0.05371875591483504,
+          "cosine": 0.9997559843745576,
+          "kl": 0.0002112138991375404
+        }
+      ]
+    },
+    {
+      "prompt": "{\"name\": \"list_files\", \"arguments\": {\"path\": \"/tmp\", \"depth\": 3, \"all\": true, \"x\": null}}",
+      "native_tokens": [
+        532,
+        4913,
+        606,
+        788,
+        330,
+        1607,
+        10931,
+        497
+      ],
+      "reference_greedy": [
+        532,
+        4913,
+        606,
+        788,
+        330,
+        1607,
+        10931,
+        497
+      ],
+      "steps": [
+        {
+          "native_token": 532,
+          "reference_top1": 532,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.40846115350723267,
+          "mean_abs_diff": 0.06686225988712106,
+          "cosine": 0.9998173504909346,
+          "kl": 0.002179005049312677
+        },
+        {
+          "native_token": 4913,
+          "reference_top1": 4913,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.4555835723876953,
+          "mean_abs_diff": 0.0702199227493304,
+          "cosine": 0.9998568430075124,
+          "kl": 0.002306463111282618
+        },
+        {
+          "native_token": 606,
+          "reference_top1": 606,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.4881892204284668,
+          "mean_abs_diff": 0.0757063667665737,
+          "cosine": 0.9996773108574754,
+          "kl": 1.4161300974446362e-05
+        },
+        {
+          "native_token": 788,
+          "reference_top1": 788,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.4887521266937256,
+          "mean_abs_diff": 0.07551721376372905,
+          "cosine": 0.9994759890851322,
+          "kl": 2.3459533057928705e-08
+        },
+        {
+          "native_token": 330,
+          "reference_top1": 330,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.512883186340332,
+          "mean_abs_diff": 0.07784625297697148,
+          "cosine": 0.9994780858069048,
+          "kl": 3.2573680595895627e-06
+        },
+        {
+          "native_token": 1607,
+          "reference_top1": 1607,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.4073824882507324,
+          "mean_abs_diff": 0.06781085635303646,
+          "cosine": 0.9998754248451558,
+          "kl": 0.0007243661429376435
+        },
+        {
+          "native_token": 10931,
+          "reference_top1": 10931,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.3953123092651367,
+          "mean_abs_diff": 0.05591635243094085,
+          "cosine": 0.9997038050396668,
+          "kl": 0.0001025837982789441
+        },
+        {
+          "native_token": 497,
+          "reference_top1": 497,
+          "agree": true,
+          "reference_rank": 0,
+          "max_abs_diff": 0.4524707794189453,
+          "mean_abs_diff": 0.0629999970268771,
+          "cosine": 0.9997210404436482,
+          "kl": 3.8374177320478303e-05
+        }
+      ]
+    }
+  ]
+}
