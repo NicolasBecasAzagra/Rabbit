@@ -26,6 +26,22 @@ const CHANNEL0_DATA: u16 = 0x40;
 /// Divisor for [`IRQ_HZ`]: 1193182 / 1000 = 1193.
 const DIVISOR: u16 = (PIT_INPUT_HZ / IRQ_HZ as u32) as u16;
 
+/// Length of one polled wait in cycles of the input clock, 50 ms.
+pub const WAIT_COUNT: u16 = (PIT_INPUT_HZ / 20) as u16;
+/// Input clock of the PIT, for a caller that converts [`WAIT_COUNT`] to time.
+pub const INPUT_HZ: u64 = PIT_INPUT_HZ as u64;
+/// Channel 2, lo/hi byte access, mode 0 (interrupt on terminal count), binary.
+const CHANNEL2_MODE0: u8 = 0xb0;
+const CHANNEL2_DATA: u16 = 0x42;
+/// Port that gates channel 2 and reads its output.
+const PORT_B: u16 = 0x61;
+const PORT_B_GATE2: u8 = 0x01;
+const PORT_B_SPEAKER: u8 = 0x02;
+const PORT_B_OUT2: u8 = 0x20;
+/// Reads of the port after which the channel is taken to be absent. A read
+/// costs about a microsecond on a machine, so this is far above 50 ms.
+const WAIT_POLLS: u32 = 10_000_000;
+
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static QUANTA: AtomicU64 = AtomicU64::new(0);
 
@@ -34,6 +50,28 @@ pub fn init() {
     port::outb(CHANNEL0_COMMAND, CHANNEL0_MODE3);
     port::outb(CHANNEL0_DATA, DIVISOR as u8);
     port::outb(CHANNEL0_DATA, (DIVISOR >> 8) as u8);
+}
+
+/// Run channel 2 down from [`WAIT_COUNT`] and call `read` when it starts and
+/// when it ends, returning both values.
+///
+/// The end is polled and not taken from an interrupt: an interrupt that was
+/// held while they were masked arrives at once and shortens the interval it
+/// is counted in. Returns `None` when the output never rises.
+pub fn timed<T>(read: impl Fn() -> T) -> Option<(T, T)> {
+    let gate = (port::inb(PORT_B) & !PORT_B_SPEAKER) | PORT_B_GATE2;
+    port::outb(PORT_B, gate);
+    port::outb(CHANNEL0_COMMAND, CHANNEL2_MODE0);
+    port::outb(CHANNEL2_DATA, WAIT_COUNT as u8);
+    // The count starts with the high byte.
+    port::outb(CHANNEL2_DATA, (WAIT_COUNT >> 8) as u8);
+    let start = read();
+    for _ in 0..WAIT_POLLS {
+        if port::inb(PORT_B) & PORT_B_OUT2 != 0 {
+            return Some((start, read()));
+        }
+    }
+    None
 }
 
 /// Count one timer interrupt and advance the accounting tick with it.
