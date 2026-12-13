@@ -713,6 +713,9 @@ log_path, port_file, stream_port_file, http_port_file, probe_port = (
     sys.argv[4],
     int(sys.argv[5]),
 )
+# Zero lets the kernel of the host pick the port. A fixed one is for an archive
+# that was built beforehand and already names it.
+udp_wanted, http_wanted = int(sys.argv[6]), int(sys.argv[7])
 
 
 def record(message):
@@ -722,7 +725,7 @@ def record(message):
 
 sockets = []
 measurement = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-measurement.bind(("127.0.0.1", 0))
+measurement.bind(("127.0.0.1", udp_wanted))
 sockets.append(measurement)
 port = measurement.getsockname()[1]
 
@@ -743,7 +746,7 @@ connections = []
 # are in the log: the gate and the rig check that the client sent them.
 http = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 http.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-http.bind(("127.0.0.1", 0))
+http.bind(("127.0.0.1", http_wanted))
 http.listen(8)
 http_port = http.getsockname()[1]
 
@@ -829,7 +832,19 @@ while True:
 """
 
 
-def start_server(out_dir: Path) -> tuple[subprocess.Popen, int, int, int, Path]:
+def parse_net_ports(text: str) -> tuple[int, int]:
+    """The datagram port and the HTTP port of `UDP,HTTP`."""
+    parts = text.split(",")
+    if len(parts) == 2 and all(part.isdigit() for part in parts):
+        udp, http = int(parts[0]), int(parts[1])
+        if all(0 < port < 65536 for port in (udp, http)):
+            return udp, http
+    raise SystemExit(f"invalid --net-ports, two ports as UDP,HTTP: {text}")
+
+
+def start_server(
+    out_dir: Path, udp: int = 0, http: int = 0
+) -> tuple[subprocess.Popen, int, int, int, Path]:
     """Start the server of the host and return it with its ports and log.
 
     The rig waits for the server to name the ports it bound, so the archives it
@@ -856,6 +871,8 @@ def start_server(out_dir: Path) -> tuple[subprocess.Popen, int, int, int, Path]:
                 str(stream_port_file),
                 str(http_port_file),
                 str(NET_PROBE_PORT),
+                str(udp),
+                str(http),
             ],
             stdout=subprocess.DEVNULL,
             stderr=handle,
@@ -1412,6 +1429,18 @@ def main() -> int:
             "the repository is used"
         ),
     )
+    parser.add_argument(
+        "--agent-net-initrd",
+        help=(
+            "archive of the agent against the network that was built "
+            "beforehand, used as it is; its /net.conf has to name the ports "
+            "of --net-ports"
+        ),
+    )
+    parser.add_argument(
+        "--net-ports",
+        help="ports of the server of the host as UDP,HTTP, for --agent-net-initrd",
+    )
     parser.add_argument("--out", default="bench/results", help="result directory")
     parser.add_argument(
         "--iterations",
@@ -1457,7 +1486,8 @@ def main() -> int:
             "archive that are given, as they are. For a rented host without a "
             "toolchain, where the artifacts were built elsewhere and their "
             "SHA-256 is in summary.json. The network measurements need the "
-            "toolchain, so they are refused with this option."
+            "toolchain, so they are refused with this option, except agent-net "
+            "with --agent-net-initrd."
         ),
     )
     parser.add_argument(
@@ -1490,7 +1520,10 @@ def main() -> int:
         check_kvm_host()
 
     root = repo_root()
-    if args.no_build and not (args.rabbit and args.initrd):
+    if bool(args.agent_net_initrd) != bool(args.net_ports):
+        raise SystemExit("--agent-net-initrd and --net-ports go together")
+    ports = parse_net_ports(args.net_ports) if args.net_ports else (0, 0)
+    if args.no_build and not (args.rabbit and (args.initrd or args.agent_net_initrd)):
         raise SystemExit(
             "--no-build needs both --rabbit and --initrd: with nothing to build, "
             "the rig cannot make the kernel image or the archive itself"
@@ -1629,7 +1662,9 @@ def main() -> int:
     server_port = None
     server_stream_port = None
     server_http_port = None
-    if args.no_build and (net or net_stream or agent_net):
+    if args.agent_net_initrd and not agent_net:
+        raise SystemExit("--agent-net-initrd is for the agent-net measurement")
+    if args.no_build and (net or net_stream or (agent_net and not args.agent_net_initrd)):
         raise SystemExit(
             "--no-build cannot run the network measurements: each builds a client "
             "and an archive that carries the port of this run. Leave them out "
@@ -1647,7 +1682,7 @@ def main() -> int:
             server_stream_port,
             server_http_port,
             server_log,
-        ) = start_server(out_dir)
+        ) = start_server(out_dir, *ports)
     if net:
         net_initrd = root / NET_INITRAMFS
         ensure_net_initramfs(
@@ -1662,7 +1697,12 @@ def main() -> int:
             NETSTREAM_ELF,
             "netstream",
         )
-    if agent_net:
+    if args.agent_net_initrd:
+        agent_net_initrd = Path(args.agent_net_initrd).resolve()
+        if not agent_net_initrd.is_file():
+            raise SystemExit(f"agent archive not found: {agent_net_initrd}")
+        check_initramfs(agent_net_initrd)
+    elif agent_net:
         agent_net_initrd = root / AGENT_NET_INITRAMFS
         agent_model = (
             Path(args.agent_model).resolve() if args.agent_model else None
@@ -1720,7 +1760,8 @@ def main() -> int:
         }
     if agent_net:
         metadata["agent_net"] = {
-            "selftest": True,
+            # An archive built beforehand says itself whether it runs one.
+            "selftest": None if args.agent_net_initrd else True,
             "http_port": server_http_port,
             "path": AGENT_HTTP_PATH,
             "initrd": {
