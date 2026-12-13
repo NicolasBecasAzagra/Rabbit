@@ -709,8 +709,10 @@ one virtual processor, 6 GiB, three runs per kernel, every one of them ending in
 
 **Rabbit is about 3% slower** than the reference kernel here. Most of each step
 is the prefill, which this runtime does one token at a time: the first token
-arrives after about 46 s and 62 s. The cause of the difference was not looked
-for.
+arrives after about 46 s and 62 s.
+
+**Part of that difference is an error of the clock of Rabbit**, found after the
+run. See [the clock that read slow](#a-correction-the-clock-of-rabbit-read-slow).
 
 The answer of the model is the text of the tool result, copied whole, and not a
 summary of it:
@@ -729,6 +731,22 @@ with a grammar that forces a well formed call. It is one host and one processor.
 The runs were not interleaved at random, and the two network tools are called
 once by the agent itself before the model is asked, a few milliseconds that the
 seconds of the loop include.
+
+## A correction: the clock of Rabbit read slow
+
+Under KVM, Rabbit calibrated its time stamp counter at 3525 to 3560 MHz on the
+host of these datasets, where the host and mainline detect 3593.248 MHz. A
+duration Rabbit reports is cycles divided by that figure, so **every time it
+measured under KVM is about 1% or 2% longer than it was**, and every rate that
+much lower. The serial logs hold the figure of each boot. Both values are what a
+wait 1 ms or 2 ms short of 100 ms would give, which fits ticks held while
+interrupts were masked; that cause was not confirmed. The kernel now polls
+channel 2 of the PIT instead.
+
+The tables above and the datasets are as measured and were not edited. Rescaled
+by the ratio of the two frequencies, the agent loop of Qwen3-1.7B goes from
+126.85 s to about 124.5 s, against 123.19 s on mainline: about 1% slower and not
+3%. This is arithmetic on the logs, not a new measurement.
 
 ## The tool policy enforced by the kernel
 

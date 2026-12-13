@@ -202,8 +202,9 @@ Everything in the table is implemented, verified on the host and asserted in
 the continuous integration. One commit per milestone. What is not in the table
 is in [the open milestones](https://github.com/NicolasBecasAzagra/Rabbit/milestones),
 and the agent closes one task with Qwen3-1.7B, calling a tool and then `done`
-([issue 14](https://github.com/NicolasBecasAzagra/Rabbit/issues/14)): under KVM on one host, about 3%
-slower than on Linux ([the report](REPORT.md#results-the-agent-finishes-a-task-under-kvm)).
+([issue 14](https://github.com/NicolasBecasAzagra/Rabbit/issues/14)): under KVM on one host, 3% slower
+than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-task-under-kvm)) and about 1% once
+[an error of the clock of Rabbit](REPORT.md#a-correction-the-clock-of-rabbit-read-slow) is taken out.
 
 | Milestone | What it delivers | State |
 |---|---|---|

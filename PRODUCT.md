@@ -27,7 +27,7 @@ The site is an Astro project in website/, deployed to GitHub Pages from main on 
 - Today the kernel boots in QEMU, serves a 135M parameter model on the CPU, and runs an agent whose tool calls are forced by a grammar; all benchmarks ran under QEMU TCG, an emulator, with no hardware acceleration.
 - The newest measured result is the tool policy: Rabbit refuses calls outside the manifest of the tools of the agent, and on a Linux 7.0 kernel with Landlock ABI 8 plus seccomp the same agent could still reach another IP on the allowed port, send UDP to another port and stat files outside its read root.
 - Terminology: an `unavailable` answer (ENOSYS) is a system call the kernel does not have, never enforcement; 22 of the 43 raw calls of the compromised binary on Rabbit are of that kind.
-- The agent finishes one task with Qwen3-1.7B under KVM on one host, about 3% slower than on Linux; the 135M and 360M models fail the probe.
+- The agent finishes one task with Qwen3-1.7B under KVM on one host, 3% slower than on Linux as measured, about 1% with a clock error of Rabbit taken out; the 135M and 360M models fail the probe.
 - Undecided: how strongly the site states the positioning "a kernel for local agents" given the evidence. Every statement of that positioning must be bounded by what the datasets show, and the limits stay visible next to it.
 
 ## Brand Commitments
