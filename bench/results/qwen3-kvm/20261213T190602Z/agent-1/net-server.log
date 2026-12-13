@@ -1,0 +1,14 @@
+server listening on probe port 9999
+server listening on port 43512
+server stream listening on port 35911
+server http listening on port 43513
+server got 4 bytes from 127.0.0.1:47673 on port 9999: b'ping'
+server got 10 bytes from 127.0.0.1:50259 on port 43512: b'ping-agent'
+http got 107 bytes from 127.0.0.1:41006 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+http got 107 bytes from 127.0.0.1:41076 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+server got 10 bytes from 127.0.0.1:51581 on port 43512: b'ping-agent'
+http got 107 bytes from 127.0.0.1:36060 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+http got 107 bytes from 127.0.0.1:42922 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+server got 10 bytes from 127.0.0.1:45761 on port 43512: b'ping-agent'
+http got 107 bytes from 127.0.0.1:50878 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+http got 107 bytes from 127.0.0.1:54768 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'

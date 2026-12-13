@@ -1,0 +1,7 @@
+kernel,workload,iteration,value,unit,status,error
+mainline,agent-steps,0,2,steps,ok,
+mainline,agent-tokens,0,68,tokens,ok,
+mainline,agent-seconds,0,123.140,s,ok,
+mainline,agent-step-ms,0,61570.000,ms/step,ok,
+mainline,agent-net,0,457,us/roundtrip,ok,
+mainline,agent-http,0,132,us/roundtrip,ok,

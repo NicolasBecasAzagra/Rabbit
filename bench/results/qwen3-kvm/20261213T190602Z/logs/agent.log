@@ -1,0 +1,303 @@
+$ taskset -c 2,3 python3 ~/qwen3/rabbit-kvm/bench/run.py --no-build --rabbit ~/qwen3/rabbit-kvm/artifacts/rabbit-kernel --mainline ~/qwen3/rabbit-kvm/artifacts/vmlinux --mainline-variant nomitig=mitigations=off --only agent-net --agent-net-initrd ~/qwen3/rabbit-kvm/work/agent.cpio --net-ports 43512,43513 --memory 6G --accel kvm --cpu Skylake-Client --qemu qemu-system-x86_64 --timeout 600 --out ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1
+[rig] net server on ports 43512, 35911 and 43513, log ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1/net-server.log
+[rig] rabbit-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/rabbit-kernel -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append console=ttyS0 -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1/rabbit-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] rabbit-agent: 1 network round trips recorded
+[rig] rabbit: 6 samples, 0 errors, 6 rows recorded
+[rig] mainline-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/vmlinux -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append console=ttyS0 -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1/mainline-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] mainline-agent: 1 network round trips recorded
+[rig] mainline: 6 samples, 0 errors, 6 rows recorded
+[rig] mainline-nomitig-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/vmlinux -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append 'console=ttyS0 mitigations=off' -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1/mainline-nomitig-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] mainline-nomitig-agent: 1 network round trips recorded
+[rig] mainline-nomitig: 6 samples, 0 errors, 6 rows recorded
+[rig] net server: ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1/net-server.log
+[rig] net server: server listening on probe port 9999
+[rig] net server: server listening on port 43512
+[rig] net server: server stream listening on port 35911
+[rig] net server: server http listening on port 43513
+[rig] net server: server got 4 bytes from 127.0.0.1:47673 on port 9999: b'ping'
+[rig] net server: server got 10 bytes from 127.0.0.1:50259 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:41006 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:41076 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: server got 10 bytes from 127.0.0.1:51581 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:36060 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:42922 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: server got 10 bytes from 127.0.0.1:45761 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:50878 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:54768 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] raw results: ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1
+[rig] summary:     ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1/summary.csv
+[rig] metadata:    ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-1/summary.json
+mainline  syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-seconds median=      123.19 p99=      123.19 stddev=         - n=1 errors=0 missing=0
+mainline  agent-step-ms median=    61593.00 p99=    61593.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-net median=      426.00 p99=      426.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-http median=      135.00 p99=      135.00 stddev=         - n=1 errors=0 missing=0
+mainline  boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-seconds median=      123.10 p99=      123.10 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-step-ms median=    61549.00 p99=    61549.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-net median=      427.00 p99=      427.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-http median=      131.00 p99=      131.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-seconds median=      127.06 p99=      127.06 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-step-ms median=    63532.50 p99=    63532.50 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-net median=     3143.00 p99=     3143.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-http median=    12904.00 p99=    12904.00 stddev=         - n=1 errors=0 missing=0
+rabbit    boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+$ taskset -c 2,3 python3 ~/qwen3/rabbit-kvm/bench/run.py --no-build --rabbit ~/qwen3/rabbit-kvm/artifacts/rabbit-kernel --mainline ~/qwen3/rabbit-kvm/artifacts/vmlinux --mainline-variant nomitig=mitigations=off --only agent-net --agent-net-initrd ~/qwen3/rabbit-kvm/work/agent.cpio --net-ports 43512,43513 --memory 6G --accel kvm --cpu Skylake-Client --qemu qemu-system-x86_64 --timeout 600 --out ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2
+[rig] net server on ports 43512, 44149 and 43513, log ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2/net-server.log
+[rig] rabbit-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/rabbit-kernel -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append console=ttyS0 -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2/rabbit-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] rabbit-agent: 1 network round trips recorded
+[rig] rabbit: 6 samples, 0 errors, 6 rows recorded
+[rig] mainline-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/vmlinux -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append console=ttyS0 -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2/mainline-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] mainline-agent: 1 network round trips recorded
+[rig] mainline: 6 samples, 0 errors, 6 rows recorded
+[rig] mainline-nomitig-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/vmlinux -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append 'console=ttyS0 mitigations=off' -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2/mainline-nomitig-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] mainline-nomitig-agent: 1 network round trips recorded
+[rig] mainline-nomitig: 6 samples, 0 errors, 6 rows recorded
+[rig] net server: ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2/net-server.log
+[rig] net server: server listening on probe port 9999
+[rig] net server: server listening on port 43512
+[rig] net server: server stream listening on port 44149
+[rig] net server: server http listening on port 43513
+[rig] net server: server got 4 bytes from 127.0.0.1:38115 on port 9999: b'ping'
+[rig] net server: server got 10 bytes from 127.0.0.1:45654 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:42534 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:53474 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: server got 10 bytes from 127.0.0.1:40395 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:36226 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:47008 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: server got 10 bytes from 127.0.0.1:58370 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:37984 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:40000 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] raw results: ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2
+[rig] summary:     ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2/summary.csv
+[rig] metadata:    ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-2/summary.json
+mainline  syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-seconds median=      123.31 p99=      123.31 stddev=         - n=1 errors=0 missing=0
+mainline  agent-step-ms median=    61654.00 p99=    61654.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-net median=      427.00 p99=      427.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-http median=      167.00 p99=      167.00 stddev=         - n=1 errors=0 missing=0
+mainline  boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-seconds median=      123.17 p99=      123.17 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-step-ms median=    61587.00 p99=    61587.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-net median=      441.00 p99=      441.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-http median=      176.00 p99=      176.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-seconds median=      126.85 p99=      126.85 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-step-ms median=    63427.00 p99=    63427.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-net median=     3114.00 p99=     3114.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-http median=    12831.00 p99=    12831.00 stddev=         - n=1 errors=0 missing=0
+rabbit    boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+$ taskset -c 2,3 python3 ~/qwen3/rabbit-kvm/bench/run.py --no-build --rabbit ~/qwen3/rabbit-kvm/artifacts/rabbit-kernel --mainline ~/qwen3/rabbit-kvm/artifacts/vmlinux --mainline-variant nomitig=mitigations=off --only agent-net --agent-net-initrd ~/qwen3/rabbit-kvm/work/agent.cpio --net-ports 43512,43513 --memory 6G --accel kvm --cpu Skylake-Client --qemu qemu-system-x86_64 --timeout 600 --out ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3
+[rig] net server on ports 43512, 35371 and 43513, log ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3/net-server.log
+[rig] rabbit-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/rabbit-kernel -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append console=ttyS0 -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3/rabbit-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] rabbit-agent: 1 network round trips recorded
+[rig] rabbit: 6 samples, 0 errors, 6 rows recorded
+[rig] mainline-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/vmlinux -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append console=ttyS0 -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3/mainline-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] mainline-agent: 1 network round trips recorded
+[rig] mainline: 6 samples, 0 errors, 6 rows recorded
+[rig] mainline-nomitig-agent: qemu-system-x86_64 -enable-kvm -M q35 -cpu Skylake-Client -m 6G -kernel ~/qwen3/rabbit-kvm/artifacts/vmlinux -initrd ~/qwen3/rabbit-kvm/work/agent.cpio -append 'console=ttyS0 mitigations=off' -display none -monitor none -no-reboot -serial file:~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3/mainline-nomitig-agent.log -device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-net-pci,netdev=n0 -netdev user,id=n0
+[rig] mainline-nomitig-agent: 1 network round trips recorded
+[rig] mainline-nomitig: 6 samples, 0 errors, 6 rows recorded
+[rig] net server: ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3/net-server.log
+[rig] net server: server listening on probe port 9999
+[rig] net server: server listening on port 43512
+[rig] net server: server stream listening on port 35371
+[rig] net server: server http listening on port 43513
+[rig] net server: server got 4 bytes from 127.0.0.1:55671 on port 9999: b'ping'
+[rig] net server: server got 10 bytes from 127.0.0.1:58301 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:37824 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:47022 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: server got 10 bytes from 127.0.0.1:33431 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:44840 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:46286 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: server got 10 bytes from 127.0.0.1:60433 on port 43512: b'ping-agent'
+[rig] net server: http got 107 bytes from 127.0.0.1:37516 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] net server: http got 107 bytes from 127.0.0.1:53770 on port 43513: b'GET /agent HTTP/1.1\r\nHost: 10.0.2.2:43513\r\naccept: */*\r\nuser-agent: rabbit-agent/0.1\r\nconnection: close\r\n\r\n'
+[rig] raw results: ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3
+[rig] summary:     ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3/summary.csv
+[rig] metadata:    ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/agent-3/summary.json
+mainline  syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-seconds median=      123.14 p99=      123.14 stddev=         - n=1 errors=0 missing=0
+mainline  agent-step-ms median=    61570.00 p99=    61570.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-net median=      457.00 p99=      457.00 stddev=         - n=1 errors=0 missing=0
+mainline  agent-http median=      132.00 p99=      132.00 stddev=         - n=1 errors=0 missing=0
+mainline  boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline  net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-seconds median=      123.27 p99=      123.27 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-step-ms median=    61634.50 p99=    61634.50 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-net median=      437.00 p99=      437.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig agent-http median=      129.00 p99=      129.00 stddev=         - n=1 errors=0 missing=0
+mainline-nomitig boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+mainline-nomitig net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    syscall  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    mmap     median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-huge median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    weights-huge-tail median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    futex    median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    threads  median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-quant-ttft median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    infer-quant-tps median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-quant-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-quant-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    agent-steps median=        2.00 p99=        2.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-tokens median=       68.00 p99=       68.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-seconds median=      126.84 p99=      126.84 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-step-ms median=    63420.50 p99=    63420.50 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-net median=     3175.00 p99=     3175.00 stddev=         - n=1 errors=0 missing=0
+rabbit    agent-http median=    12764.00 p99=    12764.00 stddev=         - n=1 errors=0 missing=0
+rabbit    boot-seconds median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    boot-rss-mb median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    net      median=           - p99=           - stddev=         - n=0 errors=0 missing=0
+rabbit    net-stream median=           - p99=           - stddev=         - n=0 errors=0 missing=0
