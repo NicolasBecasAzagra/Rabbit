@@ -46,14 +46,15 @@ MAX_NEW_TOKENS = 96
 # answers a short text, so the answer of the task is in the first result.
 FIXTURES = {
     "http_get": (
-        "status=200 reason=OK bytes=14 headers=content-type=text/plain "
-        "content=hello rabbit retries=0 rt_us=1200"
+        "status=200 reason=OK bytes=21 "
+        "headers=content-type:text/plain,content-length:21 "
+        "content=rabbit-agent http ok\n"
     ),
     "read_file": "bytes=14 read=14 content=hello rabbit",
     "list_dir": "error ENOSYS",
     "write_file": "error EROFS",
     "compute": "value=4",
-    "net_send": "bytes=5 content=hello",
+    "net_send": "answer=hello bytes=5",
 }
 
 

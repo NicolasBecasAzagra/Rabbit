@@ -23,7 +23,8 @@
 //! `port`, and `text` carries the datagram. The tool retries the receive,
 //! because Rabbit answers a socket with nothing to read at once with the error
 //! of a would block, and the server of the host can be slower than the guest.
-//! The number of retries and the round trip are in the answer.
+//! The number of retries and the round trip are in the line of the step, not
+//! in the text the model reads.
 //!
 //! The tool configures the interface of the guest before its first datagram,
 //! because Rabbit brings the card up with the address of the emulator and a
@@ -123,6 +124,11 @@ pub struct RoundTrip {
 pub struct Step {
     /// The text for the history, or the final answer.
     pub outcome: Outcome,
+    /// What this run measured and how the link was, as `key=value` pairs that
+    /// follow the text in the log. It is kept out of the history: it differs
+    /// between two kernels and between two runs, and the model has to be asked
+    /// the same thing on each.
+    pub measured: String,
     /// The sample of the datagram, when the call was `net_send` and it got an
     /// answer. The loop reports it in the summary line, so the rig can publish
     /// the round trip of the run beside the cost of the run.
@@ -140,6 +146,14 @@ pub struct Samples {
     pub net: Option<RoundTrip>,
     /// Round trip of the HTTP call, when the run made one.
     pub http: Option<RoundTrip>,
+}
+
+impl Step {
+    /// The text of the line of the log: the outcome and what was measured.
+    pub fn logged(&self) -> String {
+        let (Outcome::Continue(text) | Outcome::Done(text)) = &self.outcome;
+        format!("{text}{}", self.measured)
+    }
 }
 
 impl Samples {
@@ -161,18 +175,21 @@ impl Samples {
 pub fn run(call: &Call) -> Step {
     let mut net = None;
     let mut http = None;
+    let mut measured = String::new();
     let outcome = match call.tool.as_str() {
         "read_file" => Outcome::Continue(read_file(call)),
         "list_dir" => Outcome::Continue(list_dir(call)),
         "write_file" => Outcome::Continue(write_file(call)),
         "compute" => Outcome::Continue(compute(call)),
         "net_send" => {
-            let (text, sample) = net_send(call);
+            let (text, fields, sample) = net_send(call);
+            measured = fields;
             net = sample;
             Outcome::Continue(text)
         }
         "http_get" => {
-            let (text, sample) = http_get(call);
+            let (text, fields, sample) = http_get(call);
+            measured = fields;
             http = sample;
             Outcome::Continue(text)
         }
@@ -182,7 +199,12 @@ pub fn run(call: &Call) -> Step {
         },
         other => Outcome::Continue(format!("error unknown tool {other}")),
     };
-    Step { outcome, net, http }
+    Step {
+        outcome,
+        measured,
+        net,
+        http,
+    }
 }
 
 /// Open a path read only, read up to 4096 bytes and report the size.
@@ -273,36 +295,36 @@ fn compute(call: &Call) -> String {
 /// none until a program of the guest makes it. The state of the link is in the
 /// result of every path, so a refused call of the interface is in the log beside
 /// the error of the send it caused.
-fn net_send(call: &Call) -> (String, Option<RoundTrip>) {
+fn net_send(call: &Call) -> (String, String, Option<RoundTrip>) {
     let query = match string_arg(call, "query") {
         Ok(query) => query,
-        Err(error) => return (error, None),
+        Err(error) => return (error, String::new(), None),
     };
     let text = match string_arg(call, "text") {
         Ok(text) => text,
-        Err(error) => return (error, None),
+        Err(error) => return (error, String::new(), None),
     };
     let endpoint = match parse_endpoint(query) {
         Ok(endpoint) => endpoint,
-        Err(error) => return (error, None),
+        Err(error) => return (error, String::new(), None),
     };
 
     let link = crate::link::ensure();
     let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
         Ok(socket) => socket,
-        Err(error) => return (with_link(io_error(&error), link), None),
+        Err(error) => return (io_error(&error), measured("", link), None),
     };
     // A kernel that does not implement the timeout of a socket refuses the
     // option. The loop below then relies on the non-blocking read alone, which
     // is what Rabbit does.
     let _ = socket.set_read_timeout(Some(READ_TIMEOUT));
     if let Err(error) = socket.connect(endpoint) {
-        return (with_link(io_error(&error), link), None);
+        return (io_error(&error), measured("", link), None);
     }
 
     let started = Instant::now();
     if let Err(error) = socket.send(text.as_bytes()) {
-        return (with_link(io_error(&error), link), None);
+        return (io_error(&error), measured("", link), None);
     }
 
     let mut buffer = [0u8; ANSWER_BYTES];
@@ -314,15 +336,18 @@ fn net_send(call: &Call) -> (String, Option<RoundTrip>) {
                 let answer = String::from_utf8_lossy(&buffer[..length]);
                 let total = answer.chars().count();
                 let preview: String = answer.chars().take(ANSWER_CHARS).collect();
-                let mut result =
-                    format!("answer={preview} bytes={length} retries={retries} rt_us={micros}");
+                let mut result = format!("answer={preview} bytes={length}");
                 if total > ANSWER_CHARS {
                     // The prompt of the next step carries this text, so the
                     // tool says what it did not carry instead of silently
                     // cutting the answer of the server.
                     let _ = write!(result, " omitted={}", total - ANSWER_CHARS);
                 }
-                return (with_link(result, link), Some(RoundTrip { micros, retries }));
+                return (
+                    result,
+                    measured(&format!(" retries={retries} rt_us={micros}"), link),
+                    Some(RoundTrip { micros, retries }),
+                );
             }
             Err(error)
                 if matches!(
@@ -333,24 +358,24 @@ fn net_send(call: &Call) -> (String, Option<RoundTrip>) {
                 retries = retries.saturating_add(1);
                 if started.elapsed() >= ANSWER_TIMEOUT {
                     return (
-                        with_link(format!("error no answer retries={retries}"), link),
+                        "error no answer".to_string(),
+                        measured(&format!(" retries={retries}"), link),
                         None,
                     );
                 }
             }
-            Err(error) => return (with_link(io_error(&error), link), None),
+            Err(error) => return (io_error(&error), measured("", link), None),
         }
     }
 }
 
-/// Put the state of the link on the result of the network tool.
+/// The measured fields of a network call, followed by the state of the link.
 ///
 /// The state is on every path and not only on a failure: a kernel that refuses
 /// the setup and still sends, and a kernel that accepts it, then sit in the log
 /// next to each other with the round trip each measured.
-fn with_link(mut result: String, link: &crate::link::Link) -> String {
-    let _ = write!(result, " link={}", link.report());
-    result
+fn measured(fields: &str, link: &crate::link::Link) -> String {
+    format!("{fields} link={}", link.report())
 }
 
 /// Make one HTTP request and report the answer of the server.
@@ -367,14 +392,14 @@ fn with_link(mut result: String, link: &crate::link::Link) -> String {
 /// [`ANSWER_CHARS`] characters and the result says how many were left out. A
 /// body the server did not send and a body of zero bytes are different results:
 /// `body=none` and `bytes=0`.
-fn http_get(call: &Call) -> (String, Option<RoundTrip>) {
+fn http_get(call: &Call) -> (String, String, Option<RoundTrip>) {
     let query = match string_arg(call, "query") {
         Ok(query) => query,
-        Err(error) => return (error, None),
+        Err(error) => return (error, String::new(), None),
     };
     let url = match Url::parse(query) {
         Ok(url) => url,
-        Err(error) => return (format!("error {error}"), None),
+        Err(error) => return (format!("error {error}"), String::new(), None),
     };
     let host = url
         .host
@@ -399,19 +424,19 @@ fn http_get(call: &Call) -> (String, Option<RoundTrip>) {
         None,
     ) {
         Ok(written) => written,
-        Err(error) => return (format!("error {error}"), None),
+        Err(error) => return (format!("error {error}"), String::new(), None),
     };
 
     let link = crate::link::ensure();
     let mut socket = match TcpStream::connect((host, url.port)) {
         Ok(socket) => socket,
-        Err(error) => return (with_link(io_error(&error), link), None),
+        Err(error) => return (io_error(&error), measured("", link), None),
     };
     // A kernel that does not implement the timeout of a socket refuses the
     // option; the loop below then relies on the retries alone.
     let _ = socket.set_read_timeout(Some(READ_TIMEOUT));
     if let Err(error) = socket.write_all(&request[..written]) {
-        return (with_link(io_error(&error), link), None);
+        return (io_error(&error), measured("", link), None);
     }
 
     let started = Instant::now();
@@ -424,12 +449,8 @@ fn http_get(call: &Call) -> (String, Option<RoundTrip>) {
         match socket.read(&mut chunk) {
             Ok(0) => {
                 return (
-                    with_link(
-                        format!(
-                        "error the peer closed before the answer was complete retries={retries}"
-                    ),
-                        link,
-                    ),
+                    "error the peer closed before the answer was complete".to_string(),
+                    measured(&format!(" retries={retries}"), link),
                     None,
                 )
             }
@@ -438,7 +459,8 @@ fn http_get(call: &Call) -> (String, Option<RoundTrip>) {
                 Ok(Progress::NeedMore) => {}
                 Err(error) => {
                     return (
-                        with_link(format!("error {error} retries={retries}"), link),
+                        format!("error {error}"),
+                        measured(&format!(" retries={retries}"), link),
                         None,
                     )
                 }
@@ -452,19 +474,20 @@ fn http_get(call: &Call) -> (String, Option<RoundTrip>) {
                 retries = retries.saturating_add(1);
                 if started.elapsed() >= ANSWER_TIMEOUT {
                     return (
-                        with_link(format!("error no answer retries={retries}"), link),
+                        "error no answer".to_string(),
+                        measured(&format!(" retries={retries}"), link),
                         None,
                     );
                 }
             }
-            Err(error) => return (with_link(io_error(&error), link), None),
+            Err(error) => return (io_error(&error), measured("", link), None),
         }
     }
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     let response = match reader.response() {
         Ok(response) => response,
-        Err(error) => return (with_link(format!("error {error}"), link), None),
+        Err(error) => return (format!("error {error}"), measured("", link), None),
     };
     let selected = selected_headers(&response.head.headers);
     let (bytes, text) = match response.body {
@@ -477,7 +500,7 @@ fn http_get(call: &Call) -> (String, Option<RoundTrip>) {
     let total = text.chars().count();
     let content: String = text.chars().take(ANSWER_CHARS).collect();
     let mut result = format!(
-        "status={} reason={} bytes={bytes} headers={selected} content={content} retries={retries} rt_us={micros}",
+        "status={} reason={} bytes={bytes} headers={selected} content={content}",
         response.head.status.as_u16(),
         response.head.reason_text(),
     );
@@ -486,7 +509,11 @@ fn http_get(call: &Call) -> (String, Option<RoundTrip>) {
         // it did not carry instead of silently cutting the body.
         let _ = write!(result, " omitted={}", total - ANSWER_CHARS);
     }
-    (with_link(result, link), Some(RoundTrip { micros, retries }))
+    (
+        result,
+        measured(&format!(" retries={retries} rt_us={micros}"), link),
+        Some(RoundTrip { micros, retries }),
+    )
 }
 
 /// The headers of an answer that matter to a reader, as one token.
@@ -1105,9 +1132,12 @@ mod tests {
             ],
         ));
         worker.join().expect("the test server finishes");
-        let Outcome::Continue(result) = step.outcome else {
-            panic!("net_send must not end the loop");
-        };
+        assert_eq!(
+            step.outcome,
+            Outcome::Continue("answer=ping bytes=4".to_string()),
+            "the model reads no measurement"
+        );
+        let result = step.logged();
         assert!(
             result.starts_with("answer=ping bytes=4 retries="),
             "{result}"
@@ -1115,7 +1145,7 @@ mod tests {
         assert!(result.contains(" rt_us="), "{result}");
         assert!(
             result.contains(" link="),
-            "the answer carries the state of the link: {result}"
+            "the line carries the state of the link: {result}"
         );
         assert!(
             step.net.is_some(),
@@ -1148,8 +1178,8 @@ mod tests {
         // A send that fails on a kernel that refused the setup names both: the
         // error of the send alone would not say why no route existed.
         let link = crate::link::ensure();
-        let result = super::with_link("error errno=101".to_string(), link);
-        assert!(result.starts_with("error errno=101 link="), "{result}");
+        let fields = super::measured("", link);
+        assert!(fields.starts_with(" link="), "{fields}");
     }
 
     /// A server on the host that answers one HTTP request.
@@ -1205,9 +1235,13 @@ mod tests {
             request.contains("user-agent: rabbit-agent/0.1\r\n"),
             "{request}"
         );
-        let Outcome::Continue(result) = step.outcome else {
+        let Outcome::Continue(read) = &step.outcome else {
             panic!("http_get must not end the loop");
         };
+        for field in ["retries=", "rt_us=", "link="] {
+            assert!(!read.contains(field), "the model reads no {field}: {read}");
+        }
+        let result = step.logged();
         assert!(
             result.starts_with("status=200 reason=OK bytes=12 headers=content-type:text/plain,content-length:12 content=hello world"),
             "{result}"
