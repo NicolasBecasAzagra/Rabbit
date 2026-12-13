@@ -3,11 +3,13 @@
 //
 // The source of truth is the markdown of the repository: docs/*.md and
 // REPORT.md. This script only adds the frontmatter that Astro needs, so a
-// document is never written twice. The generated files are ignored by git and
-// rebuilt by `npm run build` (the prebuild hook) and `npm run dev`.
+// document is never written twice. Relative links are written for the site: to
+// the page of a copied document, and to GitHub for every other file. The
+// generated files are ignored by git and rebuilt by `npm run build` (the
+// prebuild hook) and `npm run dev`.
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -26,6 +28,29 @@ const sources = [
 ];
 
 const LAYOUT = '../../layouts/DocLayout.astro';
+
+const PAGES_ROOT = '/Rabbit/docs/';
+const REPOSITORY = 'https://github.com/NicolasBecasAzagra/Rabbit/blob/main/';
+
+/**
+ * A relative link is relative to the file in the repository, which is not where
+ * its page is served. Fenced code is left as it is written.
+ */
+function rewriteLinks(markdown, file) {
+  const rewrite = (match, target, anchor = '') => {
+    if (/^([a-z][a-z0-9+.-]*:|\/)/i.test(target)) return match;
+    const path = posix.join(posix.dirname(file), target);
+    const page = sources.find((source) => source.file === path);
+    const url = page ? `${PAGES_ROOT}${page.slug}` : `${REPOSITORY}${path}`;
+    return `](${url}${anchor})`;
+  };
+  return markdown
+    .split(/(^```[\s\S]*?^```)/m)
+    .map((part) =>
+      part.startsWith('```') ? part : part.replace(/\]\(([^)#\s]+)(#[^)\s]*)?\)/g, rewrite),
+    )
+    .join('');
+}
 
 function firstHeading(markdown) {
   const match = markdown.match(/^#\s+(.+)$/m);
@@ -68,7 +93,7 @@ for (const source of sources) {
   const raw = readFileSync(join(repoRoot, source.file), 'utf8');
   const title = firstHeading(raw);
   const description = firstParagraph(raw);
-  const markdown = stripLeadingHeading(raw);
+  const markdown = rewriteLinks(stripLeadingHeading(raw), source.file);
   const frontmatter = [
     '---',
     `title: "${escape(title)}"`,
