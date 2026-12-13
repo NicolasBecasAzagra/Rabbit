@@ -251,8 +251,10 @@ On the machine with the toolchain, from a clean checkout:
 ```sh
 make build        # kernel, runtime, and the static x86_64 quantizer and decoder
 M=$HOME/.cache/rabbit/target/infer/x86_64-unknown-linux-musl/release
+make agent
 bench/kvm/bundle.sh qwen3 "$(make -s print-kernel-path)" rabbit-infer/rabbit-infer.elf \
-    $M/rabbit-infer-quantize $M/rabbit-infer-golden $HOME/.cache/rabbit/rabbit-qwen3.tar
+    $M/rabbit-infer-quantize $M/rabbit-infer-golden rabbit-agent/rabbit-agent.elf \
+    $HOME/.cache/rabbit/rabbit-qwen3.tar
 scp $HOME/.cache/rabbit/rabbit-qwen3.tar baremetal:
 ```
 
@@ -260,8 +262,14 @@ On the host. The session runs under `nohup`, so a dropped connection does not
 end it:
 
 ```sh
-sudo apt-get update && sudo apt-get install -y qemu-system-x86 python3 python3-venv cpio curl
+sudo apt-get update && sudo apt-get install -y qemu-system-x86 python3 python3-venv cpio curl \
+    git build-essential flex bison libssl-dev libelf-dev bc
+# A new server resynchronises its disks for hours, which disturbs the numbers.
+# This stops it until the next boot; the server is deleted after the session.
+echo frozen | sudo tee /sys/block/md1/md/sync_action
 mkdir -p ~/qwen3 && tar -xf rabbit-qwen3.tar -C ~/qwen3 && cd ~/qwen3/rabbit-kvm
+# The reference kernel, outside the session: about 15 minutes, not measured yet.
+LINUX_TREE=~/linux sh bench/prepare-mainline.sh ~/qwen3/rabbit-kvm/artifacts
 nohup bench/kvm/run-session.sh qwen3 > session.log 2>&1 &
 tail -f session.log
 ```
@@ -280,6 +288,8 @@ when it leaves, and as root the host does. The native decode of the session is
 | `initramfs` | the archive, with the native tokens of the first prompt in `config.json` | 2 to 5 min | 15 min |
 | `boots` | five boots with `-m 6G`, `-cpu Skylake-Client`, `taskset -c 2,3` | 5 to 15 min | 15 min each |
 | `venv` | `torch==2.9.1` (CPU wheels) and `transformers==4.57.6` | 3 to 5 min | 20 min |
+| `agent-archive` | the agent with the Q8 files, their merges and the endpoints | 2 to 5 min | 15 min |
+| `agent` | the agent on Rabbit, mainline and mainline with mitigations off, three times; not measured yet | 15 to 30 min | 45 min |
 | `torch` | reference logits on the same tokens against the native Q8 logits | 3 to 10 min | 40 min |
 | `probe` | `bench/reference/agent_probe.py`, in float32 and with its eight bit rounding | 10 to 30 min | 60 min for both |
 
@@ -337,10 +347,20 @@ decoder and not a statement of accuracy.
 What the session does not cover:
 
 * The probe is the host side one: PyTorch runs the checkpoint, not Rabbit. The
-  agent loop inside the guest with this model, and the measurement of issue 14 on
-  both kernels, have no stage here. Missing: an agent archive with the Qwen3
-  model root and `merges.txt`, the HTTP server of the run, and the rig rows for
-  that archive.
+  `agent` step is the run inside the guest.
+
+### What closes issue 14
+
+Read `agent-<n>/rabbit-agent.log` and `agent-<n>/mainline-agent.log`:
+
+* `AGENT outcome=done` on Rabbit, after a tool call whose result it read.
+* The transcript with `AGENT cost` for every step, on both kernels.
+* The same `sha256` of the archive in every `summary.json`.
+* The cost next to the gain: the seconds of this model against those of the
+  135 million parameter one.
+
+A run that ends in `repeated` or `max_steps` is a result and is published as
+one; the issue then stays open.
 * SmolLM3-3B, the other candidate of issue 31: no fetch script and no support in
   the runtime.
 * Mainline: the boots are Rabbit only.
