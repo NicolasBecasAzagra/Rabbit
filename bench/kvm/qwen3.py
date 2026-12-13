@@ -99,7 +99,7 @@ BOXES = {
     "initramfs": (900, 900),
     "boot": (900, 1800),
     "agent-archive": (900, 900),
-    "agent": (2700, 10800),
+    "agent": (3600, 10800),
     "venv": (1200, 1200),
     "torch": (2400, 2400),
     "probe": (3600, 3600),
@@ -562,7 +562,7 @@ class Session:
                        "--net-ports", ports, "--memory", self.memory,
                        "--accel", self.args.accel, "--cpu", self.args.cpu,
                        "--qemu", self.args.qemu,
-                       "--timeout", "3600" if self.tcg else "900", "--out", out]
+                       "--timeout", "3600" if self.tcg else "600", "--out", out]
             try:
                 self.run(command)
             finally:
@@ -615,12 +615,6 @@ class Session:
             ("initramfs", "initramfs", self.archive, ["native"]),
             ("boots", "boot", self.boots, ["initramfs"]),
         ]
-        # Both images have to be there: a bundle without them has no agent run.
-        if self.agent.is_file() and not self.mainline.is_file():
-            print(f"qwen3: the agent runs are left out, there is no reference image at {self.mainline}")
-        if self.agent.is_file() and self.mainline.is_file():
-            steps.append(("agent-archive", "agent-archive", self.agent_archive, ["quantize"]))
-            steps.append(("agent", "agent", self.agent_runs, ["agent-archive"]))
         if not self.tcg:
             steps.append(("venv", "venv", self.venv, ["preflight"]))
         # The rehearsal installs and downloads nothing, so it runs the two
@@ -630,6 +624,12 @@ class Session:
             steps.append(("torch", "torch", self.reference, ["native", *needs]))
         if not self.tcg:
             steps.append(("probe", "probe", self.probe, ["model", "venv"]))
+        # Last, so a slow agent cannot take the deadline from the other steps.
+        if self.agent.is_file() and not self.mainline.is_file():
+            print(f"qwen3: the agent runs are left out, there is no reference image at {self.mainline}")
+        if self.agent.is_file() and self.mainline.is_file():
+            steps.append(("agent-archive", "agent-archive", self.agent_archive, ["quantize"]))
+            steps.append(("agent", "agent", self.agent_runs, ["agent-archive"]))
         return steps
 
     def main(self) -> int:

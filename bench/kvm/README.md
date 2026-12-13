@@ -288,10 +288,10 @@ when it leaves, and as root the host does. The native decode of the session is
 | `initramfs` | the archive, with the native tokens of the first prompt in `config.json` | 2 to 5 min | 15 min |
 | `boots` | five boots with `-m 6G`, `-cpu Skylake-Client`, `taskset -c 2,3` | 5 to 15 min | 15 min each |
 | `venv` | `torch==2.9.1` (CPU wheels) and `transformers==4.57.6` | 3 to 5 min | 20 min |
-| `agent-archive` | the agent with the Q8 files, their merges and the endpoints | 2 to 5 min | 15 min |
-| `agent` | the agent on Rabbit, mainline and mainline with mitigations off, three times; not measured yet | 15 to 30 min | 45 min |
 | `torch` | reference logits on the same tokens against the native Q8 logits | 3 to 10 min | 40 min |
 | `probe` | `bench/reference/agent_probe.py`, in float32 and with its eight bit rounding | 10 to 30 min | 60 min for both |
+| `agent-archive` | the agent with the Q8 files, their merges and the endpoints | 2 to 5 min | 15 min |
+| `agent` | the agent on Rabbit, mainline and mainline with mitigations off, three times; not measured yet | 15 to 30 min | 60 min |
 
 In all about 30 to 90 minutes. The worst case is 150 minutes: one deadline covers
 the whole session, `MAX_MINUTES=N` or `--max-minutes N` changes it, and the time
@@ -305,7 +305,8 @@ verified download. `--dry-run` prints every command and runs nothing.
 
 Disk: 4.1 GB of checkpoint, 1.8 GB of Q8 (twice that while the second conversion
 writes), an archive of 1.8 GB (about 5.5 GB while it is built) and about 2 GB of
-Python packages: about 13 GB at the peak. Memory: the guest has 6 GiB and the
+Python packages: about 13 GB at the peak. The agent archive adds about 4 GB
+and the tree of the reference kernel a few more. Memory: the guest has 6 GiB and the
 weights take twice their size in it, once in the archive and once in the large
 pages.
 
@@ -351,7 +352,8 @@ What the session does not cover:
 
 ### What closes issue 14
 
-Read `agent-<n>/rabbit-agent.log` and `agent-<n>/mainline-agent.log`:
+Read `agent-<n>/rabbit-agent.log` and `agent-<n>/mainline-agent.log`
+and `agent-<n>/mainline-nomitig-agent.log`:
 
 * `AGENT outcome=done` on Rabbit, after a tool call whose result it read.
 * The transcript with `AGENT cost` for every step, on both kernels.

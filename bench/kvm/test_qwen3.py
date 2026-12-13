@@ -223,7 +223,7 @@ class Steps(unittest.TestCase):
             "--dry-run", "--agent", str(image), "--mainline", str(image)))
         self.assertEqual(text.count("--only agent-net --agent-net-initrd"), qwen3.AGENT_RUNS)
         self.assertIn("--net-ports 43512,43513", text)
-        self.assertLess(text.index("--agent-net-initrd"), text.index("torch==2.9.1"))
+        self.assertGreater(text.index("--agent-net-initrd"), text.index("agent_probe.py"))
 
     def test_the_agent_archive_takes_the_merges_and_the_endpoints(self) -> None:
         session = self.session("--accel", "tcg")
