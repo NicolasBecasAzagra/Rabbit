@@ -183,6 +183,7 @@ mod tests {
     use super::Encoder;
     use rabbit_infer::chat::{self, Part, Role, IM_END, IM_START};
     use rabbit_infer::config::Architecture;
+    use rabbit_infer::grammar::Grammar;
     use rabbit_infer::vocab::{token_for_byte, Vocab};
 
     /// A byte level vocabulary with ids 0 to 255, plus the chat markers the
@@ -410,5 +411,98 @@ mod tests {
             .expect("the prompt encodes");
         assert_eq!(ids.len(), 1 + IM_START.len() + IM_END.len());
         assert!(ids.iter().all(|&id| id < 256));
+    }
+
+    /// The Qwen3 files `scripts/gen-tokenizer-fixtures.py` downloads, when
+    /// this host has them.
+    fn host_qwen3() -> Option<(Vocab, Encoder)> {
+        let home = std::env::var_os("HOME")?;
+        let directory = std::path::Path::new(&home).join(".cache/rabbit/qwen3-tokenizer");
+        let read = |name: &str| std::fs::read(directory.join(name)).ok();
+        let (vocab, merges) = (read("vocab.json")?, read("merges.txt")?);
+        let config = read("tokenizer_config.json")?;
+        let mut vocab = Vocab::parse(&vocab).expect("the Qwen3 vocabulary parses");
+        vocab
+            .add_tokens(&config, 151_936)
+            .expect("the added tokens parse");
+        let encoder = Encoder::from_merges(&vocab, Architecture::Qwen3, Some(&merges))
+            .expect("the encoder starts");
+        Some((vocab, encoder))
+    }
+
+    /// The task, the call and the answer of the server of an agent run, as
+    /// `scripts/gen-agent-prompt-fixtures.py` writes them.
+    #[test]
+    fn the_qwen3_prompts_of_a_run_equal_the_reference_ids() {
+        let Some((vocab, encoder)) = host_qwen3() else {
+            eprintln!("SKIP: no Qwen3 tokenizer files");
+            return;
+        };
+        const ENDPOINT: &str = "http://10.0.2.2:8080/agent";
+        let task = crate::DEFAULT_TASK.replace("{endpoint}", ENDPOINT);
+        let history = [
+            (
+                Role::Assistant,
+                format!(r#"{{"tool":"http_get","args":{{"query":"{ENDPOINT}"}}}}"#),
+            ),
+            (
+                Role::User,
+                "status=200 reason=OK bytes=21 headers=content-type:text/plain,content-length:21 \
+                 content=rabbit-agent http ok\n"
+                    .to_string(),
+            ),
+        ];
+        let fixture = include_str!("../tests/fixtures/qwen3_agent_prompts.txt");
+        for (turns, line) in [&history[..0], &history[..]]
+            .into_iter()
+            .zip(fixture.lines())
+        {
+            let prompt = chat::tool_prompt(
+                Architecture::Qwen3,
+                crate::SYSTEM,
+                &task,
+                &crate::tools::NAMES,
+                turns,
+            );
+            let ids = encoder.encode(&vocab, &prompt).expect("the prompt encodes");
+            let expected: Vec<u32> = line
+                .split_whitespace()
+                .map(|id| id.parse().expect("an id"))
+                .collect();
+            assert_eq!(ids, expected, "{} turns", turns.len());
+        }
+    }
+
+    /// The grammar over the whole Qwen3 vocabulary takes both calls of a run.
+    /// The sizes it prints are those of the lists it keeps per state.
+    #[test]
+    fn the_grammar_takes_the_calls_of_a_run_with_the_qwen3_vocabulary() {
+        let Some((vocab, _)) = host_qwen3() else {
+            eprintln!("SKIP: no Qwen3 tokenizer files");
+            return;
+        };
+        let grammar =
+            Grammar::tool_call_with_requirements(&crate::tools::NAMES, crate::tools::REQUIREMENTS)
+                .expect("the grammar of the agent");
+        let calls = [
+            r#"{"tool":"http_get","args":{"query":"http://10.0.2.2:8080/agent"}}"#,
+            r#"{"tool":"done","args":{"text":"200 rabbit-agent http ok\n"}}"#,
+        ];
+        let (mut visited, mut large, mut largest) = (0usize, 0usize, 0usize);
+        for call in calls {
+            let mut state = grammar.start();
+            for byte in call.bytes() {
+                let allowed = grammar.allowed_tokens(state, &vocab);
+                assert!(!allowed.is_empty(), "{call}");
+                visited += 1;
+                large += usize::from(allowed.len() * 4 > 128 * 1024);
+                largest = largest.max(allowed.len());
+                state = grammar
+                    .advance(state, &[byte])
+                    .unwrap_or_else(|| panic!("the grammar refuses {call}"));
+            }
+            assert!(grammar.is_complete(state), "{call}");
+        }
+        println!("GRAMMAR states={visited} over_128k={large} largest={largest}");
     }
 }
