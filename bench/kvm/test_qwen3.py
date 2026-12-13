@@ -227,6 +227,26 @@ class Steps(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 qwen3.parse_args(arguments)
 
+    def quantized(self, digest: str, *extra: str) -> str:
+        session = self.session(*extra)
+        session.log = self.root / "quantize.log"
+        session.out.mkdir(parents=True, exist_ok=True)
+
+        def run(command, stdout=None, **_) -> None:
+            if stdout is not None:
+                stdout.write_text(f"{digest}  model.safetensors\n")
+
+        session.run = run
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            session.quantize()
+        return out.getvalue()
+
+    def test_another_q8_file_is_reported_and_does_not_fail(self) -> None:
+        self.assertNotIn("WARNING", self.quantized(qwen3.Q8_SHA256))
+        self.assertIn("WARNING: q8 sha256 differs", self.quantized("0" * 64))
+        self.assertNotIn("WARNING", self.quantized("0" * 64, "--accel", "tcg"))
+
     def test_a_failed_step_keeps_the_earlier_logs_and_skips_what_needs_it(self) -> None:
         session = self.session("--accel", "tcg")
 
