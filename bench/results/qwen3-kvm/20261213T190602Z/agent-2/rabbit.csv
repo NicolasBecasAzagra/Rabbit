@@ -1,0 +1,7 @@
+kernel,workload,iteration,value,unit,status,error
+rabbit,agent-steps,0,2,steps,ok,
+rabbit,agent-tokens,0,68,tokens,ok,
+rabbit,agent-seconds,0,126.854,s,ok,
+rabbit,agent-step-ms,0,63427.000,ms/step,ok,
+rabbit,agent-net,0,3114,us/roundtrip,ok,
+rabbit,agent-http,0,12831,us/roundtrip,ok,

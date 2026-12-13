@@ -1,0 +1,228 @@
+Rabbit: x86_64 kernel, M4b (SMP)
+[mm] kernel virtual: 0xffffffff80000000
+[mm] direct map: 0xffff888000000000
+MM DIRECTMAP OK
+[boot] hvm_start_info at physical 0x00000000000021e0: version=1 flags=0x0 modules=1
+[mem] 11 memory map entries
+[mem] RAM 0x000000000000 - 0x00000009fc00 (639 KiB)
+[mem] RAM 0x000000100000 - 0x00007ffdf000 (2095996 KiB)
+[mem] RAM 0x000100000000 - 0x000200000000 (4194304 KiB)
+[mem] total usable RAM: 6441921536 bytes (6143 MiB)
+MEM describable: 32768 MiB (8388608 frames)
+MEM managed: 8192 MiB
+MEM metadata: 2097152 bytes (1 byte per frame)
+MEM managed frames: 2097152
+MEM free frames: 1123595
+MEM OK
+HEAP OK 10000
+[user] initramfs: 1 module, 18 files, 22 entries
+[user] program: /bench (1278760 bytes)
+[user] entry at 0x400000
+[user] start at 0x4365f0 (base + e_entry)
+[cpu] vendor: AuthenticAMD
+[pci] 00:00.0 8086:29c0 class 060000
+[pci] 00:01.0 1234:1111 class 030000
+[pci] 00:02.0 1af4:1000 class 020000
+[pci] 00:1f.0 8086:2918 class 060100
+[pci] 00:1f.2 8086:2922 class 010601
+[pci] 00:1f.3 8086:2930 class 0c0500
+[virtio] net base=0xc000 size=32 features=0x79bf8064 mac=52:54:00:12:34:56
+[virtio] queue 0 base=0x00000033c000 descriptors=256 max=256
+[virtio] queue 1 base=0x000000340000 descriptors=256 max=256
+[virtio] rx queue=0 buffers=32
+[net] guest=10.0.2.15 mask=255.255.255.0 gateway=10.0.2.2 dns=10.0.2.3 port=49152
+[virtio] tx queue=1 desc=0 len=0 used=1
+[net] arp gateway=10.0.2.2 mac=52:55:0a:00:02:02
+[virtio] tx queue=1 desc=0 len=0 used=2
+[net] udp send 10.0.2.15:49152 -> 10.0.2.2:9999 len=4
+[net] udp recv 10.0.2.2:9999 -> 10.0.2.15:49152 len=4 data="ping"
+[arch] GDT and TSS loaded
+[arch] IDT loaded
+[irq] PIC remapped, IRQ0 unmasked
+[irq] PIT programmed at 1000 Hz (100 Hz accounting tick)
+[time] TSC 3525 MHz
+[cpu] vector state: Xsave xcr0=0x7
+[acpi] MADT: 1 processors (1 described), local APIC 0xfee00000, input output APIC 0xfec00000, timer GSI 2
+SMP processors=1 boot=0 (one processor in the MADT)
+T1 0
+T1 1
+T1 2
+T2 0
+T2 1
+T3 0
+T3 1
+T1 3
+T1 4
+T2 2
+T2 3
+T2 4
+T3 2
+T3 3
+T3 4
+T3 5
+T1 5
+T1 6
+T1 7
+T2 5
+T2 6
+T2 7
+T2 8
+T3 6
+T3 7
+T3 8
+T3 9
+T1 8
+T1 9
+T1 10
+T2 9
+T2 10
+T2 11
+T2 12
+T3 10
+T3 11
+T3 12
+T3 13
+T1 11
+T1 12
+T1 13
+T2 13
+T2 14
+T2 15
+T2 16
+T3 14
+T3 15
+T3 16
+T3 17
+T1 14
+T1 15
+T1 16
+T2 17
+T2 18
+T2 19
+T3 18
+T3 19
+T1 17
+T1 18
+T1 19
+SCHED wakeup us min=0 median=0 max=0
+SCHED slice us min=2010 median=2013 max=2013
+SCHED vector OK rounds=80
+initramfs resolve: name=/net.conf found=net.conf
+initramfs resolve: name=/infer.path found=none
+open failed: number=257 address=0x1000042e0 error=-2 name=/infer.path
+INFER path_limit none
+INFER root source=guest path=/
+initramfs resolve: name=/model.safetensors found=model.safetensors
+initramfs resolve: name=/config.json found=config.json
+INFER config=/config.json
+initramfs resolve: name=/model.safetensors found=model.safetensors
+initramfs resolve: name=/generation_config.json found=generation_config.json
+INFER generation_config=/generation_config.json eos=151645 151643
+initramfs resolve: name=/vocab.json found=vocab.json
+initramfs resolve: name=/tokenizer_config.json found=tokenizer_config.json
+INFER model=/model.safetensors weights=Q8B32 tensors=310
+INFER map huge=true bytes=1828261888
+INFER source hidden_size=2048(config) num_hidden_layers=28(config) num_attention_heads=16(config) num_key_value_heads=8(config) intermediate_size=6144(config) rms_norm_eps=0.000001(config) rope_theta=1000000(config) vocab_size=151936(config) tie_word_embeddings=true(config) eos_token_id=151645(config) rope_interleaved=false(default) prompt_ids=none(default) expected_tokens=none(default)
+INFER matmul kernel=avx2+fma
+INFER path avx2
+INFER dims hidden=2048 layers=28 q_heads=16 kv_heads=8 head_dim=128 ffn=6144 vocab=151936 eps=0.000001 rope_theta=1000000 rope=split-half tie=true eos=151645
+INFER pinned bytes=1828261888 ms=3.689 large_blocks=870
+initramfs resolve: name=/merges.txt found=merges.txt
+AGENT encoder mode=merge source=merges.txt
+POLICY installed bytes=30
+AGENT policy installed bytes=30
+[virtio] tx queue=1 desc=0 len=0 used=3
+[net] udp send 10.0.2.15:32768 -> 10.0.2.2:43512 len=10
+[net] udp recv 10.0.2.2:43512 -> 10.0.2.15:32768 len=10 data="ping-agent"
+AGENT selftest tool=net_send args={"query":"10.0.2.2:43512","text":"ping-agent"} result=answer=ping-agent bytes=10 retries=0 rt_us=3114 link=eth0:addr=25,netmask=25,flags=25
+[virtio] tx queue=1 desc=0 len=0 used=4
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x02 seq=14368768 ack=0 len=0
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x12 seq=256001 ack=14368769 len=0
+[virtio] tx queue=1 desc=0 len=0 used=5
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x10 seq=14368769 ack=256002 len=0
+[virtio] tx queue=1 desc=0 len=0 used=6
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x18 seq=14368769 ack=256002 len=107 data="GET /agent HTTP/1.1
+Host: 10.0.2.2:43513
+accept: */*
+user-agent: rabbit-agent/0.1
+connection: close
+
+"
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x10 seq=256002 ack=14368876 len=0
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x18 seq=256002 ack=14368876 len=105 data="HTTP/1.1 200 OK
+Content-Type: text/plain
+Content-Length: 21
+Connection: close
+
+rabbit-agent http ok
+"
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x11 seq=256107 ack=14368876 len=0
+[virtio] tx queue=1 desc=0 len=0 used=7
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x10 seq=14368876 ack=256107 len=0
+[virtio] tx queue=1 desc=0 len=0 used=8
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x10 seq=14368876 ack=256108 len=0
+[virtio] tx queue=1 desc=0 len=0 used=9
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x11 seq=14368876 ack=256108 len=0
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x10 seq=256108 ack=14368877 len=0
+AGENT selftest tool=http_get args={"query":"http://10.0.2.2:43513/agent"} result=status=200 reason=OK bytes=21 headers=content-type:text/plain,content-length:21 content=rabbit-agent http ok\n retries=0 rt_us=11166 link=eth0:addr=25,netmask=25,flags=25
+INFER prompt=214 tokens source=caller
+INFER grammar stopped=true reason=grammar tokens=29
+INFER step prompt=214 tokens source=caller ms=53888.537
+AGENT cost step=1 prompt_tokens=214 new_tokens=29 ttft_ms=46508.228 seconds=53.896
+[virtio] tx queue=1 desc=0 len=0 used=10
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x02 seq=353056768 ack=0 len=0
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x12 seq=7040001 ack=353056769 len=0
+[virtio] tx queue=1 desc=0 len=0 used=11
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x10 seq=353056769 ack=7040002 len=0
+[virtio] tx queue=1 desc=0 len=0 used=12
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x18 seq=353056769 ack=7040002 len=107 data="GET /agent HTTP/1.1
+Host: 10.0.2.2:43513
+accept: */*
+user-agent: rabbit-agent/0.1
+connection: close
+
+"
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x10 seq=7040002 ack=353056876 len=0
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x18 seq=7040002 ack=353056876 len=105 data="HTTP/1.1 200 OK
+Content-Type: text/plain
+Content-Length: 21
+Connection: close
+
+rabbit-agent http ok
+"
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x11 seq=7040107 ack=353056876 len=0
+[virtio] tx queue=1 desc=0 len=0 used=13
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x10 seq=353056876 ack=7040107 len=0
+[virtio] tx queue=1 desc=0 len=0 used=14
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x10 seq=353056876 ack=7040108 len=0
+[virtio] tx queue=1 desc=0 len=0 used=15
+[net] tcp send 10.0.2.15:32768 -> 10.0.2.2:43513 flags=0x11 seq=353056876 ack=7040108 len=0
+[net] tcp recv 10.0.2.2:43513 -> 10.0.2.15:32768 flags=0x10 seq=7040108 ack=353056877 len=0
+AGENT step=1 tool=http_get args={"query":"http://10.0.2.2:43513/agent"} result=status=200 reason=OK bytes=21 headers=content-type:text/plain,content-length:21 content=rabbit-agent http ok\n retries=0 rt_us=12831 link=eth0:addr=25,netmask=25,flags=25
+INFER prompt=283 tokens source=caller
+INFER grammar stopped=true reason=grammar tokens=39
+INFER step prompt=283 tokens source=caller ms=72867.218
+AGENT cost step=2 prompt_tokens=283 new_tokens=39 ttft_ms=62564.017 seconds=72.877
+AGENT step=2 tool=done args={"text":"status=200 reason=OK bytes=21 headers=content-type:text/plain,content-length:21 content=rabbit-agent http ok"} result=status=200 reason=OK bytes=21 headers=content-type:text/plain,content-length:21 content=rabbit-agent http ok
+AGENT answer=status=200 reason=OK bytes=21 headers=content-type:text/plain,content-length:21 content=rabbit-agent http ok
+AGENT outcome=done
+AGENT steps=2 tokens=68 seconds=126.854 tool_calls=2 net_us=3114 retries=0 http_us=12831 http_retries=0
+AGENT DONE
+syscall unimplemented: 169
+[user] mappings: 10 of 1024 slots in use
+[user] large pages mapped: 0
+[user] file page faults: 1783 (870 large pages)
+[user] file pages mapped in place by mlock: 0
+[user] pages mapped ahead of an anonymous fault: 16056
+[user] frames held in the allocation caches: 30
+[user] locked pages: 446353 (1828261888 bytes)
+[user] resident bytes: 1829679104 (anonymous 1417216, copied file blocks 1824522240, archive pages 3739648)
+[user] free memory: 2775523328 bytes
+USER OK exit=0
+SCHED OK
+EXCEPTION 0 DIV0 RIP=0xffffffff8001e629
+Rabbit: exception survived
+TICKS 100
+SMP heartbeat cpu0=127917
+SMP OK cpus=1
+Rabbit: boot OK

@@ -1,0 +1,1 @@
+$ ~/qwen3/rabbit-kvm/artifacts/rabbit-infer-golden --root ~/qwen3/rabbit-kvm/work/q8 8 --prompts ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/prompts.txt --logits ~/qwen3/rabbit-kvm/work/native-logits.bin > ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T190602Z/native-decode.txt

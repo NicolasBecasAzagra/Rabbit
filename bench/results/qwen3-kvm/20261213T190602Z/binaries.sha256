@@ -1,0 +1,4 @@
+1f7335702edc717c2078371f32dc3613c79750d6538f8766d977b3f9a12b6ad7  ~/qwen3/rabbit-kvm/artifacts/rabbit-kernel
+177c6e0c2439a9b72b8093521f85f50c7620a5bb30e67c7da96162900c50c29e  ~/qwen3/rabbit-kvm/artifacts/rabbit-infer.elf
+dfa4ddb9d2248cbfd038f03b71cd0951aa29e3c1b3b35fe5bc24cae2cc08148c  ~/qwen3/rabbit-kvm/artifacts/rabbit-infer-quantize
+89c2061749cd498e1fd6d14fc9dc47e0f210008702c89c58b374e34a143e5a8a  ~/qwen3/rabbit-kvm/artifacts/rabbit-infer-golden

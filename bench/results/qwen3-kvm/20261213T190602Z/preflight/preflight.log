@@ -1,0 +1,73 @@
+== host ==
+Linux 6.8.0-146-generic #146-Ubuntu SMP PREEMPT_DYNAMIC Thu Sep  3 16:12:30 UTC 2026 x86_64
+CPU(s):                                  12
+Vendor ID:                               AuthenticAMD
+Model name:                              AMD Ryzen 5 PRO 3600 6-Core Processor
+Thread(s) per core:                      2
+Core(s) per socket:                      6
+CPU(s) scaling MHz:                      88%
+CPU max MHz:                             4208.2031
+CPU min MHz:                             2200.0000
+Virtualization:                          AMD-V
+== virtualisation in the CPU ==
+ok: the CPU advertises vmx or svm
+systemd-detect-virt: none
+== /dev/kvm ==
+crw-rw---- 1 root kvm 10, 232 Dec 13 19:00 /dev/kvm
+== tools ==
+ok: qemu-system-x86_64
+ok: python3
+ok: taskset
+ok: sha256sum
+ok: timeout
+ok: cpio
+ok: find
+ok: curl
+ok: sh
+ok: awk
+ok: sed
+ok: grep
+ok: head
+ok: cut
+ok: tee
+ok: df
+ok: uname
+ok: date
+ok: cat
+ok: sort
+ok: uniq
+ok: mktemp
+ok: cp
+ok: mv
+ok: rm
+ok: chmod
+ok: mkdir
+ok: wc
+ok: tr
+ok: dirname
+ok: ls
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)
+== CPUs, memory, disk and QEMU for the Qwen3 session ==
+ok: CPU 2
+ok: CPU 3
+ok: 15896 MiB of memory
+ok: 878095 MiB free in ~/qwen3/rabbit-kvm/work
+ok: QEMU 8.2
+ok: initrd limit 2147319807 bytes with -m 6G, the initramfs needs about 1850000000
+== artifacts ==
+artifacts/rabbit-agent.elf: OK
+artifacts/rabbit-infer-golden: OK
+artifacts/rabbit-infer-quantize: OK
+artifacts/rabbit-infer.elf: OK
+artifacts/rabbit-kernel: OK
+ok: SHA256SUMS matches the files that arrived
+rig commit: 5144a87e8e8a116e408fe1278c6cabd6c5ece115
+== a boot of the Rabbit kernel, accel kvm, cpu Skylake-Client ==
+qemu exit status: 33 (33 means the kernel booted to the end)
+QEMU printed this, read it: a warning about features means the guest CPU is not the model asked for
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID.01H:ECX.pcid [bit 17]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID.07H:EBX.hle [bit 4]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID.07H:EBX.erms [bit 9]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID.07H:EBX.invpcid [bit 10]
+qemu-system-x86_64: warning: host doesn't support requested feature: CPUID.07H:EBX.rtm [bit 11]
+PREFLIGHT OK

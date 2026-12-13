@@ -1,0 +1,2 @@
+QUANT model=~/qwen3/rabbit-kvm/work/q8/model.safetensors bytes=1828262768 source_bytes=4063515576 tensors=310 quantized=197 kept=113 bits=8 block=32 scale=f16
+QUANT ratio=0.450 digest=61542e9c1884bae43f552b7d2585ac4dd66714f54942b6ec2563aa51841a92b5
