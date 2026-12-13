@@ -1,0 +1,134 @@
+Rabbit: x86_64 kernel, M4b (SMP)
+[mm] kernel virtual: 0xffffffff80000000
+[mm] direct map: 0xffff888000000000
+MM DIRECTMAP OK
+[boot] hvm_start_info at physical 0x00000000000021e0: version=1 flags=0x0 modules=0
+[mem] 10 memory map entries
+[mem] RAM 0x000000000000 - 0x00000009fc00 (639 KiB)
+[mem] RAM 0x000000100000 - 0x00001ffdf000 (523132 KiB)
+[mem] total usable RAM: 536341504 bytes (511 MiB)
+MEM describable: 32768 MiB (8388608 frames)
+MEM managed: 511 MiB
+MEM metadata: 131039 bytes (1 byte per frame)
+MEM managed frames: 131039
+MEM free frames: 130357
+MEM OK
+HEAP OK 10000
+[user] embedded ELF: 580712 bytes
+[user] entry at 0x400000
+[user] start at 0x418fe0 (base + e_entry)
+[cpu] vendor: AuthenticAMD
+[pci] 00:00.0 8086:29c0 class 060000
+[pci] 00:01.0 1234:1111 class 030000
+[pci] 00:02.0 8086:10d3 class 020000
+[pci] 00:1f.0 8086:2918 class 060100
+[pci] 00:1f.2 8086:2922 class 010601
+[pci] 00:1f.3 8086:2930 class 0c0500
+[arch] GDT and TSS loaded
+[arch] IDT loaded
+[irq] PIC remapped, IRQ0 unmasked
+[irq] PIT programmed at 1000 Hz (100 Hz accounting tick)
+[time] TSC 3559 MHz
+[cpu] vector state: Xsave xcr0=0x7
+[acpi] MADT: 1 processors (1 described), local APIC 0xfee00000, input output APIC 0xfec00000, timer GSI 2
+SMP processors=1 boot=0 (one processor in the MADT)
+T1 0
+T1 1
+T1 2
+T2 0
+T2 1
+T3 0
+T3 1
+T1 3
+T1 4
+T2 2
+T2 3
+T2 4
+T3 2
+T3 3
+T3 4
+T3 5
+T1 5
+T1 6
+T1 7
+T2 5
+T2 6
+T2 7
+T2 8
+T3 6
+T3 7
+T3 8
+T3 9
+T1 8
+T1 9
+T1 10
+T2 9
+T2 10
+T2 11
+T2 12
+T3 10
+T3 11
+T3 12
+T3 13
+T1 11
+T1 12
+T1 13
+T2 13
+T2 14
+T2 15
+T2 16
+T3 14
+T3 15
+T3 16
+T3 17
+T1 14
+T1 15
+T1 16
+T2 17
+T2 18
+T2 19
+T3 18
+T3 19
+T1 17
+T1 18
+T1 19
+SCHED wakeup us min=0 median=0 max=0
+SCHED slice us min=1991 median=1994 max=1994
+SCHED vector OK rounds=80
+Hello from Rabbit userland
+VM OK
+initramfs resolve: name=/init found=none
+open failed: number=257 address=0x7ffff5c8 error=-2 name=/init
+open failed: number=2 path=0x7ffff5c8 flags=0x88000 error=-2
+VM FILE SKIP no-initramfs
+POLICY installed bytes=22
+POLICY OK install=0 again=-1 garbage=-22
+POLICY deny open reason=OutsideRoots path=/etc/passwd
+initramfs resolve: name=/data/missing found=none
+open failed: number=257 address=0x14bc05040 error=-2 name=/data/missing
+POLICY deny open reason=BadPath path=/data/../etc/passwd
+POLICY deny open reason=NotGranted path=/data/x
+POLICY deny socket reason=NotGranted proto=tcp
+POLICY deny open reason=OutsideRoots path=/etc/passwd
+POLICY deny open reason=BadPath path=<too long>
+POLICY deny open reason=OutsideRoots path=/etc/?POLICY OK install=0 again=-1 garbage=-22
+initramfs resolve: name=/data/?POLICY OK install=0 again=-1 garbage=-22 found=none
+open failed: number=257 address=0x14bc0b230 error=-2 name=/data/?POLICY OK install=0 again=-1 garbage=-22
+POLICY ENFORCE SKIP no-nic
+[user] mappings: 4 of 1024 slots in use
+[user] large pages mapped: 303
+[user] file page faults: 0 (0 large pages)
+[user] file pages mapped in place by mlock: 0
+[user] pages mapped ahead of an anonymous fault: 0
+[user] frames held in the allocation caches: 20
+[user] locked pages: 0 (0 bytes)
+[user] resident bytes: 733184 (anonymous 733184, copied file blocks 0, archive pages 0)
+[user] free memory: 531894272 bytes
+USER OK exit=0
+SCHED OK
+EXCEPTION 0 DIV0 RIP=0xffffffff8001e629
+Rabbit: exception survived
+TICKS 100
+SMP heartbeat cpu0=1075
+SMP OK cpus=1
+Rabbit: boot OK

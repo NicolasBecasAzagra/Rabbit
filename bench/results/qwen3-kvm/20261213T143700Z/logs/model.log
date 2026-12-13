@@ -1,0 +1,20 @@
+$ sh ~/qwen3/rabbit-kvm/bench/fetch-qwen3.sh ~/qwen3/rabbit-kvm/work/model-qwen3
+fetch-qwen3: downloading config.json
+fetch-qwen3: config.json is here and its digest matches
+fetch-qwen3: downloading generation_config.json
+fetch-qwen3: generation_config.json is here and its digest matches
+fetch-qwen3: downloading tokenizer.json
+fetch-qwen3: tokenizer.json is here and its digest matches
+fetch-qwen3: downloading tokenizer_config.json
+fetch-qwen3: tokenizer_config.json is here and its digest matches
+fetch-qwen3: downloading vocab.json
+fetch-qwen3: vocab.json is here and its digest matches
+fetch-qwen3: downloading merges.txt
+fetch-qwen3: merges.txt is here and its digest matches
+fetch-qwen3: downloading model.safetensors.index.json
+fetch-qwen3: model.safetensors.index.json is here and its digest matches
+fetch-qwen3: downloading model-00001-of-00002.safetensors
+fetch-qwen3: model-00001-of-00002.safetensors is here and its digest matches
+fetch-qwen3: downloading model-00002-of-00002.safetensors
+fetch-qwen3: model-00002-of-00002.safetensors is here and its digest matches
+fetch-qwen3: ~/qwen3/rabbit-kvm/work/model-qwen3 holds model Qwen/Qwen3-1.7B at revision 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e

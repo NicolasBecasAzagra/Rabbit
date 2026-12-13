@@ -1,0 +1,5 @@
+$ ~/qwen3/rabbit-kvm/artifacts/rabbit-infer-quantize --bits 8 --in ~/qwen3/rabbit-kvm/work/model-qwen3 --out ~/qwen3/rabbit-kvm/work/q8 > ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/quantize-1.txt
+$ sh -c 'sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"' sh ~/qwen3/rabbit-kvm/work/q8/model.safetensors > ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/q8-1.sha256
+$ ~/qwen3/rabbit-kvm/artifacts/rabbit-infer-quantize --bits 8 --in ~/qwen3/rabbit-kvm/work/model-qwen3 --out ~/qwen3/rabbit-kvm/work/q8 > ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/quantize-2.txt
+$ sh -c 'sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"' sh ~/qwen3/rabbit-kvm/work/q8/model.safetensors > ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/q8-2.sha256
+q8 sha256 61542e9c1884bae43f552b7d2585ac4dd66714f54942b6ec2563aa51841a92b5, equal in two runs

@@ -1,0 +1,8 @@
+$ HF_HUB_OFFLINE=1 ~/qwen3/rabbit-kvm/work/venv/bin/python ~/qwen3/rabbit-kvm/bench/kvm/qwen3.py torch-compare --model-dir ~/qwen3/rabbit-kvm/work/model-qwen3 --decode ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/native-decode.txt --logits ~/qwen3/rabbit-kvm/work/native-logits.bin --out ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/torch.json
+TORCH torch=2.9.1+cpu transformers=4.57.6 dtype=torch.float32 available_gib=14
+Loading checkpoint shards:   0%|          | 0/2 [00:00<?, ?it/s]Loading checkpoint shards:  50%|█████     | 1/2 [00:01<00:01,  1.33s/it]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  1.31it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  1.18it/s]
+The attention mask is not set and cannot be inferred from input because pad token is same as eos token. As a consequence, you may observe unexpected behavior. Please pass your input's `attention_mask` to obtain reliable results.
+TORCH prompt=0 agree=7/8 max_abs_diff=0.4030 min_cosine=0.999680 greedy_equal=False
+TORCH prompt=1 agree=8/8 max_abs_diff=0.4148 min_cosine=0.999756 greedy_equal=True
+TORCH prompt=2 agree=8/8 max_abs_diff=0.5129 min_cosine=0.999476 greedy_equal=True
+TORCH agree=23/24

@@ -1,0 +1,11 @@
+$ HF_HUB_OFFLINE=1 ~/qwen3/rabbit-kvm/work/venv/bin/python ~/qwen3/rabbit-kvm/bench/reference/agent_probe.py --model-dir ~/qwen3/rabbit-kvm/work/model-qwen3 --quant 0 --out ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/probe-q0.json > ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/probe-q0.txt
+`torch_dtype` is deprecated! Use `dtype` instead!
+Loading checkpoint shards:   0%|          | 0/2 [00:00<?, ?it/s]Loading checkpoint shards:  50%|█████     | 1/2 [00:00<00:00,  1.18it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  2.26it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  1.99it/s]
+The following generation flags are not valid and may be ignored: ['temperature', 'top_p', 'top_k']. Set `TRANSFORMERS_VERBOSITY=info` for more details.
+The attention mask is not set and cannot be inferred from input because pad token is same as eos token. As a consequence, you may observe unexpected behavior. Please pass your input's `attention_mask` to obtain reliable results.
+$ HF_HUB_OFFLINE=1 ~/qwen3/rabbit-kvm/work/venv/bin/python ~/qwen3/rabbit-kvm/bench/reference/agent_probe.py --model-dir ~/qwen3/rabbit-kvm/work/model-qwen3 --quant 8 --out ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/probe-q8.json > ~/qwen3/rabbit-kvm/bench/results/qwen3-kvm/20261213T143700Z/probe-q8.txt
+`torch_dtype` is deprecated! Use `dtype` instead!
+Loading checkpoint shards:   0%|          | 0/2 [00:00<?, ?it/s]Loading checkpoint shards:  50%|█████     | 1/2 [00:00<00:00,  1.17it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  2.28it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  2.00it/s]
+The following generation flags are not valid and may be ignored: ['temperature', 'top_p', 'top_k']. Set `TRANSFORMERS_VERBOSITY=info` for more details.
+The attention mask is not set and cannot be inferred from input because pad token is same as eos token. As a consequence, you may observe unexpected behavior. Please pass your input's `attention_mask` to obtain reliable results.
+quant 0: done; quant 8: done

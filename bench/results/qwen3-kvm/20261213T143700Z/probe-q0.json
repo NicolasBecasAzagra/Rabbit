@@ -1,0 +1,34 @@
+{
+  "model_dir": "~/qwen3/rabbit-kvm/work/model-qwen3",
+  "quant": 0,
+  "runs": [
+    {
+      "variant": "none",
+      "outcome": "done",
+      "steps": [
+        {
+          "step": 1,
+          "tool": "http_get",
+          "args": "{\"query\": \"http://10.0.2.2:8080/\"}",
+          "top3": [
+            "http_get",
+            "net_send",
+            "done"
+          ],
+          "done_gap": 40.32
+        },
+        {
+          "step": 2,
+          "tool": "done",
+          "args": "{\"body\": \"hello rabbit\", \"status\": 200}",
+          "top3": [
+            "done",
+            "http_get",
+            "write_file"
+          ],
+          "done_gap": 0.0
+        }
+      ]
+    }
+  ]
+}

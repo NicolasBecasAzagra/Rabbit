@@ -1,0 +1,4 @@
+$ EXTRA_DIR=~/qwen3/rabbit-kvm/work/stage TMPDIR=~/qwen3/rabbit-kvm/work/tmp sh ~/qwen3/rabbit-kvm/bench/mkinitramfs.sh ~/qwen3/rabbit-kvm/work/initramfs.cpio ~/qwen3/rabbit-kvm/artifacts/rabbit-infer.elf
+3579926 blocks
+mkinitramfs: wrote ~/qwen3/rabbit-kvm/work/initramfs.cpio (1832943488 bytes)
+initramfs 1832943488 bytes, limit 2147319807
