@@ -835,7 +835,7 @@ while True:
 def parse_net_ports(text: str) -> tuple[int, int]:
     """The datagram port and the HTTP port of `UDP,HTTP`."""
     parts = text.split(",")
-    if len(parts) == 2 and all(part.isdigit() for part in parts):
+    if len(parts) == 2 and all(re.fullmatch("[0-9]+", part) for part in parts):
         udp, http = int(parts[0]), int(parts[1])
         if all(0 < port < 65536 for port in (udp, http)):
             return udp, http
@@ -1664,6 +1664,11 @@ def main() -> int:
     server_http_port = None
     if args.agent_net_initrd and not agent_net:
         raise SystemExit("--agent-net-initrd is for the agent-net measurement")
+    if args.no_build and workload_expected and not args.initrd:
+        raise SystemExit(
+            "--no-build needs both --rabbit and --initrd for these measurements: "
+            "without --initrd, pass --only agent-net"
+        )
     if args.no_build and (net or net_stream or (agent_net and not args.agent_net_initrd)):
         raise SystemExit(
             "--no-build cannot run the network measurements: each builds a client "
@@ -1701,7 +1706,7 @@ def main() -> int:
         agent_net_initrd = Path(args.agent_net_initrd).resolve()
         if not agent_net_initrd.is_file():
             raise SystemExit(f"agent archive not found: {agent_net_initrd}")
-        check_initramfs(agent_net_initrd)
+        check_initramfs(agent_net_initrd, strict=False)
     elif agent_net:
         agent_net_initrd = root / AGENT_NET_INITRAMFS
         agent_model = (
