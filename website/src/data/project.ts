@@ -391,10 +391,6 @@ export const nextSteps: NextStep[] = [
     why: 'The gaps the policy report names: bind, the copies of user memory, the descriptors open before the install, the log of denials, and the same tables on a kernel with Landlock ABI 10 (issues 21 to 25).',
   },
   {
-    title: 'A checkpoint that closes the conversation',
-    why: 'The model of 135 million parameters reads a file and then asks for it again. The grammar is not the problem: the checkpoint is.',
-  },
-  {
     id: 'E8',
     title: 'The tools that need a file system',
     why: 'write_file and list_dir need a writable file system and the getdents64 call, which the kernel does not serve yet.',

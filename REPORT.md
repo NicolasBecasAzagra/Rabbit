@@ -679,14 +679,56 @@ the tool is a fixture:
 | linear layers rounded to 8 bits | `http_get` | `done` with the status and the body | done |
 
 The 135 million parameter model repeated its call and never reached `done`. This
-probe says that Qwen3-1.7B chooses `done`; it does not say that the agent
-completes a task on Rabbit, which issue 14 still asks for.
+probe says that Qwen3-1.7B chooses `done`; the run below is the agent itself.
 
 **What this does not show.** There is no reference kernel in this session, so
 nothing here ranks Rabbit against Linux. It is one host, one session, one virtual
 processor and seven generated tokens. The governor of the host was `schedutil`,
 not the `performance` of the earlier KVM datasets, so the absolute figures are not
 comparable with them.
+
+## Results: the agent finishes a task, under KVM
+
+Issue 14 asked for an agent that calls a tool, reads the result and calls `done`,
+so that the run ends on its own, measured on both kernels with the same binary
+and the same initramfs. With `Qwen/Qwen3-1.7B` in Q8 it does. The data and the
+serial logs are in
+[`bench/results/qwen3-kvm/`](bench/results/qwen3-kvm/README.md).
+
+The task is to ask a server of the host for a resource with `http_get` and to
+call `done` with the status and the body it answered. The request is real: it
+leaves the guest through virtio-net. One bare metal AMD Ryzen 5 PRO 3600 host,
+one virtual processor, 6 GiB, three runs per kernel, every one of them ending in
+`done` after two steps and 68 generated tokens:
+
+| median of three runs | Rabbit | mainline 7.3.0 | mainline, mitigations off |
+|---|---|---|---|
+| seconds of the loop | 126.85 | 123.19 | 123.17 |
+| step 1, `http_get`, 214 prompt tokens | 53.90 s | 52.47 s | 52.46 s |
+| step 2, `done`, 283 prompt tokens | 72.86 s | 70.70 s | 70.70 s |
+
+**Rabbit is about 3% slower** than the reference kernel here. Most of each step
+is the prefill, which this runtime does one token at a time: the first token
+arrives after about 46 s and 62 s. The cause of the difference was not looked
+for.
+
+The answer of the model is the text of the tool result, copied whole, and not a
+summary of it:
+
+```text
+AGENT step=1 tool=http_get args={"query":"http://10.0.2.2:43513/agent"} result=status=200 reason=OK bytes=21 ...
+AGENT step=2 tool=done args={"text":"status=200 reason=OK bytes=21 headers=content-type:text/plain,content-length:21 content=rabbit-agent http ok"}
+AGENT outcome=done
+```
+
+The cost is large. The loop of the 135 million parameter model took 13.48 s on
+Rabbit under KVM, on another task, and never reached `done`.
+
+**What this does not show.** It is one task, whose answer is in the first result,
+with a grammar that forces a well formed call. It is one host and one processor.
+The runs were not interleaved at random, and the two network tools are called
+once by the agent itself before the model is asked, a few milliseconds that the
+seconds of the loop include.
 
 ## The tool policy enforced by the kernel
 

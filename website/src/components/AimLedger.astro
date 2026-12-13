@@ -3,7 +3,7 @@ import Mark from './Mark.astro';
 import { meta } from '../data/project';
 
 // The aim is stated as an aim. The ledger beside it says where the evidence
-// stands: two rows are measured, one is open, one is not measured.
+// stands: three rows are measured, one only partly.
 const rows = [
   {
     kind: 'solid',
@@ -22,12 +22,12 @@ const rows = [
     href: `${meta.repo}/blob/main/REPORT.md`,
   },
   {
-    kind: 'hollow',
-    state: 'Open',
+    kind: 'solid',
+    state: 'Measured',
     claim: 'The agent finishes a task',
-    detail: 'Not yet: the model repeats a call it has already made.',
-    evidence: 'Issue 14',
-    href: `${meta.repo}/issues/14`,
+    detail: 'Qwen3-1.7B calls a tool, reads the answer and calls done. One task, under KVM on one host, about 3% slower than on Linux.',
+    evidence: 'bench/results/qwen3-kvm',
+    href: `${meta.repo}/tree/main/bench/results/qwen3-kvm`,
   },
   {
     kind: 'hatch',
