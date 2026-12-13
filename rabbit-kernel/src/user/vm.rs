@@ -135,14 +135,19 @@ const FILE_COPY_RESERVE_FRAMES: usize = (256 << 20) / PAGE_SIZE as usize;
 /// Large pages the kernel mapped for anonymous memory since boot.
 static LARGE_PAGES: AtomicU64 = AtomicU64::new(0);
 
-/// Large pages the kernel built for file mappings since boot.
+/// Large pages the kernel mapped for file mappings since boot, on a page fault.
 ///
-/// Every one of them is a 2 MiB block that holds a copy of the file data.
+/// Each one is either the archive itself or a 2 MiB block that holds a copy of
+/// the file data.
 static FILE_LARGE_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Large pages that name the archive itself, with no copy, mapped by a page
+/// fault or by `mlock` since boot.
+static FILE_LARGE_IN_PLACE: AtomicU64 = AtomicU64::new(0);
 
 /// Page faults the kernel resolved from a file mapping since boot.
 ///
-/// A 4 KiB file page counts once, and a copied 2 MiB block counts once.
+/// A 4 KiB file page counts once, and a 2 MiB page counts once.
 static FILE_PAGE_FAULTS: AtomicU64 = AtomicU64::new(0);
 
 /// Pages an anonymous fault mapped beyond the one that faulted, because the
@@ -159,7 +164,8 @@ unsafe impl Sync for Streams {}
 /// What each processor remembers about its last anonymous fault.
 static STREAMS: Streams = Streams([const { UnsafeCell::new(Stream::new()) }; percpu::MAX_CPUS]);
 
-/// Pages of file mappings that `mlock` mapped in place, with no copy.
+/// 4 KiB pages of file mappings that `mlock` mapped in place, with no copy. A
+/// large page counts as the pages it covers.
 static FILE_PINNED_IN_PLACE: AtomicU64 = AtomicU64::new(0);
 
 /// Page fault error code: the fault is a protection violation, not a missing
@@ -346,7 +352,8 @@ pub fn mmap(
         }
         hint
     } else {
-        allocate_address(length)?
+        let offset = file.map(|(_, offset)| offset);
+        allocate_address(length, offset.filter(|_| length >= LARGE_PAGE_SIZE))?
     };
 
     let mapping = match file {
@@ -369,10 +376,19 @@ pub fn mmap(
 }
 
 /// Reserve `length` bytes from the anonymous mapping bump allocator.
-fn allocate_address(length: u64) -> Result<u64, i64> {
+///
+/// `file_offset` is set for a file mapping that can hold a large page. Its base
+/// then makes `base - offset` a multiple of 2 MiB, so a 2 MiB step of the file
+/// is a 2 MiB step of the addresses and an aligned archive can be mapped where
+/// it is.
+fn allocate_address(length: u64, file_offset: Option<u64>) -> Result<u64, i64> {
     loop {
         let current = NEXT_MAPPING.load(Ordering::Acquire);
-        let end = current.checked_add(length).ok_or(ENOMEM)?;
+        let skip = file_offset.map_or(0, |offset| {
+            offset.wrapping_sub(current) & (LARGE_PAGE_SIZE - 1)
+        });
+        let base = current.checked_add(skip).ok_or(ENOMEM)?;
+        let end = base.checked_add(length).ok_or(ENOMEM)?;
         if end > MMAP_LIMIT {
             return Err(ENOMEM);
         }
@@ -380,7 +396,7 @@ fn allocate_address(length: u64) -> Result<u64, i64> {
             .compare_exchange(current, end, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            return Ok(current);
+            return Ok(base);
         }
     }
 }
@@ -818,6 +834,16 @@ fn pin_unit(address: u64, unit: &LockUnit, generation: u32) -> Result<(), i64> {
             let mut page = address;
             let mut mapped = 0u64;
             while page < end {
+                if mapping.huge
+                    && page.is_multiple_of(LARGE_PAGE_SIZE)
+                    && page + LARGE_PAGE_SIZE <= end
+                    && paging::large_page_slot_free(page)
+                    && map_file_in_place(&mapping, page).is_some()
+                {
+                    mapped += LARGE_PAGE_SIZE / PAGE_SIZE;
+                    page += LARGE_PAGE_SIZE;
+                    continue;
+                }
                 // A page that an earlier fault already mapped stays as it is:
                 // it names the same archive page. Only a missing one is mapped,
                 // and no TLB entry can name a page that was not present, so no
@@ -899,17 +925,35 @@ pub fn locked_bytes() -> u64 {
     pins::locked_bytes()
 }
 
-/// Build and map one 2 MiB file page.
+/// Map the 2 MiB of the file at `address` where the archive holds them.
 ///
-/// The initramfs data is not aligned to 2 MiB, and a large page entry can only
-/// name an aligned physical block. The function therefore takes a fresh block,
-/// copies the 2 MiB of file data into it and maps the block read only. The copy
-/// is the whole cost of the alignment, and the block is owned by the mapping
-/// from then on: [`unmap_region`] returns it to the buddy allocator.
+/// Returns `None` when the archive does not hold them on a 2 MiB boundary, which
+/// is what a large page entry can name, or when the page directory cannot take
+/// the entry. The leaf is read only and no frame of it is ever freed.
+fn map_file_in_place(mapping: &Mapping, address: u64) -> Option<()> {
+    let source = mapping.file_physical(address)?;
+    if !source.is_multiple_of(LARGE_PAGE_SIZE) {
+        return None;
+    }
+    paging::map_large_page(address, source, false)?;
+    FILE_LARGE_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+    Some(())
+}
+
+/// Map one 2 MiB file page.
+///
+/// The archive is named where it is when [`map_file_in_place`] can do it.
+/// Otherwise the file data is not aligned to 2 MiB, and the function takes a
+/// fresh block, copies the 2 MiB of file data into it and maps the block read
+/// only. The copy is the whole cost of the alignment, and the block is owned by
+/// the mapping from then on: [`unmap_region`] returns it to the buddy allocator.
 ///
 /// Returns `None` when the file range, the block or the page directory cannot
 /// provide the large page; the caller then installs a 4 KiB archive page.
 fn map_file_large_page(mapping: &Mapping, address: u64) -> Option<()> {
+    if map_file_in_place(mapping, address).is_some() {
+        return Some(());
+    }
     let source = mapping.file_physical(address)?;
     let block = memory::with(|manager| {
         let spare = manager.free_frames() >= FILE_COPY_RESERVE_FRAMES + (1 << LARGE_PAGE_ORDER);
@@ -943,7 +987,7 @@ fn map_file_large_page(mapping: &Mapping, address: u64) -> Option<()> {
 /// table lookup and the frame allocation cannot race a system call.
 ///
 /// A file page is mapped to the physical page the archive already holds and
-/// takes no frame. An anonymous page takes a zeroed frame, or a zeroed 2 MiB
+/// takes no frame, unless a large page needs a copy of it. An anonymous page takes a zeroed frame, or a zeroed 2 MiB
 /// block when the range asked for large pages and the fault lands on a 2 MiB
 /// boundary. The faulting instruction then runs again and succeeds.
 pub fn handle_page_fault(address: u64, error: u64) -> PageFaultOutcome {
@@ -1104,9 +1148,14 @@ pub fn large_pages() -> u64 {
     LARGE_PAGES.load(Ordering::Relaxed)
 }
 
-/// Number of 2 MiB pages the kernel built for file mappings since boot.
+/// Number of 2 MiB pages page faults mapped for file mappings since boot.
 pub fn file_large_pages() -> u64 {
     FILE_LARGE_PAGES.load(Ordering::Relaxed)
+}
+
+/// Number of 2 MiB pages that name the archive itself since boot.
+pub fn file_large_in_place() -> u64 {
+    FILE_LARGE_IN_PLACE.load(Ordering::Relaxed)
 }
 
 /// Number of page faults the kernel resolved from a file mapping since boot.

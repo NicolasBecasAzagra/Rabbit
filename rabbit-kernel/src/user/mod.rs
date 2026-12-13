@@ -165,6 +165,10 @@ pub fn run(program: &Program) -> u64 {
         vm::file_large_pages()
     );
     crate::kprintln!(
+        "[user] file large pages mapped in place: {}",
+        vm::file_large_in_place()
+    );
+    crate::kprintln!(
         "[user] file pages mapped in place by mlock: {}",
         vm::file_pinned_in_place()
     );
