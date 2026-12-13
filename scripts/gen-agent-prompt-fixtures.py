@@ -21,7 +21,6 @@ import agent_probe  # noqa: E402
 TOKENIZER = pathlib.Path.home() / ".cache" / "rabbit" / "qwen3-tokenizer" / "tokenizer.json"
 FIXTURE = ROOT / "rabbit-agent" / "tests" / "fixtures" / "qwen3_agent_prompts.txt"
 ENDPOINT = "http://10.0.2.2:8080/agent"
-NAMES = ["read_file", "list_dir", "write_file", "compute", "net_send", "http_get", "done"]
 
 
 def main():
@@ -30,10 +29,11 @@ def main():
     task = agent_probe.rust_string(source, "DEFAULT_TASK").replace("{endpoint}", ENDPOINT)
     call = f'{{"tool":"http_get","args":{{"query":"{ENDPOINT}"}}}}'
     history = [("assistant", call), ("user", agent_probe.FIXTURES["http_get"])]
+    names = agent_probe.tool_names(agent_probe.AGENT_TOOLS.read_text())
     tokenizer = Tokenizer.from_file(str(TOKENIZER))
     lines = []
     for turns in ([], history):
-        prompt = agent_probe.tool_prompt(system, task, NAMES, turns, True)
+        prompt = agent_probe.tool_prompt(system, task, names, turns, True)
         ids = tokenizer.encode(prompt, add_special_tokens=False).ids
         lines.append(" ".join(map(str, ids)))
     FIXTURE.parent.mkdir(parents=True, exist_ok=True)

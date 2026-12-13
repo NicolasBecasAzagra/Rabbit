@@ -112,11 +112,17 @@ class NoBuild(unittest.TestCase):
         message = self.refusal("--rabbit", "/x", "--agent-net-initrd", "/y")
         self.assertIn("go together", message)
 
+    def test_without_an_archive_only_the_agent_can_be_measured(self) -> None:
+        message = self.refusal(
+            "--rabbit", str(RIG), "--rabbit-only",
+            "--agent-net-initrd", "/y", "--net-ports", "1,2")
+        self.assertIn("pass --only agent-net", message)
+
 
 class NetPorts(unittest.TestCase):
     def test_two_ports_are_read_and_anything_else_is_refused(self) -> None:
         self.assertEqual(run.parse_net_ports("40000,40001"), (40000, 40001))
-        for text in ("40000", "0,1", "1,70000", "a,b", "1,2,3"):
+        for text in ("40000", "0,1", "1,70000", "a,b", "1,2,3", "\u00b2,1"):
             with self.assertRaises(SystemExit):
                 run.parse_net_ports(text)
 
