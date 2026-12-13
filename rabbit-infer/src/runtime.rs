@@ -11,10 +11,11 @@
 //! the first token covers the prefill of the prompt and that first sample. A
 //! one-shot [`generate`] also covers the `mlock` of the mapped weights; a
 //! [`Server`], and so [`generate_from`], pins before its clock starts. The pin
-//! copies into large pages the 2 MiB blocks that nothing has read before it
-//! ([`crate::mapping`]). Binding a quantized model reads every block of its
-//! quantized tensors, so that copy is made before the clock and is not part of
-//! the time to the first token. The log reports the pinned bytes, the pin time
+//! asks for large pages for the 2 MiB blocks that nothing has read before it,
+//! which copies them when the archive is not aligned ([`crate::mapping`]).
+//! Binding a quantized model reads every block of its quantized tensors, so that
+//! work is done before the clock and is not part of the time to the first
+//! token. The log reports the pinned bytes, the pin time
 //! and the 2 MiB blocks the pin asked large pages for separately. The tokens
 //! per second covers every token after the first, including the forward pass
 //! that produced each one, so the two numbers describe the same pipeline the
