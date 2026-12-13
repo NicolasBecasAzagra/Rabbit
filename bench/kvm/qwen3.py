@@ -616,6 +616,8 @@ class Session:
             ("boots", "boot", self.boots, ["initramfs"]),
         ]
         # Both images have to be there: a bundle without them has no agent run.
+        if self.agent.is_file() and not self.mainline.is_file():
+            print(f"qwen3: the agent runs are left out, there is no reference image at {self.mainline}")
         if self.agent.is_file() and self.mainline.is_file():
             steps.append(("agent-archive", "agent-archive", self.agent_archive, ["quantize"]))
             steps.append(("agent", "agent", self.agent_runs, ["agent-archive"]))
