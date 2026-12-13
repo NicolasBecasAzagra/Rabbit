@@ -62,6 +62,10 @@ PROMPTS = [
 ]
 # The tokens the guest generates when it gets no argument.
 TOKENS = 8
+# The Q8 file of the session of 2026-12-13, from the checkpoint of
+# bench/fetch-qwen3.sh. Another host or compiler may write other bytes, so a
+# difference is reported and does not stop the session.
+Q8_SHA256 = "61542e9c1884bae43f552b7d2585ac4dd66714f54942b6ec2563aa51841a92b5"
 
 # Below this share of equal first choices the decoder is suspected to be wrong,
 # not only rounded. It is a floor for that check and no claim of accuracy.
@@ -405,6 +409,8 @@ class Session:
             raise StepError(f"the two Q8 files differ: {digests}")
         if digests:
             self.note(f"q8 sha256 {digests[0]}, equal in two runs")
+            if self.args.accel == "kvm" and digests[0] != Q8_SHA256:
+                self.note(f"WARNING: q8 sha256 differs from the published run, {Q8_SHA256}")
 
     def native(self) -> None:
         prompts = self.out / "prompts.txt"
