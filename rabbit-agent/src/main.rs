@@ -413,13 +413,10 @@ fn selftest(endpoint: &Endpoint) -> tools::Samples {
         args,
     };
     let step = tools::run(&call);
-    let text = match &step.outcome {
-        Outcome::Continue(text) | Outcome::Done(text) => text.clone(),
-    };
     println!(
         "AGENT selftest tool=net_send args={} result={}",
         call.args_json(),
-        sanitize(&text)
+        sanitize(&step.logged())
     );
     samples.absorb(&step);
 
@@ -430,13 +427,10 @@ fn selftest(endpoint: &Endpoint) -> tools::Samples {
         args,
     };
     let step = tools::run(&call);
-    let text = match &step.outcome {
-        Outcome::Continue(text) | Outcome::Done(text) => text.clone(),
-    };
     println!(
         "AGENT selftest tool=http_get args={} result={}",
         call.args_json(),
-        sanitize(&text)
+        sanitize(&step.logged())
     );
     samples.absorb(&step);
 
@@ -625,6 +619,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
 
         let run = tools::run(&call);
         samples.absorb(&run);
+        let line = run.logged();
         let result = match run.outcome {
             Outcome::Continue(result) => result,
             Outcome::Done(result) => {
@@ -632,10 +627,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
                 result
             }
         };
-        println!(
-            "{}",
-            step_line(step, &call.tool, &call.args_json(), &result)
-        );
+        println!("{}", step_line(step, &call.tool, &call.args_json(), &line));
 
         // The history is the prompt of the next step, and the prompt is
         // encoded and prefilled again every time. A history without a bound
