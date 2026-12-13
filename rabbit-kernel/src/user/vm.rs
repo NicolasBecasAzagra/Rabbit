@@ -12,14 +12,18 @@
 //! [`handle_page_fault`] installs a zeroed frame for an anonymous page, a
 //! 2 MiB block when `madvise(MADV_HUGEPAGE)` marked the range and the fault is
 //! aligned, or the physical page the initramfs already holds for a file page.
-//! A file page in a large page range is different: the archive bytes are not
-//! aligned to 2 MiB, so the fault copies the file data into a fresh 2 MiB block
+//! A file page in a large page range gets a 2 MiB leaf. Where the archive holds
+//! the chunk on a 2 MiB boundary, the leaf names the archive itself, so the file
+//! is in memory once. That takes an archive on such a boundary, which the boot
+//! arranges, a file on one inside it, which `bench/mkinitramfs.sh` arranges, and
+//! a mapping whose base minus offset is a multiple of 2 MiB, which `mmap`
+//! arranges. Otherwise the fault copies the file data into a fresh 2 MiB block
 //! and maps that block read only. The copy is taken only while 256 MiB stay free
 //! after it; below that the fault maps the 4 KiB archive page instead.
 //! `munmap` and a `MAP_FIXED` replacement walk the page table of the range and
 //! return anonymous memory and copied file blocks to the allocator, so a
-//! program that maps and unmaps in a loop does not leak physical memory. A
-//! 4 KiB file page is unmapped without a free: those archive frames belong to
+//! program that maps and unmaps in a loop does not leak physical memory. An
+//! archive frame is unmapped without a free, at either page size: it belongs to
 //! the initramfs, not to the mapping. A range that only partly covers a 2 MiB
 //! leaf splits it into 4 KiB pages first, so the rest of the leaf stays.
 //!
@@ -35,10 +39,11 @@
 //! partial unlock gives the whole block back at that order.
 //!
 //! A range of a file mapping is not faulted at all: the pin maps the archive
-//! pages where they are, in one pass, and records one pin for the run. It does
-//! not copy them into 2 MiB blocks, which a fault does when the mapping asked
-//! for large pages, because the copy is a pass over every byte of the file
-//! inside the call.
+//! pages where they are, in one pass, with large leaves where the mapping asked
+//! for them and the archive is aligned, and records one pin for the run. It does
+//! not copy them into 2 MiB blocks, which a fault does when the archive is not
+//! aligned, because the copy is a pass over every byte of the file inside the
+//! call.
 //!
 //! The program break keeps its eager behaviour: `brk` maps and unmaps its
 //! frames directly, without a record in the mapping table. `mremap` is not
@@ -485,12 +490,12 @@ pub fn mremap(
 /// `madvise`: record or clear the large page hint of a range.
 ///
 /// The hint is not an order. A fault inside a hinted range still falls back to
-/// a 4 KiB page when the aligned chunk is not fully inside the mapping, when the
-/// page directory entry is already in use, or when no 2 MiB block is free. For
-/// a file mapping the block is a copy of the file data, which is also refused
-/// when it would leave less than [`FILE_COPY_RESERVE_FRAMES`] free. Any other advice is
-/// accepted and ignored, so a program that only asks for an optimisation is not
-/// broken by the refusal.
+/// a 4 KiB page when the aligned chunk is not fully inside the mapping or when
+/// the page directory entry is already in use. An anonymous chunk, and a file
+/// chunk the archive does not hold on a 2 MiB boundary, also needs a free 2 MiB
+/// block, and the copy of a file is refused when it would leave less than
+/// [`FILE_COPY_RESERVE_FRAMES`] free. Any other advice is accepted and ignored,
+/// so a program that only asks for an optimisation is not broken by the refusal.
 pub fn madvise(address: u64, length: u64, advice: u64) -> Result<(), i64> {
     if address == 0 || !address.is_multiple_of(PAGE_SIZE) {
         return Err(EINVAL);
@@ -727,8 +732,8 @@ fn lock_unit(address: u64, end: u64) -> Option<LockUnit> {
 /// only has to name it. The weights of a model are such a range, and copying
 /// them into 2 MiB blocks to get large pages costs one pass over every byte of
 /// them inside the call. The run covers the file mapping up to `end` and stops
-/// at the first 2 MiB leaf, which is a copy that an earlier fault made and which
-/// the pin takes as a unit of its own. The archive address of the first page
+/// at the first 2 MiB leaf, which an earlier fault made and which the pin takes
+/// as a unit of its own. The archive address of the first page
 /// has to be page aligned, because a page table entry cannot name anything else.
 fn file_run_size(mapping: &Mapping, address: u64, end: u64) -> Option<u64> {
     if !mapping.is_file() {

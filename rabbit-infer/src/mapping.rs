@@ -7,11 +7,12 @@
 //! mappings must end inside the file, so those last at most 4095 bytes are read
 //! once into a small buffer and the accessors fall back to it.
 //!
-//! On a kernel with large file pages, the first access to each aligned 2 MiB
-//! chunk copies the file data into an aligned block and maps that block read
-//! only. The copy is the kernel's price for the alignment; the runtime still
-//! makes only the one copy of the final partial page. For a model that ends
-//! with a tensor, that tensor's final reads come from the buffer; the other
+//! On Rabbit, the first access to each aligned 2 MiB chunk maps a large page
+//! over it, read only. When the initramfs holds the chunk on a 2 MiB boundary,
+//! as an archive of `bench/mkinitramfs.sh` does, the page names the archive
+//! itself; otherwise the kernel copies the chunk into an aligned block. The
+//! runtime makes only the one copy of the final partial page. For a model that
+//! ends with a tensor, that tensor's final reads come from the buffer; the other
 //! weights are read through the mapping.
 //!
 //! [`Mapping::pin`] asks `mlock` for the mapped range after the model is
@@ -20,13 +21,14 @@
 //! [`crate::runtime`] says which time to the first token covers that cost. The
 //! final partial page is not part of the mapping and is not pinned.
 //!
-//! On Rabbit, `mlock` alone maps a file page where the archive holds it, with
-//! 4 KiB pages. So the pin first reads one byte of every 2 MiB block that lies
-//! fully inside the mapping, which makes the kernel copy the block into a large
-//! page that `mlock` then pins. **This copies the weights: they take twice their
-//! size in memory**, because the initramfs keeps the original for the whole
-//! boot. A kernel without the memory for a copy leaves that block on 4 KiB
-//! pages of the archive.
+//! The pin first reads one byte of every 2 MiB block that lies fully inside the
+//! mapping, which makes the kernel map the large page that `mlock` then pins. An
+//! aligned archive keeps the weights in memory once. When it is not aligned,
+//! `mlock` alone would leave them on 4 KiB pages of the archive, and the read is
+//! what buys the large pages: **the kernel then copies the weights, and they
+//! take twice their size in memory**, because the initramfs keeps the original
+//! for the whole boot. A kernel without the memory for a copy leaves that block
+//! on 4 KiB pages of the archive.
 //!
 //! The system calls exist on Linux only. Every other host builds the same
 //! [`Mapping`] over bytes it holds in memory ([`Mapping::from_bytes`]), with the
@@ -293,12 +295,12 @@ impl Mapping {
     /// Make every mapped page resident and pin it.
     ///
     /// One byte of each of the [`Mapping::large_blocks`] is read first, so a
-    /// block gets its large page, and a copy of its data, before `mlock` sees
-    /// it. `mlock` faults the range in and records a pin per page or per large
-    /// block, so the weights are no longer merely mapped: the kernel will not
-    /// reclaim them until the process exits or unlocks them. The address and
-    /// the length are page aligned by construction, which is what the call
-    /// requires. Returns the positive error number on failure.
+    /// block gets its large page before `mlock` sees it. `mlock` faults the
+    /// range in and records a pin per page or per large block, so the weights
+    /// are no longer merely mapped: the kernel will not reclaim them until the
+    /// process exits or unlocks them. The address and the length are page
+    /// aligned by construction, which is what the call requires. Returns the
+    /// positive error number on failure.
     pub fn pin(&self) -> core::result::Result<(), i64> {
         if self.mapped_len == 0 || self.memory.is_some() {
             return Ok(());
