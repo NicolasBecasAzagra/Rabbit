@@ -11,8 +11,8 @@
     "build": "astro build",
     "preview": "astro preview",
     "check": "astro check",
-    "shots": "node scripts/shots.mjs",
-    "gif": "node scripts/make-boot-gif.mjs"
+    "test": "for check in contrast kvm policy readme; do node --experimental-strip-types scripts/$check-check.mjs || exit 1; done",
+    "shots": "node scripts/shots.mjs"
   },
   "dependencies": {
     "@astrojs/mdx": "^8.1.2",
