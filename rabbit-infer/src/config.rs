@@ -229,6 +229,9 @@ pub struct Config {
     /// The runtime compares against them and fails a mismatch; the value comes
     /// from `reference.json` through the config, never from the binary.
     pub expected_tokens: Option<Vec<u32>>,
+    /// Tokens to generate when the command line does not say, for a guest that
+    /// gets no argument.
+    pub new_tokens: Option<usize>,
     generation_eos: Vec<u32>,
     sources: [Source; 13],
 }
@@ -250,6 +253,7 @@ impl Default for Config {
             architecture: Architecture::Llama,
             prompt_ids: None,
             expected_tokens: None,
+            new_tokens: None,
             generation_eos: Vec::new(),
             sources: [Source::Default; 13],
         }
@@ -357,6 +361,7 @@ impl Config {
                     config.expected_tokens = Some(parse_id_array(&mut scanner)?);
                     config.set(Field::ExpectedTokens);
                 }
+                "new_tokens" => config.new_tokens = parse_optional_usize(&mut scanner)?,
                 _ => scanner.skip_value()?,
             }
             scanner.skip_whitespace();
@@ -455,6 +460,7 @@ impl Config {
             }
             config.prompt_ids = file.prompt_ids;
             config.expected_tokens = file.expected_tokens;
+            config.new_tokens = file.new_tokens;
         }
         Ok(config)
     }
@@ -1232,6 +1238,15 @@ mod tests {
         assert!(provenance.contains("num_hidden_layers=30(default)"));
         assert!(provenance.contains("prompt_ids=1,2(config)"));
         assert!(provenance.contains("expected_tokens=3(config)"));
+    }
+
+    #[test]
+    fn a_gguf_run_takes_the_token_count_from_config_json() {
+        let merged = gguf_metadata()
+            .with_run_fields(Some(br#"{"new_tokens":64}"#))
+            .unwrap();
+        assert_eq!(merged.new_tokens, Some(64));
+        assert_eq!(gguf_metadata().new_tokens, None);
     }
 
     #[test]
