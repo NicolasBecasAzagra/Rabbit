@@ -41,6 +41,7 @@ mod syscall;
 pub(crate) mod vm;
 
 pub mod initramfs;
+pub(crate) mod smp_test;
 
 use core::arch::global_asm;
 
@@ -131,6 +132,7 @@ pub(crate) fn stop_if_exiting() {
 /// before the `iretq` leaves the kernel for good.
 pub(crate) fn enter_thread(start: UserStart) -> ! {
     stop_if_exiting();
+    crate::tlb::enter_user();
     // SAFETY: the caller reached this point from the thread trampoline, the
     // page tables and the IDT are the ones the boot path installed, and `start`
     // holds a user return address and stack that the caller validated. The
@@ -168,6 +170,7 @@ pub fn run(program: &Program) -> u64 {
     // The boot thread starts without thread local storage; `arch_prctl` moves
     // the base once the program asks for it.
     syscall::load_fs_base(0);
+    crate::tlb::enter_user();
 
     // SAFETY: `load` mapped the entry point and the stack in the user half, the
     // IDT is installed, and the boot path enabled the system call model. The program
