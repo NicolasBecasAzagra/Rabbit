@@ -258,7 +258,31 @@ fn file_mapping_offset() -> Option<bool> {
     (0..2 * PAGE)
         .all(|index| byte(base + index) == expected[index])
         .then_some(())?;
-    (memory(SYS_MUNMAP, base, 2 * PAGE, 0) == 0).then_some(true)
+    (memory(SYS_MUNMAP, base, 2 * PAGE, 0) == 0).then_some(())?;
+    file_mapping_end(descriptor, &bytes)?;
+    Some(true)
+}
+
+/// A mapping may run past the end of the file inside its last page, and reads
+/// zeros there instead of what follows in the archive.
+fn file_mapping_end(descriptor: usize, bytes: &[u8]) -> Option<()> {
+    let filled = bytes.len() % PAGE;
+    if filled == 0 {
+        return Some(());
+    }
+    let offset = bytes.len() - filled - PAGE;
+    // SAFETY: the call takes no pointer.
+    let base = unsafe {
+        syscall(
+            SYS_MMAP,
+            [0, PAGE + filled, PROT_READ, MAP_PRIVATE, descriptor, offset],
+        )
+    };
+    let base = usize::try_from(base).ok()?;
+    let held = (0..PAGE + filled).all(|index| byte(base + index) == bytes[offset + index]);
+    let zeros = (PAGE + filled..2 * PAGE).all(|index| byte(base + index) == 0);
+    (held && zeros).then_some(())?;
+    (memory(SYS_MUNMAP, base, 2 * PAGE, 0) == 0).then_some(())
 }
 
 /// A read only mapping of `length` bytes of `descriptor` from `offset` on, with

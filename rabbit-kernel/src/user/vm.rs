@@ -384,9 +384,11 @@ fn checked_length(length: u64) -> Result<u64, i64> {
 /// file page is mapped to the physical page the initramfs already holds, so
 /// the mapping copies nothing and frees nothing.
 ///
-/// A file mapping is read only: `PROT_WRITE` reports `EROFS`, the offset must
-/// be page aligned, the length covers whole pages, and a range that reaches
-/// past the end of the file reports `EINVAL`.
+/// A file mapping is read only: `PROT_WRITE` reports `EROFS` and the offset
+/// must be page aligned. A range that reaches past the last page of the file
+/// reports `EINVAL`. When the file ends inside that page, the page is a private
+/// copy with zeros after the end, as on Linux: the bytes that follow a file in
+/// the archive belong to other files.
 pub fn mmap(
     hint: u64,
     length: u64,
@@ -402,6 +404,9 @@ pub fn mmap(
     let anonymous = flags & MAP_ANONYMOUS != 0;
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
 
+    // Bytes of the file in its last page, when the mapping covers a page that
+    // the file only fills in part.
+    let mut tail = None;
     let file = if anonymous {
         if offset != 0 {
             return Err(EINVAL);
@@ -419,8 +424,12 @@ pub fn mmap(
         };
         let (physical, size) = fd::file_backing(descriptor)?;
         let end = offset.checked_add(length).ok_or(EINVAL)?;
-        if end > size {
+        if end > page_up(size) {
             return Err(EINVAL);
+        }
+        if end > size {
+            let filled = size % PAGE_SIZE;
+            tail = Some((physical.checked_add(size - filled).ok_or(EINVAL)?, filled));
         }
         let first = physical.checked_add(offset).ok_or(EINVAL)?;
         if !first.is_multiple_of(PAGE_SIZE) {
@@ -467,7 +476,48 @@ pub fn mmap(
     } else {
         mappings::record(mapping).map_err(|_| ENOMEM)?;
     }
+    if let Some((source, filled)) = tail {
+        let page = base + length - PAGE_SIZE;
+        if let Err(error) = map_file_tail(page, protection, source, filled) {
+            let mut gather = Gather::new();
+            unmap_region(base, length, Backing::Records, &mut gather);
+            let removed = mappings::remove(base, length);
+            gather.flush();
+            removed.map_err(|_| ENOMEM)?;
+            return Err(error);
+        }
+    }
     Ok(base)
+}
+
+/// Replace the page at `address` of a new file mapping with a copy of the
+/// `filled` bytes at `source`, followed by zeros.
+///
+/// The record turns anonymous, so the frame is freed and pinned like any other
+/// the program owns. The caller holds the user memory lock and `address` has no
+/// translation.
+fn map_file_tail(address: u64, protection: u64, source: u64, filled: u64) -> Result<(), i64> {
+    let record = Mapping::anonymous(address, PAGE_SIZE, protection);
+    mappings::replace(address, PAGE_SIZE, record).map_err(|_| ENOMEM)?;
+    let frame = memory::with(|manager| manager.alloc_zeroed_frame())
+        .flatten()
+        .ok_or(ENOMEM)?;
+    // SAFETY: `source` starts the last `filled` bytes of the file inside the
+    // reserved initramfs, `filled` is below the page size, and the frame was
+    // just allocated, so nothing else refers to it. Both go through the direct
+    // map.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            phys_to_virt(source) as *const u8,
+            phys_to_virt(frame) as *mut u8,
+            filled as usize,
+        );
+    }
+    if paging::map_page(address, frame, false).is_none() {
+        let _ = memory::with(|manager| manager.free_frame(frame));
+        return Err(ENOMEM);
+    }
+    Ok(())
 }
 
 /// Reserve `length` bytes from the anonymous mapping bump allocator.
