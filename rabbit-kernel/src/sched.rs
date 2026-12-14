@@ -312,7 +312,10 @@ pub fn block_current() {
 pub fn resume_current() {
     let flags = sync::interrupt_save_disable();
     if let Some(current) = current_id() {
-        remove_from(percpu::this().index, current);
+        let processor = percpu::this();
+        let _guard = processor.lock_queue();
+        // SAFETY: the guard owns the queue lock.
+        unsafe { processor.queue_mut() }.remove(current);
         thread::set_state(current, ThreadState::Running);
     }
     sync::interrupt_restore(flags);
@@ -337,26 +340,31 @@ pub fn wake_thread(token: u64) {
     let flags = sync::interrupt_save_disable();
     let mut woken = None;
     let mut remote = None;
-    // The claim is atomic: the state check and the transition to `Runnable`
-    // happen under the thread table lock. A second processor that wakes the
-    // same thread sees `Runnable` and leaves the queue alone.
-    if let Some(priority) = thread::claim_runnable(id) {
-        let target = thread::cpu(id).unwrap_or(here);
-        let target = if percpu::get(target)
-            .is_some_and(|processor| processor.online.load(Ordering::Acquire))
-        {
+    let target = thread::cpu(id).unwrap_or(here);
+    let target =
+        if percpu::get(target).is_some_and(|processor| processor.online.load(Ordering::Acquire)) {
             target
         } else {
             here
         };
-        if push_to(target, id, priority) {
-            thread::set_cpu(id, target);
-            woken = Some(priority);
-            if target != here {
-                remote = Some(target);
+    // The claim is atomic: the state check and the transition to `Runnable`
+    // happen under the thread table lock. A second processor that wakes the
+    // same thread sees `Runnable` and leaves the queue alone. The queue of the
+    // target is locked around the claim and the push, so the thread cannot put
+    // itself back to running between the two and end up queued.
+    if let Some(processor) = percpu::get(target) {
+        let _guard = processor.lock_queue();
+        if let Some(priority) = thread::claim_runnable(id) {
+            // SAFETY: the guard owns the queue lock.
+            if unsafe { processor.queue_mut() }.push(id, priority).is_ok() {
+                thread::set_cpu(id, target);
+                woken = Some(priority);
+                if target != here {
+                    remote = Some(target);
+                }
+            } else {
+                thread::set_state(id, ThreadState::Blocked);
             }
-        } else {
-            thread::set_state(id, ThreadState::Blocked);
         }
     }
     if let Some(target) = remote {
