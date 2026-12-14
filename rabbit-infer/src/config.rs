@@ -232,6 +232,8 @@ pub struct Config {
     /// Tokens to generate when the command line does not say, for a guest that
     /// gets no argument.
     pub new_tokens: Option<usize>,
+    /// Threads that share each matrix product. One when the file says nothing.
+    pub threads: Option<usize>,
     generation_eos: Vec<u32>,
     sources: [Source; 13],
 }
@@ -254,6 +256,7 @@ impl Default for Config {
             prompt_ids: None,
             expected_tokens: None,
             new_tokens: None,
+            threads: None,
             generation_eos: Vec::new(),
             sources: [Source::Default; 13],
         }
@@ -362,6 +365,7 @@ impl Config {
                     config.set(Field::ExpectedTokens);
                 }
                 "new_tokens" => config.new_tokens = parse_optional_usize(&mut scanner)?,
+                "threads" => config.threads = parse_optional_usize(&mut scanner)?,
                 _ => scanner.skip_value()?,
             }
             scanner.skip_whitespace();
@@ -461,6 +465,7 @@ impl Config {
             config.prompt_ids = file.prompt_ids;
             config.expected_tokens = file.expected_tokens;
             config.new_tokens = file.new_tokens;
+            config.threads = file.threads;
         }
         Ok(config)
     }
@@ -1243,9 +1248,10 @@ mod tests {
     #[test]
     fn a_gguf_run_takes_the_token_count_from_config_json() {
         let merged = gguf_metadata()
-            .with_run_fields(Some(br#"{"new_tokens":64}"#))
+            .with_run_fields(Some(br#"{"new_tokens":64,"threads":2}"#))
             .unwrap();
         assert_eq!(merged.new_tokens, Some(64));
+        assert_eq!(merged.threads, Some(2));
         assert_eq!(gguf_metadata().new_tokens, None);
     }
 

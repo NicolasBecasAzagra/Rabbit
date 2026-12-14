@@ -108,6 +108,7 @@ pub mod math;
 pub mod matvec;
 pub mod model;
 pub mod paths;
+pub mod pool;
 pub mod power_off;
 pub mod prompt;
 pub mod quant;

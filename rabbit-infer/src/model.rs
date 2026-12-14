@@ -74,6 +74,7 @@ use crate::llama_emulation::{self, Activation};
 use crate::mapping::Mapping;
 use crate::math::{argmax, rms_norm, rope, silu, softmax};
 use crate::matvec;
+use crate::pool::Pool;
 use crate::quant;
 use crate::safetensors::{self, DType, TensorInfo};
 
@@ -689,6 +690,8 @@ pub struct Model<'a> {
     output: Tensor<'a>,
     tensor_count: usize,
     emulate_llama: bool,
+    /// Threads of the sessions started from now on.
+    threads: usize,
 }
 
 impl<'a> Model<'a> {
@@ -809,7 +812,15 @@ impl<'a> Model<'a> {
             output,
             tensor_count: file.tensor_count(),
             emulate_llama: false,
+            threads: 1,
         })
+    }
+
+    /// Threads that share the rows of each matrix product, the caller
+    /// included, for the sessions started after the call. The result does not
+    /// depend on it.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads;
     }
 
     /// Round what the CPU backend of `llama.cpp` rounds: the activation of
@@ -913,6 +924,10 @@ impl<'a> Model<'a> {
                 }
             ],
             emulate_llama: self.emulate_llama,
+            pool: match self.threads {
+                1 => None,
+                threads => Some(Pool::new(threads)?),
+            },
             matmul_macs: 0,
             matmul_nanos: 0,
         })
@@ -945,14 +960,16 @@ pub struct Session<'a> {
     /// The activation as `llama.cpp` packs it, when that is emulated.
     emulated: Vec<f32>,
     emulate_llama: bool,
+    /// The threads of the products; `None` for the calling thread alone.
+    pool: Option<Pool>,
     matmul_macs: u64,
     matmul_nanos: u128,
 }
 
 /// Time and count the matrix vector products of one forward pass.
 ///
-/// The counters are plain fields because the runtime has one thread and one
-/// session. They measure only the multiply accumulates: the norms, the
+/// The counters are plain fields because only the calling thread of a session
+/// writes them: the threads of its pool compute rows and nothing else. They measure only the multiply accumulates: the norms, the
 /// attention and the activation are outside the clock, so the reported rate can
 /// be compared with the isolated benchmark.
 struct MatmulClock {
@@ -1019,6 +1036,7 @@ impl Session<'_> {
                     &layer.q_proj,
                     &self.norm,
                     &mut self.emulated,
+                    &mut self.pool,
                     &mut self.q,
                 )
             })?;
@@ -1028,6 +1046,7 @@ impl Session<'_> {
                     &layer.k_proj,
                     &self.norm,
                     &mut self.emulated,
+                    &mut self.pool,
                     &mut self.k,
                 )
             })?;
@@ -1037,6 +1056,7 @@ impl Session<'_> {
                     &layer.v_proj,
                     &self.norm,
                     &mut self.emulated,
+                    &mut self.pool,
                     &mut self.v,
                 )
             })?;
@@ -1125,6 +1145,7 @@ impl Session<'_> {
                     &layer.o_proj,
                     &self.attn,
                     &mut self.emulated,
+                    &mut self.pool,
                     &mut self.projected,
                 )
             })?;
@@ -1140,6 +1161,7 @@ impl Session<'_> {
                     &layer.gate_proj,
                     &self.norm,
                     &mut self.emulated,
+                    &mut self.pool,
                     &mut self.gate,
                 )
             })?;
@@ -1149,6 +1171,7 @@ impl Session<'_> {
                     &layer.up_proj,
                     &self.norm,
                     &mut self.emulated,
+                    &mut self.pool,
                     &mut self.up,
                 )
             })?;
@@ -1161,6 +1184,7 @@ impl Session<'_> {
                     &layer.down_proj,
                     &self.gate,
                     &mut self.emulated,
+                    &mut self.pool,
                     &mut self.projected,
                 )
             })?;
@@ -1177,6 +1201,7 @@ impl Session<'_> {
                 &self.model.output,
                 &self.norm,
                 &mut self.emulated,
+                &mut self.pool,
                 &mut self.logits,
             )
         })?;
@@ -1220,6 +1245,7 @@ fn project_for(
     matrix: &Tensor<'_>,
     input: &[f32],
     scratch: &mut [f32],
+    pool: &mut Option<Pool>,
     out: &mut [f32],
 ) -> Result<u64> {
     if emulate {
@@ -1228,10 +1254,30 @@ fn project_for(
                 .get_mut(..input.len())
                 .ok_or_else(|| Error::new("model: the emulation buffer is too short"))?;
             activation.apply(input, packed)?;
-            return project(matrix, packed, out);
+            return project(matrix, packed, pool, out);
         }
     }
-    project(matrix, input, out)
+    project(matrix, input, pool, out)
+}
+
+/// Multiply accumulates below which a product stays on the calling thread:
+/// waking the others costs more than they save. A choice, not a measurement.
+const MIN_SHARED_MACS: usize = 32 * 1024;
+
+/// Compute the rows of `out`, `columns` wide each, with `product`, on the
+/// threads of `pool` when there is one and the product is large enough.
+fn shared_rows(
+    pool: &mut Option<Pool>,
+    out: &mut [f32],
+    columns: usize,
+    product: impl Fn(usize, &mut [f32]) -> Result<()> + Sync,
+) -> Result<()> {
+    match pool {
+        Some(pool) if out.len().saturating_mul(columns) >= MIN_SHARED_MACS => {
+            pool.split_rows(out, matvec::ROW_TILE, product)
+        }
+        _ => product(0, out),
+    }
 }
 
 /// Multiply one matrix by a vector and return the multiply accumulates.
@@ -1239,7 +1285,12 @@ fn project_for(
 /// A `bfloat16` matrix goes to the blocked kernel in one contiguous range per
 /// call. Only the rows that reach into the final partial page use the element
 /// accessor, because those bytes are not part of the mapping.
-fn project(matrix: &Tensor<'_>, input: &[f32], out: &mut [f32]) -> Result<u64> {
+fn project(
+    matrix: &Tensor<'_>,
+    input: &[f32],
+    pool: &mut Option<Pool>,
+    out: &mut [f32],
+) -> Result<u64> {
     let rows = matrix.shape().first().copied().unwrap_or(0);
     let columns = matrix.shape().last().copied().unwrap_or(0);
     if rows == 0 || columns == 0 || input.len() != columns || out.len() < rows {
@@ -1249,17 +1300,20 @@ fn project(matrix: &Tensor<'_>, input: &[f32], out: &mut [f32]) -> Result<u64> {
         )));
     }
     if matrix.float_kernel {
-        return project_float(matrix, input, out);
+        return project_float(matrix, input, pool, out);
     }
     let mut mapped_rows = 0;
     if let Some((weights, rows_in_mapping)) = matrix.contiguous_quantized() {
-        quantized_product(
-            matrix.dtype(),
-            weights,
-            rows_in_mapping,
-            columns,
-            input,
+        let dtype = matrix.dtype();
+        let row_bytes = quantized_layout(dtype, columns)?.0;
+        shared_rows(
+            pool,
             &mut out[..rows_in_mapping],
+            columns,
+            |first, chunk| {
+                let weights = &weights[first * row_bytes..][..chunk.len() * row_bytes];
+                quantized_product(dtype, weights, chunk.len(), columns, input, chunk)
+            },
         )?;
         mapped_rows = rows_in_mapping;
     } else if let Some((weights, rows_in_mapping)) = matrix.contiguous_bf16() {
@@ -1270,12 +1324,15 @@ fn project(matrix: &Tensor<'_>, input: &[f32], out: &mut [f32]) -> Result<u64> {
         let bytes = weights
             .get(..length)
             .ok_or_else(|| Error::new("model: contiguous weight range is short"))?;
-        matvec::matvec_bf16(
-            bytes,
-            rows_in_mapping,
-            columns,
-            input,
+        shared_rows(
+            pool,
             &mut out[..rows_in_mapping],
+            columns,
+            |first, chunk| {
+                let row_bytes = columns * 2;
+                let bytes = &bytes[first * row_bytes..][..chunk.len() * row_bytes];
+                matvec::matvec_bf16(bytes, chunk.len(), columns, input, chunk)
+            },
         )?;
         mapped_rows = rows_in_mapping;
     }
@@ -1350,19 +1407,33 @@ fn quantized_product(
 /// Every row goes through the same scalar kernel and so has the same order of
 /// operations: the rows inside the mapping in one call, and the rows that reach
 /// into the final partial page one at a time, copied out of the file first.
-fn project_float(matrix: &Tensor<'_>, input: &[f32], out: &mut [f32]) -> Result<u64> {
+fn project_float(
+    matrix: &Tensor<'_>,
+    input: &[f32],
+    pool: &mut Option<Pool>,
+    out: &mut [f32],
+) -> Result<u64> {
     let rows = matrix.shape().first().copied().unwrap_or(0);
     let columns = matrix.shape().last().copied().unwrap_or(0);
     let row_bytes = columns
         .checked_mul(matrix.element_size)
         .ok_or_else(|| Error::new("model: row byte length overflow"))?;
-    let product = |bytes: &[u8], count: usize, out: &mut [f32]| match matrix.dtype() {
+    let dtype = matrix.dtype();
+    let product = |bytes: &[u8], count: usize, out: &mut [f32]| match dtype {
         DType::F16 => matvec::matvec_f16(bytes, count, columns, input, out),
         _ => matvec::matvec_f32(bytes, count, columns, input, out),
     };
     let mut mapped_rows = 0;
     if let Some((weights, rows_in_mapping)) = matrix.contiguous_rows(row_bytes, rows) {
-        product(weights, rows_in_mapping, &mut out[..rows_in_mapping])?;
+        shared_rows(
+            pool,
+            &mut out[..rows_in_mapping],
+            columns,
+            |first, chunk| {
+                let weights = &weights[first * row_bytes..][..chunk.len() * row_bytes];
+                product(weights, chunk.len(), chunk)
+            },
+        )?;
         mapped_rows = rows_in_mapping;
     }
     if mapped_rows < rows {
@@ -1682,7 +1753,7 @@ mod tests {
             let input: Vec<f32> = (0..columns).map(|_| rng.next_f32()).collect();
             let mut projected = vec![0.0f32; rows];
             assert_eq!(
-                project(&tensor, &input, &mut projected).unwrap(),
+                project(&tensor, &input, &mut None, &mut projected).unwrap(),
                 matvec::macs(rows, columns)
             );
             let mut scalar = vec![0.0f32; rows];
@@ -1764,7 +1835,7 @@ mod tests {
         let mut rng = Rng::new(11);
         let input: Vec<f32> = (0..columns).map(|_| rng.next_f32()).collect();
         let mut projected = vec![0.0f32; rows];
-        project(&tensor, &input, &mut projected).unwrap();
+        project(&tensor, &input, &mut None, &mut projected).unwrap();
         let mut scalar = vec![0.0f32; rows];
         matvec::matvec_q8_scalar(&source, rows, columns, &input, &mut scalar).unwrap();
         assert_eq!(bits(&projected), bits(&scalar));
@@ -1797,8 +1868,8 @@ mod tests {
         let input: Vec<f32> = (0..spec.ffn).map(|_| rng.next_f32()).collect();
         let mut from_tail = vec![0.0f32; spec.hidden];
         let mut from_prefix = vec![0.0f32; spec.hidden];
-        project(&tail, &input, &mut from_tail).unwrap();
-        project(&prefix, &input, &mut from_prefix).unwrap();
+        project(&tail, &input, &mut None, &mut from_tail).unwrap();
+        project(&prefix, &input, &mut None, &mut from_prefix).unwrap();
         assert_eq!(bits(&from_tail), bits(&from_prefix));
     }
 
@@ -1845,8 +1916,8 @@ mod tests {
         let input: Vec<f32> = (0..columns).map(|_| rng.next_f32()).collect();
         let mut from_tail = vec![0.0f32; rows];
         let mut from_prefix = vec![0.0f32; rows];
-        project(&tail, &input, &mut from_tail).unwrap();
-        project(&prefix, &input, &mut from_prefix).unwrap();
+        project(&tail, &input, &mut None, &mut from_tail).unwrap();
+        project(&prefix, &input, &mut None, &mut from_prefix).unwrap();
         let mut scalar = vec![0.0f32; rows];
         matvec::matvec_q4_scalar(&payload, rows, columns, &input, &mut scalar).unwrap();
         assert_eq!(bits(&from_tail), bits(&scalar));
@@ -2082,7 +2153,7 @@ mod tests {
                 let input: Vec<f32> = (0..columns).map(|_| rng.next_f32()).collect();
                 let mut projected = vec![0.0f32; rows];
                 assert_eq!(
-                    project(&tensor, &input, &mut projected).unwrap(),
+                    project(&tensor, &input, &mut None, &mut projected).unwrap(),
                     matvec::macs(rows, columns)
                 );
                 let mut scalar = vec![0.0f32; rows];
@@ -2149,8 +2220,8 @@ mod tests {
             let input: Vec<f32> = (0..spec.ffn).map(|_| rng.next_f32()).collect();
             let mut from_tail = vec![0.0f32; spec.hidden];
             let mut from_prefix = vec![0.0f32; spec.hidden];
-            project(&tail, &input, &mut from_tail).unwrap();
-            project(&prefix, &input, &mut from_prefix).unwrap();
+            project(&tail, &input, &mut None, &mut from_tail).unwrap();
+            project(&prefix, &input, &mut None, &mut from_prefix).unwrap();
             assert_eq!(bits(&from_tail), bits(&from_prefix), "{}", dtype.name());
             let file = typed_builder(ggml_type, block);
             let mut scalar = vec![0.0f32; spec.hidden];

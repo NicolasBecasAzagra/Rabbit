@@ -888,6 +888,43 @@ mod tests {
     }
 
     #[test]
+    fn the_logits_have_the_same_bits_whatever_the_thread_count() {
+        // Large enough for every product to be shared between the threads.
+        let spec = Spec {
+            hidden: 256,
+            ffn: 384,
+            vocab: 515,
+            ..small()
+        };
+        let tensors = weights(&spec);
+        let config = config(&spec, false).unwrap();
+        let files = [
+            safetensors_bytes(&tensors),
+            safetensors_q8_bytes(&spec, &tensors),
+        ];
+        for bytes in files {
+            let file = crate::model::ModelFile::from_bytes(bytes).unwrap();
+            let mut model = crate::model::Model::new(&file, &config).unwrap();
+            let mut logits = |threads| {
+                model.set_threads(threads);
+                let mut session = model.session(4).unwrap();
+                for token in [1u32, 2, 3] {
+                    session.forward(token).unwrap();
+                }
+                session
+                    .logits()
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            let alone = logits(1);
+            for threads in [2, 3, 8] {
+                assert_eq!(logits(threads), alone, "threads={threads}");
+            }
+        }
+    }
+
+    #[test]
     fn the_permutation_interleaves_the_two_halves_of_every_head() {
         // Two heads of four rows, one column: row r holds the value r.
         let rows: Vec<u32> = (0..8).collect();
