@@ -62,11 +62,26 @@
 //! stack builder maps the stack, and the break and the mappings are handed out
 //! by this module. All of it sits under PML4 entry 0, which covers 512 GiB.
 //!
-//! Page table pages are never given back, and the bump allocator never hands an
-//! address out twice. A mapping touched with 4 KiB pages therefore keeps one
-//! frame per 2 MiB of it, and one per GiB, after it is gone: 1/512 of the
-//! address space a program has used up. A range that only holds 2 MiB leaves
-//! costs one frame per GiB.
+//! ## One lock and several processors
+//!
+//! The threads of a program share the user half, so the calls of this module
+//! and the page fault handler run one at a time, under one lock. It may hold
+//! the mapping table, the pin table and the memory manager inside it, and never
+//! the descriptor table, the console, the network or the futex table. User
+//! memory is not touched under it, so the descriptor or the futex table may be
+//! held when a fault takes it.
+//!
+//! A translation that is removed or narrowed is dropped from the other
+//! processors before the call returns, and a frame goes back to the allocator
+//! only after that: [`Gather`] holds it until then.
+//!
+//! Page table pages are never given back, and the design depends on it: the
+//! lookups that walk the tables without the lock never read a freed table, and
+//! neither does a processor that walks a table a call has emptied. The bump
+//! allocator never hands an address out twice. A mapping touched with 4 KiB
+//! pages therefore keeps one frame per 2 MiB of it, and one per GiB, after it
+//! is gone: 1/512 of the address space a program has used up. A range that only
+//! holds 2 MiB leaves costs one frame per GiB.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -82,6 +97,72 @@ use super::errno::{EEXIST, EINVAL, ENODEV, ENOMEM, EROFS};
 use super::{fd, mappings, paging, pins};
 use crate::memory;
 use crate::percpu;
+use crate::sync::{IrqLockGuard, IrqSpinLock};
+use crate::tlb;
+
+/// Guards the user half: its page tables, its records and its frames.
+static LOCK: IrqSpinLock = IrqSpinLock::new("user memory");
+
+/// Take the user memory lock.
+pub(crate) fn lock() -> IrqLockGuard<'static> {
+    LOCK.lock()
+}
+
+/// Frames a [`Gather`] holds before it has to flush.
+const GATHER_FRAMES: usize = 256;
+
+/// What an edit of the page tables still owes: the translations other
+/// processors have to drop, and the frames that wait for that.
+struct Gather {
+    /// First address whose translation was removed.
+    start: u64,
+    /// One past the last one, zero when none was.
+    end: u64,
+    /// Physical base of each block, with its order in the low bits.
+    blocks: [u64; GATHER_FRAMES],
+    /// Entries of `blocks` in use.
+    count: usize,
+}
+
+impl Gather {
+    const fn new() -> Self {
+        Self {
+            start: u64::MAX,
+            end: 0,
+            blocks: [0; GATHER_FRAMES],
+            count: 0,
+        }
+    }
+
+    /// The translation of `size` bytes at `address` was removed.
+    fn cleared(&mut self, address: u64, size: u64) {
+        self.start = self.start.min(address);
+        self.end = self.end.max(address + size);
+    }
+
+    /// Give a block back once no processor can reach it. Its translation was
+    /// recorded with [`Gather::cleared`] before.
+    fn free(&mut self, physical: u64, order: u8) {
+        self.blocks[self.count] = physical | u64::from(order);
+        self.count += 1;
+        if self.count == GATHER_FRAMES {
+            self.flush();
+        }
+    }
+
+    /// Shoot down what was cleared, then free the blocks.
+    fn flush(&mut self) {
+        if self.end != 0 {
+            tlb::shootdown(self.start, self.end);
+            (self.start, self.end) = (u64::MAX, 0);
+        }
+        for block in &self.blocks[..self.count] {
+            let (physical, order) = (block & !(PAGE_SIZE - 1), (block % PAGE_SIZE) as u8);
+            let _ = memory::with(|manager| manager.free_block(physical, order));
+        }
+        self.count = 0;
+    }
+}
 
 /// Where a page table walk learns whether a present page is file backed.
 ///
@@ -126,7 +207,7 @@ pub const MAP_ANONYMOUS: u64 = 1 << 5;
 pub const MAP_FIXED_NOREPLACE: u64 = 1 << 20;
 
 /// `MADV_HUGEPAGE`: prefer 2 MiB pages in the range.
-const MADV_HUGEPAGE: u64 = 14;
+pub const MADV_HUGEPAGE: u64 = 14;
 
 /// `MADV_NOHUGEPAGE`: go back to 4 KiB pages in the range.
 const MADV_NOHUGEPAGE: u64 = 15;
@@ -175,7 +256,7 @@ static FILE_PINNED_IN_PLACE: AtomicU64 = AtomicU64::new(0);
 
 /// Page fault error code: the fault is a protection violation, not a missing
 /// translation. The hardware sets this bit when the entry is present.
-const PAGE_FAULT_PROTECTION: u64 = 1 << 0;
+pub const PAGE_FAULT_PROTECTION: u64 = 1 << 0;
 
 /// Page fault error code: the faulting access was a write.
 pub const PAGE_FAULT_WRITE: u64 = 1 << 1;
@@ -233,6 +314,7 @@ pub fn break_address() -> u64 {
 /// contract: a program detects a rejected request by comparing the result with
 /// the value it asked for.
 pub fn sys_brk(requested: u64) -> u64 {
+    let guard = lock();
     let floor = break_address();
     if requested == 0 || requested < floor {
         return floor;
@@ -253,6 +335,7 @@ pub fn sys_brk(requested: u64) -> u64 {
             return floor;
         }
         if let Err(error) = map_region_eager(old_end, new_end - old_end) {
+            drop(guard);
             // The program asked for more memory and the kernel could not
             // give it: the reason is in the log, because the program only
             // sees that an allocation failed.
@@ -265,7 +348,9 @@ pub fn sys_brk(requested: u64) -> u64 {
     } else if new_end < old_end {
         // The break has no mapping record, so every page it holds is
         // anonymous and the walk frees them all.
-        unmap_region(new_end, old_end - new_end, Backing::Anonymous);
+        let mut gather = Gather::new();
+        unmap_region(new_end, old_end - new_end, Backing::Anonymous, &mut gather);
+        gather.flush();
     }
 
     PROGRAM_BREAK.store(requested, Ordering::Release);
@@ -344,6 +429,8 @@ pub fn mmap(
         Some((physical, offset))
     };
 
+    // The descriptor table was read above: it is never taken under this lock.
+    let _guard = lock();
     let base = if fixed {
         if hint == 0 || !hint.is_multiple_of(PAGE_SIZE) {
             return Err(EINVAL);
@@ -372,8 +459,11 @@ pub fn mmap(
         // each page, because a file page is unmapped without freeing the
         // archive memory behind it.
         split_partial_leaves(base, base + length)?;
-        unmap_region(base, length, Backing::Records);
-        mappings::replace(base, length, mapping).map_err(|_| ENOMEM)?;
+        let mut gather = Gather::new();
+        unmap_region(base, length, Backing::Records, &mut gather);
+        let replaced = mappings::replace(base, length, mapping);
+        gather.flush();
+        replaced.map_err(|_| ENOMEM)?;
     } else {
         mappings::record(mapping).map_err(|_| ENOMEM)?;
     }
@@ -419,12 +509,16 @@ pub fn munmap(address: u64, length: u64) -> Result<(), i64> {
     if end > USER_SPACE_END {
         return Err(EINVAL);
     }
+    let _guard = lock();
     // The walk runs before the table forgets the range: it has to know whether
     // a present page belongs to a file mapping, whose frames stay with the
     // archive instead of going back to the allocator.
     split_partial_leaves(address, end)?;
-    unmap_region(address, length, Backing::Records);
-    mappings::remove(address, length).map_err(|_| ENOMEM)?;
+    let mut gather = Gather::new();
+    unmap_region(address, length, Backing::Records, &mut gather);
+    let removed = mappings::remove(address, length);
+    gather.flush();
+    removed.map_err(|_| ENOMEM)?;
     Ok(())
 }
 
@@ -447,6 +541,7 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
         return Err(ENOMEM);
     }
 
+    let _guard = lock();
     split_partial_leaves(address, end)?;
 
     // Ranges outside the table belong to the image or to the break; their
@@ -459,6 +554,7 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
 
     let writable = protection & PROT_WRITE != 0;
     let mut page = address;
+    let mut changed = false;
     while page < end {
         if let Some(next) = skip_empty_span(page) {
             page = next;
@@ -466,8 +562,11 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
         }
         // A page that was never faulted has no entry to update; the record now
         // carries the new protection and the fault handler will use it.
-        let _ = paging::set_writable(page, writable);
+        changed |= paging::set_writable(page, writable);
         page += PAGE_SIZE;
+    }
+    if changed {
+        tlb::shootdown(address, end);
     }
     Ok(())
 }
@@ -516,6 +615,7 @@ pub fn madvise(address: u64, length: u64, advice: u64) -> Result<(), i64> {
         _ => None,
     };
     if let Some(huge) = huge {
+        let _guard = lock();
         mappings::advise(address, length, huge).map_err(|_| ENOMEM)?;
     }
     Ok(())
@@ -535,6 +635,7 @@ pub fn mlock(address: u64, length: u64) -> Result<(), i64> {
     let Some(end) = lock_range(address, length)? else {
         return Ok(());
     };
+    let _guard = lock();
     let generation = pins::begin();
     let mut cursor = address;
     while cursor < end {
@@ -593,6 +694,7 @@ pub fn munlock(address: u64, length: u64) -> Result<(), i64> {
     let Some(end) = lock_range(address, length)? else {
         return Ok(());
     };
+    let _guard = lock();
     loop {
         let pin = match pins::claim(address, end) {
             Ok(Some(pin)) => pin,
@@ -783,7 +885,7 @@ fn pin_unit(address: u64, unit: &LockUnit, generation: u32) -> Result<(), i64> {
     let pin = match unit.kind {
         LockKind::Page => {
             if paging::frame_at(address).is_none()
-                && handle_page_fault(address, 0) != PageFaultOutcome::Resolved
+                && handle_page_fault_locked(address, 0) != PageFaultOutcome::Resolved
             {
                 return Err(ENOMEM);
             }
@@ -812,7 +914,7 @@ fn pin_unit(address: u64, unit: &LockUnit, generation: u32) -> Result<(), i64> {
         }
         LockKind::FreshBlock => {
             if paging::frame_at(address).is_none()
-                && handle_page_fault(address, 0) != PageFaultOutcome::Resolved
+                && handle_page_fault_locked(address, 0) != PageFaultOutcome::Resolved
             {
                 return Err(ENOMEM);
             }
@@ -988,14 +1090,24 @@ fn map_file_large_page(mapping: &Mapping, address: u64) -> Option<()> {
 
 /// Fault one page in.
 ///
-/// Called from the page fault handler with interrupts disabled, so the mapping
-/// table lookup and the frame allocation cannot race a system call.
+/// Called from the page fault handler with interrupts disabled. It takes the
+/// user memory lock, so the lookup and the frame allocation cannot race a
+/// system call or a fault of another processor.
 ///
 /// A file page is mapped to the physical page the archive already holds and
 /// takes no frame, unless a large page needs a copy of it. An anonymous page takes a zeroed frame, or a zeroed 2 MiB
 /// block when the range asked for large pages and the fault lands on a 2 MiB
 /// boundary. The faulting instruction then runs again and succeeds.
 pub fn handle_page_fault(address: u64, error: u64) -> PageFaultOutcome {
+    if address >= USER_SPACE_END {
+        return PageFaultOutcome::KernelAddress;
+    }
+    let _guard = lock();
+    handle_page_fault_locked(address, error)
+}
+
+/// [`handle_page_fault`] for a caller that holds the user memory lock.
+pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOutcome {
     let mut lap = crate::profile::Lap::start();
     if address >= USER_SPACE_END {
         return PageFaultOutcome::KernelAddress;
@@ -1004,6 +1116,13 @@ pub fn handle_page_fault(address: u64, error: u64) -> PageFaultOutcome {
     // operation below works on the page base, so an access in the middle of a
     // page does not turn the file's physical page into an unaligned address.
     let address = address & !(PAGE_SIZE - 1);
+    // Another thread may have mapped the page, or widened its protection,
+    // between the fault and the lock, and a processor may still hold the
+    // narrower translation. The access then only has to run again.
+    if paging::permits(address, error & PAGE_FAULT_WRITE != 0) {
+        rabbit_arch::cpu::invalidate_page(address);
+        return PageFaultOutcome::Resolved;
+    }
     // A protection violation means the entry is present: the page exists, the
     // access does not fit it. Never replace such an entry with a new frame.
     if error & PAGE_FAULT_PROTECTION != 0 {
@@ -1217,16 +1336,23 @@ fn region_is_free(address: u64, length: u64) -> bool {
 /// the whole range back, so a failed mapping never leaves a partial range
 /// behind.
 fn map_region_eager(address: u64, length: u64) -> Result<(), i64> {
+    // The pages mapped so far are visible to the other threads, so undoing them
+    // is an unmap like any other.
+    let roll_back = |end: u64| {
+        let mut gather = Gather::new();
+        unmap_region(address, end - address, Backing::Anonymous, &mut gather);
+        gather.flush();
+    };
     let mut page = address;
     while page < address + length {
         let frame = memory::with(|manager| manager.alloc_zeroed_frame()).flatten();
         let Some(frame) = frame else {
-            unmap_region(address, page - address, Backing::Anonymous);
+            roll_back(page);
             return Err(ENOMEM);
         };
         if paging::map_page(page, frame, true).is_none() {
             let _ = memory::with(|manager| manager.free_frame(frame));
-            unmap_region(address, page - address, Backing::Anonymous);
+            roll_back(page);
             return Err(ENOMEM);
         }
         page += PAGE_SIZE;
@@ -1245,13 +1371,16 @@ fn split_partial_leaves(address: u64, end: u64) -> Result<(), i64> {
             continue;
         }
         let block = paging::split_large_page(point).ok_or(ENOMEM)?;
-        pins::split_block(point & !(LARGE_PAGE_SIZE - 1), block);
+        let chunk = point & !(LARGE_PAGE_SIZE - 1);
+        pins::split_block(chunk, block);
+        // Dropping one page of the chunk drops the large translation.
+        tlb::shootdown(chunk, chunk + PAGE_SIZE);
     }
     Ok(())
 }
 
-/// Remove every present leaf of `[address, address + length)` and return memory
-/// to the allocator at the order it was taken.
+/// Remove every present leaf of `[address, address + length)` and hand the
+/// memory to `gather`, at the order it was taken.
 ///
 /// `backing` says where the walk learns whether a page is file backed. A frame
 /// of the initramfs archive is unmapped without a free, at either page size: it
@@ -1266,7 +1395,7 @@ fn split_partial_leaves(address: u64, end: u64) -> Result<(), i64> {
 ///
 /// The callers pass [`Backing::Records`] before they edit the table, so the
 /// records of the range are still there when the walk asks for them.
-fn unmap_region(address: u64, length: u64, backing: Backing) {
+fn unmap_region(address: u64, length: u64, backing: Backing, gather: &mut Gather) {
     let mut page = address;
     while page < address + length {
         if let Some(next) = skip_empty_span(page) {
@@ -1275,15 +1404,20 @@ fn unmap_region(address: u64, length: u64, backing: Backing) {
         }
         let file_backed = matches!(backing, Backing::Records)
             && mappings::find(page).is_some_and(|mapping| mapping.is_file());
-        match paging::unmap(page) {
+        let unmapped = paging::unmap(page);
+        // One address of a large page is enough to drop its translation.
+        if unmapped.is_some() {
+            gather.cleared(page, PAGE_SIZE);
+        }
+        match unmapped {
             Some(paging::Unmapped::Page { frame, split }) if split || !file_backed => {
                 if !memory::is_archive(frame) && !pins::holds_physical(frame, PAGE_SIZE) {
-                    let _ = memory::with(|manager| manager.free_frame(frame));
+                    gather.free(frame, 0);
                 }
             }
             Some(paging::Unmapped::LargePage(block)) => {
                 if !memory::is_archive(block) && !pins::holds_physical(block, LARGE_PAGE_SIZE) {
-                    let _ = memory::with(|manager| manager.free_block(block, LARGE_PAGE_ORDER));
+                    gather.free(block, LARGE_PAGE_ORDER);
                 }
             }
             Some(_) | None => {}

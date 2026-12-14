@@ -17,6 +17,7 @@
 //! created on demand, so an `mmap` that is never touched takes no frame.
 
 use core::ptr::addr_of;
+use core::sync::atomic::{fence, Ordering};
 
 use rabbit_mm::paging;
 use rabbit_mm::{phys_to_virt, FRAME_SIZE, LARGE_PAGE_ORDER};
@@ -62,7 +63,10 @@ fn read_entry(table: *mut u64, index: usize) -> u64 {
 /// Write one present entry of a page table page.
 fn write_entry(table: *mut u64, index: usize, value: u64) {
     // SAFETY: `table` points at a page table page owned by the kernel and
-    // `index` is a valid entry index; no other code writes this entry.
+    // `index` is a valid entry index; no other code writes this entry. The
+    // fence keeps the zeroing of a new table ahead of the entry that publishes
+    // it to the other processors.
+    fence(Ordering::Release);
     unsafe { table.add(index).write_volatile(value) };
 }
 
@@ -259,9 +263,23 @@ pub fn split_large_page(address: u64) -> Option<u64> {
     Some(block)
 }
 
+/// `true` when the leaf that maps `address` lets ring 3 make the access.
+pub fn permits(address: u64, write: bool) -> bool {
+    let large = directory_entry(address)
+        .map(|directory| read_entry(directory, 0))
+        .filter(|entry| entry & paging::LARGE_PAGE != 0);
+    let Some(entry) = large.or_else(|| leaf_entry(address).map(|table| read_entry(table, 0)))
+    else {
+        return false;
+    };
+    let needed = paging::PRESENT | paging::USER | if write { paging::WRITABLE } else { 0 };
+    entry & needed == needed
+}
+
 /// Make a mapped user page writable or read only.
 ///
-/// Returns `false` when the address is not mapped. Every user page of this
+/// Returns `true` when the entry changed: `false` when the address is not
+/// mapped or already had that protection. Every user page of this
 /// milestone is present and reachable from ring 3; only the writable bit and
 /// the executable state change here, and x86-64 has no executable bit without
 /// `EFER.NXE`, so a non executable page stays readable and executable.
@@ -276,7 +294,7 @@ pub fn set_writable(address: u64, writable: bool) -> bool {
             };
             write_entry(directory, 0, updated);
             rabbit_arch::cpu::invalidate_page(address & !(paging::LARGE_PAGE_SIZE - 1));
-            return true;
+            return updated != entry;
         }
     }
     let Some(table) = leaf_entry(address) else {
@@ -293,7 +311,7 @@ pub fn set_writable(address: u64, writable: bool) -> bool {
     };
     write_entry(table, 0, updated);
     rabbit_arch::cpu::invalidate_page(address);
-    true
+    updated != entry
 }
 
 /// Map one 4 KiB user page at `address`.
