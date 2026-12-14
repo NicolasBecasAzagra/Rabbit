@@ -35,3 +35,6 @@ website/.preview/
 bench/results/compare-kvm/*.tar.gz
 bench/results/compare-kvm/session.log
 !bench/results/compare-kvm/**/*.log
+
+# macOS metadata on file systems without extended attributes.
+._*

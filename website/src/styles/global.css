@@ -159,32 +159,6 @@
   --transition-base: 180ms cubic-bezier(0.25, 0, 0.5, 1);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --ink: #EEF3FB;
-    --paper: #08112B;
-    --canvas: #08112B;
-    --surface: #101D45;
-    --surface-2: #1A2955;
-    --ink-secondary: #B7C2DF;
-    --muted: #B7C2DF;
-    --hairline: rgba(238, 243, 251, 0.16);
-    --rule: rgba(238, 243, 251, 0.32);
-    --border-subtle: rgba(238, 243, 251, 0.08);
-    --ink-inverse: #08112B;
-    --accent: #9AAAFF;
-    --accent-hover: #C0CAFF;
-    --accent-soft: #1A2955;
-    --on-accent: #08112B;
-    --ahead: #5AD3C3;
-    --ahead-soft: #0E2B41;
-    --behind: #FF9B70;
-    --behind-soft: #2B1F38;
-
-    --shadow-float: 0 24px 48px rgba(3, 8, 24, 0.55);
-  }
-}
-
 /* Slabs force their palette whatever the system theme: each one sets the
    whole semantic pair inside its scope. */
 
@@ -249,19 +223,7 @@ html {
   /* Keeps anchors and focused controls clear of the sticky bar */
   scroll-padding-top: 5rem;
   -webkit-text-size-adjust: 100%;
-  color-scheme: light dark;
-}
-
-@media (prefers-color-scheme: light) {
-  html {
-    color-scheme: light;
-  }
-}
-
-@media (prefers-color-scheme: dark) {
-  html {
-    color-scheme: dark;
-  }
+  color-scheme: light;
 }
 
 @media (prefers-reduced-motion: reduce) {
