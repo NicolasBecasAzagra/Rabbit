@@ -31,7 +31,8 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | serves a model | yes, up to Qwen3-1.7B, on the CPU |
 | runs an agent that finishes a task | yes, on one task and one host |
 | enforces what the tools may do | yes, [measured against Landlock and seccomp](#the-tool-policy) |
-| faster than Linux | some kernel operations; level on the model; [3% slower on the agent](REPORT.md#results-the-agent-finishes-a-task-under-kvm), about 1% with a clock error taken out |
+| faster than llama.cpp on Linux | **no**: [it writes at 0.55x and reads the prompt at 0.20x](REPORT.md#results-the-same-weights-against-llamacpp-under-kvm) on one thread, with a 135M model |
+| faster than Linux, same program on both | some kernel operations; level on the model; [3% slower on the agent](REPORT.md#results-the-agent-finishes-a-task-under-kvm), about 1% with a clock error taken out |
 | physical machine, accelerator | no |
 
 Rabbit is also an experiment in measured method: the same static binary and the
@@ -268,7 +269,7 @@ criteria.
 | **v0.6 Reach the world** | [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18), [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19) | The model context protocol, so the agent works with the clients people already have, and TLS, because almost every API people call is HTTPS. |
 | **v0.9 Real hardware** | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) | No physical machine has booted Rabbit. A UEFI entry (it boots under emulated firmware), a disk driver and a first boot on a named machine are what turn the experiment into an operating system. |
 | **v0.10 Fast on the CPU** | [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39) | Done: the SSE2 and AVX2 kernels of Q8 and Q4, the GGUF format and a model of 1.7 billion parameters under KVM ([the dataset](bench/results/qwen3-kvm/README.md)). AVX-512 waits for a machine that can run it. |
-| **v0.11 The fair comparison** | [#32](https://github.com/NicolasBecasAzagra/Rabbit/issues/32), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) | **Next.** The same weights on the same machine against llama.cpp over Linux, losses included. [The rig is ready](bench/compare/README.md) and has not run on a host yet. A written rule stops the claim of speed if the operating system is not where the speed is. |
+| **v0.11 The fair comparison** | [#32](https://github.com/NicolasBecasAzagra/Rabbit/issues/32), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) | **Measured once: llama.cpp is faster in every timed row** ([the report](REPORT.md#results-the-same-weights-against-llamacpp-under-kvm)). Next, the experiments that separate the kernel from the runtime, with a written rule that stops the claim of speed. |
 | **v0.12 One accelerator** | [#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34), [#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35) | Most of the speed of local inference is in the accelerator. One is chosen with a written go or no-go before any driver code. |
 | **v1.0 The standard** | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36), [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37), [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) | A bootable image, the API the clients already speak and a hardware matrix that lists only tested machines. |
 | **Deferred** | [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16) | Processes, signals, dynamic linking and a shell test suite: named so they are not lost. |

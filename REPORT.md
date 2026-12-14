@@ -735,6 +735,39 @@ The runs were not interleaved at random, and the two network tools are called
 once by the agent itself before the model is asked, a few milliseconds that the
 seconds of the loop include.
 
+## Results: the same weights against llama.cpp, under KVM
+
+Issue 32 asked for the comparison with the runtime people already use: the same
+GGUF file and the same prompt on Rabbit and on llama.cpp over Linux. The data,
+the logs and the limits are in
+[`bench/results/compare-kvm/`](bench/results/compare-kvm/README.md).
+
+SmolLM2-135M in `Q8_0`, a prompt of the eight published ones joined, 64 tokens,
+two virtual processors, 2 GiB, one bare metal AMD Ryzen 5 PRO 3600 host under
+KVM, five boots per configuration, all 20 counted and all with the same tokens:
+
+| median of five | Rabbit, 1 thread | llama.cpp, 1 thread | llama.cpp, 2 threads |
+|---|---|---|---|
+| tokens written per second | 52.65 | 96.01 | 146.95 |
+| prompt tokens read per second | 58.70 | 288.14 | 525.06 |
+| program start to first token | 1100 ms | 256 ms | 164 ms |
+| load, weights locked | 95 ms | 51 ms | 51 ms |
+| peak memory of QEMU | 350 MB | 678 MB | 678 MB |
+
+The llama.cpp rows are those with the weights locked (`mmap+mlock`); its default
+load is within the spread of them and is in the dataset.
+
+**Rabbit loses every timed row.** It writes at 0.55x the speed of llama.cpp on
+one thread and reads the prompt at 0.20x, so the first token takes 4.3 times as
+long. The memory row favours Rabbit for a reason that is not the runtime:
+mainline holds the model twice, once in the unpacked initramfs.
+
+**What this does not show.** It does not separate the kernel from the runtime:
+`rabbit-infer` was not run on mainline with this file. In the session of the
+vector kernels, on other weights, the same `rabbit-infer` wrote at the same
+speed on both kernels. It is one model, one prompt, one host and one processor.
+The experiments that isolate the kernel are issue 33.
+
 ## A correction: the clock of Rabbit read slow
 
 Under KVM, Rabbit calibrated its time stamp counter at 3525 to 3560 MHz on the
@@ -750,6 +783,10 @@ The tables above and the datasets are as measured and were not edited. Rescaled
 by the ratio of the two frequencies, the agent loop of Qwen3-1.7B goes from
 126.85 s to about 124.5 s, against 123.19 s on mainline: about 1% slower and not
 3%. This is arithmetic on the logs, not a new measurement.
+
+In the session of the comparison with llama.cpp, with the polled wait, Rabbit
+calibrated 3593 MHz in its five boots, on a host of the same model where Linux
+detected 3593.252 MHz.
 
 ## The tool policy enforced by the kernel
 
