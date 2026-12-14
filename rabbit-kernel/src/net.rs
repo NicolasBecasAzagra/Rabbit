@@ -625,6 +625,8 @@ impl Interface {
                 return Err(Error::GatewayTimeout);
             }
             spins += 1;
+            // A call of the program can wait here with interrupts off.
+            crate::tlb::service_pending();
             core::hint::spin_loop();
         }
     }
