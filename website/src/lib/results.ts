@@ -63,6 +63,31 @@ const median = (values: number[]): number => {
   return sorted[Math.floor(sorted.length / 2)];
 };
 
+/** The same GGUF file on Rabbit and on llama.cpp over Linux (issue 32). */
+export function loadLlama() {
+  const rows = parseCsv(
+    read('compare-kvm/20261214T152653Z/summary.csv'),
+    ['config', 'load_ms', 'first_ms', 'prefill_tps', 'decode_tps'],
+    'summary.csv',
+  );
+  const value = (config: string, column: string) => {
+    const row = rows.find((r) => r.config === config);
+    return row ? Number(row[column]) : fail(`no row ${config}`);
+  };
+  const line = (name: string, column: string, digits: number, unit: string) => ({
+    name,
+    rabbit: `${value('rabbit', column).toFixed(digits)}${unit}`,
+    one: `${value('llama-t1-mlock', column).toFixed(digits)}${unit}`,
+    two: `${value('llama-t2-mlock', column).toFixed(digits)}${unit}`,
+  });
+  return [
+    line('Tokens written per second', 'decode_tps', 2, ''),
+    line('Prompt tokens read per second', 'prefill_tps', 2, ''),
+    line('Program start to first token', 'first_ms', 0, ' ms'),
+    line('Loading the model', 'load_ms', 0, ' ms'),
+  ];
+}
+
 /** Qwen3-1.7B in Q8: the speed session of issue 31 and the agent of issue 14. */
 export function loadQwen() {
   const speed = parseCsv(read('qwen3-kvm/20261213T143700Z/summary.csv'), ['measure', 'boots', 'median'], 'summary.csv');

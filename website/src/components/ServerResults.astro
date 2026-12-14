@@ -5,7 +5,7 @@ import Verdict, { type VerdictKind } from './Verdict.astro';
 import { meta } from '../data/project';
 import { url } from '../lib/paths';
 import { loadKvm } from '../lib/kvm';
-import { loadPaths, loadQwen } from '../lib/results';
+import { loadLlama, loadPaths, loadQwen } from '../lib/results';
 
 interface Props {
   /** Show the link to the benchmarks page (on the home page). */
@@ -16,6 +16,7 @@ const { more = false } = Astro.props;
 const rows = loadKvm();
 const paths = loadPaths();
 const qwen = loadQwen();
+const llama = loadLlama();
 
 // The plain name of each row of the table, and the group it belongs to. Level is
 // the model and the agent: the report reads 0.98x to 1.04x there as no ranking.
@@ -162,11 +163,41 @@ const file = (path: string) => `${meta.repo}/blob/main/${path}`;
       </div>
     </div>
 
-    <p class="pending">
-      <strong>Not measured yet:</strong> the comparison with llama.cpp, the program most people use to
-      run these models, is prepared and has not run.{' '}
-      <a href={file('bench/compare/README.md')}>How it will be compared</a>.
-    </p>
+    <div class="group group-behind">
+      <div class="group-head">
+        <h3>Against llama.cpp, the program most people use</h3>
+        <Verdict kind="behind" label="Rabbit loses every timed row" />
+      </div>
+      <p>
+        SmolLM2-135M, 8-bit, the same file and prompt for both. llama.cpp runs on Linux. Two virtual
+        processors; Rabbit’s program uses one thread.
+      </p>
+      <table role="table">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader">Median of five runs</th>
+            <th scope="col" role="columnheader" class="num">Rabbit</th>
+            <th scope="col" role="columnheader" class="num">llama.cpp, 1 thread</th>
+            <th scope="col" role="columnheader" class="num">llama.cpp, 2 threads</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          {llama.map((r) => (
+            <tr role="row">
+              <th scope="row" role="rowheader">{r.name}</th>
+              <td role="cell" class="num" data-label="Rabbit">{r.rabbit}</td>
+              <td role="cell" class="num" data-label="llama.cpp, 1 thread">{r.one}</td>
+              <td role="cell" class="num" data-label="llama.cpp, 2 threads">{r.two}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p class="source">
+        These are two different programs, so the table does not say how much of the gap belongs to
+        the kernel. Source:{' '}
+        <a href={tree('bench/results/compare-kvm')}>bench/results/compare-kvm</a>.
+      </p>
+    </div>
 
     {more && <p class="more"><a href={url('/benchmarks')}>All benchmarks, with the method and the limits</a></p>}
   </div>

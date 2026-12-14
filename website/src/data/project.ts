@@ -336,7 +336,7 @@ export const milestones: Milestone[] = [
   {
     id: 'v0.11',
     name: 'The fair comparison',
-    delivers: 'The same weights, machine and prompts on Rabbit and on llama.cpp over Linux, with the losses published. The comparison is prepared and has not run.',
+    delivers: 'The same weights, machine and prompts on Rabbit and on llama.cpp over Linux, with the losses published. Measured once on a KVM host: llama.cpp is faster in every timed row.',
     state: 'next',
     exit: 'Prefill and decode tokens per second, time to the first token and memory, with the spread of the runs and the acceleration mode of each row.',
     verification: 'Raw logs, a CSV and the script that derives each table. If no experiment beats the spread, the report says the operating system is not where the speed is.',
@@ -388,7 +388,7 @@ export type NextStep = { title: string; why: string; id?: string };
 export const nextSteps: NextStep[] = [
   {
     title: 'The fair comparison',
-    why: 'The same model file on Rabbit and on llama.cpp over Linux. It is prepared and has not run (issues 32 and 33). If it shows no gain, the claim of speed is dropped.',
+    why: 'The same model file on Rabbit and on llama.cpp over Linux. Measured once: llama.cpp is faster in every timed row. The experiments that separate the kernel from the program are next (issue 33), and if they show no gain the claim of speed is dropped.',
   },
   {
     title: 'A first boot on a physical machine',
