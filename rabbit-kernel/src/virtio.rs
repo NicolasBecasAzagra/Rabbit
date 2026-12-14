@@ -595,6 +595,9 @@ impl Device {
                 return Err(Error::TransmitTimeout);
             }
             spins += 1;
+            // Interrupts can be off here, and a processor may be waiting for
+            // this one to drop translations.
+            crate::tlb::service_pending();
             core::hint::spin_loop();
         }
 

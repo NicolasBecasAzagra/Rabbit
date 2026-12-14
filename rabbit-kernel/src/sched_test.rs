@@ -293,12 +293,13 @@ static VECTOR_CORRUPTED: AtomicUsize = AtomicUsize::new(0);
 /// many times, and read the pattern back.
 fn vector_test() -> bool {
     let finished_before = sched::finished_threads();
-    if sched::spawn_with_priority("A", vector_thread_a, Priority::HIGHEST).is_err()
-        || sched::spawn_with_priority("B", vector_thread_b, Priority::HIGHEST).is_err()
-    {
+    let (Ok(first), Ok(second)) = (
+        sched::spawn_with_priority("A", vector_thread_a, Priority::HIGHEST),
+        sched::spawn_with_priority("B", vector_thread_b, Priority::HIGHEST),
+    ) else {
         crate::kprintln!("SCHED vector FAILED: cannot create the threads");
         return false;
-    }
+    };
     let finished = wait_for_threads(finished_before, 2);
     let corrupted = VECTOR_CORRUPTED.load(Ordering::Acquire);
     if !finished || VECTOR_FAILED.load(Ordering::Acquire) || corrupted != 0 {
@@ -308,6 +309,15 @@ fn vector_test() -> bool {
             corrupted,
             2 * VECTOR_ROUNDS
         );
+        for id in [first, second] {
+            crate::kprintln!(
+                "SCHED vector thread {} state {:?} cpu {:?} queue {:?}",
+                id,
+                thread::state(id),
+                thread::cpu(id),
+                sched::queue_of(id)
+            );
+        }
         return false;
     }
     crate::kprintln!("SCHED vector OK rounds={}", 2 * VECTOR_ROUNDS);

@@ -97,6 +97,10 @@ pub fn service_pending() -> bool {
     true
 }
 
+/// Seconds a processor has to acknowledge. An emulator can leave a virtual
+/// processor without host time for longer than a second.
+const ACKNOWLEDGE_SECONDS: u64 = 5;
+
 /// Drop `[start, end)` from the TLB of every other processor that has run user
 /// code, and return once each of them has.
 ///
@@ -130,7 +134,7 @@ pub fn shootdown(start: u64, end: u64) {
     for index in targeted() {
         while ACKNOWLEDGED[index].load(Ordering::Acquire) != generation {
             service_pending();
-            if cpu::read_tsc().wrapping_sub(begin) > hertz {
+            if cpu::read_tsc().wrapping_sub(begin) > hertz.saturating_mul(ACKNOWLEDGE_SECONDS) {
                 unanswered(index);
             }
             core::hint::spin_loop();
@@ -138,7 +142,7 @@ pub fn shootdown(start: u64, end: u64) {
     }
 }
 
-/// Report a processor that did not answer within a second and leave QEMU.
+/// Report a processor that did not answer in time and leave QEMU.
 ///
 /// The console lock is not taken: the silent processor could hold it.
 #[cold]

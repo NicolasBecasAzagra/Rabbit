@@ -224,17 +224,24 @@ fn reader(_name: &'static str) {
     STEP.store(3, Ordering::Release);
 }
 
+/// Wait for the first step of the partner with interrupts off, bounded by the
+/// time stamp counter.
+fn wait_locked(started: bool) {
+    let begin = cpu::read_tsc();
+    let limit = clock::tsc_hz().saturating_mul(STEP_TICKS) / pit::TICK_HZ;
+    while started && STEP.load(Ordering::Acquire) < 1 && cpu::read_tsc().wrapping_sub(begin) < limit
+    {
+        core::hint::spin_loop();
+    }
+}
+
 /// A processor that spins for a lock with interrupts off still answers the
 /// shootdown of the processor that holds the lock.
 fn lock_wait_test() -> bool {
     let guard = vm::lock();
     let started = start(contender);
-    let deadline = pit::ticks() + STEP_TICKS;
-    // Interrupts are off under the lock, so the tick count stands still when
-    // this processor takes it, and only the step ends the wait.
-    while started && STEP.load(Ordering::Acquire) < 1 && pit::ticks() < deadline {
-        core::hint::spin_loop();
-    }
+    // Interrupts are off under the lock, so the tick count can stand still.
+    wait_locked(started);
     tlb::shootdown(BASE, BASE + PAGE_SIZE);
     drop(guard);
     if !started || !reached(2) || !retired() {
@@ -308,10 +315,7 @@ fn first_touch_test(name: &str, base: u64, size: u64) -> bool {
     TARGET.store(base + PAGE_SIZE.min(size - 8), Ordering::Release);
     let guard = vm::lock();
     let started = start(toucher);
-    let deadline = pit::ticks() + STEP_TICKS;
-    while started && STEP.load(Ordering::Acquire) < 1 && pit::ticks() < deadline {
-        core::hint::spin_loop();
-    }
+    wait_locked(started);
     let begin = cpu::read_tsc();
     while cpu::read_tsc().wrapping_sub(begin) < clock::tsc_hz() / 1000 * ARRIVAL_MS {
         core::hint::spin_loop();
