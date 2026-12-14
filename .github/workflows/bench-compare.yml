@@ -3,8 +3,10 @@ name: Comparison rehearsal
 
 # Runs the whole comparison of issue 32 once under QEMU TCG with the synthetic
 # model, so a session on a rented host does not fail on the rig. It publishes no
-# number: an emulator says nothing about speed. It builds llama.cpp, so it runs
-# on demand and when one of its own inputs changes.
+# number: an emulator says nothing about speed. It also boots the llama.cpp
+# binary on Rabbit and asks for the tokens it writes on Linux (issue 57). It
+# builds llama.cpp, so it runs on demand and when the kernel or one of its own
+# inputs changes.
 on:
   workflow_dispatch:
   pull_request:
@@ -13,6 +15,11 @@ on:
       - bench/compare/**
       - bench/mkinitramfs.sh
       - bench/gguf/provenance.json
+      - rabbit-arch/**
+      - rabbit-bootinfo/**
+      - rabbit-kernel/**
+      - rabbit-mm/**
+      - rabbit-sched/**
 
 permissions:
   contents: read
@@ -90,6 +97,18 @@ jobs:
           name: llama-on-linux
           path: ${{ runner.temp }}/llama-on-linux
           retention-days: 14
+
+      - name: Run the same binary on Rabbit
+        run: |
+          # Issue 57: the same program writes the same tokens on both kernels.
+          out="$RUNNER_TEMP/llama-on-linux"
+          python3 bench/compare/same_tokens.py --accel tcg \
+            --rabbit "$(make -s print-kernel-path)" \
+            --llama "$out/llama-bench.elf" --out "$RUNNER_TEMP/compare/rabbit" \
+            --case synthetic "$out/synthetic/model.gguf" \
+              "$out/synthetic/linux-t1.log" bench/gguf/synthetic/prompts.txt \
+            --case smollm2 "$out/smollm2/model.gguf" \
+              "$out/smollm2/linux-t1.log" bench/gguf/smollm2/prompts.txt
 
       - name: Compare under TCG
         run: |
