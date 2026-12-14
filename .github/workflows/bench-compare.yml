@@ -59,6 +59,38 @@ jobs:
             "$RUNNER_TEMP/model/model.gguf" Q8_0
           cp "$RUNNER_TEMP/gen/vocab.json" "$RUNNER_TEMP/model/"
 
+      - name: Make the real model
+        run: sh bench/compare/prepare-model.sh "$RUNNER_TEMP/llama" "$RUNNER_TEMP/smollm2"
+
+      - name: Take the reference tokens on the Linux of the runner
+        run: |
+          # The same binary, run as a plain process. Its tokens are what a boot
+          # on Rabbit has to reproduce (issue 57). The times are not a result.
+          out="$RUNNER_TEMP/llama-on-linux"
+          mkdir -p "$out/synthetic" "$out/smollm2"
+          cp "$RUNNER_TEMP/llama/llama-bench.elf" "$out/"
+          cp "$RUNNER_TEMP/model/model.gguf" "$out/synthetic/"
+          cp "$RUNNER_TEMP/smollm2/model.gguf" "$out/smollm2/"
+          for model in synthetic smollm2; do
+            prompts="bench/gguf/$model/prompts.txt"
+            { echo "$out/$model/model.gguf"; echo 64
+              grep -v '^#' "$prompts" | tr -s ' ' '\n' | grep .
+            } > "$RUNNER_TEMP/bench.conf"
+            for threads in 1 2; do
+              "$out/llama-bench.elf" "$threads" mmap "$RUNNER_TEMP/bench.conf" |
+                tee "$out/$model/linux-t$threads.log"
+            done
+            # The guest finds the model at the root of its file system.
+            sed '1s|.*|/model.gguf|' "$RUNNER_TEMP/bench.conf" > "$out/$model/bench.conf"
+          done
+
+      - name: Keep the binary, the models and the reference tokens
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-on-linux
+          path: ${{ runner.temp }}/llama-on-linux
+          retention-days: 14
+
       - name: Compare under TCG
         run: |
           # The reference kernel of a session is built from a pinned tag, which
