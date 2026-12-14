@@ -2,16 +2,17 @@
 import Base from '../layouts/Base.astro';
 import Nav from '../components/Nav.astro';
 import Hero from '../components/Hero.astro';
-import AimLedger from '../components/AimLedger.astro';
+import PlainWords from '../components/PlainWords.astro';
+import ModelsRun from '../components/ModelsRun.astro';
+import ServerResults from '../components/ServerResults.astro';
 import PolicyLedger from '../components/PolicyLedger.astro';
 import Layers from '../components/Layers.astro';
-import Benchmarks from '../components/Benchmarks.astro';
+import EmulatorFigures from '../components/EmulatorFigures.astro';
 import Milestones from '../components/Milestones.astro';
 import StartToday from '../components/StartToday.astro';
 import Faq from '../components/Faq.astro';
 import Cta from '../components/Cta.astro';
 import Footer from '../components/Footer.astro';
-import ScrollReveal from '../components/ScrollReveal.astro';
 import { meta } from '../data/project';
 ---
 
@@ -19,15 +20,16 @@ import { meta } from '../data/project';
   <Nav />
   <main id="main">
     <Hero />
-    <AimLedger />
+    <PlainWords />
+    <ModelsRun />
+    <ServerResults more />
     <PolicyLedger />
     <Layers />
-    <Benchmarks />
+    <EmulatorFigures />
     <Milestones />
     <StartToday />
     <Faq />
     <Cta />
   </main>
   <Footer />
-  <ScrollReveal />
 </Base>

@@ -34,7 +34,7 @@ const groups = [
 ];
 ---
 
-<footer class="site-footer on-black">
+<footer class="site-footer on-ink">
   <div class="wrapper">
     <div class="footer-grid">
       <p class="footer-description">{meta.description}</p>
@@ -142,9 +142,10 @@ const groups = [
 
   .footer-word {
     display: block;
+    font-family: var(--font-display);
     font-weight: 800;
     line-height: 0.9;
-    letter-spacing: -0.06em;
+    letter-spacing: -0.04em;
     color: var(--ink);
     margin-inline-start: -0.04em;
   }
@@ -157,7 +158,7 @@ const groups = [
     height: 1.15em;
     max-width: none;
     fill: none;
-    stroke: var(--ink);
+    stroke: var(--accent);
     stroke-width: 3px;
   }
 

@@ -1,0 +1,296 @@
+---
+import Mark from './Mark.astro';
+import Verdict, { type VerdictKind } from './Verdict.astro';
+import { meta } from '../data/project';
+import { loadKvm } from '../lib/kvm';
+import { loadPaths, loadQwen } from '../lib/results';
+
+const [bf16, q8, q4] = loadPaths();
+const qwen = loadQwen();
+const rig = loadKvm().find((row) => row.metric === 'Tokens per second') ?? (() => {
+  throw new Error('[models] the KVM table has no tokens per second row');
+})();
+
+const tree = (path: string) => `${meta.repo}/tree/main/${path}`;
+const file = (path: string) => `${meta.repo}/blob/main/${path}`;
+
+type Place = 'server' | 'host';
+type Model = {
+  name: string;
+  format: string;
+  place: Place;
+  where: string;
+  verdict: VerdictKind;
+  state: string;
+  text: string;
+  source: { label: string; href: string }[];
+};
+
+const server = 'Rabbit, in a KVM virtual machine on a physical server';
+const paths = { label: 'bench/results/paths-kvm', href: tree('bench/results/paths-kvm') };
+
+const models: Model[] = [
+  {
+    name: 'Qwen3-1.7B',
+    format: '8-bit (Q8), 1.83 GB',
+    place: 'server',
+    where: server,
+    verdict: 'works',
+    state: 'Finishes its task',
+    text: `As an agent it fetched a web address, then ended the task itself, in 3 of 3 runs. It writes ${qwen.tokensPerSecond} tokens per second. The same code run outside Rabbit picked the same first choice as the reference in ${qwen.agree} of ${qwen.compared} steps.`,
+    source: [{ label: 'bench/results/qwen3-kvm', href: tree('bench/results/qwen3-kvm') }],
+  },
+  {
+    name: 'SmolLM2-135M',
+    format: '16-bit (bfloat16), the original',
+    place: 'server',
+    where: server,
+    verdict: 'works',
+    state: 'Matches the reference',
+    text: `The same tokens as the reference implementation on the published prompt. ${bf16.avx2} tokens per second.`,
+    source: [paths],
+  },
+  {
+    name: 'SmolLM2-135M',
+    format: '8-bit (Q8)',
+    place: 'server',
+    where: server,
+    verdict: 'works',
+    state: 'Matches the reference',
+    text: `The same tokens as the reference. ${q8.avx2} tokens per second.`,
+    source: [paths],
+  },
+  {
+    name: 'SmolLM2-135M',
+    format: '4-bit (Q4)',
+    place: 'server',
+    where: server,
+    verdict: 'changes',
+    state: 'Changes the answer',
+    text: `Runs at ${q4.avx2} tokens per second, but its tokens differ from the reference. The smaller format loses accuracy.`,
+    source: [paths],
+  },
+  {
+    name: 'SmolLM2-135M-Instruct',
+    format: '16-bit (bfloat16)',
+    place: 'server',
+    where: `${server}; also in an emulator`,
+    verdict: 'fails',
+    state: 'Fails as an agent',
+    text: `It writes text (${rig.rabbitKvm}), but never ends a task. On the server it called the web tool with an empty address, got an error and made the same call again.`,
+    source: [
+      { label: 'bench/results/kvm', href: tree('bench/results/kvm') },
+      { label: 'docs/BENCHMARKING.md', href: file('docs/BENCHMARKING.md') },
+    ],
+  },
+  {
+    name: 'SmolLM2-360M',
+    format: 'PyTorch',
+    place: 'host',
+    where: 'Not run on Rabbit. A probe in PyTorch on the development computer',
+    verdict: 'fails',
+    state: 'Fails the probe',
+    text: 'Asked what it would do next, it repeated its web request and never chose to end the task. The 135M model did the same.',
+    source: [
+      { label: 'commit 71ed8eb', href: `${meta.repo}/commit/71ed8eb` },
+      { label: 'bench/reference/agent_probe.py', href: file('bench/reference/agent_probe.py') },
+    ],
+  },
+  {
+    name: 'SmolLM2-135M',
+    format: 'GGUF: F16, Q8_0, Q4_K_M',
+    place: 'host',
+    where: 'Not run on Rabbit. Token check of the runtime, run directly on a Mac',
+    verdict: 'check',
+    state: 'Tokens checked only',
+    text: 'Compared with llama.cpp on the same files, 8 prompts. F16: all 8 equal. Q8_0: 7 equal, 1 near tie. Q4_K_M: 4 equal, 4 near ties. One run, not reproducible from the repository.',
+    source: [{ label: 'bench/gguf/README.md', href: file('bench/gguf/README.md') }],
+  },
+];
+---
+
+<section id="models" class="band on-paper" aria-labelledby="models-title">
+  <div class="wrapper">
+    <h2 id="models-title" class="band-title">Models it has run</h2>
+    <p class="band-lead">
+      A model is the file of numbers that a program runs to produce text. Its format says how those
+      numbers are stored: fewer bits take less memory and can change the answers. A token is a word
+      or a piece of one.
+    </p>
+
+    <div class="sheet">
+      <table role="table">
+        <caption class="sr-only">Models tried with Rabbit, where each one ran and what happened.</caption>
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader">Model and format</th>
+            <th scope="col" role="columnheader">Where it ran</th>
+            <th scope="col" role="columnheader">What happened</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          {
+            models.map((model) => (
+              <tr role="row" class={`place-${model.place}`}>
+                <th scope="row" role="rowheader">
+                  <span class="model-name">{model.name}</span>
+                  <span class="model-format">{model.format}</span>
+                </th>
+                <td role="cell" class="where">
+                  <Mark kind={model.place === 'server' ? 'solid' : 'hatch'} label={model.place === 'server' ? 'On Rabbit:' : 'Not on Rabbit:'} />
+                  <span>{model.where}</span>
+                </td>
+                <td role="cell">
+                  <Verdict kind={model.verdict} label={model.state} />
+                  <p>{model.text}</p>
+                  <p class="source">
+                    Source: {model.source.map((s, i) => (<>{i > 0 && ', '}<a href={s.href}>{s.label}</a></>))}
+                  </p>
+                </td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+
+    <p class="source note">
+      Tokens per second of the 135M rows are medians of five runs on the server. Rabbit also boots in
+      an emulator with a synthetic test model, in two file formats; it is not a real model, so it is
+      not listed (<a href={file('.github/workflows/ci.yml')}>ci.yml</a>).
+    </p>
+  </div>
+</section>
+
+<style>
+  .sheet {
+    margin-block-start: var(--space-xl);
+    padding: var(--space-sm) var(--space-lg);
+    background: var(--surface);
+    border-radius: var(--radius-lg);
+  }
+
+  table {
+    table-layout: fixed;
+  }
+
+  th,
+  td {
+    height: auto;
+    padding: var(--space-md) var(--space-md) var(--space-md) 0;
+    vertical-align: top;
+  }
+
+  th:last-child,
+  td:last-child {
+    padding-inline-end: 0;
+  }
+
+  thead th {
+    padding-block: var(--space);
+    border-block-end: 2px solid var(--ink);
+    color: var(--ink);
+  }
+
+  thead th:nth-child(1) {
+    width: 27%;
+  }
+
+  thead th:nth-child(2) {
+    width: 24%;
+  }
+
+  tbody tr:last-child > * {
+    border-block-end: 0;
+  }
+
+  .model-name {
+    display: block;
+    font-family: var(--font-display);
+    font-size: var(--text-lg);
+    font-weight: var(--font-semibold);
+    line-height: 1.2;
+    letter-spacing: -0.015em;
+    overflow-wrap: anywhere;
+  }
+
+  .model-format {
+    display: block;
+    margin-block-start: var(--space-xs);
+    font-weight: var(--font-regular);
+    color: var(--ink-secondary);
+  }
+
+  .where {
+    color: var(--ink);
+  }
+
+  .where :global(.mark) {
+    float: left;
+    margin-block-start: 0.2rem;
+  }
+
+  .where > span:last-child {
+    display: block;
+    padding-inline-start: 1.5rem;
+  }
+
+  td p {
+    margin-block-start: var(--space-sm);
+    color: var(--ink-secondary);
+    line-height: var(--leading-normal);
+    text-wrap: pretty;
+  }
+
+  td p.source {
+    font-size: var(--text-caption);
+  }
+
+  .note {
+    margin-block-start: var(--space);
+    max-width: 75ch;
+  }
+
+  @media (max-width: 760px) {
+    .sheet {
+      padding: 0 var(--space);
+    }
+
+    table,
+    tbody,
+    tr,
+    tbody th,
+    td {
+      display: block;
+    }
+
+    thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+    }
+
+    tbody tr {
+      padding-block: var(--space-md);
+      border-block-end: 1px solid var(--hairline);
+    }
+
+    tbody tr:last-child {
+      border-block-end: 0;
+    }
+
+    tbody th,
+    tbody td {
+      padding: 0;
+      border: 0;
+    }
+
+    .where {
+      margin-block: var(--space-sm);
+      padding-block: var(--space-sm) !important;
+      border-block: 1px dashed var(--hairline) !important;
+    }
+  }
+</style>

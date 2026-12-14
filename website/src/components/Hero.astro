@@ -1,5 +1,5 @@
 ---
-import { meta, benchmarkContext } from '../data/project';
+import { meta } from '../data/project';
 import { url } from '../lib/paths';
 import EarsMark from './EarsMark.astro';
 
@@ -16,462 +16,164 @@ const bootLog = [
   'TICKS 100',
   'Rabbit: boot OK',
 ];
-
 ---
 
 <section class="hero on-paper" aria-labelledby="hero-title">
-  <div class="hero-top wrapper">
-    <div class="hero-lockup rv" style="--i: 0">
+  <div class="wrapper hero-grid">
+    <div class="hero-lockup">
       <h1 id="hero-title" class="hero-word">Rabbit</h1>
       <EarsMark class="hero-ears" />
     </div>
-  </div>
 
-  <div class="hero-grid wrapper">
     <div class="hero-main">
-      <p class="hero-tagline rv" style="--i: 1">{meta.tagline}</p>
-
-      <div class="hero-figures rv" style="--i: 2">
-        <p class="hero-eyebrow">System call latency</p>
-        <dl class="figure-row">
-          <div class="figure">
-            <dt>Rabbit<span class="figure-ctx">{benchmarkContext}</span></dt>
-            <dd>376<span class="figure-unit"> ns</span></dd>
-          </div>
-          <div class="figure">
-            <dt>Linux 7.3.0<span class="figure-ctx">{benchmarkContext}</span></dt>
-            <dd>29.3<span class="figure-unit"> µs</span></dd>
-          </div>
-          <div class="figure">
-            <dt>Linux, mitigations off<span class="figure-ctx">{benchmarkContext}</span></dt>
-            <dd>1.04<span class="figure-unit"> µs</span></dd>
-          </div>
-        </dl>
+      <p class="hero-tagline">
+        A kernel written from scratch in Rust, built to run AI models locally and let them use tools.
+      </p>
+      <p class="hero-status">
+        A research project. Today it runs in virtual machines only, and it is not ready for
+        production.
+      </p>
+      <div class="hero-actions">
+        <a class="button" href="#results">See what was measured</a>
+        <a class="button button-secondary" href={meta.repo}>Source on GitHub</a>
       </div>
-
     </div>
 
-    <div class="hero-actions rv" style="--i: 3">
-      <a class="button button-primary" href={url('/benchmarks')}>See the measurements</a>
-      <a class="button button-secondary" href={meta.repo}>Source on GitHub</a>
-    </div>
-
-    <div class="hero-terminal" data-boot-log>
-      <div class="terminal-header">
-        <span class="terminal-status" aria-hidden="true"></span>
-        <span class="terminal-title">serial0</span>
+    {/* The media column. A 16:9 video can take the place of the boot log. */}
+    <figure class="hero-media">
+      <div class="console on-ink">
+        <ol class="console-lines" aria-label="Boot log">
+          {bootLog.map((line, index) => <li style={`--n:${index}`}>{line}</li>)}
+        </ol>
       </div>
-      <ol class="terminal-lines" aria-label="Boot log">
-        {
-          bootLog.map((line, index) => {
-            return (
-              <li class="terminal-line" style={`--chars: ${line.length}; --delay: ${index};`}>
-                <span class="terminal-msg">{line}</span>
-              </li>
-            );
-          })
-        }
-      </ol>
-      <span class="terminal-cursor" aria-hidden="true"></span>
-    </div>
+      <figcaption>
+        Rabbit starting up in the QEMU emulator, lines from{' '}
+        <a href={url('/docs/boot')}>the boot log</a>.
+      </figcaption>
+    </figure>
   </div>
-
-  <dl class="hero-meta wrapper">
-    <div class="meta-item">
-      <dt>Repository</dt>
-      <dd>{meta.repoPath}</dd>
-    </div>
-    <div class="meta-item">
-      <dt>License</dt>
-      <dd>{meta.license}</dd>
-    </div>
-    <div class="meta-item">
-      <dt>Toolchain</dt>
-      <dd>{meta.toolchain}</dd>
-    </div>
-    <div class="meta-item">
-      <dt>ABI</dt>
-      <dd>Linux userspace</dd>
-    </div>
-    <div class="meta-item">
-      <dt>Architecture</dt>
-      <dd>x86_64</dd>
-    </div>
-    <div class="meta-item">
-      <dt>Status</dt>
-      <dd>{meta.status}</dd>
-    </div>
-  </dl>
 </section>
 
 <style>
   .hero {
-    position: relative;
-    min-height: 100svh;
-    padding-block: 12vh var(--space-xl);
-    /* The ears bleed off the right edge: clip, never scroll */
+    padding-block: clamp(1.5rem, 3vw, 2.5rem) clamp(1.5rem, 3vw, 2.5rem);
     overflow-x: clip;
-    overflow-y: hidden;
-    isolation: isolate;
-  }
-
-  /* The word and the ears are one mark. The ears are sized in em on narrow
-     screens and by the viewport on wide ones, so they follow the word. */
-  .hero-lockup {
-    position: relative;
-    width: fit-content;
-    font-size: clamp(3rem, 28vw, 17rem);
-    margin-block-end: var(--space-md);
-  }
-
-  .hero-word {
-    font-family: var(--font-display);
-    font-size: 1em;
-    line-height: 0.9;
-    font-weight: 800;
-    letter-spacing: -0.06em;
-    color: var(--ink);
-    margin-inline-start: -0.04em;
-  }
-
-  :global(.hero-ears) {
-    --ear-h: 3.2em;
-    position: absolute;
-    z-index: -1;
-    width: var(--ear-h);
-    height: var(--ear-h);
-    max-width: none;
-    /* Narrow: above the word, right aligned, cropped by the top edge */
-    inset-inline-end: -0.9em;
-    inset-block-end: calc(100% - 0.12em);
-    fill: none;
-    stroke: var(--ink);
-    stroke-width: 2px;
-    pointer-events: none;
-  }
-
-  :global(.hero-ears path) {
-    vector-effect: non-scaling-stroke;
-  }
-
-  @media (min-width: 761px) {
-    .hero {
-      padding-block-start: 5vh;
-    }
-    .hero-lockup {
-      font-size: clamp(3rem, 23vw, 17rem);
-    }
-    /* Wide: right after the word with a clear gap, as tall as the space
-       allows, cropped by the top edge and bleeding off the right edge. The
-       bottom of the ears sits on the bottom of the word. */
-    :global(.hero-ears) {
-      --ear-h: 3.3em;
-      inset-inline-end: auto;
-      inset-block-end: auto;
-      inset-inline-start: calc(100% + 0.26em - var(--ear-h) * 0.28125);
-      inset-block-start: calc(0.9em - var(--ear-h) * 0.9375);
-      stroke-width: 3px;
-    }
-  }
-
-  @media (min-width: 1183px) {
-    :global(.hero-ears) {
-      --ear-h: clamp(898px, calc(898px + 1.8 * (100vw - 1183px)), 1700px);
-    }
   }
 
   .hero-grid {
     display: grid;
-    gap: var(--space-lg);
-    align-items: start;
-    grid-template-areas: 'main' 'terminal' 'actions';
+    grid-template-areas: 'lockup' 'main' 'media';
+    gap: var(--space-lg) var(--space-xl);
+    align-items: end;
+  }
+
+  @media (min-width: 960px) {
+    .hero-grid {
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      grid-template-areas: 'lockup lockup' 'main media';
+    }
+  }
+
+  /* The word and the ears are one mark */
+  .hero-lockup {
+    grid-area: lockup;
+    display: flex;
+    align-items: flex-end;
+    font-size: clamp(5rem, 24vw, 17rem);
+  }
+
+  .hero-word {
+    font-size: 1em;
+    line-height: 0.8;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    margin-inline-start: -0.04em;
+    padding-block: 0.12em 0.06em;
+  }
+
+  /* The drawing has wide empty margins; pull them in */
+  .hero-lockup :global(.hero-ears) {
+    flex: none;
+    width: 1.1em;
+    height: 1.1em;
+    margin-inline-start: -0.2em;
+    margin-block-end: -0.06em;
+    fill: var(--accent);
   }
 
   .hero-main {
     grid-area: main;
   }
 
-  .hero-terminal {
-    grid-area: terminal;
-  }
-
-  .hero-actions {
-    grid-area: actions;
-  }
-
-  @media (min-width: 900px) {
-    .hero-grid {
-      grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
-      grid-template-areas: 'main terminal' 'actions terminal';
-      column-gap: var(--space-xl);
-      row-gap: 0;
-    }
-    .hero-actions {
-      margin-block-start: 0;
-    }
-  }
-
   .hero-tagline {
-    max-width: 40ch;
-    margin-block-end: var(--space-md);
+    max-width: 24ch;
+    font-family: var(--font-display);
+    font-size: clamp(1.625rem, 1rem + 2.2vw, 2.75rem);
+    font-weight: var(--font-semibold);
+    line-height: 1.12;
+    letter-spacing: -0.022em;
+    text-wrap: balance;
+  }
+
+  .hero-status {
+    margin-block-start: var(--space);
+    max-width: 46ch;
     font-size: var(--text-md);
-    line-height: var(--leading-snug);
     color: var(--ink-secondary);
-  }
-
-  .hero-figures {
-    margin-block-end: var(--space-md);
-    padding-block-start: var(--space);
-    border-top: 1px solid var(--hairline);
-  }
-
-  .hero-eyebrow {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    font-weight: var(--font-medium);
-    margin-block-end: var(--space);
-  }
-
-  /* Narrow and middle: one row per figure, label and context left, number
-     right. From 1200px: three columns. */
-  .figure-row {
-    display: grid;
-    margin: 0;
-  }
-
-  .figure {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-    gap: var(--space-sm);
-    padding-block: var(--space-sm);
-    border-bottom: 1px solid var(--hairline);
-  }
-
-  .figure dt {
-    font-size: var(--text-sm);
-    color: var(--ink);
-  }
-
-  .figure dd {
-    margin: 0;
-    font-family: var(--font-mono);
-    font-size: 2.5rem;
-    line-height: 1;
-    font-weight: 700;
-    letter-spacing: -0.06em;
-    color: var(--ink);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-
-  @media (min-width: 900px) {
-    .figure dd {
-      font-size: 3.25rem;
-    }
-  }
-
-  @media (min-width: 1200px) {
-    .figure-row {
-      grid-template-columns: repeat(3, auto);
-      justify-content: space-between;
-      gap: var(--space-md);
-    }
-    .figure {
-      grid-template-columns: none;
-      align-items: start;
-      padding-block: 0;
-      border-bottom: 0;
-    }
-    .figure dd {
-      font-size: 4.5rem;
-    }
-  }
-
-  /* Rabbit in full ink, the Linux references one step down */
-  .figure + .figure dd {
-    color: var(--ink-secondary);
-  }
-
-  .figure-unit {
-    font-size: 0.3em;
-    font-weight: 500;
-    letter-spacing: 0;
-    color: var(--muted);
-  }
-
-  .figure-ctx {
-    display: block;
-    margin-block-start: 2px;
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
-    color: var(--ink-secondary);
+    text-wrap: pretty;
   }
 
   .hero-actions {
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-sm);
+    margin-block-start: var(--space-lg);
   }
 
-  /* One-time load reveal: transform and opacity only */
-  .rv {
-    animation: rise 700ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
-    animation-delay: calc(var(--i) * 90ms);
-  }
-
-  @keyframes rise {
-    from {
-      opacity: 0;
-      transform: translateY(24px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .rv {
-      animation: none;
-    }
-  }
-
-  .hero-meta {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: var(--space-md);
-    margin-block: var(--space-xl) 0;
-    padding-block-start: var(--space-lg);
-    border-top: 1px solid var(--hairline);
-  }
-
-  .meta-item dt {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    font-weight: var(--font-medium);
-  }
-
-  .meta-item dd {
-    font-family: var(--font-mono);
-    font-size: var(--text-sm);
-    color: var(--ink);
+  .hero-media {
+    grid-area: media;
+    min-width: 0;
     margin: 0;
-    margin-block-start: var(--space-xs);
   }
 
-  @media (max-width: 900px) {
-    .hero-meta {
-      grid-template-columns: repeat(2, 1fr);
-    }
+  .console {
+    padding: var(--space-md) var(--space-lg);
+    border-radius: var(--radius-lg);
   }
 
-  .hero-terminal {
-    position: relative;
-    border: 1px solid var(--hairline);
-    border-radius: var(--radius-card);
-    background: var(--surface);
-    padding: var(--space-md);
-  }
-
-  .terminal-header {
-    display: flex;
-    align-items: center;
-    gap: var(--space-sm);
-    margin-block-end: var(--space-sm);
-    padding-block-end: var(--space-sm);
-    border-bottom: 1px solid var(--hairline);
-  }
-
-  .terminal-status {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--ink);
-  }
-
-  .terminal-title {
-    margin-inline-start: auto;
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    font-weight: var(--font-medium);
-  }
-
-  .terminal-lines {
+  .console-lines {
     list-style: none;
     padding: 0;
-    margin: 0;
     font-family: var(--font-mono);
-    font-size: 0.8125rem;
+    font-size: var(--text-caption);
     line-height: var(--code-line-height);
     color: var(--ink-secondary);
+    overflow-wrap: anywhere;
   }
 
-  .terminal-line {
-    display: flex;
-    gap: var(--space-sm);
-    overflow: hidden;
-    white-space: nowrap;
+  .console-lines li:last-child {
+    color: var(--ink);
+    font-weight: 700;
   }
 
-  .terminal-msg {
+  figcaption {
+    margin-block-start: var(--space-sm);
+    font-size: var(--text-sm);
     color: var(--ink-secondary);
   }
 
-  .terminal-cursor {
-    display: inline-block;
-    width: 0.6em;
-    height: 1.2em;
-    background: var(--ink);
-    margin-block-start: var(--space-xs);
-  }
-
-  @keyframes blink {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0; }
-  }
-
-  /* Typewriter animation */
-  .terminal-line {
-    clip-path: inset(0 100% 0 0);
-    animation: type calc(var(--chars) * 60ms) steps(var(--chars)) forwards;
-    animation-delay: calc(var(--delay) * 600ms);
-  }
-
-  .terminal-cursor {
-    opacity: 0;
-    animation: type 0.1ms forwards, blink 1s step-end infinite;
-    animation-delay: calc(10 * 600ms), calc(10 * 600ms + 100ms);
-  }
-
-  @keyframes type {
-    to {
-      clip-path: inset(0 0 0 0);
+  /* The one authored moment: the boot log arrives line by line */
+  @media (prefers-reduced-motion: no-preference) {
+    .console-lines li {
+      animation: print 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+      animation-delay: calc(var(--n) * 140ms);
     }
   }
 
-  /* Reduced motion: show everything, no blink */
-  @media (prefers-reduced-motion: reduce) {
-    .terminal-line,
-    .terminal-cursor {
-      animation: none;
-      clip-path: inset(0 0 0 0);
-      opacity: 1;
-    }
-  }
-
-  @media (max-width: 760px) {
-    .hero-terminal {
-      padding: var(--space);
+  @keyframes print {
+    from {
+      opacity: 0;
+      transform: translateX(-0.5rem);
     }
   }
 </style>

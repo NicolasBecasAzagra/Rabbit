@@ -78,27 +78,27 @@ const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
 @font-face { font-family: Inter; src: ${font('inter-latin.woff2')}; font-weight: 100 900; }
 @font-face { font-family: Mono; src: ${font('jetbrains-mono-latin.woff2')}; font-weight: 100 800; }
 * { box-sizing: border-box; margin: 0; padding: 0; }
-body { width: ${width}px; height: ${height}px; background: #000; color: #fff; font-family: Mono; font-variant-ligatures: none; }
-.window { position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; border: 2px solid #6f4528; }
-header { height: 56px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 28px; background: #6f4528; }
+body { width: ${width}px; height: ${height}px; background: #0C1A40; color: #fff; font-family: Mono; font-variant-ligatures: none; }
+.window { position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; border: 2px solid #2B47F5; }
+header { height: 56px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 28px; background: #2B47F5; }
 header .small { width: 12px; height: 24px; fill: #fff; }
 header .name { font-family: Inter; font-weight: 800; font-size: 22px; letter-spacing: -0.03em; }
 header .port { margin-left: auto; font-size: 16px; letter-spacing: 0.08em; text-transform: uppercase; }
 ol { list-style: none; flex: 1; padding: 18px 14px 0; }
-li { height: 38px; display: flex; align-items: center; padding: 0 14px; font-size: 22px; white-space: pre; color: #ede4dc; }
+li { height: 38px; display: flex; align-items: center; padding: 0 14px; font-size: 22px; white-space: pre; color: #C3CDEA; }
 li .square { width: 11px; height: 11px; flex: none; margin-right: 16px; }
 li.key { color: #fff; font-weight: 700; }
-li.key.done .square { background: #c49a7c; }
-li.final.done { background: #6f4528; }
+li.key.done .square { background: #A9B7FF; }
+li.final.done { background: #2B47F5; }
 li.final.done .square { background: #fff; }
 .cursor { display: inline-block; width: 12px; height: 24px; margin-left: 3px; background: #fff; }
-footer { height: 48px; flex: none; display: flex; align-items: center; justify-content: space-between; margin: 0 28px; border-top: 1px solid #4a3b32; font-size: 16px; color: #c9b9ad; }
+footer { height: 48px; flex: none; display: flex; align-items: center; justify-content: space-between; margin: 0 28px; border-top: 1px solid #1D316E; font-size: 16px; color: #c9b9ad; }
 .end:not(.logo) > * { visibility: hidden; }
-.end { position: absolute; inset: 56px 0 48px; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #fff; color: #000; }
+.end { position: absolute; inset: 56px 0 48px; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #EEF3FB; color: #0C1A40; }
 .lockup { display: flex; align-items: flex-end; gap: 34px; }
-.lockup .big { width: 100px; height: 200px; fill: #000; }
+.lockup .big { width: 100px; height: 200px; fill: #0C1A40; }
 .word { font-family: Inter; font-weight: 800; font-size: 150px; line-height: 0.76; letter-spacing: -0.06em; }
-.verdict { margin-top: 44px; display: flex; align-items: center; gap: 16px; padding: 12px 24px; background: #6f4528; color: #fff; font-size: 24px; font-weight: 700; }
+.verdict { margin-top: 44px; display: flex; align-items: center; gap: 16px; padding: 12px 24px; background: #2B47F5; color: #fff; font-size: 24px; font-weight: 700; }
 .verdict i { width: 12px; height: 12px; background: #fff; }
 </style></head><body><div class="window">
 <header>${mark('small')}<span class="name">Rabbit</span><span class="port">serial0</span></header>

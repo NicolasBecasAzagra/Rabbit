@@ -11,13 +11,11 @@ const facts: Record<string, { kind: 'solid' | 'hollow' | 'hatch'; state: string;
 import Mark from './Mark.astro';
 ---
 
-<section id="layers" class="layers-section on-paper" aria-labelledby="layers-title">
+<section id="layers" class="band layers-section on-paper" aria-labelledby="layers-title">
   <div class="wrapper">
     <header class="section-header">
-      <h2 id="layers-title" class="text-title">
-        Four layers, one system
-      </h2>
-      <p class="text-lead">
+      <h2 id="layers-title" class="band-title">Four layers, one system</h2>
+      <p class="band-lead">
         Each layer owns a single responsibility. Together they run a local model and let it act.
       </p>
     </header>
@@ -47,31 +45,24 @@ import Mark from './Mark.astro';
 </section>
 
 <style>
-  .layers-section {
-    padding-block: var(--space-3xl);
-  }
-
   .section-header {
-    max-width: var(--measure);
     margin-block-end: var(--space-xl);
   }
 
-  .section-header h2 {
-    margin-block-end: var(--space-sm);
-  }
-
-  /* The stack: four slabs, each a brown block of the name and its text beside it */
+  /* The stack: four slabs, each a navy block of the name and its text beside it */
   .stack-of-layers {
     list-style: none;
     padding: 0;
     display: grid;
-    gap: 0;
+    gap: var(--space);
   }
 
   .layer {
     display: grid;
     grid-template-columns: 19rem minmax(0, 1fr);
-    border-block-end: 1px solid var(--hairline);
+    overflow: hidden;
+    background: var(--surface);
+    border-radius: var(--radius-lg);
   }
 
   .layer-slab {
@@ -81,7 +72,6 @@ import Mark from './Mark.astro';
     gap: var(--space-xs);
     padding: var(--space-md);
     min-height: 100%;
-    border-block-end: 1px solid var(--hairline);
   }
 
   .layer-fact {
@@ -115,7 +105,7 @@ import Mark from './Mark.astro';
   .layer-text {
     display: grid;
     gap: var(--space-sm);
-    padding: var(--space-md) 0 var(--space-md) var(--space-lg);
+    padding: var(--space-md) var(--space-lg);
     max-width: 52rem;
   }
 
@@ -142,21 +132,12 @@ import Mark from './Mark.astro';
   }
 
   @media (max-width: 760px) {
-    .layers-section {
-      padding-block: var(--space-2xl);
-    }
-
-    .section-header {
-      margin-block-end: var(--space-lg);
-    }
-
     .layer {
       grid-template-columns: minmax(0, 1fr);
-      border-block-end: 0;
     }
 
     .layer-slab {
-      padding: var(--space-sm) var(--space);
+      padding: var(--space);
       min-height: 0;
     }
 
@@ -165,17 +146,7 @@ import Mark from './Mark.astro';
     }
 
     .layer-text {
-      padding: var(--space-sm) 0 var(--space-md);
-      gap: var(--space-xs);
-    }
-
-    .layer-body {
-      font-size: var(--text-sm);
-      line-height: 1.5;
-    }
-
-    .layer-differentiator {
-      font-size: var(--text-base);
+      padding: var(--space);
     }
   }
 </style>

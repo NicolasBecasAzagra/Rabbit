@@ -8,7 +8,7 @@ import { meta, build, repository } from '../data/project';
 
 const title = 'Download';
 const description =
-  'Build Rabbit from source. There are no prebuilt releases yet; the kernel is compiled from the pinned Rust nightly toolchain.';
+  'Build Rabbit from source; the kernel is compiled from the pinned Rust nightly toolchain.';
 
 const cloneCommand = `git clone ${meta.repo}.git`;
 ---
@@ -21,8 +21,8 @@ const cloneCommand = `git clone ${meta.repo}.git`;
         <header class="section-header">
           <h1 id="download-title" class="text-display">Build it from source</h1>
           <p class="text-lead">
-            Rabbit is a research kernel in active development. There are no signed binaries and no
-            GitHub releases yet; the only supported way to run it is to build it yourself.
+            Rabbit is a research kernel in active development. There are no signed binaries, and the only
+            release is a pre-release, v0.1.0. The way to run the current code is to build it yourself.
           </p>
         </header>
       </div>
@@ -143,7 +143,7 @@ const cloneCommand = `git clone ${meta.repo}.git`;
 
 <style>
   .page-hero {
-    padding-block-start: calc(4rem + var(--space-3xl));
+    padding-block-start: var(--space-2xl);
     padding-block-end: var(--space-xl);
   }
 
@@ -206,8 +206,6 @@ const cloneCommand = `git clone ${meta.repo}.git`;
     color: var(--muted);
     font-family: var(--font-mono);
     font-weight: var(--font-medium);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
     font-size: var(--text-xs);
   }
 

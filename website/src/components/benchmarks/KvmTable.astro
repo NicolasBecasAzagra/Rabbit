@@ -5,21 +5,20 @@ import { benchmarkContext } from '../../data/project';
 // Read from bench/results/kvm/table/ at build time: every cell is a number the
 // scripts of the repository derived, never typed here.
 const rows = loadKvm();
-const kvmContext = 'KVM, one bare metal host: AMD Ryzen 5 PRO 3600, one virtual processor';
+const kvmContext = 'KVM, one physical server: AMD Ryzen 5 PRO 3600, one virtual processor';
 ---
 
 <section class="kvm-section" aria-labelledby="kvm-title">
   <div class="wrapper">
     <header class="section-header">
-      <p class="section-eyebrow">Hardware acceleration</p>
-      <h2 id="kvm-title" class="text-title">The same rig under KVM</h2>
+      <h2 id="kvm-title" class="text-title">Each row, server beside emulator</h2>
       <p class="text-lead">
-        The ratios of the emulator do not all hold. On one bare metal host some are smaller, three
-        reversed, and two defects of the kernel were found and fixed along the way.
+        The KVM columns were measured in virtual machines on a physical server. The emulator columns
+        are older figures, kept to show how far they were off: some ratios shrank and three reversed.
       </p>
     </header>
 
-    <p class="scroll-hint" aria-hidden="true">Scroll sideways: the KVM columns and the direction are to the right.</p>
+    <p class="scroll-hint" aria-hidden="true">Scroll sideways for the emulator columns and the direction.</p>
 
     <div class="table-card">
       <div class="table-wrap" tabindex="0" role="region" aria-label="Emulation and KVM table">
@@ -31,8 +30,8 @@ const kvmContext = 'KVM, one bare metal host: AMD Ryzen 5 PRO 3600, one virtual 
           <thead>
             <tr>
               <th scope="col" rowspan="2">Metric</th>
-              <th scope="colgroup" colspan="3" class="group">{benchmarkContext}</th>
-              <th scope="colgroup" colspan="3" class="group">KVM</th>
+              <th scope="colgroup" colspan="3" class="group">KVM, physical server</th>
+              <th scope="colgroup" colspan="3" class="group">Emulator (QEMU TCG)</th>
               <th scope="col" rowspan="2">Direction</th>
             </tr>
             <tr>
@@ -51,12 +50,12 @@ const kvmContext = 'KVM, one bare metal host: AMD Ryzen 5 PRO 3600, one virtual 
                   <th scope="row">
                     {row.metric}
                   </th>
-                  <td class="value">{row.rabbitTcg}</td>
-                  <td class="value">{row.referenceTcg}</td>
-                  <td class="value">{row.ratioTcg}</td>
                   <td class="value strong">{row.rabbitKvm}</td>
                   <td class="value">{row.referenceKvm}</td>
                   <td class="value strong">{row.ratioKvm}</td>
+                  <td class="value">{row.rabbitTcg}</td>
+                  <td class="value">{row.referenceTcg}</td>
+                  <td class="value">{row.ratioTcg}</td>
                   <td class={`reading${row.reading === 'reverses' ? ' reversed' : ''}`}>{row.reading}</td>
                 </tr>
               ))
@@ -72,8 +71,8 @@ const kvmContext = 'KVM, one bare metal host: AMD Ryzen 5 PRO 3600, one virtual 
         mitigations off. A tie is a difference smaller than twice the spread between the runs.
       </li>
       <li>
-        The left figures ran under {benchmarkContext}, one run each. The right figures ran under {kvmContext},
-        five runs, the median of the medians. Only the right ones can support a statement about wall clock
+        The KVM figures ran under {kvmContext},
+        five runs, the median of the medians. The others ran under {benchmarkContext}, one run each. Only the KVM ones can support a statement about wall clock
         time, and only on that host.
       </li>
       <li>
@@ -92,19 +91,6 @@ const kvmContext = 'KVM, one bare metal host: AMD Ryzen 5 PRO 3600, one virtual 
   .section-header {
     max-width: var(--measure);
     margin-block-end: var(--space-xl);
-  }
-
-  .section-eyebrow {
-    margin-block-end: var(--space-sm);
-    color: var(--accent);
-    font-size: var(--text-sm);
-    font-weight: var(--font-medium);
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .section-eyebrow {
-      color: var(--accent-on-dark);
-    }
   }
 
   .section-header h2 {
@@ -192,8 +178,8 @@ const kvmContext = 'KVM, one bare metal host: AMD Ryzen 5 PRO 3600, one virtual 
       background:
         linear-gradient(to right, var(--bg-elevated), var(--bg-elevated)) left top,
         linear-gradient(to right, var(--bg-elevated), var(--bg-elevated)) right top,
-        linear-gradient(to right, rgba(111, 69, 40, 0.12), transparent) left top,
-        linear-gradient(to left, rgba(111, 69, 40, 0.12), transparent) right top;
+        linear-gradient(to right, rgba(12, 26, 64, 0.12), transparent) left top,
+        linear-gradient(to left, rgba(12, 26, 64, 0.12), transparent) right top;
       background-size: 1.5rem 100%, 1.5rem 100%, 0.75rem 100%, 0.75rem 100%;
       background-attachment: local, local, scroll, scroll;
       background-repeat: no-repeat;

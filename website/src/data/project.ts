@@ -49,13 +49,13 @@ export const layers: Layer[] = [
       'rabbit-drivers',
     ],
     differentiator:
-      'Fewer milliseconds of work per operation, in a private single tenant guest, measured under QEMU TCG against Linux 7.3.0.',
+      'Under KVM on one physical server, system calls, thread and futex operations are cheaper than on Linux 7.3.0, and a memory fault still costs more.',
   },
   {
     id: 'runtime',
     name: 'The runtime',
     role: 'A runtime that serves a model',
-    body: 'The weights are mapped from the initramfs, kept resident, and read by a decoder written from scratch: RMSNorm, rotary embeddings, grouped query attention, the gated feed forward block and a key value cache. It generates the same tokens as the reference implementation, one for one. While enough memory is free, each whole 2 MiB block of the weights is copied once into a large page, so a copied file takes twice its memory; a small model stays on the pages of the archive. The published figures were measured before this change.',
+    body: 'The weights are mapped from the initramfs, kept resident, and read by a decoder written from scratch: RMSNorm, rotary embeddings, grouped query attention, the gated feed forward block and a key value cache. It generates the same tokens as the reference implementation, one for one. Where the initramfs holds a 2 MiB chunk of the weights on a 2 MiB boundary, a large page maps it in place; otherwise it is copied once while enough memory is free, and a copied file takes twice its memory. The published figures were measured before large pages in place.',
     crates: ['rabbit-infer', 'rabbit-initramfs'],
     differentiator: 'No dependency outside the Rust standard library.',
   },
@@ -295,7 +295,7 @@ export const milestones: Milestone[] = [
     id: 'M15',
     name: 'The rig under KVM',
     delivers:
-      'The benchmark rig run with hardware acceleration on a bare metal host, and what it found: the vector state of a thread, a copy in mlock and the cost of a fault.',
+      'The benchmark rig run with hardware acceleration on a physical server, and what it found: the vector state of a thread, a copy in mlock and the cost of a fault.',
     state: 'done',
     exit: 'The rig runs with --accel kvm on a host with /dev/kvm, every dataset names its acceleration mode, and the published table carries the emulation and the KVM columns.',
     verification: 'bench/results/kvm/ holds the raw runs, the five versions of the kernel and the scripts that derive every table.',
@@ -328,7 +328,7 @@ export const milestones: Milestone[] = [
   {
     id: 'v0.10',
     name: 'Fast on the CPU',
-    delivers: 'Vector kernels, the GGUF format and a model of one billion parameters or more, on the processor alone.',
+    delivers: 'Vector kernels, the GGUF format and a model of one billion parameters or more, on the processor alone. Those three are done (issues 29, 30 and 31); AVX-512 is still open (issue 39).',
     state: 'next',
     exit: 'The SSE2 and AVX2 paths of Q8 and Q4 give the same tokens as the scalar path (AVX-512 is tracked apart until a machine can run it), and a model of one billion parameters or more runs with its weights mapped.',
     verification: 'Token for token against the reference in CI, and a dataset with the raw logs.',
@@ -336,7 +336,7 @@ export const milestones: Milestone[] = [
   {
     id: 'v0.11',
     name: 'The fair comparison',
-    delivers: 'The same weights, machine and prompts on Rabbit and on llama.cpp over Linux, with the losses published.',
+    delivers: 'The same weights, machine and prompts on Rabbit and on llama.cpp over Linux, with the losses published. The comparison is prepared and has not run.',
     state: 'next',
     exit: 'Prefill and decode tokens per second, time to the first token and memory, with the spread of the runs and the acceleration mode of each row.',
     verification: 'Raw logs, a CSV and the script that derives each table. If no experiment beats the spread, the report says the operating system is not where the speed is.',
@@ -386,6 +386,14 @@ export const milestones: Milestone[] = [
 export type NextStep = { title: string; why: string; id?: string };
 
 export const nextSteps: NextStep[] = [
+  {
+    title: 'The fair comparison',
+    why: 'The same model file on Rabbit and on llama.cpp over Linux. It is prepared and has not run (issues 32 and 33). If it shows no gain, the claim of speed is dropped.',
+  },
+  {
+    title: 'A first boot on a physical machine',
+    why: 'Rabbit has only run in virtual machines. A UEFI entry, a disk driver and a named machine come first (issues 26, 27 and 28).',
+  },
   {
     title: 'Policy hardening',
     why: 'The gaps the policy report names: bind, the copies of user memory, the descriptors open before the install, the log of denials, and the same tables on a kernel with Landlock ABI 10 (issues 21 to 25).',
@@ -524,21 +532,23 @@ export const benchmarkMethod = {
   detail:
     'QEMU 8.2.2, Linux 7.3.0 built from the mainline tree, the same initramfs and the same binary on both sides.',
   datasets: [
-    { label: 'The operations', path: 'bench/results/vps-1cpu/' },
-    { label: 'The model', path: 'bench/results/inference-native/' },
-    { label: 'The agent', path: 'bench/results/agent/' },
-    { label: 'The same rig under KVM on a bare metal host, the five versions of the kernel, and the diagnostics', path: 'bench/results/kvm/' },
+    { label: 'Physical server, KVM: the table, the five versions of the kernel and the diagnostics', path: 'bench/results/kvm/' },
+    { label: 'Physical server, KVM: tokens per second per code path', path: 'bench/results/paths-kvm/' },
+    { label: 'Physical server, KVM: Qwen3-1.7B and its agent', path: 'bench/results/qwen3-kvm/' },
+    { label: 'Emulator: the operations', path: 'bench/results/vps-1cpu/' },
+    { label: 'Emulator: the model', path: 'bench/results/inference-native/' },
+    { label: 'Emulator: the agent', path: 'bench/results/agent/' },
   ],
 };
 
 export const benchmarkCaveats = [
   {
     title: 'The ratios of the emulator do not all hold',
-    body: 'The table above is the emulator. Under KVM on one bare metal host the advantages of 1.3 to 123 times were 1.2 to 2.3 times, and three rows reversed: the fault in memory with 4 KiB and with 2 MiB pages, and the slowest fault of 4 KiB. The model and the agent loop are level with the reference kernel.',
+    body: 'Under KVM on one physical server the advantages of 1.3 to 123 times seen in the emulator were 1.2 to 2.3 times, with 7.4 for the slowest 2 MiB fault, and three rows reversed: the fault in memory with 4 KiB and with 2 MiB pages, and the slowest fault of 4 KiB. The model and the agent loop are level with the reference kernel.',
   },
   {
-    title: 'The KVM column is one host',
-    body: 'One processor model, an AMD Ryzen 5 PRO 3600 under a guest model of Intel, and one virtual processor. It says nothing about other processors, about more virtual processors or about hardware that is not virtualised. Rabbit has not booted on a physical machine.',
+    title: 'The KVM figures are one host',
+    body: 'One processor model, an AMD Ryzen 5 PRO 3600 under a guest model of Intel, and one virtual processor, inside a virtual machine. It says nothing about other processors or more virtual processors. Rabbit has never booted directly on hardware.',
   },
   {
     title: 'The first KVM runs found two defects of Rabbit',
@@ -552,7 +562,6 @@ export const benchmarkCaveats = [
 
 export const claims = [
   'Same userspace, same QEMU version, same machine model, same rootfs, same benchmark scripts, raw results committed to the repository.',
-  'Two areas where a purpose-built kernel can plausibly win in a private VM: syscall entry cost and fork/exec plus tail latency.',
   'Every loss is published too. No cherry-picking, no "mitigations off" as the only comparison point.',
 ];
 
@@ -565,7 +574,7 @@ export const faq: { question: string; answer: string }[] = [
   {
     question: 'Does it run on my machine?',
     answer:
-      'It runs in QEMU on x86_64, with -M q35. It is not bare metal yet: the table was measured under an emulator, and once under KVM on one host, where several of its ratios did not hold. Booting on a physical machine is a later rung of the roadmap.',
+      'It runs inside a virtual machine: QEMU on x86_64, with -M q35, emulated or with KVM. It has never booted directly on hardware; that is a later rung of the roadmap.',
   },
   {
     question: 'What does it need?',
@@ -573,9 +582,9 @@ export const faq: { question: string; answer: string }[] = [
       'QEMU 8.2 or newer, 512 MiB of memory for the operations or 1024 MiB for the model and the agent, and a virtio network device for the network. The full comparison against mainline Linux needs a Linux host.',
   },
   {
-    question: 'Which model does it serve?',
+    question: 'Which models has it run?',
     answer:
-      'SmolLM2-135M-Instruct, in bfloat16, with the revision pinned and the SHA-256 verified. A quantized checkpoint is produced by the same repository and measured too: Q8 reproduces the reference tokens, Q4 changes the answer, and that change is published as a loss.',
+      'On Rabbit: SmolLM2-135M (base and Instruct) and Qwen3-1.7B. With the 135M base model, the 8-bit format reproduces the reference tokens and the 4-bit format changes the answer. Only Qwen3-1.7B finishes the agent task. The home page lists each one and where it ran.',
   },
   {
     question: 'Does the agent call cloud APIs?',
@@ -706,37 +715,22 @@ export const docs = [
 
 export const risks = [
   {
-    title: 'Scope creep towards a small Linux',
-    mitigation: 'The cut list is frozen: no kernel modules, no namespaces, no cgroups.',
+    title: 'The accelerator documentation is not enough',
+    mitigation: 'The accelerator rung ends at a written no-go, and the project stays a fast CPU system with a policy.',
   },
   {
-    title: 'The dynamic loader is the hardest single item',
-    mitigation: 'Static musl binaries first, dynamic musl later.',
+    title: 'Physical hardware needs quirks that take longer than the kernel',
+    mitigation: 'The first boot on hardware is limited to one machine until it is stable.',
   },
   {
-    title: 'ABI divergence in errno values or structure layouts',
-    mitigation: 'Diff the same binary behaviour on Linux and Rabbit from M4 onwards.',
-  },
-  {
-    title: 'Concurrency bugs once SMP arrives',
-    mitigation: 'Lockdep-lite from M3, one CPU until the rig lands.',
-  },
-  {
-    title: 'Burnout',
-    mitigation: 'Visible weekly exit criteria and explicit stop rules.',
-  },
-  {
-    title: 'QEMU is not hardware',
-    mitigation: 'Bare metal is an explicit non-goal; all results are labelled as QEMU results.',
+    title: 'llama.cpp is faster on every row',
+    mitigation: 'The comparison is published as it is, and the claim of speed is dropped.',
   },
 ];
 
 export const stopRules = [
-  'Network stack, not started.',
-  'SMP: publish single CPU benchmarks instead.',
-  'Dynamic linking: static musl only.',
-  'Signals: keep kill, exit and SIGCHLD only.',
-  'Benchmark suite: keep only the getpid and context switch benchmarks.',
+  'If the experiments of the fair comparison (issue 33) show no gain beyond the spread of the runs, the report says that the operating system is not where the speed is.',
+  'The project then keeps the policy and the method, and drops the claim of speed.',
 ];
 
 export const estimates = {

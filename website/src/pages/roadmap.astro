@@ -7,7 +7,6 @@ import MilestoneLadder from '../components/roadmap/MilestoneLadder.astro';
 import NextSteps from '../components/roadmap/NextSteps.astro';
 import Deferred from '../components/roadmap/Deferred.astro';
 import RisksAndStopRules from '../components/roadmap/RisksAndStopRules.astro';
-import Estimate from '../components/roadmap/Estimate.astro';
 import { url } from '../lib/paths';
 
 const title = 'Roadmap';
@@ -34,7 +33,6 @@ const description =
     <NextSteps />
     <Deferred />
     <RisksAndStopRules />
-    <Estimate />
 
     <section class="cta-section" aria-labelledby="roadmap-cta-title">
       <div class="wrapper">
@@ -58,7 +56,7 @@ const description =
 
 <style>
   .page-hero {
-    padding-block-start: calc(3.5rem + var(--space-2xl));
+    padding-block-start: var(--space-2xl);
     padding-block-end: var(--space-xl);
   }
 

@@ -100,8 +100,6 @@ const repoFileUrl = source ? `${meta.repo}/blob/main/${source}` : null;
     font-size: var(--text-xs);
     font-weight: var(--font-medium);
     color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
     cursor: pointer;
     list-style: none;
   }
@@ -154,6 +152,8 @@ const repoFileUrl = source ? `${meta.repo}/blob/main/${source}` : null;
   }
 
   .doc-content {
+    min-width: 0;
+    overflow-wrap: break-word;
     max-width: var(--measure);
   }
 
@@ -202,7 +202,6 @@ const repoFileUrl = source ? `${meta.repo}/blob/main/${source}` : null;
     letter-spacing: -0.02em;
     color: var(--ink);
     margin-block: var(--space-xl) var(--space-sm);
-    scroll-margin-top: 5rem;
     text-wrap: balance;
   }
 
@@ -214,7 +213,6 @@ const repoFileUrl = source ? `${meta.repo}/blob/main/${source}` : null;
     letter-spacing: -0.02em;
     color: var(--ink);
     margin-block: var(--space-lg) var(--space-sm);
-    scroll-margin-top: 5rem;
     text-wrap: balance;
   }
 
@@ -265,7 +263,8 @@ const repoFileUrl = source ? `${meta.repo}/blob/main/${source}` : null;
   .doc-body :global(table) {
     display: block;
     width: 100%;
-    min-width: 560px;
+    max-width: 100%;
+    overflow-wrap: normal;
     border-collapse: collapse;
     margin-block-end: var(--space-md);
     font-size: var(--text-sm);
@@ -285,8 +284,6 @@ const repoFileUrl = source ? `${meta.repo}/blob/main/${source}` : null;
   .doc-body :global(thead th) {
     color: var(--muted);
     font-weight: var(--font-medium);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
     font-size: var(--text-xs);
   }
 
@@ -300,7 +297,7 @@ const repoFileUrl = source ? `${meta.repo}/blob/main/${source}` : null;
 
   @media (max-width: 900px) {
     .doc-wrapper {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
 
     .doc-toc {
