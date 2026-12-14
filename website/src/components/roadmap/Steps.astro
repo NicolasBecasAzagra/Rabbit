@@ -1,0 +1,155 @@
+---
+// The goal and the five steps that lead to it. State is said in words and with
+// a mark, not by colour alone.
+import Mark from '../Mark.astro';
+import { meta } from '../../data/project';
+import { goal, roadmapSteps, rules } from '../../data/roadmap';
+---
+
+<section class="steps-section" aria-labelledby="steps-title">
+  <div class="wrapper">
+    <h2 id="steps-title" class="sr-only">The five steps</h2>
+    <p class="goal"><strong>The goal.</strong> {goal}</p>
+
+    <ol class="steps">
+      {
+        roadmapSteps.map((step, index) => (
+          <li class={index === 0 ? 'step step-now' : 'step'}>
+            <span class="step-number" aria-hidden="true">{index + 1}</span>
+            <div class="step-body">
+              <div class="step-head">
+                <h3>{step.title}</h3>
+                <span class="step-state">
+                  <Mark kind={index === 0 ? 'solid' : 'hollow'} label="State:" />
+                  {index === 0 ? 'Now' : 'Later'}
+                </span>
+              </div>
+              <p class="step-question">{step.question}</p>
+              <ul>
+                {step.work.map((item) => (
+                  <li>
+                    {item.text}{' '}
+                    {item.issues.map((issue) => (
+                      <a href={`${meta.repo}/issues/${issue}`}>#{issue}</a>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+              <p class="step-proof">
+                <strong>Done when:</strong> {step.proof}
+              </p>
+            </div>
+          </li>
+        ))
+      }
+    </ol>
+
+    <h3 class="rules-title">Rules we hold to</h3>
+    <ul class="rules">
+      {rules.map((rule) => <li>{rule}</li>)}
+    </ul>
+  </div>
+</section>
+
+<style>
+  .steps-section {
+    padding-block: var(--space-xl) var(--space-3xl);
+  }
+
+  .goal {
+    max-width: 62ch;
+    font-size: var(--text-md);
+    margin-block-end: var(--space-xl);
+  }
+
+  .steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .step {
+    display: grid;
+    grid-template-columns: 3rem minmax(0, 1fr);
+    gap: var(--space);
+    position: relative;
+    padding-block-end: var(--space-lg);
+  }
+
+  /* The line that joins one step to the next */
+  .step:not(:last-child)::before {
+    content: '';
+    position: absolute;
+    inset-block: 3rem 0;
+    inset-inline-start: calc(1.5rem - 1px);
+    width: 2px;
+    background: var(--rule);
+  }
+
+  .step-number {
+    display: grid;
+    place-items: center;
+    width: 3rem;
+    height: 3rem;
+    border-radius: 50%;
+    border: 2px solid var(--ink);
+    background: var(--surface);
+    font-family: var(--font-display);
+    font-weight: 800;
+  }
+
+  .step-now .step-number {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .step-body {
+    min-width: 0;
+    padding: var(--space-md) var(--space-lg);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+
+  .step-now .step-body {
+    border: 2px solid var(--accent);
+  }
+
+  .step-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+  }
+
+  .step-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4em;
+  }
+
+  .step-question {
+    margin-block: var(--space-xs) var(--space-sm);
+    color: var(--ink-secondary);
+  }
+
+  .step-body ul {
+    margin: 0 0 var(--space-sm);
+    padding-inline-start: 1.2em;
+  }
+
+  .step-body li a {
+    margin-inline-end: 0.4em;
+    white-space: nowrap;
+  }
+
+  .rules-title {
+    margin-block: var(--space-lg) var(--space-sm);
+  }
+
+  .rules {
+    max-width: 75ch;
+    padding-inline-start: 1.2em;
+  }
+</style>

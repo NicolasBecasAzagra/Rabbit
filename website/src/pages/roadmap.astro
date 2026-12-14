@@ -3,15 +3,12 @@ import Base from '../layouts/Base.astro';
 import Nav from '../components/Nav.astro';
 import Footer from '../components/Footer.astro';
 import ScrollReveal from '../components/ScrollReveal.astro';
-import MilestoneLadder from '../components/roadmap/MilestoneLadder.astro';
-import NextSteps from '../components/roadmap/NextSteps.astro';
-import Deferred from '../components/roadmap/Deferred.astro';
-import RisksAndStopRules from '../components/roadmap/RisksAndStopRules.astro';
+import Steps from '../components/roadmap/Steps.astro';
 import { url } from '../lib/paths';
 
 const title = 'Roadmap';
 const description =
-  'The milestone ladder of Rabbit: exit criteria a machine can check, what comes next, the risks, and the stop rules.';
+  'The goal of Rabbit and the five steps to it, in order, each with the proof that closes it.';
 ---
 
 <Base title={title} description={description}>
@@ -20,27 +17,22 @@ const description =
     <section class="page-hero" aria-labelledby="roadmap-title">
       <div class="wrapper">
         <header class="section-header">
-          <h1 id="roadmap-title" class="text-display">Every milestone has an exit criterion</h1>
+          <h1 id="roadmap-title" class="text-display">Five steps, in order</h1>
           <p class="text-lead">
-            Each step ends with a sentence a machine can check, not a feeling or a demo. The state
-            of the ladder is the state of the project.
+            One step at a time. A step is done when its proof is published with the raw data.
           </p>
         </header>
       </div>
     </section>
 
-    <MilestoneLadder />
-    <NextSteps />
-    <Deferred />
-    <RisksAndStopRules />
+    <Steps />
 
     <section class="cta-section" aria-labelledby="roadmap-cta-title">
       <div class="wrapper">
         <div class="cta-inner">
           <h2 id="roadmap-cta-title" class="text-headline">Read the design</h2>
           <p class="text-body">
-            The architecture document explains why the milestones are ordered this way and how each
-            crate fits in.
+            The architecture document explains how each part of the system works.
           </p>
           <div class="cta-actions">
             <a class="button button-secondary" href={url('/docs/architecture')}>Architecture</a>

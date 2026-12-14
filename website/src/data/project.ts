@@ -383,48 +383,6 @@ export const milestones: Milestone[] = [
   },
 ];
 
-export type NextStep = { title: string; why: string; id?: string };
-
-export const nextSteps: NextStep[] = [
-  {
-    title: 'The fair comparison',
-    why: 'The same model file on Rabbit and on llama.cpp over Linux. Measured once: llama.cpp is faster in every timed row. The experiments that separate the kernel from the program are next (issue 33), and if they show no gain the claim of speed is dropped.',
-  },
-  {
-    title: 'A first boot on a physical machine',
-    why: 'Rabbit has only run in virtual machines. A UEFI entry, a disk driver and a named machine come first (issues 26, 27 and 28).',
-  },
-  {
-    title: 'Policy hardening',
-    why: 'The gaps the policy report names: bind, the copies of user memory, the descriptors open before the install, the log of denials, and the same tables on a kernel with Landlock ABI 10 (issues 21 to 25).',
-  },
-  {
-    id: 'E8',
-    title: 'The tools that need a file system',
-    why: 'write_file and list_dir need a writable file system and the getdents64 call, which the kernel does not serve yet.',
-  },
-  {
-    title: 'The model context protocol',
-    why: 'The way the clients of today talk to a model and to its tools. An agent that speaks it works with the clients people already have.',
-  },
-  {
-    id: 'M13',
-    title: 'TLS',
-    why: 'Almost every API people call today is HTTPS, and an agent that cannot read a certificate cannot use them.',
-  },
-  {
-    title: 'A scheduler with a better tail',
-    why: 'Batching inference requests lives on the tail of the scheduler.',
-  },
-];
-
-export const deferred = [
-  'Processes and a real file system',
-  'Dynamic linking',
-  'Signals',
-  'A shell test suite',
-];
-
 export type Benchmark = {
   metric: string;
   rabbit: string;
@@ -713,25 +671,6 @@ export const docs = [
   },
 ];
 
-export const risks = [
-  {
-    title: 'The accelerator documentation is not enough',
-    mitigation: 'The accelerator rung ends at a written no-go, and the project stays a fast CPU system with a policy.',
-  },
-  {
-    title: 'Physical hardware needs quirks that take longer than the kernel',
-    mitigation: 'The first boot on hardware is limited to one machine until it is stable.',
-  },
-  {
-    title: 'llama.cpp is faster on every row',
-    mitigation: 'The comparison is published as it is, and the claim of speed is dropped.',
-  },
-];
-
-export const stopRules = [
-  'If the experiments of the fair comparison (issue 33) show no gain beyond the spread of the runs, the report says that the operating system is not where the speed is.',
-  'The project then keeps the policy and the method, and drops the claim of speed.',
-];
 
 export const estimates = {
   effort: 'About 34 weeks in total for a solo developer with steady spare time, roughly 12 hours per week.',

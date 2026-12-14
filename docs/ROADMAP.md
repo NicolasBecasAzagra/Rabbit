@@ -1,74 +1,119 @@
-# Roadmap: from an experiment to the standard for local AI
+# Roadmap
 
-The aim is for Rabbit to become the system people choose to run language models
-on their own hardware, because it runs them fast and says exactly how fast.
-That is a goal, not a result. Today every number comes from an emulator, there
-is no accelerator driver and no physical machine has booted the kernel.
+**Goal: a computer you own that runs AI agents fast, and whose kernel keeps them
+to their rules.**
 
-Each rung has a proof that a machine can check. A rung is not done until its
-proof is published with the raw data, and a loss is published like a win.
+That is where the project is going, not what it is today. The work is five
+steps, in this order. A step is done when its proof is published with the raw
+data, and a loss is published like a win. There are no dates.
 
-## Where the speed is
+## Where we are
 
-The speed of a model on a machine is decided mostly by memory bandwidth and by
-the kernels of the compute, usually on an accelerator. An operating system
-matters less than that.
-
-The first run on hardware acceleration agrees with that. On one host, some
-operations of the kernel are 1.2 to 2.3 times cheaper than the reference (7.4 times
-for the tail of a 2 MiB fault), the model and the agent loop are level with it, and
-the cost of a fault in memory is 0.73 times. The calculation is where the time goes, and it is the same code on
-both sides. Rabbit can only win where the system decides: how the
-weights are mapped, large pages, a scheduler that does not disturb the
-thread that decodes, the time to the first token from a cold boot, and idle
-power. The roadmap measures those, and it has a stop rule (see the end).
-
-Large pages for the weights need no second copy where the initramfs holds them
-on a 2 MiB boundary; otherwise each block is copied once while enough memory is
-free. The figures above were measured before large pages in place.
-
-The first comparison with llama.cpp over Linux, same weights on one host under
-KVM, is published in the report: llama.cpp is faster in every timed row. It
-compares two programs and not only two kernels; the experiments of issue 33
-separate them.
-
-## The ladder
-
-| Rung | Milestone | Proof that closes it | Issues |
-|---|---|---|---|
-| 0 | v0.4 Credible numbers (done) | The rig runs with `--accel kvm` and every dataset names its acceleration mode. Proof: [`bench/results/kvm/`](../bench/results/kvm/README.md), one bare metal host | [#10](https://github.com/NicolasBecasAzagra/Rabbit/issues/10) |
-| 1 | v0.9 Real hardware | A named physical machine boots Rabbit from USB and the agent answers a task there. The UEFI entry of #26 boots under QEMU with OVMF, which is not a physical machine | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) |
-| 2 | v0.10 Fast on the CPU | SSE2 and AVX2 kernels of Q8 and Q4 token exact with the scalar path (AVX-512 waits for a machine that can run it, [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39)), GGUF read, a model of 1B or more running | [#29](https://github.com/NicolasBecasAzagra/Rabbit/issues/29), [#30](https://github.com/NicolasBecasAzagra/Rabbit/issues/30), [#31](https://github.com/NicolasBecasAzagra/Rabbit/issues/31) |
-| 3 | v0.11 The fair comparison | Same weights, same machine, against llama.cpp over Linux, with the losses | [#32](https://github.com/NicolasBecasAzagra/Rabbit/issues/32), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
-| 4 | v0.12 One accelerator | A written go or no-go, then one compute dispatch that matches the CPU | [#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34), [#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35) |
-| 5 | v1.0 The standard | A bootable image, an OpenAI compatible API and a matrix of tested machines | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36), [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37), [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) |
-
-In parallel and not on the path of speed: the policy hardening of v0.8
-(issues 21 to 25), the agent that finishes (v0.5, issues 14 and 15) and the
-model context protocol and TLS (v0.6, issues 18 and 19). The first of these is
-what makes Rabbit more than a fast runtime: a kernel that enforces what an
-agent may do.
-
-## What "the standard" would mean
-
-Nobody can declare a standard. It would mean that a person who buys hardware
-for local AI can boot an image, load the models they already have, call the API
-their tools already speak, and see a published table in which Rabbit is at
-least as fast as the alternative on their machine. Each of those is a rung
-above. Support for "all hardware" is the last claim, and the matrix of v1.0
-lists only machines that were tested, with the log.
-
-## Stop rule
-
-If the experiments of the fair comparison (issue 33) show no gain beyond the
-spread of the runs, the report says that the operating system is not where the
-speed is, and the roadmap changes: the project keeps the policy and the method
-and drops the claim of speed.
-
-## Risks
-
-| Risk | What it does to the plan |
+| | today |
 |---|---|
-| The accelerator documentation is not enough | Rung 4 ends at the written no-go, and the project stays a fast CPU system with a policy |
-| Physical hardware needs quirks that take longer than the kernel | Rung 1 is limited to one machine until it is stable |
-| llama.cpp is faster on every row | The comparison is published as it is, and the claim of speed is dropped |
+| the kernel | boots in virtual machines, runs Linux binaries with 59 system calls |
+| models | up to Qwen3-1.7B on the CPU |
+| agent | finishes one task; its files and addresses are limited by the kernel |
+| speed against llama.cpp on Linux | **slower**: writes at 0.55x and reads the prompt at 0.20x, SmolLM2-135M, one thread ([data](../bench/results/compare-kvm/README.md)) |
+| processors | the kernel starts four, but **every thread of a program runs on one** |
+| physical machine, accelerator | none |
+
+## The five steps
+
+| step | the question it answers | proof that closes it |
+|---|---|---|
+| **1. Fast on the CPU** (now) | Can it be as fast as what people use? | the same file on the same host, within 10% of llama.cpp reading and writing (a proposed target) |
+| 2. An agent you can trust | Can it do real work without getting out of its rules? | a task with files and HTTPS finished, and a published set of attacks, all refused |
+| 3. A real computer | Does it run on hardware? | a named machine boots from USB and the agent finishes a task on it |
+| 4. An accelerator | Can it use the hardware that does most of the work? | one computation on the device matches the CPU, then a model runs on it |
+| 5. A system people install | Can someone else use it? | a downloadable image, the API their apps speak and a list of tested machines |
+
+### 1. Fast on the CPU
+
+Needs no hardware of our own: a server rented by the hour for each measurement.
+
+| order | work | issue |
+|---|---|---|
+| 1 | Find why the scheduler lost a thread once | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55) |
+| 2 | Run the threads of a program on every processor | [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56) |
+| 3 | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
+| 4 | Use every processor in our runtime | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
+| 5 | Integer kernels and a batched prompt in our runtime | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
+| 6 | Measure where the kernel helps and where it does not | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
+
+Item 3 is the shortest way to know the truth. llama.cpp packs its weights and
+quantized activations for its own kernels
+([an example](https://github.com/ggml-org/llama.cpp/pull/12332)); running it on
+Rabbit gets that speed without writing it again, if the kernel serves what it
+asks for. Our runtime stays as the reference that proves the tokens.
+
+### 2. An agent you can trust
+
+This is what sets Rabbit apart. Sandboxes for agents already isolate them in
+microVMs such as Firecracker or behind gVisor; Rabbit is not a replacement for
+those. It enforces, inside the machine, rules derived from the tools the agent
+declares.
+
+| order | work | issue |
+|---|---|---|
+| 1 | Close the gaps of the tool policy | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21) to [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25) |
+| 2 | A writable file system, `write_file` and `list_dir` | [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) |
+| 3 | HTTPS. To decide first: in the kernel, as the issue says, or in the program | [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19) |
+| 4 | The Model Context Protocol, at its [current revision](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), which has no sessions | [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18) |
+
+### 3. A real computer
+
+Choose one machine and write only what it needs. It needs a way to read the
+serial line or the screen when it fails to boot.
+
+| order | work | issue |
+|---|---|---|
+| 1 | UEFI boot with a screen, a command line and the files of the system | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26) |
+| 2 | NVMe, so the model loads from a disk | [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27) |
+| 3 | The network card of that machine | [#60](https://github.com/NicolasBecasAzagra/Rabbit/issues/60) |
+| 4 | The first boot, with the agent running | [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) |
+
+### 4. An accelerator
+
+Most of the speed of local inference is in the accelerator, and it is the
+hardest step. It starts with a written go or no-go
+([#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34)) and only then a
+first computation ([#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35)).
+
+The route to study first is the one of tinygrad, whose
+[AM driver](https://docs.tinygrad.org/developer/am/) drives AMD RDNA3 and RDNA4
+cards from user space without the Linux driver. If that carries over, the kernel
+has to give a program the device's memory and safe DMA, not a whole graphics
+driver. Not verified: the licences of the firmware and the work to port it. A
+virtual GPU in QEMU does not help here, because the driver of the host does the
+work.
+
+### 5. A system people install
+
+| work | issue |
+|---|---|
+| An API compatible with the one of OpenAI | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36) |
+| An image to boot, with a store of models | [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37) |
+| A list of tested machines, and only tested ones | [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) |
+| Processes, signals and dynamic linking, so ordinary software runs | [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16) |
+| AVX-512, an arm64 runner and scheduled runs of the real model files | [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39), [#41](https://github.com/NicolasBecasAzagra/Rabbit/issues/41), [#42](https://github.com/NicolasBecasAzagra/Rabbit/issues/42) |
+
+## Rules
+
+* **One step at a time.** Work of a later step waits, unless it blocks the
+  current one.
+* **Every speed claim comes from the same file on the same host**, against
+  llama.cpp, with the losses.
+* **When to drop the claim of speed.** If llama.cpp runs on Rabbit and is not
+  faster there than on Linux beyond the spread of the runs, the operating system
+  is not where the speed is. The project then says so and keeps the trust goal.
+* **Hardware is added only when it is tested.** "All hardware" is the last claim.
+
+## Done so far
+
+Boot, memory, scheduler and user space; the Linux ABI; four processors started;
+network with UDP and TCP; an initramfs as file system and large pages; a runtime
+checked token for token; SSE2 and AVX2 kernels; GGUF; an agent with a grammar;
+the tool policy; measurements under KVM and the first comparison with llama.cpp.
+The milestones are listed in the [README](../README.md#status) and the figures in
+the [report](../REPORT.md).
