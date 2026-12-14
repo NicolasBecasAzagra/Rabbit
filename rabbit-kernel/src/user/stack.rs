@@ -64,6 +64,9 @@ const CLOCK_TICKS_PER_SECOND: u64 = 100;
 /// Name the program sees as `argv[0]`.
 const PROGRAM_NAME: &[u8] = b"rabbit-userland";
 
+/// Most arguments a program can be given after its name.
+pub const MAX_ARGUMENTS: usize = 32;
+
 /// Reason why the stack could not be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackError {
@@ -72,27 +75,43 @@ pub enum StackError {
 }
 
 /// Build the initial stack for `image` and return the stack pointer.
-pub fn build(image: &Image, random: [u8; RANDOM_SIZE]) -> Result<u64, StackError> {
+///
+/// `arguments` follow the program name in `argv`; only the first
+/// [`MAX_ARGUMENTS`] are passed.
+pub fn build(
+    image: &Image,
+    random: [u8; RANDOM_SIZE],
+    arguments: &[&[u8]],
+) -> Result<u64, StackError> {
     paging::map_range(STACK_TOP, STACK_PAGES).ok_or(StackError::OutOfMemory)?;
-    Ok(write_block(image, random))
+    let arguments = &arguments[..arguments.len().min(MAX_ARGUMENTS)];
+    Ok(write_block(image, random, arguments))
 }
 
 /// Fill the mapped stack pages with the argument block and return the pointer.
-fn write_block(image: &Image, random: [u8; RANDOM_SIZE]) -> u64 {
+fn write_block(image: &Image, random: [u8; RANDOM_SIZE], arguments: &[&[u8]]) -> u64 {
     let mut cursor = STACK_TOP - RANDOM_SIZE as u64;
 
     // The random bytes first: they stay at a fixed, 16 byte aligned address.
     write_bytes(cursor, &random);
     let random_address = cursor;
 
-    // The program name string, NUL terminated.
-    cursor -= PROGRAM_NAME.len() as u64 + 1;
-    write_bytes(cursor, PROGRAM_NAME);
-    write_bytes(cursor + PROGRAM_NAME.len() as u64, &[0]);
-    let name_address = cursor;
+    // The strings of argv, NUL terminated: the program name and the arguments.
+    let name_address = push_string(&mut cursor, PROGRAM_NAME);
+    let mut addresses = [0u64; MAX_ARGUMENTS];
+    for (slot, argument) in addresses.iter_mut().zip(arguments) {
+        *slot = push_string(&mut cursor, argument);
+    }
 
     // The auxiliary vector starts on a 16 byte boundary.
     cursor &= !0xf;
+
+    // Below it go one word per argument, the name, two terminators and argc.
+    // The vector is an even number of words, so an odd rest needs one more word
+    // here for the final pointer to stay 16 byte aligned.
+    if (arguments.len() + 4) % 2 != 0 {
+        push(&mut cursor, 0);
+    }
 
     let auxiliary = [
         (AT_PHDR, image.program_headers()),
@@ -115,20 +134,28 @@ fn write_block(image: &Image, random: [u8; RANDOM_SIZE]) -> u64 {
         push(&mut cursor, *kind);
     }
 
-    // The vector is 14 pairs, 224 bytes, so with the four words below it the
-    // whole block is 256 bytes: the final pointer stays 16 byte aligned
-    // without padding, exactly like the Linux layout (argc, argv, NULL, envp,
-    // NULL, auxv).
+    // Like the Linux layout: argc, argv, NULL, envp, NULL, auxv.
 
     // envp: no environment variables.
     push(&mut cursor, 0);
-    // argv: one argument, then the terminator.
+    // argv: the name, the arguments, then the terminator.
     push(&mut cursor, 0);
+    for address in addresses[..arguments.len()].iter().rev() {
+        push(&mut cursor, *address);
+    }
     push(&mut cursor, name_address);
     // argc.
-    push(&mut cursor, 1);
+    push(&mut cursor, arguments.len() as u64 + 1);
 
     cursor
+}
+
+/// Put a NUL terminated copy of `bytes` below the cursor and return it.
+fn push_string(cursor: &mut u64, bytes: &[u8]) -> u64 {
+    *cursor -= bytes.len() as u64 + 1;
+    write_bytes(*cursor, bytes);
+    write_bytes(*cursor + bytes.len() as u64, &[0]);
+    *cursor
 }
 
 /// Push one word and move the cursor down.

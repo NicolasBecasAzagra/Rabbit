@@ -109,6 +109,19 @@ impl HvmMemmapEntry {
     }
 }
 
+/// The arguments for the first program in a kernel command line: the words
+/// after the first `--`, which is what Linux hands to init.
+///
+/// `cmdline` ends at its first NUL or at the end of the slice.
+pub fn program_arguments(cmdline: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    let mut words = cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    words.by_ref().find(|word| *word == b"--");
+    words
+}
+
 /// Reasons why a start info block is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -192,6 +205,19 @@ impl<'a> BootInfo<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_arguments_are_the_words_after_the_separator() {
+        let words: std::vec::Vec<&[u8]> =
+            program_arguments(b"console=ttyS0 -- 1  mmap+mlock\0 ignored").collect();
+        assert_eq!(words, [b"1".as_slice(), b"mmap+mlock"]);
+    }
+
+    #[test]
+    fn a_command_line_without_a_separator_has_no_program_arguments() {
+        assert_eq!(program_arguments(b"panic=-1 --x").count(), 0);
+        assert_eq!(program_arguments(b"").count(), 0);
+    }
 
     fn start_info(memmap_entries: u32) -> HvmStartInfo {
         HvmStartInfo {

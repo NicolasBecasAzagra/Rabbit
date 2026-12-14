@@ -97,6 +97,29 @@ static DEMO_DONE: AtomicUsize = AtomicUsize::new(0);
 /// reported, before the trampoline limited the direct map to the page
 /// directories it reserved.
 ///
+/// Bytes of the kernel command line that are read, the NUL included.
+const COMMAND_LINE_LIMIT: usize = 1024;
+
+/// Copy the NUL terminated command line at `paddr` into `out`.
+///
+/// `out` is zeroed by the caller. A longer line is cut, which can only drop
+/// arguments from its end. Zero means the loader passed none.
+fn copy_command_line(paddr: u64, out: &mut [u8; COMMAND_LINE_LIMIT]) {
+    let limit = out.len() as u64 - 1;
+    if paddr == 0 || paddr.saturating_add(limit) >= DIRECT_MAP_SPAN {
+        return;
+    }
+    for (offset, slot) in out.iter_mut().take(limit as usize).enumerate() {
+        // SAFETY: the address is inside the direct map, checked above, and
+        // nothing writes the loader's string at this point of the boot.
+        let byte = unsafe { (phys_to_virt(paddr + offset as u64) as *const u8).read_volatile() };
+        if byte == 0 {
+            break;
+        }
+        *slot = byte;
+    }
+}
+
 /// # Safety
 ///
 /// Called exactly once from the `higher_half_start` assembly stub with a
@@ -237,6 +260,10 @@ unsafe extern "C" fn _start(
         boot_info.total_ram() / (1024 * 1024)
     );
 
+    // Copied before the allocator owns the memory the loader left it in.
+    let mut command_line = [0u8; COMMAND_LINE_LIMIT];
+    copy_command_line(start.cmdline_paddr, &mut command_line);
+
     if let Err(error) = memory::init(&boot_info) {
         kprintln!("Rabbit: boot FAILED: memory manager: {}", error);
         uart.flush();
@@ -291,7 +318,21 @@ unsafe extern "C" fn _start(
                 debug_exit::exit(debug_exit::EXIT_USER_FAILED);
             };
             kprintln!("[user] program: /{} ({} bytes)", file.name, file.data.len());
-            match user::load_program(file.data) {
+            let mut arguments: [&[u8]; user::MAX_ARGUMENTS] = [&[]; user::MAX_ARGUMENTS];
+            let mut count = 0;
+            for word in rabbit_bootinfo::program_arguments(&command_line) {
+                let Some(slot) = arguments.get_mut(count) else {
+                    kprintln!("Rabbit: boot FAILED: too many program arguments");
+                    uart.flush();
+                    debug_exit::exit(debug_exit::EXIT_USER_FAILED);
+                };
+                *slot = word;
+                count += 1;
+            }
+            if count > 0 {
+                kprintln!("[user] arguments: {}", count);
+            }
+            match user::load_program(file.data, &arguments[..count]) {
                 Ok(program) => program,
                 Err(error) => {
                     kprintln!("Rabbit: boot FAILED: user program: {:?}", error);
