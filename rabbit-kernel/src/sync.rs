@@ -20,6 +20,7 @@ use rabbit_arch::cpu;
 
 use crate::console::console;
 use crate::sched;
+use crate::tlb;
 
 /// Read RFLAGS and clear the interrupt flag.
 ///
@@ -100,6 +101,9 @@ impl IrqSpinLock {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            // The holder may be waiting for this processor to drop
+            // translations, and interrupts are off here.
+            tlb::service_pending();
             core::hint::spin_loop();
         }
 

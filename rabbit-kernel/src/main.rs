@@ -54,6 +54,7 @@ mod sched_test;
 mod smp;
 mod sync;
 mod thread;
+mod tlb;
 mod user;
 mod vectors;
 mod virtio;
@@ -451,6 +452,11 @@ unsafe extern "C" fn _start(
     // slice, and the test stops the boot instead of reporting a healthy run.
     if !sched_test::run() {
         kprintln!("Rabbit: boot FAILED: scheduler self test");
+        uart.flush();
+        debug_exit::exit(debug_exit::EXIT_SCHEDULER_FAILED);
+    }
+    if !user::smp_test::run() {
+        kprintln!("Rabbit: boot FAILED: user memory self test");
         uart.flush();
         debug_exit::exit(debug_exit::EXIT_SCHEDULER_FAILED);
     }

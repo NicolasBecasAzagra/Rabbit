@@ -190,12 +190,15 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
         return;
     }
 
-    // The boot processor cleared the identity mapping the startup sequence
-    // needed; every other processor drops its cached translations.
+    // A processor changed the page tables. A request for user addresses names
+    // the range. Without one, the boot processor cleared the identity mapping
+    // the startup sequence needed, or the request was already answered.
     if vector == u64::from(IPI_TLB_VECTOR) {
-        // SAFETY: the page tables are consistent and only stale translations
-        // of the removed identity map are being dropped.
-        unsafe { cpu::flush_tlb() };
+        if !crate::tlb::service_pending() {
+            // SAFETY: the page tables are consistent and only stale
+            // translations are being dropped.
+            unsafe { cpu::flush_tlb() };
+        }
         lapic::eoi();
         return;
     }
