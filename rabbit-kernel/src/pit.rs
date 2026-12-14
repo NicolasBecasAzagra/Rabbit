@@ -57,15 +57,24 @@ pub fn init() {
 ///
 /// The end is polled and not taken from an interrupt: an interrupt that was
 /// held while they were masked arrives at once and shortens the interval it
-/// is counted in. Returns `None` when the output never rises.
+/// is counted in. `read` runs before the count starts, so a processor that is
+/// stopped in between only makes the wait look longer. Returns `None` when the
+/// output is high as soon as the count starts or never rises.
 pub fn timed<T>(read: impl Fn() -> T) -> Option<(T, T)> {
     let gate = (port::inb(PORT_B) & !PORT_B_SPEAKER) | PORT_B_GATE2;
     port::outb(PORT_B, gate);
     port::outb(CHANNEL0_COMMAND, CHANNEL2_MODE0);
     port::outb(CHANNEL2_DATA, WAIT_COUNT as u8);
+    let start = read();
     // The count starts with the high byte.
     port::outb(CHANNEL2_DATA, (WAIT_COUNT >> 8) as u8);
-    let start = read();
+    // Mode 0 holds the output low until the count ends. A high one this early
+    // means the port does not answer, which reads as all ones, or the processor
+    // was stopped for the whole wait. It is not checked before the count starts
+    // because QEMU keeps the output of the previous count until then.
+    if port::inb(PORT_B) & PORT_B_OUT2 != 0 {
+        return None;
+    }
     for _ in 0..WAIT_POLLS {
         if port::inb(PORT_B) & PORT_B_OUT2 != 0 {
             return Some((start, read()));
