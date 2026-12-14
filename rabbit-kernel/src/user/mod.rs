@@ -22,7 +22,8 @@
 //! [`load`] parses the embedded image with `rabbit-elf`, maps every `PT_LOAD`
 //! segment with the user bit set, copies the program header table into a user
 //! page and builds the System V argument block on a fresh user stack.
-//! [`run`] programs the `SYSCALL`/`SYSRET` MSRs and enters ring 3 with `iretq`.
+//! Every processor programs its `SYSCALL`/`SYSRET` MSRs when it starts, and
+//! [`run`] enters ring 3 with `iretq`.
 //! The program leaves through the `exit_group` system call; the dispatcher
 //! returns to the kernel frame saved by the assembly entry and [`run`] reports
 //! the exit status.
@@ -141,17 +142,29 @@ pub(crate) fn install_user_stack(stack: u64) {
     syscall::install_user_stack(stack);
 }
 
-/// Enable the system call model and run the program until it exits.
+/// Enable the system call instructions on the calling processor.
+pub(crate) fn init_cpu() {
+    syscall::init_cpu();
+}
+
+/// `true` when the calling processor is set up for system calls.
+pub(crate) fn syscall_msrs_programmed() -> bool {
+    syscall::msrs_programmed()
+}
+
+/// Run the program until it exits.
 ///
 /// Returns the exit status the program passed to `exit_group`. Interrupts are
 /// enabled again before returning, because the boot thread continues with the
 /// timer driven checks.
 pub fn run(program: &Program) -> u64 {
     syscall::set_break(program.image.break_address());
-    syscall::init();
+    // The boot thread starts without thread local storage; `arch_prctl` moves
+    // the base once the program asks for it.
+    syscall::load_fs_base(0);
 
     // SAFETY: `load` mapped the entry point and the stack in the user half, the
-    // IDT is installed, and the system call model was just enabled. The program
+    // IDT is installed, and the boot path enabled the system call model. The program
     // owns the transition: it returns only through the exit system call.
     let status = unsafe { syscall::enter(program.image.entry(), program.stack) };
 

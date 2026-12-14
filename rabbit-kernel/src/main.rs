@@ -353,6 +353,7 @@ unsafe extern "C" fn _start(
     kprintln!("[arch] GDT and TSS loaded");
     idt::init();
     kprintln!("[arch] IDT loaded");
+    user::init_cpu();
     pic::init();
     kprintln!("[irq] PIC remapped, IRQ0 unmasked");
     pit::init();
@@ -387,6 +388,11 @@ unsafe extern "C" fn _start(
                 uart.flush();
                 debug_exit::exit(debug_exit::EXIT_SCHEDULER_FAILED);
             }
+        }
+        if !smp::syscall_msr_test() {
+            kprintln!("Rabbit: boot FAILED: a processor is not set up for system calls");
+            uart.flush();
+            debug_exit::exit(debug_exit::EXIT_SCHEDULER_FAILED);
         }
     }
     let mut demo_ids = [usize::MAX; DEMO_THREADS];
