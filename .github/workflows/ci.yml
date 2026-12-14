@@ -808,6 +808,13 @@ jobs:
           grep -q "^INFER tok_per_s " infer-boot.log
           grep -qxF "Rabbit: boot OK" infer-boot.log
 
+      - name: Share the products of the runtime between four processors
+        run: |
+          # Issue 58: the same tokens with four threads as with one, in the
+          # guest. It says nothing about speed: this is an emulator.
+          sh bench/threads-boot.sh "$(make -s print-kernel-path)" \
+            "$RUNNER_TEMP/threads"
+
       - name: Boot the inference runtime from a GGUF file in the guest
         run: |
           # The same synthetic weights, written as a GGUF file in F32, with no
