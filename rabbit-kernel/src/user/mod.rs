@@ -59,6 +59,8 @@ extern "C" {
     fn rabbit_enter_user_thread(start: *const UserStart) -> !;
 }
 
+pub use stack::MAX_ARGUMENTS;
+
 /// The user program, built before the kernel by the Makefile.
 ///
 /// The path is inside the repository so that Cargo records the file as a
@@ -92,13 +94,15 @@ pub fn embedded_size() -> usize {
 
 /// Load the embedded program into the user half and build its stack.
 pub fn load() -> Result<Program, UserError> {
-    load_program(EMBEDDED)
+    load_program(EMBEDDED, &[])
 }
 
-/// Load `bytes` into the user half and build the program's initial stack.
-pub fn load_program(bytes: &[u8]) -> Result<Program, UserError> {
+/// Load `bytes` into the user half and build the program's initial stack, with
+/// `arguments` after the program name in `argv`.
+pub fn load_program(bytes: &[u8], arguments: &[&[u8]]) -> Result<Program, UserError> {
     let image = loader::load(bytes).map_err(UserError::Load)?;
-    let stack = stack::build(&image, syscall::random_bytes()).map_err(UserError::Stack)?;
+    let stack =
+        stack::build(&image, syscall::random_bytes(), arguments).map_err(UserError::Stack)?;
     Ok(Program { image, stack })
 }
 
