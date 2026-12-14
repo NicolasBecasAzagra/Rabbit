@@ -408,10 +408,15 @@ unsafe extern "C" fn _start(
     cpu::enable_interrupts();
 
     // The first timer tick preempts this thread and the three demo threads run
-    // round robin. Count the demo threads themselves: the scheduler counter
-    // also includes the probe thread that ran on another processor.
+    // round robin. The boot waits until the slot of each one is reclaimed: a
+    // thread adds itself to `DEMO_DONE` before it returns, so the count alone
+    // says nothing about a thread that is preempted in between.
     let deadline = pit::ticks() + SCHED_DEADLINE_TICKS;
-    while DEMO_DONE.load(Ordering::Acquire) < DEMO_THREADS {
+    loop {
+        thread::reclaim_finished();
+        if demo_ids.iter().all(|&id| thread::state(id).is_none()) {
+            break;
+        }
         if pit::ticks() >= deadline {
             kprintln!(
                 "Rabbit: boot FAILED: scheduler stopped with {} of {} demo threads finished",
@@ -420,9 +425,11 @@ unsafe extern "C" fn _start(
             );
             for id in demo_ids {
                 kprintln!(
-                    "Rabbit: lost demo thread {} state {:?} queue {:?}",
+                    "Rabbit: lost demo thread {} state {:?} cpu {:?} on_cpu {:?} queue {:?}",
                     id,
                     thread::state(id),
+                    thread::cpu(id),
+                    thread::on_cpu(id),
                     sched::queue_of(id)
                 );
             }
@@ -431,31 +438,6 @@ unsafe extern "C" fn _start(
         }
         sched::yield_now();
         cpu::hlt();
-    }
-
-    let reclaimed = thread::reclaim_finished();
-    let mut lost = 0;
-    for id in demo_ids {
-        if let Some(state) = thread::state(id) {
-            lost += 1;
-            kprintln!(
-                "Rabbit: lost demo thread {} state {:?} cpu {:?} on_cpu {:?} queue {:?}",
-                id,
-                state,
-                thread::cpu(id),
-                thread::on_cpu(id),
-                sched::queue_of(id)
-            );
-        }
-    }
-    if lost != 0 {
-        kprintln!(
-            "Rabbit: boot FAILED: scheduler lost {} demo threads ({} slots reclaimed)",
-            lost,
-            reclaimed
-        );
-        uart.flush();
-        debug_exit::exit(debug_exit::EXIT_SCHEDULER_FAILED);
     }
 
     // Measure the scheduler on the target before the program takes over: a
@@ -509,6 +491,9 @@ fn demo_thread(name: &'static str) {
         cpu::hlt();
     }
     DEMO_DONE.fetch_add(1, Ordering::Release);
+    // The thread is counted before it has returned. Waiting here keeps that
+    // window open on every boot, so the check below is tested against it.
+    cpu::hlt();
 }
 
 #[panic_handler]
