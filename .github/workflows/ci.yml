@@ -162,6 +162,10 @@ jobs:
           grep -q "Hello from Rabbit userland" serial-clean.log
           grep -q "USER OK exit=0" serial-clean.log
           grep -qxF "SMP USER cpus={0}" serial-clean.log
+          # A thread calls exit while the first one is in a join, and the other
+          # threads of the program stop before the kernel goes on.
+          grep -qxF "SMP USER exit mode=join" serial-clean.log
+          grep -qxF "[user] threads running at return: 0" serial-clean.log
           # The program installs a capability policy through the private call:
           # garbage is refused, a valid policy is accepted once and a second
           # install is refused.
@@ -686,36 +690,48 @@ jobs:
           grep -qxF "VM FILE OK" userland-boot.log
           grep -qxF "VM LARGE OK" userland-boot.log
           grep -qxF "SMP USER cpus={0}" userland-boot.log
+          grep -qxF "[user] threads running at return: 0" userland-boot.log
           grep -qxF "USER OK exit=0" userland-boot.log
 
       - name: Boot the user program on four processors
         run: |
-          # The same program and archive, with four processors that run at the
-          # same time: each one is emulated on a host thread of its own.
-          set +e
-          timeout 120 qemu-system-x86_64 -M q35 -cpu Skylake-Client -smp 4 \
-            -accel tcg,thread=multi -m 512M \
-            -kernel "$(make -s print-kernel-path)" \
-            -initrd "$RUNNER_TEMP/userland.cpio" \
-            -display none -monitor none -no-reboot \
-            -serial file:smp-user.log \
-            -device isa-debug-exit,iobase=0xf4,iosize=0x04
-          status=$?
-          echo "QEMU exit status: $status"
-          set -e
-          cat smp-user.log
-          test "$status" -eq 33
-          tr -d '\r' < smp-user.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > smp-user-boot.log
-          grep -qxF "SMP OK cpus=4" smp-user-boot.log
-          for cpu in 1 2 3; do
-            grep -qxF "SMP syscall msrs cpu=$cpu OK" smp-user-boot.log
+          # The same program, with four processors that run at the same time:
+          # each one is emulated on a host thread of its own. One boot for each
+          # way the program ends while threads of it are running, named by the
+          # file /exit of the archive: the first thread exits, or another one
+          # does while the first is in a join or in a loop in ring 3.
+          for mode in join main spin; do
+            echo "$mode" > "$RUNNER_TEMP/userland-extra/exit"
+            EXTRA_DIR="$RUNNER_TEMP/userland-extra" \
+            sh bench/mkinitramfs.sh "$RUNNER_TEMP/smp-user.cpio" \
+              rabbit-userland/rabbit-userland.elf
+            set +e
+            timeout 120 qemu-system-x86_64 -M q35 -cpu Skylake-Client -smp 4 \
+              -accel tcg,thread=multi -m 512M \
+              -kernel "$(make -s print-kernel-path)" \
+              -initrd "$RUNNER_TEMP/smp-user.cpio" \
+              -display none -monitor none -no-reboot \
+              -serial file:smp-user.log \
+              -device isa-debug-exit,iobase=0xf4,iosize=0x04
+            status=$?
+            echo "QEMU exit status: $status"
+            set -e
+            cat smp-user.log
+            test "$status" -eq 33
+            tr -d '\r' < smp-user.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > smp-user-boot.log
+            grep -qxF "SMP OK cpus=4" smp-user-boot.log
+            for cpu in 1 2 3; do
+              grep -qxF "SMP syscall msrs cpu=$cpu OK" smp-user-boot.log
+            done
+            grep -qxF "SCHED burst OK threads=24 cpu=1" smp-user-boot.log
+            grep -qxF "VM FILE OK" smp-user-boot.log
+            grep -qxF "VM LARGE OK" smp-user-boot.log
+            # The threads of a program stay on the processor of their parent.
+            grep -qxF "SMP USER cpus={0}" smp-user-boot.log
+            grep -qxF "SMP USER exit mode=$mode" smp-user-boot.log
+            grep -qxF "[user] threads running at return: 0" smp-user-boot.log
+            grep -qxF "USER OK exit=0" smp-user-boot.log
           done
-          grep -qxF "SCHED burst OK threads=24 cpu=1" smp-user-boot.log
-          grep -qxF "VM FILE OK" smp-user-boot.log
-          grep -qxF "VM LARGE OK" smp-user-boot.log
-          # The threads of a program stay on the processor of their parent.
-          grep -qxF "SMP USER cpus={0}" smp-user-boot.log
-          grep -qxF "USER OK exit=0" smp-user-boot.log
 
       - name: Boot the inference runtime in the guest
         run: |

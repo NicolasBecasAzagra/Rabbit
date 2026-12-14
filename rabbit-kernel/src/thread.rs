@@ -601,6 +601,18 @@ pub(crate) fn reclaim_finished() -> usize {
     reclaimed
 }
 
+/// Number of threads made by `clone` that have not finished.
+pub(crate) fn live_user_threads() -> usize {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    slots
+        .iter()
+        .flatten()
+        .filter(|thread| thread.user.is_some() && thread.state != ThreadState::Finished)
+        .count()
+}
+
 /// Give one stack back to the heap, if the thread owned one.
 fn release_stack(stack: Option<Stack>) {
     if let Some(stack) = stack {

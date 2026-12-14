@@ -24,9 +24,9 @@
 //! page and builds the System V argument block on a fresh user stack.
 //! Every processor programs its `SYSCALL`/`SYSRET` MSRs when it starts, and
 //! [`run`] enters ring 3 with `iretq`.
-//! The program leaves through the `exit_group` system call; the dispatcher
-//! returns to the kernel frame saved by the assembly entry and [`run`] reports
-//! the exit status.
+//! The program leaves through the `exit_group` system call, from any of its
+//! threads; once they have all stopped, thread 0 returns to the kernel frame
+//! saved by the assembly entry and [`run`] reports the exit status.
 
 mod errno;
 mod fd;
@@ -119,12 +119,18 @@ pub(crate) fn on_tick() {
     futex::on_tick();
 }
 
+/// Stop the calling user thread if its program is exiting.
+pub(crate) fn stop_if_exiting() {
+    syscall::stop_if_exiting();
+}
+
 /// Enter ring 3 as the first action of a thread created by `clone`.
 ///
 /// Called from the scheduler trampoline with interrupts enabled. The kernel
 /// stack still holds `start`, and the assembly reads all registers out of it
 /// before the `iretq` leaves the kernel for good.
 pub(crate) fn enter_thread(start: UserStart) -> ! {
+    stop_if_exiting();
     // SAFETY: the caller reached this point from the thread trampoline, the
     // page tables and the IDT are the ones the boot path installed, and `start`
     // holds a user return address and stack that the caller validated. The
@@ -169,6 +175,10 @@ pub fn run(program: &Program) -> u64 {
     let status = unsafe { syscall::enter(program.image.entry(), program.stack) };
 
     cpu::enable_interrupts();
+    crate::kprintln!(
+        "[user] threads running at return: {}",
+        crate::thread::live_user_threads()
+    );
     let (used, capacity) = vm::mapping_usage();
     crate::kprintln!("[user] mappings: {} of {} slots in use", used, capacity);
     crate::kprintln!("[user] large pages mapped: {}", vm::large_pages());

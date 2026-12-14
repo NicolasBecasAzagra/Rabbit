@@ -45,6 +45,7 @@ use rabbit_mm::paging::PAGE_SIZE;
 use crate::gdt::{CODE_SELECTOR, USER_CODE_SELECTOR};
 use crate::net;
 use crate::pit;
+use crate::{sched, thread};
 
 use super::errno::*;
 use super::{fd, futex, paging, policy, vm};
@@ -299,6 +300,16 @@ const TIME_SIZE: usize = 16;
 /// Number of bytes `getrandom` writes per pseudo random draw.
 const RANDOM_CHUNK: usize = 16;
 
+/// Set by the first `exit_group`: [`GROUP_EXITING`] and the status of the
+/// program in the low byte.
+static GROUP_EXIT: AtomicU64 = AtomicU64::new(0);
+/// The bit of [`GROUP_EXIT`] that says the program is exiting.
+const GROUP_EXITING: u64 = 1 << 8;
+/// How long thread 0 waits for the other threads of an exiting program. It is
+/// longer than the longest wait inside a system call, the five seconds of the
+/// network calls.
+const EXIT_TIMEOUT_TICKS: u64 = 10 * pit::TICK_HZ;
+
 /// Counter that makes the random bytes differ between boots.
 static RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
@@ -445,7 +456,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         crate::thread::set_user_stack(id, user_stack());
     }
 
-    match number {
+    stop_if_exiting();
+    let result = match number {
         SYS_READ => sys_read(argument1, argument2, argument3),
         SYS_WRITE => sys_write(argument1, argument2, argument3),
         SYS_OPEN => sys_open(argument1, argument2),
@@ -492,7 +504,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
         SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4),
         SYS_CLONE => sys_clone(argument1, argument2, argument3, argument4, argument5),
-        SYS_EXIT | SYS_EXIT_GROUP => sys_exit(argument1),
+        SYS_EXIT => sys_exit(argument1),
+        SYS_EXIT_GROUP => sys_exit_group(argument1),
         SYS_GETPID => 1,
         SYS_GETTID => current_tid(),
         SYS_GETPPID => 0,
@@ -533,7 +546,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
             crate::kprintln!("syscall unimplemented: {}", number);
             ENOSYS
         }
-    }
+    };
+    stop_if_exiting();
+    result
 }
 
 /// Turn a `Result` that carries no value into the dispatcher return type.
@@ -1511,16 +1526,12 @@ fn current_frame() -> *const u64 {
     unsafe { *crate::percpu::this().user_frame.get() as *const u64 }
 }
 
-/// `exit_group` and `exit`: leave the program and report the status.
+/// `exit`: end the calling thread only.
 fn sys_exit(status: u64) -> ! {
     match crate::sched::current_id() {
-        // The boot thread owns the frame `rabbit_enter_user_mode` saved; its
-        // exit returns to the kernel boot path.
-        Some(0) | None => {
-            // SAFETY: the assembly return path restores the kernel frame saved
-            // by the transition into user mode. The program is never resumed.
-            unsafe { rabbit_user_return(status & 0xff) }
-        }
+        // The boot thread owns the frame `rabbit_enter_user_mode` saved, so it
+        // stays until the other threads are done.
+        Some(0) | None => leave(status),
         Some(id) => {
             // A thread created by `clone` wakes whoever waits on its
             // `child_tid` futex, then retires without touching the boot frame.
@@ -1531,6 +1542,71 @@ fn sys_exit(status: u64) -> ! {
             crate::sched::retire_current()
         }
     }
+}
+
+/// `exit_group`: end every thread of the program.
+///
+/// The other threads stop at their next system call, at the next interrupt that
+/// finds them in ring 3 or in their wait. The first call decides the status.
+fn sys_exit_group(status: u64) -> ! {
+    let _ = GROUP_EXIT.compare_exchange(
+        0,
+        GROUP_EXITING | (status & 0xff),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    futex::wake_all();
+    sys_exit(status)
+}
+
+/// `true` once a thread of the program called `exit_group`.
+pub(super) fn exit_requested() -> bool {
+    GROUP_EXIT.load(Ordering::Acquire) != 0
+}
+
+/// Stop the calling user thread if the program is exiting.
+///
+/// Runs with no lock held. It does not return for a thread that stops.
+pub(super) fn stop_if_exiting() {
+    if !exit_requested() {
+        return;
+    }
+    match sched::current_id() {
+        // The status of the group replaces the one given here.
+        Some(0) | None => leave(0),
+        Some(_) => sched::retire_current(),
+    }
+}
+
+/// Return thread 0 to the kernel once the other threads of the program have
+/// finished.
+fn leave(status: u64) -> ! {
+    let mut deadline = None;
+    while thread::live_user_threads() > 0 {
+        // Without `exit_group` the others may run for as long as they like.
+        if exit_requested()
+            && pit::ticks() >= *deadline.get_or_insert(pit::ticks() + EXIT_TIMEOUT_TICKS)
+        {
+            crate::kprintln!(
+                "Rabbit: user program FAILED: {} threads did not stop",
+                thread::live_user_threads()
+            );
+            crate::console::console().flush();
+            crate::debug_exit::exit(crate::debug_exit::EXIT_USER_FAILED);
+        }
+        sched::yield_now();
+        cpu::enable_interrupts();
+        cpu::hlt();
+        cpu::disable_interrupts();
+    }
+    let status = match GROUP_EXIT.load(Ordering::Acquire) {
+        0 => status,
+        group => group,
+    };
+    // SAFETY: only thread 0 gets here, and the assembly return path restores the
+    // kernel frame saved by the transition into user mode. The program is never
+    // resumed.
+    unsafe { rabbit_user_return(status & 0xff) }
 }
 
 /// `getcwd`: the program lives at the root of an empty file system.
@@ -1613,7 +1689,7 @@ fn sleep_nanoseconds(nanoseconds: u64) {
     }
     let target = pit::ticks() + ticks;
     cpu::enable_interrupts();
-    while pit::ticks() < target {
+    while pit::ticks() < target && !exit_requested() {
         cpu::hlt();
     }
     cpu::disable_interrupts();

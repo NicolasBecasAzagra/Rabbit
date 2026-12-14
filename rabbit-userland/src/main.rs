@@ -37,6 +37,7 @@
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 use rabbit_policy::{Capabilities, Capability, Endpoint, Policy, Protocol, MAX_ENCODED_LEN};
 
@@ -49,6 +50,8 @@ const SYS_SENDTO: i64 = 44;
 const SYS_NEWFSTATAT: i64 = 262;
 const SYS_CLONE: i64 = 56;
 const SYS_EXIT: i64 = 60;
+const SYS_SCHED_YIELD: i64 = 24;
+const SYS_NANOSLEEP: i64 = 35;
 const SYS_FUTEX: i64 = 202;
 const SYS_GETCPU: i64 = 309;
 const FUTEX_WAIT: usize = 0;
@@ -619,8 +622,110 @@ fn thread_processors() -> Option<String> {
     Some(names.join(","))
 }
 
+fn sched_yield() {
+    // SAFETY: the call takes no pointer.
+    unsafe { syscall(SYS_SCHED_YIELD, [0; 6]) };
+}
+
+fn nanosleep(duration: Duration) {
+    let request = [duration.as_secs(), u64::from(duration.subsec_nanos())];
+    // SAFETY: the call reads the sixteen bytes of `request`, which are valid.
+    unsafe { syscall(SYS_NANOSLEEP, [request.as_ptr() as usize, 0, 0, 0, 0, 0]) };
+}
+
+/// Threads of [`exit_with_threads`] that are running.
+static STARTED: AtomicU32 = AtomicU32::new(0);
+/// A word nobody wakes.
+static NEVER: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn spinner(_argument: usize) -> ! {
+    STARTED.fetch_add(1, Ordering::AcqRel);
+    loop {
+        std::hint::spin_loop();
+    }
+}
+
+extern "C" fn yielder(_argument: usize) -> ! {
+    STARTED.fetch_add(1, Ordering::AcqRel);
+    loop {
+        sched_yield();
+    }
+}
+
+extern "C" fn sleeper(_argument: usize) -> ! {
+    STARTED.fetch_add(1, Ordering::AcqRel);
+    loop {
+        nanosleep(Duration::from_secs(60));
+    }
+}
+
+extern "C" fn waiter(_argument: usize) -> ! {
+    STARTED.fetch_add(1, Ordering::AcqRel);
+    loop {
+        futex_wait(&NEVER, 0);
+    }
+}
+
+extern "C" fn exiter(_argument: usize) -> ! {
+    // Long enough for the parent to be inside its join.
+    nanosleep(Duration::from_millis(50));
+    std::process::exit(0)
+}
+
+/// End the program while threads of it that never return are running.
+///
+/// With `main` the first thread calls `exit_group`. Otherwise another thread
+/// does, while the first one is in a join, or with `spin` in a loop in ring 3.
+///
+/// `main` starts no futex waiter: waking one hands the processor over, and the
+/// other threads would then stop before the first one goes on, whether or not
+/// the kernel waits for them.
+fn exit_with_threads(mode: &str) -> ! {
+    let entries: [extern "C" fn(usize) -> !; 4] = [spinner, yielder, sleeper, waiter];
+    let count = if mode == "main" { 3 } else { 4 };
+    for entry in &entries[..count] {
+        if spawn(*entry, 0).is_none() {
+            println!("SMP USER FAIL spawn");
+            std::process::exit(1);
+        }
+    }
+    while STARTED.load(Ordering::Acquire) < count as u32 {
+        sched_yield();
+    }
+    // Long enough for the last ones to be inside their calls.
+    nanosleep(Duration::from_millis(20));
+    println!("SMP USER exit mode={mode}");
+    if mode == "main" {
+        std::process::exit(0);
+    }
+    if spawn(exiter, 0).is_none() {
+        println!("SMP USER FAIL spawn");
+        std::process::exit(1);
+    }
+    if mode == "spin" {
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+    // Like `pthread_join`, this waits for a word that a thread writes when it
+    // returns. The exiter never returns, so only `exit_group` ends the wait.
+    static RETURNED: AtomicU32 = AtomicU32::new(0);
+    while RETURNED.load(Ordering::Acquire) == 0 {
+        futex_wait(&RETURNED, 0);
+    }
+    println!("SMP USER FAIL join returned");
+    std::process::exit(1);
+}
+
 fn main() {
     println!("Hello from Rabbit userland");
+    // Read before the policy, which does not let it be read. A boot without the
+    // file exits from a thread while the first one is in a join.
+    let exit_mode = std::fs::read_to_string("/exit").unwrap_or_default();
+    let exit_mode = match exit_mode.trim() {
+        "" => "join",
+        mode => mode,
+    };
 
     if cut_large_pages().is_none() {
         println!("VM FAIL cut");
@@ -708,5 +813,5 @@ fn main() {
             std::process::exit(1);
         }
     }
-    std::process::exit(0);
+    exit_with_threads(exit_mode);
 }
