@@ -58,10 +58,10 @@ publish the losses as carefully as the wins. Four findings came out of it:
   initramfs as a read only file system, and runs preemptive kernel threads.
 - **A runtime** (`rabbit-infer`): reads a model in the `safetensors` format,
   maps it through the initramfs, and generates tokens. When it pins the
-  weights, each whole 2 MiB block of them is copied once into a large page
-  while enough memory is free, so a copied file takes twice its memory; a small
-  model stays on the pages of the archive. The figures of this report were
-  measured before this change. The runtime runs a Llama-style forward pass:
+  weights, a large page maps each 2 MiB chunk in place where the initramfs
+  holds it on a 2 MiB boundary; otherwise the chunk is copied once while enough
+  memory is free, and a copied file takes twice its memory. The figures of this
+  report were measured before large pages in place. The runtime runs a Llama-style forward pass:
   RMSNorm, rotary embeddings, grouped query attention, the gated feed forward
   block, a key value cache and greedy sampling. It also holds a byte pair merge encoder, written from scratch, so
   a prompt built at run time reaches the model as the token ids it was
@@ -204,10 +204,12 @@ allocated, zeroed and accounted for, and the compaction machinery around it
 is not free. Rabbit allocates a 2 MiB block from its own buddy allocator,
 zeroes it and maps it.
 
-For a file mapping, the data of the file is not aligned to 2 MiB in physical
-memory, so the kernel copies it into a large page once, the way the read only
-huge pages of a file system do. That doubles the memory a mapped file
-occupies, and the cost is in the report.
+For a file mapping in these measurements, the data of the file was not aligned
+to 2 MiB in physical memory, so the kernel copied it into a large page once, the
+way the read only huge pages of a file system do. That doubled the memory a
+mapped file occupied, and the cost is in the report. An archive of
+`bench/mkinitramfs.sh` now holds large files on a 2 MiB boundary, and the kernel
+maps them in place.
 
 ## Results: the arithmetic, measured against the reference
 
@@ -610,8 +612,9 @@ below.
   where the archive holds them takes 1.3 ms. The price is that those pages are 4
   KiB, and the multiplication is 5% slower for it (0.255 against 0.242 s).
   Since these measurements the runtime reads one byte of each 2 MiB block before
-  it calls `mlock`, which copies the weights into large pages again while enough
-  memory is free. No figure of this section was measured with that copy.
+  it calls `mlock`, which puts the weights on large pages again: in place where
+  the initramfs holds them on a 2 MiB boundary, and otherwise as a copy. No
+  figure of this section was measured that way.
 * **The fault path.** A cycle counter built into the fault path showed about 1825
   cycles in the handler, 308 of them an `invlpg` that a not present page does not
   need, and 579 for the lock and the allocation. Removing the invalidation, giving
@@ -661,10 +664,10 @@ AMD Ryzen 5 PRO 3600 host, one virtual processor, 6 GiB, five boots of five:
 | resident memory of the runtime | 1.83 GB | same in every boot |
 | large pages that hold the weights | 870 | same in every boot |
 
-The weights are not used in place. The runtime maps the file and locks it, and
-the kernel copies each whole 2 MiB block once into a large page. The original
-stays in the initramfs, so the weights take twice their size in the guest, and
-the resident memory above does not count the original.
+The weights were not used in place in this session. The runtime maps the file
+and locks it, and the kernel copied each whole 2 MiB block once into a large
+page. The original stayed in the initramfs, so the weights took twice their size
+in the guest, and the resident memory above does not count the original.
 
 The tokens of the guest equal those of the same runtime code run natively on the
 host, which is not an independent check. Against PyTorch with the checkpoint in

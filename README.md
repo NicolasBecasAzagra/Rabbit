@@ -50,10 +50,10 @@ same machine, with the same binary and the same checkpoint.
    initramfs, kept resident, and read by a decoder written from scratch:
    RMSNorm, rotary embeddings, grouped query attention, the gated feed forward
    block and a key value cache. It generates the same tokens as the reference
-   implementation, one for one. While enough memory is free, each whole 2 MiB
-   block of the weights is copied once into a large page, so a copied file takes
-   twice its memory; a small model stays on the pages of the archive. The
-   published figures were measured before this change.
+   implementation, one for one. Where the initramfs holds a 2 MiB chunk of the
+   weights on a 2 MiB boundary, a large page maps it in place; otherwise it is
+   copied once while enough memory is free, and a copied file takes twice its
+   memory. The published figures were measured before large pages in place.
 3. **An agent that acts.** The model answers with a tool call, the kernel
    runs the tool, and the model answers again. The tools read the files of
    the machine, reach the network and call APIs over HTTP; writing files and
