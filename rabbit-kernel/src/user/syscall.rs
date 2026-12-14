@@ -1613,7 +1613,10 @@ pub(super) fn stop_if_exiting() {
     match sched::current_id() {
         // The status of the group replaces the one given here.
         Some(0) | None => leave(0),
-        Some(_) => sched::retire_current(),
+        Some(_) => {
+            sched::release_user_thread();
+            sched::retire_current()
+        }
     }
 }
 
