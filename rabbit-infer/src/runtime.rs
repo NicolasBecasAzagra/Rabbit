@@ -236,7 +236,7 @@ fn load_gguf_config(file: &ModelFile, path: &str) -> Result<Config> {
         .ok_or_else(|| Error::new("runtime: the GGUF file has no config"))?;
     let bytes = read_optional(path)?;
     if bytes.is_some() {
-        println!("INFER config={path} gguf model, only prompt_ids, expected_tokens and new_tokens are read");
+        println!("INFER config={path} gguf model, only prompt_ids, expected_tokens, new_tokens and threads are read");
     } else {
         println!("INFER config={path} missing, using the gguf metadata");
     }
@@ -280,7 +280,17 @@ fn load_model<'a>(
     config: &Config,
     paths: &Paths,
 ) -> Result<(Vocab, Model<'a>)> {
-    let model = Model::new(file, config)?;
+    let mut model = Model::new(file, config)?;
+    if let Some(threads) = config.threads {
+        if !(1..=crate::pool::MAX_THREADS).contains(&threads) {
+            return Err(Error::new(format!(
+                "runtime: {threads} threads is outside 1 to {}",
+                crate::pool::MAX_THREADS
+            )));
+        }
+        println!("INFER threads={threads}");
+        model.set_threads(threads);
+    }
     let dims = model.dims();
     let vocab = {
         let bytes = read_file(&paths.vocab)?;
