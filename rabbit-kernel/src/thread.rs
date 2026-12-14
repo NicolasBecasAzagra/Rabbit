@@ -228,7 +228,8 @@ pub(crate) fn install_boot() {
 /// Install the idle thread of an application processor.
 ///
 /// The stack is owned by the caller for the life of the boot; the slot owns no
-/// heap block, because an idle thread never retires.
+/// heap block, because an idle thread never retires. It has the lowest
+/// priority, so a thread that can run never shares the processor with it.
 pub(crate) fn install_idle(id: usize, name: &'static str, stack_top: u64) {
     let _guard = TABLE_LOCK.lock();
     // SAFETY: the lock excludes every other table access and the guard is
@@ -241,7 +242,7 @@ pub(crate) fn install_idle(id: usize, name: &'static str, stack_top: u64) {
         id,
         name,
         state: ThreadState::Running,
-        priority: Priority::DEFAULT,
+        priority: Priority::LOWEST,
         context: Context::ZERO,
         vector: rabbit_arch::vector::Area::clean(),
         entry: None,

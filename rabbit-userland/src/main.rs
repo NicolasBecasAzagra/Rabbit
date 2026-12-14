@@ -31,8 +31,13 @@
 //! instead, and a check that fails prints `POLICY ENFORCE FAIL` and exits 1.
 //!
 //! Last it starts threads and prints the processors they ran on, as
-//! `SMP USER cpus={..}`. The threads are made with `clone` directly: not all the
-//! flags the standard library passes for a thread are implemented.
+//! `SMP USER cpus={..}`, and runs the tests of [`smp`]: how work spreads over
+//! the processors, the futex under contention and the memory calls while other
+//! threads hold translations of the same pages. The threads are made with
+//! `clone` directly: not all the flags the standard library passes for a thread
+//! are implemented.
+
+mod smp;
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -55,6 +60,7 @@ const SYS_NANOSLEEP: i64 = 35;
 const SYS_FUTEX: i64 = 202;
 const SYS_GETCPU: i64 = 309;
 const FUTEX_WAIT: usize = 0;
+const FUTEX_WAKE: usize = 1;
 /// `CLONE_VM`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SIGHAND`, `CLONE_THREAD`,
 /// `CLONE_SYSVSEM` and `CLONE_CHILD_CLEARTID`.
 const THREAD_FLAGS: u64 = 0x0025_0f00;
@@ -594,6 +600,9 @@ fn join(done: &AtomicU32) {
 static CPUS: AtomicU64 = AtomicU64::new(0);
 /// Set when `getcpu` did not answer.
 const CPU_UNKNOWN: u32 = 63;
+/// Threads that reported their processor, and the word that lets them go.
+static REPORTED: AtomicU32 = AtomicU32::new(0);
+static RELEASE: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn report_cpu(_argument: usize) -> ! {
     let mut cpu = CPU_UNKNOWN;
@@ -603,15 +612,24 @@ extern "C" fn report_cpu(_argument: usize) -> ! {
         cpu = CPU_UNKNOWN;
     }
     CPUS.fetch_or(1 << cpu.min(CPU_UNKNOWN), Ordering::AcqRel);
+    REPORTED.fetch_add(1, Ordering::AcqRel);
+    // A thread that exited would leave its processor to the next one.
+    while RELEASE.load(Ordering::Acquire) == 0 {
+        futex_wait(&RELEASE, 0);
+    }
     exit_thread()
 }
 
-/// The set of processors that four threads ran on.
+/// The set of processors that four threads ran on at the same time.
 fn thread_processors() -> Option<String> {
     let mut threads = Vec::new();
     for _ in 0..4 {
         threads.push(spawn(report_cpu, 0)?);
     }
+    while REPORTED.load(Ordering::Acquire) < 4 {
+        sched_yield();
+    }
+    release(&RELEASE);
     threads.iter().for_each(|done| join(done));
     let set = CPUS.load(Ordering::Acquire);
     (set != 0 && set & (1 << CPU_UNKNOWN) == 0).then_some(())?;
@@ -627,6 +645,14 @@ fn sched_yield() {
     unsafe { syscall(SYS_SCHED_YIELD, [0; 6]) };
 }
 
+/// Set `word` and wake every thread that sleeps on it.
+fn release(word: &AtomicU32) {
+    word.store(1, Ordering::Release);
+    let address = word.as_ptr() as usize;
+    // SAFETY: the call reads no memory but the word, which is valid.
+    unsafe { syscall(SYS_FUTEX, [address, FUTEX_WAKE, i32::MAX as usize, 0, 0, 0]) };
+}
+
 fn nanosleep(duration: Duration) {
     let request = [duration.as_secs(), u64::from(duration.subsec_nanos())];
     // SAFETY: the call reads the sixteen bytes of `request`, which are valid.
@@ -636,10 +662,27 @@ fn nanosleep(duration: Duration) {
 /// Rounds of the thread of [`yield_hands_over`].
 static ROUNDS: AtomicU64 = AtomicU64::new(0);
 static ROUNDS_STOP: AtomicU32 = AtomicU32::new(0);
+static ROUNDS_CPU: AtomicU32 = AtomicU32::new(CPU_UNKNOWN);
 
 extern "C" fn count_rounds(_argument: usize) -> ! {
+    let mut cpu = CPU_UNKNOWN;
+    let address = &mut cpu as *mut u32 as usize;
+    // SAFETY: the call writes the four bytes of `cpu`, which is valid.
+    unsafe { syscall(SYS_GETCPU, [address, 0, 0, 0, 0, 0]) };
+    ROUNDS_CPU.store(cpu, Ordering::Release);
     while ROUNDS_STOP.load(Ordering::Acquire) == 0 {
         ROUNDS.fetch_add(1, Ordering::AcqRel);
+    }
+    exit_thread()
+}
+
+/// Lets the threads of [`parked`] go.
+static UNPARK: AtomicU32 = AtomicU32::new(0);
+
+/// Hold a place on a processor until [`UNPARK`] is set.
+extern "C" fn parked(_argument: usize) -> ! {
+    while UNPARK.load(Ordering::Acquire) == 0 {
+        futex_wait(&UNPARK, 0);
     }
     exit_thread()
 }
@@ -647,7 +690,15 @@ extern "C" fn count_rounds(_argument: usize) -> ! {
 /// `sched_yield` gives the processor to a thread that is waiting for it. A call
 /// that only returns leaves the other thread where it was, but for a timer tick
 /// that falls inside it.
+///
+/// The thread that counts has to share the processor of the first one. A new
+/// thread goes to the processor with the fewest, so each of the others gets a
+/// thread that sleeps first.
 fn yield_hands_over() -> Option<()> {
+    let mut others = Vec::new();
+    for _ in 1..smp::processors()? {
+        others.push(spawn(parked, 0)?);
+    }
     let thread = spawn(count_rounds, 0)?;
     while ROUNDS.load(Ordering::Acquire) == 0 {
         sched_yield();
@@ -660,7 +711,14 @@ fn yield_hands_over() -> Option<()> {
     }
     ROUNDS_STOP.store(1, Ordering::Release);
     join(thread);
-    handed_over.then_some(())
+    release(&UNPARK);
+    others.iter().for_each(|done| join(done));
+    // Where it ran says whether the check was about one processor.
+    let mut own = CPU_UNKNOWN;
+    let address = &mut own as *mut u32 as usize;
+    // SAFETY: the call writes the four bytes of `own`, which is valid.
+    unsafe { syscall(SYS_GETCPU, [address, 0, 0, 0, 0, 0]) };
+    (handed_over && ROUNDS_CPU.load(Ordering::Acquire) == own).then_some(())
 }
 
 /// Threads of [`exit_with_threads`] that are running.
@@ -889,6 +947,7 @@ fn main() {
         std::process::exit(1);
     }
     println!("SMP USER yield OK");
+    smp::run();
     if exit_mode == "unmapped" {
         unmap_under_a_call();
     }

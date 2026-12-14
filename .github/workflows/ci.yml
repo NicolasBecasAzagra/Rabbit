@@ -732,9 +732,26 @@ jobs:
             grep -qxF "SCHED futex broadcast OK woken=16" smp-user-boot.log
             grep -qxF "VM FILE OK" smp-user-boot.log
             grep -qxF "VM LARGE OK" smp-user-boot.log
-            # The threads of a program stay on the processor of their parent.
-            grep -qxF "SMP USER cpus={0}" smp-user-boot.log
+            # The kernel threads that edit and use one user half from two
+            # processors.
+            for line in "SMP TLB shootdown OK cpu=1" "SMP TLB lock wait OK cpu=1" \
+                "SMP VM remap OK" "SMP VM first touch 4k OK" \
+                "SMP VM first touch 2m OK" "SMP VM race OK rounds=200" \
+                "SMP VM protect OK" "SMP VM memory OK"; do
+              grep -qxF "$line" smp-user-boot.log
+            done
+            # The threads of the program are spread over the processors.
+            grep -qxF "SMP USER cpus={0,1,2,3}" smp-user-boot.log
             grep -qxF "SMP USER yield OK" smp-user-boot.log
+            # Weak scaling: the sums are exact and there is one processor per
+            # thread while there are enough. The times are of an emulator and
+            # are not gated.
+            grep -qxF "SMP SCALE OK n=2 cpus=4 distinct=2 checksum=0xe1986511946956f9" smp-user-boot.log
+            grep -qxF "SMP SCALE OK n=4 cpus=4 distinct=4 checksum=0xc45ec001d1e4096d" smp-user-boot.log
+            grep -qxF "SMP SCALE OK n=8 cpus=4 distinct=4 checksum=0x80bdd77e480d802a" smp-user-boot.log
+            grep -qE "^SMP SCALE time n=4 t1_us=[0-9]+ tn_us=[0-9]+ t1/tn=[0-9.]+ on QEMU TCG, an emulator$" smp-user-boot.log
+            grep -qxF "SMP FUTEX STRESS OK counter=80000 pingpong=4000 barrier=50 timeouts=100 errors=0" smp-user-boot.log
+            grep -qxF "SMP SHOOTDOWN STRESS OK remap=500 protect=200 shared=100x8 churn=200 memory=equal" smp-user-boot.log
             grep -qxF "SMP USER exit mode=$mode" smp-user-boot.log
             grep -qxF "[user] threads running at return: 0" smp-user-boot.log
             grep -qxF "USER OK exit=0" smp-user-boot.log

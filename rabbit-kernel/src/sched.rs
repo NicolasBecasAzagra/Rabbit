@@ -10,6 +10,12 @@
 //! into another processor's queue; it takes that queue's own lock and sends a
 //! reschedule interrupt.
 //!
+//! ## Placement
+//!
+//! A thread of the user program is placed when it is created, on the processor
+//! that holds the fewest of them, and it never moves: a wakeup goes back to the
+//! processor it ran on.
+//!
 //! ## Policy
 //!
 //! Every thread carries a [`Priority`]. The scheduler runs the highest
@@ -39,7 +45,7 @@
 //! picked again, `rabbit_context_resume` returns to `schedule`, the handler
 //! returns, and `iretq` restores the interrupted registers.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_sched::{Context, Priority, RunQueue, ThreadState};
@@ -69,6 +75,11 @@ extern "C" {
 /// It is the thread that enters the user program. It never sits in the run
 /// queue for long, because it serves the program until it exits.
 const BOOT_THREAD: usize = 0;
+
+/// Threads made by `clone` that each processor holds and that have not exited.
+/// The boot thread runs the program too and counts on the first processor.
+static ASSIGNED: [AtomicUsize; percpu::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
 
 /// Run the current processor's scheduler.
 ///
@@ -175,11 +186,50 @@ fn spawn_locked(
     Ok(id)
 }
 
+/// Processors the threads of the program are placed on, one bit each: the
+/// online ones, or with the feature `single-cpu-user` the calling one alone,
+/// which keeps every thread on the processor of the first.
+pub fn user_processors() -> u64 {
+    if cfg!(feature = "single-cpu-user") {
+        return 1 << percpu::this().index;
+    }
+    (0..percpu::MAX_CPUS)
+        .filter(|index| percpu::get(*index).is_some_and(|cpu| cpu.online.load(Ordering::Acquire)))
+        .fold(0, |set, index| set | 1 << index)
+}
+
+/// Count one more user thread on the processor that holds the fewest, the
+/// first of them when several do, and return it.
+fn claim_processor() -> usize {
+    let processors = user_processors();
+    loop {
+        let least = (0..percpu::MAX_CPUS)
+            .filter(|index| processors & (1 << index) != 0)
+            .map(|index| (index, ASSIGNED[index].load(Ordering::Acquire)))
+            .min_by_key(|&(index, count)| count + usize::from(index == 0));
+        let Some((target, count)) = least else {
+            return percpu::this().index;
+        };
+        if ASSIGNED[target]
+            .compare_exchange(count, count + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return target;
+        }
+    }
+}
+
+/// The running user thread is exiting: it no longer counts for placement.
+pub fn release_user_thread() {
+    ASSIGNED[percpu::this().index].fetch_sub(1, Ordering::AcqRel);
+}
+
 /// Create a user thread from the `clone` system call.
 ///
 /// The caller runs inside the system call with interrupts masked, which is the
-/// critical section `spawn` needs. The child is queued on the same processor
-/// as its parent and picked up by the next schedule.
+/// critical section `spawn` needs. The child is queued on the processor with
+/// the fewest threads of the program, and that processor is interrupted when it
+/// is not the calling one.
 pub fn spawn_user(
     name: &'static str,
     start: thread::UserStart,
@@ -189,11 +239,15 @@ pub fn spawn_user(
 ) -> Result<usize, thread::SpawnError> {
     thread::reclaim_finished();
     let id = thread::spawn_user(name, start, fs_base, clear_child_tid, kernel_gs_base)?;
-    let target = percpu::this().index;
+    let target = claim_processor();
     thread::set_cpu(id, target);
     if !push_to(target, id, Priority::DEFAULT) {
+        ASSIGNED[target].fetch_sub(1, Ordering::AcqRel);
         thread::remove(id);
         return Err(thread::SpawnError::NoFreeSlot);
+    }
+    if target != percpu::this().index {
+        reschedule(target);
     }
     Ok(id)
 }

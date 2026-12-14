@@ -49,6 +49,9 @@ const MAX_PIPES: usize = 4;
 /// Capacity of one pipe buffer.
 const PIPE_CAPACITY: usize = 4096;
 
+/// Bytes of a file `read` copies at a time.
+const FILE_CHUNK: usize = 1 << 20;
+
 /// Size of the x86-64 `struct stat`, in bytes.
 pub const STAT_SIZE: usize = 144;
 
@@ -224,7 +227,12 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
     };
     match kind {
         Kind::Console(_) => {
-            console().write_bytes(bytes);
+            // The serial line is slow and interrupts are off, so a shootdown is
+            // answered between the chunks.
+            for chunk in bytes.chunks(PIPE_CAPACITY) {
+                console().write_bytes(chunk);
+                crate::tlb::service_pending();
+            }
             i64::try_from(bytes.len()).unwrap_or(i64::MAX)
         }
         Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
@@ -321,7 +329,14 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
         Kind::File(mut file) => {
             let remaining = file.entry.data().get(file.offset..).unwrap_or(&[]);
             let count = remaining.len().min(buffer.len());
-            buffer[..count].copy_from_slice(&remaining[..count]);
+            // As for the console: a large file is a long copy.
+            for (to, from) in buffer[..count]
+                .chunks_mut(FILE_CHUNK)
+                .zip(remaining.chunks(FILE_CHUNK))
+            {
+                to.copy_from_slice(&from[..to.len()]);
+                crate::tlb::service_pending();
+            }
             file.offset += count;
             guard.table.descriptors[index] = Some(Kind::File(file));
             i64::try_from(count).unwrap_or(i64::MAX)
