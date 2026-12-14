@@ -304,6 +304,20 @@ pub fn block_current() {
     sync::interrupt_restore(flags);
 }
 
+/// Put the calling thread back in the running state after a wait.
+///
+/// A thread that stops waiting on its own is still marked blocked, and one that
+/// was woken before it left the processor is still queued. A running thread is
+/// neither.
+pub fn resume_current() {
+    let flags = sync::interrupt_save_disable();
+    if let Some(current) = current_id() {
+        remove_from(percpu::this().index, current);
+        thread::set_state(current, ThreadState::Running);
+    }
+    sync::interrupt_restore(flags);
+}
+
 /// Make a blocked thread runnable again.
 ///
 /// `token` is the value [`current_token`] returned to the waiter. The thread is

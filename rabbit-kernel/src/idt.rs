@@ -155,6 +155,13 @@ fn exception_name(vector: u64) -> &'static str {
     }
 }
 
+/// A thread of a program that is exiting does not return to ring 3.
+fn stop_if_exiting(frame: &InterruptFrame) {
+    if frame.cs & 3 == 3 {
+        crate::user::stop_if_exiting();
+    }
+}
+
 /// Common entry point called from `isr_common` for every vector.
 ///
 /// # Safety
@@ -171,6 +178,7 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
     if vector == u64::from(LAPIC_TIMER_VECTOR) {
         lapic::eoi();
         crate::sched::on_tick();
+        stop_if_exiting(frame);
         return;
     }
 
@@ -178,6 +186,7 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
     if vector == u64::from(IPI_RESCHEDULE_VECTOR) {
         lapic::eoi();
         crate::sched::on_ipi();
+        stop_if_exiting(frame);
         return;
     }
 
@@ -206,6 +215,7 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
         pic::send_eoi(vector as u8);
         if !lapic::timer_active() {
             crate::sched::on_tick();
+            stop_if_exiting(frame);
         }
         return;
     }

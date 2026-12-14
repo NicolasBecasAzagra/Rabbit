@@ -29,6 +29,7 @@ use crate::sched;
 use crate::sync;
 
 use super::errno::{EAGAIN, ETIMEDOUT};
+use super::syscall;
 
 /// Maximum number of threads that can wait on a futex at the same time.
 const MAX_WAITERS: usize = 8;
@@ -115,6 +116,12 @@ fn wait_inner(
 
     let caller_flags = sync::interrupt_save_disable();
 
+    // A thread of a program that is exiting does not go to sleep.
+    if syscall::exit_requested() {
+        sync::interrupt_restore(caller_flags);
+        return 0;
+    }
+
     let thread = sched::current_token();
     let deadline = match timeout {
         Some(nanoseconds) => pit::ticks() + ticks_for(nanoseconds),
@@ -168,6 +175,7 @@ fn wait_inner(
             if let Some(slot) = stamp {
                 slot.store(cpu::read_tsc(), Ordering::Release);
             }
+            sched::resume_current();
             sync::interrupt_restore(caller_flags);
             return 0;
         };
@@ -177,11 +185,12 @@ fn wait_inner(
         // contract already allows a spurious return, and it lets a program that
         // never calls `FUTEX_WAKE` make progress.
         let changed = read_word(address) != expected;
-        if expired || changed {
+        if expired || changed || syscall::exit_requested() {
             if let Some(slot) = stamp {
                 slot.store(cpu::read_tsc(), Ordering::Release);
             }
             waiters[index] = EMPTY;
+            sched::resume_current();
             sync::interrupt_restore(caller_flags);
             return if expired { ETIMEDOUT } else { 0 };
         }
@@ -229,6 +238,15 @@ pub fn on_tick() {
 ///
 /// Returns the number of threads that were woken.
 pub fn wake(address: u64, count: u64) -> i64 {
+    wake_matching(Some(address), count)
+}
+
+/// Wake every waiter, so the threads of an exiting program see that it exits.
+pub(super) fn wake_all() {
+    wake_matching(None, u64::MAX);
+}
+
+fn wake_matching(address: Option<u64>, count: u64) -> i64 {
     let flags = sync::interrupt_save_disable();
     let mut tokens = [0u64; MAX_WAITERS];
     let mut woken = 0usize;
@@ -245,7 +263,7 @@ pub fn wake(address: u64, count: u64) -> i64 {
             if woken as u64 >= count {
                 break;
             }
-            if !waiter.active || waiter.address != address {
+            if !waiter.active || address.is_some_and(|address| waiter.address != address) {
                 continue;
             }
             tokens[woken] = waiter.thread;
