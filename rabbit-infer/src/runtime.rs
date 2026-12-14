@@ -366,6 +366,12 @@ pub fn generate(count: usize) -> Result<Generation> {
     generate_with(count, None)
 }
 
+/// Generate the number of tokens the command line asked for, or the one of
+/// `config.json`, or [`crate::cli::DEFAULT_TOKENS`].
+fn generate_requested(requested: Option<usize>) -> Result<Generation> {
+    one_shot(requested, None)
+}
+
 /// Generate up to `count` tokens, optionally constrained by a byte grammar.
 ///
 /// With `Some(grammar)` the sample is the argmax over the tokens the grammar
@@ -374,7 +380,12 @@ pub fn generate(count: usize) -> Result<Generation> {
 /// [`Generation::grammar_stopped`] is set; a complete tool call ends that way
 /// because the grammar has no byte after it.
 pub fn generate_with(count: usize, grammar: Option<&Grammar>) -> Result<Generation> {
-    if count == 0 {
+    one_shot(Some(count), grammar)
+}
+
+fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Generation> {
+    let entered = Instant::now();
+    if requested == Some(0) {
         return Err(Error::new("runtime: nothing to generate"));
     }
     let (paths, root_source) = resolve()?;
@@ -384,11 +395,14 @@ pub fn generate_with(count: usize, grammar: Option<&Grammar>) -> Result<Generati
     // As in [`Server`], the weights stay mapped until the process leaves, so the
     // memory the kernel reports at exit holds them.
     let file = Box::leak(Box::new(file));
-    let (prompt, source) = match config.prompt_ids.as_deref() {
+    let prompt = match config.prompt_ids.as_deref() {
         Some(ids) => (ids, "config"),
         None => (BAKED_PROMPT_IDS.as_slice(), "baked"),
     };
-    generate_with_prompt(prompt, source, count, &config, file, &paths, grammar)
+    let count = requested
+        .or(config.new_tokens)
+        .unwrap_or(crate::cli::DEFAULT_TOKENS);
+    generate_with_prompt(prompt, count, &config, file, &paths, grammar, entered)
 }
 
 /// Generate from a prompt the caller built, optionally constrained by a
@@ -547,13 +561,13 @@ impl Server {
 }
 
 fn generate_with_prompt(
-    prompt: &[u32],
-    prompt_source: &str,
+    (prompt, prompt_source): (&[u32], &str),
     count: usize,
     config: &Config,
     file: &ModelFile,
     paths: &Paths,
     grammar: Option<&Grammar>,
+    entered: Instant,
 ) -> Result<Generation> {
     if prompt.is_empty() {
         return Err(Error::new("runtime: the prompt is empty"));
@@ -569,6 +583,10 @@ fn generate_with_prompt(
     // The pin happens after the mapping exists and before the first forward,
     // and it is inside the first token measurement because `mlock` faults the
     // weights in: the cost of the promise is part of the first token.
+    println!(
+        "INFER load_ms {:.3}",
+        entered.elapsed().as_secs_f64() * 1000.0
+    );
     let start = Instant::now();
     let pinned = file.pin();
     let pin_seconds = start.elapsed().as_secs_f64();
@@ -816,8 +834,8 @@ fn ids(ids: &[u32]) -> String {
 }
 
 /// Run one generation, print the log lines and check the golden value.
-pub fn run(count: usize) -> Result<()> {
-    let generation = generate(count)?;
+pub fn run(requested: Option<usize>) -> Result<()> {
+    let generation = generate_requested(requested)?;
     print(&generation);
     if let Some(expected) = &generation.expected {
         // A native run may ask for more tokens than the reference list holds,
