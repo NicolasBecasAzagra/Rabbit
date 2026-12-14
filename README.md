@@ -6,26 +6,38 @@
 
 **An operating system for local AI agents, written in Rust from the kernel up.**
 
-Rabbit is a from-scratch x86_64 kernel that speaks the Linux userspace ABI:
-the same system calls, the same `struct` layouts, the same ELF loading rules.
-On top of that kernel sit two programs that are not toys: an inference runtime
-that serves a real language model with no dependency outside the Rust standard
-library, and an agent that asks the model what to do and runs the tools.
+Rabbit is a from-scratch x86_64 kernel that runs Linux programs: the same
+system calls, the same `struct` layouts, the same ELF loading rules. On it run
+an inference runtime that serves a language model with no dependency outside the
+Rust standard library, and an agent that asks the model what to do and runs the
+tools.
 
-Rabbit is an experiment in measured method: the same static binary and the
-same initramfs run on Rabbit and on mainline Linux, the model reproduces the
-reference implementation token for token, and every number is published with
-its raw data, the losses included. It asks what a kernel built for one job
-costs, and it answers on an emulator first. Run on hardware acceleration, one
-bare metal host, those answers changed: see [the same rig under KVM](#the-same-rig-under-kvm).
-Its newest result before that is a policy that the kernel enforces for the tools
-of the agent, measured against Landlock and seccomp on Linux: see
-[the tool policy](#the-tool-policy).
+## In one minute
 
-![The boot log of the Rabbit kernel, from the first line to "boot OK"](docs/boot.gif)
+**The problem.** An agent runs tools on your machine because a model told it to.
+It should be able to do what its tools declare and nothing else.
 
-The serial output of one real boot under QEMU, as recorded in
-[docs/BOOT.md](docs/BOOT.md).
+**The idea.** A small kernel built for that one job: the declaration of the tools
+becomes a rule the kernel enforces, and the model is served next to it.
+
+**Where it goes.** A system you can boot on your own hardware to run local
+agents, as fast as the alternative or faster. That is the goal, not a result.
+
+**Where it stands.**
+
+| | today |
+|---|---|
+| runs Linux binaries | yes, in QEMU and under KVM |
+| serves a model | yes, up to Qwen3-1.7B, on the CPU |
+| runs an agent that finishes a task | yes, on one task and one host |
+| enforces what the tools may do | yes, [measured against Landlock and seccomp](#the-tool-policy) |
+| faster than Linux | some kernel operations; level on the model; [3% slower on the agent](REPORT.md#results-the-agent-finishes-a-task-under-kvm), about 1% with a clock error taken out |
+| physical machine, accelerator | no |
+
+Rabbit is also an experiment in measured method: the same static binary and the
+same initramfs run on Rabbit and on mainline Linux, and every number is
+published with its raw data, the losses included. The serial output of a boot is
+in [docs/BOOT.md](docs/BOOT.md).
 
 ![The three layers of Rabbit](docs/architecture.svg)
 
@@ -64,56 +76,13 @@ same machine, with the same binary and the same checkpoint.
 
 ## What it does today
 
-| | Rabbit | mainline | mainline, mitigations off |
-|---|---|---|---|
-| system call | **376 ns** | 29.3 us | 1.04 us |
-| map and touch memory | **6.83 ms/MiB** | 25.8 ms/MiB | 8.69 ms/MiB |
-| fault in memory, 4 KiB pages | **2.01 ms/MiB** | 44.6 ms/MiB | 13.7 ms/MiB |
-| fault in memory, 2 MiB pages | **825 us/MiB** | 44.9 ms/MiB | 13.0 ms/MiB |
-| futex round trip | **6.53 us** | 407 us | 97.7 us |
-| four threads, spawn to join | **620 us** | 7.73 ms | 4.59 ms |
-| boot to the first result | 12.9 s | 206 s | 63.8 s |
-| resident memory of the guest | 319 MB | 476 MB | 483 MB |
-| time to the first token | **11.25 s** | 24.67 s | 22.82 s |
-| tokens per second | **0.45** | 0.20 | 0.21 |
-| seconds of an agent loop | **821** | 2793 | 2570 |
-| resident memory with the model | 857 MB | 1021 MB | 1023 MB |
-
-Every row ran under QEMU TCG, an emulator, with no hardware acceleration. The
-boot row is not a comparison of the kernels, as
-[docs/BENCHMARKING.md](docs/BENCHMARKING.md) states, and the rows of resident
-memory depend on how each kernel holds the initramfs, so read them as
-descriptions and not as wins.
-
-One processor, 512 MiB for the operations and 1024 MiB for the model and the
-agent, QEMU 8.2.2, Linux 7.3.0 built from the mainline tree by
-`bench/prepare-mainline.sh`, the same initramfs and the same binary on both
-sides. Every number of the table comes from a committed dataset:
-
-| rows | dataset |
-|---|---|
-| the operations | `bench/results/vps-1cpu/` |
-| the model | `bench/results/inference-native/` |
-| the agent | `bench/results/agent/` |
-| the network | `bench/results/net/` |
-| the policy | `bench/results/policy/` |
-| the same rig under KVM, and the stages | `bench/results/kvm/` |
-
-![Selected Rabbit benchmark measurements](docs/stats.svg)
-
-The network is the fourth layer: the guest enumerates the bus, claims a
-network device, resolves the address of the gateway, sends a datagram to a
-server on the host and reads the answer, with the socket calls of the Linux
-ABI. The agent has a tool that does it, so the loop of the agent reaches
-the network.
-
 ### The same rig under KVM
 
 The rig was run again with `--accel kvm` on a bare metal host: an AMD Ryzen 5 PRO
 3600, QEMU 8.2.2, one virtual processor, the same initramfs and the same binary,
 five runs per dataset and the median of the medians of the runs. It is one host,
 one processor model and one virtual processor. The columns of the emulator are
-the datasets above, one run each.
+the datasets of the emulator below, one run each.
 
 | workload | Rabbit, emulation (TCG) | mainline, emulation | ratio, emulation | Rabbit, KVM | mainline, KVM | ratio, KVM | direction |
 |---|---|---|---|---|---|---|---|
@@ -157,6 +126,54 @@ What the two columns say:
   measured too, and the batches where a boot did not finish are in
   `bench/results/` with the samples that are missing.
 
+<details>
+<summary>The same operations under emulation (QEMU TCG), the first datasets</summary>
+
+| | Rabbit | mainline | mainline, mitigations off |
+|---|---|---|---|
+| system call | **376 ns** | 29.3 us | 1.04 us |
+| map and touch memory | **6.83 ms/MiB** | 25.8 ms/MiB | 8.69 ms/MiB |
+| fault in memory, 4 KiB pages | **2.01 ms/MiB** | 44.6 ms/MiB | 13.7 ms/MiB |
+| fault in memory, 2 MiB pages | **825 us/MiB** | 44.9 ms/MiB | 13.0 ms/MiB |
+| futex round trip | **6.53 us** | 407 us | 97.7 us |
+| four threads, spawn to join | **620 us** | 7.73 ms | 4.59 ms |
+| boot to the first result | 12.9 s | 206 s | 63.8 s |
+| resident memory of the guest | 319 MB | 476 MB | 483 MB |
+| time to the first token | **11.25 s** | 24.67 s | 22.82 s |
+| tokens per second | **0.45** | 0.20 | 0.21 |
+| seconds of an agent loop | **821** | 2793 | 2570 |
+| resident memory with the model | 857 MB | 1021 MB | 1023 MB |
+
+Every row ran under QEMU TCG, an emulator, with no hardware acceleration. The
+boot row is not a comparison of the kernels, as
+[docs/BENCHMARKING.md](docs/BENCHMARKING.md) states, and the rows of resident
+memory depend on how each kernel holds the initramfs, so read them as
+descriptions and not as wins.
+
+One processor, 512 MiB for the operations and 1024 MiB for the model and the
+agent, QEMU 8.2.2, Linux 7.3.0 built from the mainline tree by
+`bench/prepare-mainline.sh`, the same initramfs and the same binary on both
+sides. Every number of the table comes from a committed dataset:
+
+| rows | dataset |
+|---|---|
+| the operations | `bench/results/vps-1cpu/` |
+| the model | `bench/results/inference-native/` |
+| the agent | `bench/results/agent/` |
+| the network | `bench/results/net/` |
+| the policy | `bench/results/policy/` |
+| the same rig under KVM, and the stages | `bench/results/kvm/` |
+
+![Selected Rabbit benchmark measurements](docs/stats.svg)
+
+</details>
+
+The network is the fourth layer: the guest enumerates the bus, claims a
+network device, resolves the address of the gateway, sends a datagram to a
+server on the host and reads the answer, with the socket calls of the Linux
+ABI. The agent has a tool that does it, so the loop of the agent reaches
+the network.
+
 ## The tool policy
 
 The agent declares its tools, and that declaration does two things. It
@@ -198,13 +215,15 @@ the milestone v0.8.
 
 ## Status
 
-Everything in the table is implemented, verified on the host and asserted in
-the continuous integration. One commit per milestone. What is not in the table
-is in [the open milestones](https://github.com/NicolasBecasAzagra/Rabbit/milestones),
+Every milestone listed below is implemented, verified on the host and asserted
+in the continuous integration. What is not listed is in [the open milestones](https://github.com/NicolasBecasAzagra/Rabbit/milestones),
 and the agent closes one task with Qwen3-1.7B, calling a tool and then `done`
 ([issue 14](https://github.com/NicolasBecasAzagra/Rabbit/issues/14)): under KVM on one host, 3% slower
 than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-task-under-kvm)) and about 1% once
 [an error of the clock of Rabbit](REPORT.md#a-correction-the-clock-of-rabbit-read-slow) is taken out.
+
+<details>
+<summary>The milestones that are done</summary>
 
 | Milestone | What it delivers | State |
 |---|---|---|
@@ -233,6 +252,8 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | M14 | The tool policy: the kernel enforces the manifest of the tools, measured against Landlock and seccomp | done |
 | M15 | The rig under KVM on a bare metal host, and what it found: the vector state of a thread, a copy in `mlock`, the cost of a fault | done |
 
+</details>
+
 ## What comes next
 
 In the order it has to happen, one row per milestone of the tracker. The
@@ -243,11 +264,11 @@ criteria.
 | Milestone | Issues | Why it is next |
 |---|---|---|
 | **v0.8 Policy hardening** | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21), [#22](https://github.com/NicolasBecasAzagra/Rabbit/issues/22), [#23](https://github.com/NicolasBecasAzagra/Rabbit/issues/23), [#24](https://github.com/NicolasBecasAzagra/Rabbit/issues/24), [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25) | The gaps the policy report names: `bind`, the copies of user memory, the descriptors open before the install, the log of denials, and the same tables on a kernel with Landlock ABI 10. |
-| **v0.5 An agent that finishes** | [#14](https://github.com/NicolasBecasAzagra/Rabbit/issues/14), [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) | A checkpoint that closes the conversation (done, on one task), and the tools that need a writable file system: `write_file` and `list_dir`. |
+| **v0.5 An agent that finishes** | [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) | The agent finishes one task. The tools that need a writable file system, `write_file` and `list_dir`, are left. |
 | **v0.6 Reach the world** | [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18), [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19) | The model context protocol, so the agent works with the clients people already have, and TLS, because almost every API people call is HTTPS. |
-| **v0.9 Real hardware** | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) | Every number so far comes from an emulator. A UEFI entry, a disk driver and a first boot on a named machine are what turn the kernel from an experiment into an operating system. |
-| **v0.10 Fast on the CPU** | [#29](https://github.com/NicolasBecasAzagra/Rabbit/issues/29), [#30](https://github.com/NicolasBecasAzagra/Rabbit/issues/30), [#31](https://github.com/NicolasBecasAzagra/Rabbit/issues/31) | SSE2 and AVX2 kernels for the Q8 and Q4 formats, checked bit for bit against the scalar path (written, tested and measured on KVM on one host: 2.8 to 5.6 times the scalar path, and a tie with mainline on the same path; AVX-512 is [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39)), the GGUF format and models of one billion parameters or more, which are the smallest that may finish the tasks of the agent (Qwen3-1.7B runs under KVM on one host, its weights copied into large pages and locked, and a probe in PyTorch on that host says it calls `done`: [the dataset](bench/results/qwen3-kvm/README.md)). |
-| **v0.11 The fair comparison** | [#32](https://github.com/NicolasBecasAzagra/Rabbit/issues/32), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) | The same weights on the same machine against llama.cpp over Linux, losses included, and a written stop rule if the operating system turns out not to be where the speed is. |
+| **v0.9 Real hardware** | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) | No physical machine has booted Rabbit. A UEFI entry (it boots under emulated firmware), a disk driver and a first boot on a named machine are what turn the experiment into an operating system. |
+| **v0.10 Fast on the CPU** | [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39) | Done: the SSE2 and AVX2 kernels of Q8 and Q4, the GGUF format and a model of 1.7 billion parameters under KVM ([the dataset](bench/results/qwen3-kvm/README.md)). AVX-512 waits for a machine that can run it. |
+| **v0.11 The fair comparison** | [#32](https://github.com/NicolasBecasAzagra/Rabbit/issues/32), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) | **Next.** The same weights on the same machine against llama.cpp over Linux, losses included. [The rig is ready](bench/compare/README.md) and has not run on a host yet. A written rule stops the claim of speed if the operating system is not where the speed is. |
 | **v0.12 One accelerator** | [#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34), [#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35) | Most of the speed of local inference is in the accelerator. One is chosen with a written go or no-go before any driver code. |
 | **v1.0 The standard** | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36), [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37), [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) | A bootable image, the API the clients already speak and a hardware matrix that lists only tested machines. |
 | **Deferred** | [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16) | Processes, signals, dynamic linking and a shell test suite: named so they are not lost. |
