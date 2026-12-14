@@ -29,9 +29,14 @@
 //! `EACCES` and did not refuse the second. A guest with no network card cannot
 //! run the checks that need a socket, so it prints `POLICY ENFORCE SKIP no-nic`
 //! instead, and a check that fails prints `POLICY ENFORCE FAIL` and exits 1.
+//!
+//! Last it starts threads and prints the processors they ran on, as
+//! `SMP USER cpus={..}`. The threads are made with `clone` directly: not all the
+//! flags the standard library passes for a thread are implemented.
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rabbit_policy::{Capabilities, Capability, Endpoint, Policy, Protocol, MAX_ENCODED_LEN};
 
@@ -42,6 +47,15 @@ const SYS_SOCKET: i64 = 41;
 const SYS_CONNECT: i64 = 42;
 const SYS_SENDTO: i64 = 44;
 const SYS_NEWFSTATAT: i64 = 262;
+const SYS_CLONE: i64 = 56;
+const SYS_EXIT: i64 = 60;
+const SYS_FUTEX: i64 = 202;
+const SYS_GETCPU: i64 = 309;
+const FUTEX_WAIT: usize = 0;
+/// `CLONE_VM`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SIGHAND`, `CLONE_THREAD`,
+/// `CLONE_SYSVSEM` and `CLONE_CHILD_CLEARTID`.
+const THREAD_FLAGS: u64 = 0x0025_0f00;
+const THREAD_STACK: usize = 16 * PAGE;
 /// `EPERM`, negated as the kernel returns it.
 const EPERM: i64 = -1;
 /// `EACCES`, negated as the kernel returns it.
@@ -497,6 +511,114 @@ fn enforcement() -> (Vec<(&'static str, i64, bool)>, bool) {
     (results, linked)
 }
 
+extern "C" {
+    /// `clone` that runs `entry(argument)` on the new stack in the child.
+    fn rabbit_clone(
+        flags: u64,
+        stack_top: u64,
+        entry: extern "C" fn(usize) -> !,
+        argument: usize,
+        child_tid: *mut u32,
+    ) -> i64;
+}
+
+std::arch::global_asm!(
+    r#"
+    .text
+    .global rabbit_clone
+    .type rabbit_clone, @function
+rabbit_clone:
+    pushq %r12
+    pushq %r13
+    movq %rdx, %r12            /* entry */
+    movq %rcx, %r13            /* argument */
+    movq %r8, %r10             /* child_tid */
+    xorl %r8d, %r8d            /* tls */
+    xorl %edx, %edx            /* parent_tid */
+    movl ${clone}, %eax
+    syscall
+    testq %rax, %rax
+    jne 1f
+    movq %r13, %rdi
+    andq $-16, %rsp
+    callq *%r12
+    ud2
+1:
+    popq %r13
+    popq %r12
+    ret
+"#,
+    clone = const SYS_CLONE,
+    options(att_syntax)
+);
+
+/// Start a thread. The word returned turns zero when the thread has exited.
+///
+/// The thread shares the thread local storage of its parent, so `entry` must
+/// not print or allocate.
+fn spawn(entry: extern "C" fn(usize) -> !, argument: usize) -> Option<&'static AtomicU32> {
+    let stack = usize::try_from(map(0, THREAD_STACK, 0)).ok()?;
+    let done: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(1)));
+    let top = (stack + THREAD_STACK) as u64;
+    // SAFETY: the stack is a fresh mapping that nothing else uses, and the word
+    // lives as long as the program.
+    let child = unsafe { rabbit_clone(THREAD_FLAGS, top, entry, argument, done.as_ptr()) };
+    (child > 0).then_some(done)
+}
+
+fn exit_thread() -> ! {
+    loop {
+        // SAFETY: the call takes no pointer and ends the thread.
+        unsafe { syscall(SYS_EXIT, [0; 6]) };
+    }
+}
+
+/// Sleep while `word` holds `expected`.
+fn futex_wait(word: &AtomicU32, expected: u32) {
+    let address = word.as_ptr() as usize;
+    // SAFETY: the call reads the word, which is valid for the whole program.
+    unsafe { syscall(SYS_FUTEX, [address, FUTEX_WAIT, expected as usize, 0, 0, 0]) };
+}
+
+/// Wait for a thread that [`spawn`] started.
+fn join(done: &AtomicU32) {
+    while done.load(Ordering::Acquire) != 0 {
+        futex_wait(done, 1);
+    }
+}
+
+/// Processors the threads of [`thread_processors`] ran on, one bit each.
+static CPUS: AtomicU64 = AtomicU64::new(0);
+/// Set when `getcpu` did not answer.
+const CPU_UNKNOWN: u32 = 63;
+
+extern "C" fn report_cpu(_argument: usize) -> ! {
+    let mut cpu = CPU_UNKNOWN;
+    let address = &mut cpu as *mut u32 as usize;
+    // SAFETY: the call writes the four bytes of `cpu`, which is valid.
+    if unsafe { syscall(SYS_GETCPU, [address, 0, 0, 0, 0, 0]) } != 0 {
+        cpu = CPU_UNKNOWN;
+    }
+    CPUS.fetch_or(1 << cpu.min(CPU_UNKNOWN), Ordering::AcqRel);
+    exit_thread()
+}
+
+/// The set of processors that four threads ran on.
+fn thread_processors() -> Option<String> {
+    let mut threads = Vec::new();
+    for _ in 0..4 {
+        threads.push(spawn(report_cpu, 0)?);
+    }
+    threads.iter().for_each(|done| join(done));
+    let set = CPUS.load(Ordering::Acquire);
+    (set != 0 && set & (1 << CPU_UNKNOWN) == 0).then_some(())?;
+    let names: Vec<String> = (0..CPU_UNKNOWN)
+        .filter(|cpu| set & (1 << cpu) != 0)
+        .map(|cpu| cpu.to_string())
+        .collect();
+    Some(names.join(","))
+}
+
 fn main() {
     println!("Hello from Rabbit userland");
 
@@ -577,6 +699,14 @@ fn main() {
         println!("POLICY ENFORCE OK {}", values.join(" "));
     } else {
         println!("POLICY ENFORCE SKIP no-nic");
+    }
+
+    match thread_processors() {
+        Some(set) => println!("SMP USER cpus={{{set}}}"),
+        None => {
+            println!("SMP USER FAIL cpus");
+            std::process::exit(1);
+        }
     }
     std::process::exit(0);
 }

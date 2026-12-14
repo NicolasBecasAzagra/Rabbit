@@ -37,7 +37,8 @@ munlock 150             prctl 157               arch_prctl 158          gettid 1
 futex 202               sched_getaffinity 204   set_tid_address 218     clock_gettime 228
 clock_nanosleep 230     exit_group 231          tgkill 234              openat 257
 newfstatat 262          set_robust_list 273     dup3 292                pipe2 293
-prlimit64 302           getrandom 318           membarrier 324         rseq 334
+prlimit64 302           getcpu 309              getrandom 318          membarrier 324
+rseq 334
 ```
 
 Not implemented yet, and they return `-ENOSYS`: `readlink` 89, `getdents64`

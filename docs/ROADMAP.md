@@ -11,7 +11,7 @@ data, and a loss is published like a win. There are no dates.
 
 | | today |
 |---|---|
-| the kernel | boots in virtual machines, runs Linux binaries with 59 system calls |
+| the kernel | boots in virtual machines, runs Linux binaries with 60 system calls |
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
 | speed against llama.cpp on Linux | **slower**: writes at 0.55x and reads the prompt at 0.20x, SmolLM2-135M, one thread ([data](../bench/results/compare-kvm/README.md)) |

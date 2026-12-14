@@ -150,7 +150,7 @@ export const milestones: Milestone[] = [
   {
     id: 'M4',
     name: 'Userspace',
-    delivers: 'Ring 3, SYSCALL/SYSRET, ELF64 loader, 59 Linux system calls.',
+    delivers: 'Ring 3, SYSCALL/SYSRET, ELF64 loader, 60 Linux system calls.',
     state: 'done',
     exit: 'A statically linked hello prints and exits 0; the system calls return the same values as Linux.',
     verification: 'Golden log plus a diff against mainline.',

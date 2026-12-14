@@ -130,7 +130,7 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | M2b | The kernel reaches physical memory only through the direct map | done |
 | M2c | Frame metadata carved out of the memory it describes, 32 GiB of guests | done |
 | M3 | Kernel threads, preemptive round robin scheduler, interrupt safe locks | done |
-| M4 | Ring 3, `SYSCALL`/`SYSRET`, ELF64 loader, 59 Linux system calls | done |
+| M4 | Ring 3, `SYSCALL`/`SYSRET`, ELF64 loader, 60 Linux system calls | done |
 | M4b | A real userland: a standard library program running unmodified | done |
 | M4c | Demand paging for anonymous mappings | done |
 | M8 | Benchmark rig, seventeen measurements, the comparison published with its raw data | done |

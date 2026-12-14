@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-smp test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -619,6 +619,27 @@ run-smp: build
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
 	if [ $$status -eq 33 ]; then \
 		echo "boot OK with $(SMP) processors (QEMU exit status 33)"; \
+	else \
+		echo "unexpected QEMU exit status $$status"; exit $$status; \
+	fi
+
+# The user program from an initramfs on several processors, each one emulated on
+# a host thread of its own, so the processors run at the same time.
+SMP_USER_DIR := $(TARGET_DIR)/smp-user
+
+run-smp-user: build
+	@rm -rf $(SMP_USER_DIR) && mkdir -p $(SMP_USER_DIR)/extra
+	@head -c 8388608 /dev/urandom > $(SMP_USER_DIR)/extra/large
+	@TMPDIR=$(SMP_USER_DIR) EXTRA_DIR=$(SMP_USER_DIR)/extra \
+		sh bench/mkinitramfs.sh $(SMP_USER_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(QEMU) -M q35 -cpu Skylake-Client -smp $(SMP) -accel tcg,thread=multi \
+		-m $(or $(QEMU_MEM),512M) \
+		-kernel $(KERNEL) -initrd $(SMP_USER_DIR)/initramfs.cpio \
+		-display none -monitor none -no-reboot \
+		-serial stdio \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	if [ $$status -eq 33 ]; then \
+		echo "boot OK with $(SMP) processors and the userland (QEMU exit status 33)"; \
 	else \
 		echo "unexpected QEMU exit status $$status"; exit $$status; \
 	fi
