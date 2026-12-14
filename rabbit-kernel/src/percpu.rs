@@ -127,10 +127,22 @@ impl PerCpu {
     /// Record that a thread left this processor.
     ///
     /// The slot is written before the index is published, so a reader that
-    /// sees the index also sees the thread.
+    /// sees the index also sees the thread. A slot that was not consumed is
+    /// never overwritten: the thread in it would keep its `on_cpu` for ever, so
+    /// the kernel stops with a report.
     pub fn record_departure(&self, thread: usize) {
         let head = self.depart_head.load(Ordering::Relaxed);
-        self.departed[head % DEPARTED_SLOTS].store(thread, Ordering::Release);
+        let slot = &self.departed[head % DEPARTED_SLOTS];
+        if slot.load(Ordering::Acquire) != NO_THREAD {
+            crate::kprintln!(
+                "Rabbit: scheduler FAILED: the departure ring of cpu {} is full at thread {}",
+                self.index,
+                thread
+            );
+            crate::console::console().flush();
+            crate::debug_exit::exit(crate::debug_exit::EXIT_SCHEDULER_FAILED);
+        }
+        slot.store(thread, Ordering::Release);
         self.depart_head.store(head + 1, Ordering::Release);
     }
 

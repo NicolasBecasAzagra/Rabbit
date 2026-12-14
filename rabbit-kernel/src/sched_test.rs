@@ -22,6 +22,11 @@
 //!
 //! Both pairs run at [`Priority::HIGHEST`] so the boot thread parks out of the
 //! rotation: the numbers then describe the policy, not the test harness.
+//!
+//! ## Burst
+//!
+//! Threads that start one after another on an application processor, more of
+//! them than its departure ring holds. Every slot has to be reclaimed.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -29,6 +34,7 @@ use rabbit_arch::cpu;
 use rabbit_sched::{Priority, ThreadState};
 
 use crate::clock;
+use crate::percpu;
 use crate::pit;
 use crate::sched;
 use crate::sync;
@@ -72,9 +78,79 @@ static SLICE_SEEN: [AtomicBool; SLICE_ITERATIONS] =
 static SLICE_DONE: AtomicBool = AtomicBool::new(false);
 static SLICE_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Run both measurements. Returns `false` when an assertion fails.
+/// Run both measurements and the checks. Returns `false` when an assertion fails.
 pub fn run() -> bool {
-    wakeup_test() && slice_test() && vector_test()
+    wakeup_test() && slice_test() && vector_test() && burst_test()
+}
+
+/// Threads of the burst.
+const BURST_THREADS: usize = 24;
+
+static BURST_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// Start a burst of short threads on an application processor and check that
+/// every slot of the thread table comes back.
+///
+/// The first thread holds the processor until the others are queued, so they
+/// all start one after another and no thread that was switched out runs between
+/// them.
+fn burst_test() -> bool {
+    let Some(target) = (1..percpu::MAX_CPUS).find(|index| online(*index)) else {
+        crate::kprintln!("SCHED burst SKIP one-processor");
+        return true;
+    };
+    let finished_before = sched::finished_threads();
+    let mut ids = [usize::MAX; BURST_THREADS];
+    for (position, slot) in ids.iter_mut().enumerate() {
+        let spawned = if position == 0 {
+            sched::spawn_on_cpu(target, "gate", burst_gate, Priority::HIGHEST)
+        } else {
+            sched::spawn_on_cpu(target, "burst", burst_thread, Priority::DEFAULT)
+        };
+        let Ok(id) = spawned else {
+            crate::kprintln!("SCHED burst FAILED: cannot create thread {}", position);
+            return false;
+        };
+        *slot = id;
+    }
+    BURST_RELEASE.store(true, Ordering::Release);
+    if !wait_for_threads(finished_before, BURST_THREADS) {
+        crate::kprintln!("SCHED burst FAILED: the threads did not finish");
+        return false;
+    }
+
+    // A slot comes back once its processor has switched away from the thread.
+    let deadline = pit::ticks() + TEST_TIMEOUT_TICKS;
+    loop {
+        thread::reclaim_finished();
+        let left = ids
+            .iter()
+            .filter(|id| thread::state(**id).is_some())
+            .count();
+        if left == 0 {
+            break;
+        }
+        if pit::ticks() >= deadline {
+            crate::kprintln!("SCHED burst FAILED: {} slots were not reclaimed", left);
+            return false;
+        }
+        cpu::hlt();
+    }
+    crate::kprintln!("SCHED burst OK threads={} cpu={}", BURST_THREADS, target);
+    true
+}
+
+fn burst_gate(_name: &'static str) {
+    while !BURST_RELEASE.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+}
+
+fn burst_thread(_name: &'static str) {}
+
+/// `true` when processor `index` takes threads.
+fn online(index: usize) -> bool {
+    percpu::get(index).is_some_and(|processor| processor.online.load(Ordering::Acquire))
 }
 
 /// Vector register rounds each thread of the isolation test runs.

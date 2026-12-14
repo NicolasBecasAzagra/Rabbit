@@ -512,6 +512,7 @@ jobs:
           for cpu in 1 2 3; do
             grep -q "SMP syscall msrs cpu=$cpu OK" smp.log
           done
+          grep -q "SCHED burst OK threads=24 cpu=1" smp.log
 
       - name: Install the UEFI firmware
         run: sudo apt-get install -y ovmf
@@ -709,6 +710,7 @@ jobs:
           for cpu in 1 2 3; do
             grep -qxF "SMP syscall msrs cpu=$cpu OK" smp-user-boot.log
           done
+          grep -qxF "SCHED burst OK threads=24 cpu=1" smp-user-boot.log
           grep -qxF "VM FILE OK" smp-user-boot.log
           grep -qxF "VM LARGE OK" smp-user-boot.log
           # The threads of a program stay on the processor of their parent.
