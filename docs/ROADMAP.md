@@ -38,7 +38,7 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | done | Find why the scheduler lost a thread once: the boot check, not the scheduler | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55) |
 | done | Run the threads of a program on every processor | [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56) |
 | done | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
-| 4 | Use every processor in our runtime | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
+| 4 | Use every processor in our runtime: built, same tokens under emulation, **the gain is not measured** | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
 | 5 | Integer kernels and a batched prompt in our runtime | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
 | 6 | Measure where the kernel helps and where it does not | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
 

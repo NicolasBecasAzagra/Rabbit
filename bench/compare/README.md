@@ -9,6 +9,7 @@ result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 | config | kernel | runtime | threads | load |
 |---|---|---|---|---|
 | `rabbit` | Rabbit | `rabbit-infer` | 1 | maps and locks the weights |
+| `rabbit-tN` | Rabbit | `rabbit-infer` | one per processor | maps and locks the weights |
 | `llama-t1-mlock` | mainline | llama.cpp | 1 | `mmap+mlock` |
 | `llama-tN-mlock` | mainline | llama.cpp | one per processor | `mmap+mlock` |
 | `llama-tN-default` | mainline | llama.cpp | one per processor | the default of llama.cpp |
@@ -22,7 +23,9 @@ The model is SmolLM2-135M in `Q8_0`, the prompt is the eight prompts of
 These are differences of the runtimes, not of the kernels, so a row does not
 measure an operating system alone (that is issue 33):
 
-* Rabbit runs on one thread. The rows with more threads are published next to it.
+* `rabbit-infer` shares only the rows of each matrix product between its
+  threads; llama.cpp also splits the rest of its graph. A `rabbit-tN` row does
+  not count unless it writes the tokens of `rabbit`.
 * Rabbit reads the prompt one token at a time; llama.cpp reads it in batches.
 * llama.cpp quantizes the activations before it multiplies; Rabbit keeps them in
   `float32`. So the tokens can differ, and `agree_prefix` says how many of the
