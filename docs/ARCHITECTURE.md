@@ -194,10 +194,10 @@ numbers are tokens per second and the time to the first token.
 
 **The runtime** (`rabbit-infer`) reads a model in the `safetensors` format,
 maps it through the file system of the initramfs, and generates tokens. When it
-pins the weights, each whole 2 MiB block of them is copied once into a large
-page while enough memory is free, so a copied file takes twice its memory; a
-small model stays on the pages of the archive. The published figures were
-measured before this change. The runtime runs a Llama style forward pass:
+pins the weights, a large page maps each 2 MiB chunk in place where the
+initramfs holds it on a 2 MiB boundary; otherwise the chunk is copied once while
+enough memory is free, and a copied file takes twice its memory. The published
+figures were measured before large pages in place. The runtime runs a Llama style forward pass:
 RMSNorm, rotary embeddings, grouped query attention, the gated feed forward
 block, a key value cache and greedy sampling. It has no dependency outside the
 standard library, and the vocabulary and the configuration are read from the
@@ -452,11 +452,13 @@ crate with one function does not exist yet.
     so pinned large pages stop below 4 GiB.
   - `mlock` maps a file where the archive holds it, with 4 KiB pages. The
     inference runtime wants large pages, so it first reads one byte of every
-    2 MiB block of the weights, and each read copies its block into a large
-    page. The weights then take twice their size in memory: the initramfs keeps
-    the original for the whole boot. A copy is refused when it would leave less
-    than 256 MiB free, and that block stays on the 4 KiB pages of the archive.
-    So does a model with no whole 2 MiB block inside its mapping.
+    2 MiB block of the weights, and each read maps a large page over its block.
+    Where the archive holds the block on a 2 MiB boundary, the page names the
+    archive and nothing is copied. Otherwise the block is copied, and the copied
+    weights take twice their size in memory: the initramfs keeps the original
+    for the whole boot. A copy is refused when it would leave less than 256 MiB
+    free, and that block stays on the 4 KiB pages of the archive. So does a
+    model with no whole 2 MiB block inside its mapping.
   - `mlock2`, with ranges instead of lengths, is not implemented.
   - Pinning faults the pages in, so the cost of the promise is paid when the
     range is pinned. That cost is visible in the time to the first token, and

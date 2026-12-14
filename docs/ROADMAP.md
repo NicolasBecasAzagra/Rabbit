@@ -23,9 +23,9 @@ weights are mapped, large pages, a scheduler that does not disturb the
 thread that decodes, the time to the first token from a cold boot, and idle
 power. The roadmap measures those, and it has a stop rule (see the end).
 
-Today large pages for the weights cost a second copy: each whole 2 MiB block is
-copied once while enough memory is free, and a small model stays on the pages of
-the archive. The figures above were measured before this change.
+Large pages for the weights need no second copy where the initramfs holds them
+on a 2 MiB boundary; otherwise each block is copied once while enough memory is
+free. The figures above were measured before large pages in place.
 
 ## The ladder
 

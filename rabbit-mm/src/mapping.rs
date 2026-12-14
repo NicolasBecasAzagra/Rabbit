@@ -30,9 +30,9 @@ pub enum MappingKind {
     /// `physical` is the physical address of the first byte of the file data
     /// and `offset` is the file offset the mapping starts at. Both are needed
     /// because the archive lives in reserved physical memory and a 4 KiB fault
-    /// maps the page that already holds the bytes. A 2 MiB fault copies the
-    /// range into an aligned block first, because the archive is not aligned to
-    /// a large page.
+    /// maps the page that already holds the bytes. A 2 MiB fault maps the
+    /// archive too where it holds the range on a large page boundary, and
+    /// otherwise copies the range into an aligned block.
     File { physical: u64, offset: u64 },
 }
 
@@ -51,8 +51,8 @@ pub struct Mapping {
     ///
     /// It is a hint: the fault handler still falls back to a 4 KiB page when
     /// the address is not aligned or when the block cannot be allocated. For a
-    /// file mapping the block holds a copy of the file data, because the
-    /// archive is not aligned to 2 MiB.
+    /// file mapping the large page is the archive itself where it is aligned to
+    /// 2 MiB, and a block that holds a copy of the file data otherwise.
     pub huge: bool,
 }
 
