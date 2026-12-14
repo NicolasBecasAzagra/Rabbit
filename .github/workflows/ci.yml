@@ -154,6 +154,8 @@ jobs:
           grep -q "MM DIRECTMAP OK" serial-clean.log
           grep -q "\[mem\] RAM" serial-clean.log
           grep -q "MEM OK" serial-clean.log
+          # A clock that did not calibrate reads 0 MHz and counts in ticks.
+          grep -qE "\[time\] TSC [1-9][0-9]* MHz" serial-clean.log
           grep -q "HEAP OK 10000" serial-clean.log
           # The user program prints through the write system call and exits
           # through exit_group; the kernel reports the status it received.
