@@ -11,10 +11,11 @@ data, and a loss is published like a win. There are no dates.
 
 | | today |
 |---|---|
-| the kernel | boots in virtual machines, runs Linux binaries with 60 system calls |
+| the kernel | boots in virtual machines, runs static Linux binaries, llama.cpp among them |
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
-| speed against llama.cpp on Linux | **slower**: writes at 0.55x and reads the prompt at 0.20x, SmolLM2-135M, one thread ([data](../bench/results/compare-kvm/README.md)) |
+| llama.cpp on Rabbit | the same tokens as on Linux, checked under emulation ([how](../bench/compare/README.md#the-same-binary-on-rabbit)); **its speed is not measured** |
+| our runtime against llama.cpp on Linux | **slower**: writes at 0.55x and reads the prompt at 0.20x, SmolLM2-135M, one thread ([data](../bench/results/compare-kvm/README.md)) |
 | processors | the threads of a program run on every processor the kernel starts; checked under emulation, **the speed gain is not measured** |
 | physical machine, accelerator | none |
 
@@ -36,7 +37,7 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 |---|---|---|
 | done | Find why the scheduler lost a thread once: the boot check, not the scheduler | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55) |
 | done | Run the threads of a program on every processor | [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56) |
-| 3 | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
+| done | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
 | 4 | Use every processor in our runtime | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
 | 5 | Integer kernels and a batched prompt in our runtime | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
 | 6 | Measure where the kernel helps and where it does not | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |

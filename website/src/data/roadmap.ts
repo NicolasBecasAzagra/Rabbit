@@ -17,7 +17,7 @@ export const roadmapSteps: RoadmapStep[] = [
     work: [
       { text: 'Done: a boot check that reported a thread as lost', issues: [55] },
       { text: 'Done: one program can use every processor', issues: [56] },
-      { text: 'Run llama.cpp itself on Rabbit', issues: [57] },
+      { text: 'Done: llama.cpp itself runs on Rabbit', issues: [57] },
       { text: 'Make our own program use every processor, then faster arithmetic', issues: [58, 59] },
       { text: 'Measure where the kernel helps and where it does not', issues: [33] },
     ],

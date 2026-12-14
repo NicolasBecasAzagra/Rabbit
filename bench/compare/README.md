@@ -66,6 +66,41 @@ powers it off.
 `CORES` picks the host cores as a comma list (default `2,3`, so the guest has two processors) and
 `RUNS` the boots per configuration (default 5).
 
+## The same binary on Rabbit
+
+The `llama-bench.elf` of `prepare-llama.sh`, unchanged, also runs as the program
+of Rabbit (issue 57). Its arguments go after `--` on the kernel command line, as
+on Linux:
+
+```sh
+qemu-system-x86_64 ... -kernel rabbit-kernel -initrd llama.cpio -append "-- 2 mmap"
+```
+
+`same_tokens.py` boots it with 1, 2 and 4 threads, one load mode each, and asks
+for the 64 tokens the same binary writes as a process on Linux. The workflow runs
+it under TCG with the synthetic model and with SmolLM2-135M `Q8_0`. An emulator
+says nothing about speed, and it has not been measured under KVM.
+
+What the binary asked for that Rabbit did not serve:
+
+| asked for | before | now |
+|---|---|---|
+| arguments | only the program name | the words after `--` |
+| registers at entry | `rdx` held the stack, which glibc calls at exit | all zero |
+| `openat` with `AT_FDCWD` as a 32 bit value | refused | served |
+| `mmap` of a whole file whose size is not a multiple of a page | `EINVAL` | the last page is a copy with zeros after the end |
+| `clone` with `CLONE_PARENT_SETTID` | `EINVAL` | served |
+| `clone3` | unimplemented | `ENOSYS`, and glibc uses `clone` |
+| `fadvise64`, `sync` | unimplemented | 0, there is nothing to do |
+| `reboot` | unimplemented | `EPERM` |
+| `readlinkat` | unimplemented | `ENOSYS` |
+| `rseq` | 0, without keeping the area | `ENOSYS` |
+| `set_tid_address` | always 1 | the thread identifier |
+
+It also looks for `/proc/cpuinfo` and `/proc/self/status`, which do not exist on
+Rabbit, and goes on without them. `maxrss_kb` is 0 there, because `getrusage`
+reports zeros.
+
 ## Before publishing
 
 * Every boot that did not count stays in `runs.csv`; say why it failed.
