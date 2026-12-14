@@ -38,7 +38,7 @@ pub fn init() -> u64 {
     let mut shortest: Option<(u64, u64)> = None;
     for _ in 0..CALIBRATION_WAITS {
         let Some((start, end)) = pit::timed(cpu::read_tsc) else {
-            return 0;
+            continue;
         };
         let cycles = end.wrapping_sub(start);
         if shortest.is_none_or(|(_, best)| cycles < best) {
