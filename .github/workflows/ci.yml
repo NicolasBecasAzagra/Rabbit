@@ -655,8 +655,12 @@ jobs:
 
       - name: Boot the user program from the initramfs
         run: |
-          # The check of the user program on a file mapping needs a file, so
-          # the program boots here from an archive that holds it.
+          # The checks of the user program on a file mapping need a file, so
+          # the program boots here from an archive that holds it. The check of
+          # large pages also needs a file of 6 MiB or more at /large.
+          mkdir "$RUNNER_TEMP/userland-extra"
+          head -c 8388608 /dev/urandom > "$RUNNER_TEMP/userland-extra/large"
+          EXTRA_DIR="$RUNNER_TEMP/userland-extra" \
           sh bench/mkinitramfs.sh "$RUNNER_TEMP/userland.cpio" \
             rabbit-userland/rabbit-userland.elf
           set +e
@@ -673,6 +677,7 @@ jobs:
           test "$status" -eq 33
           tr -d '\r' < userland.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > userland-boot.log
           grep -qxF "VM FILE OK" userland-boot.log
+          grep -qxF "VM LARGE OK" userland-boot.log
           grep -qxF "USER OK exit=0" userland-boot.log
 
       - name: Boot the inference runtime in the guest
