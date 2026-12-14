@@ -622,7 +622,9 @@ fn wait_until_finished(total: usize, ticks: u64) -> bool {
     let deadline = pit::ticks() + ticks;
     while sched::finished_threads() < total {
         if pit::ticks() >= deadline {
-            return false;
+            // The threads can run, and finish, between the check of the loop
+            // and this one, so the count is read again.
+            return sched::finished_threads() >= total;
         }
         cpu::hlt();
     }
