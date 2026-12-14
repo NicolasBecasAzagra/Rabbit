@@ -52,7 +52,7 @@ Values live in `website/src/styles/global.css`; `website/scripts/contrast-check.
 - **Cobalt** #2B47F5: actions, links, focus, the ears.
 - **Teal** #007A6E: ahead, works, allowed. Text only on page, surface or its soft tint.
 - **Orange** #C4400F: behind, fails, blocked. Same rule.
-- Dark mode is the same system on a deep navy page, with lighter cobalt, teal and orange.
+- There is no dark mode: the owner chose the light palette, and the site shows it whatever the system theme. Code blocks and the navy slabs stay dark.
 
 **The Not By Colour Rule.** A state always has a word and a drawn sign (triangle up or down, equals, check, cross, diamond, or one of the three squares: solid, hollow, hatched). Colour only helps to scan.
 

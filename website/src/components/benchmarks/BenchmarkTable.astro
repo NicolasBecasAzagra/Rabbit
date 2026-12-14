@@ -84,11 +84,6 @@ const grouped = benchmarks.reduce<Record<string, typeof benchmarks>>((acc, b) =>
     font-weight: var(--font-medium);
   }
 
-  @media (prefers-color-scheme: dark) {
-    .section-eyebrow {
-      color: var(--accent-on-dark);
-    }
-  }
 
   .section-header h2 {
     margin-block-end: var(--space-sm);
@@ -175,11 +170,6 @@ const grouped = benchmarks.reduce<Record<string, typeof benchmarks>>((acc, b) =>
     font-weight: var(--font-medium);
   }
 
-  @media (prefers-color-scheme: dark) {
-    .value.highlight {
-      color: var(--accent-on-dark);
-    }
-  }
 
   .sr-only {
     position: absolute;
