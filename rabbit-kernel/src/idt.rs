@@ -5,6 +5,8 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 
 use rabbit_arch::cpu;
+use rabbit_elf::USER_SPACE_END;
+use rabbit_mm::paging::PAGE_SIZE;
 
 use crate::gdt::{CODE_SELECTOR, DOUBLE_FAULT_IST};
 use crate::lapic;
@@ -297,13 +299,28 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
 /// Report a page fault the kernel cannot resolve and stop.
 ///
 /// A fault from ring 3 stops the user program with the faulting address from
-/// CR2; a fault from the kernel is a kernel bug, because the kernel half and
-/// the direct map are fully mapped. Both paths print a reason and never return.
+/// CR2. So does a fault of the kernel on a user address: a system call checks a
+/// buffer before it copies, and another thread of the program can unmap it in
+/// between. Any other fault from the kernel is a kernel bug, because the kernel
+/// half and the direct map are fully mapped. Every path prints a reason and
+/// never returns.
 #[cold]
 fn fatal_page_fault(frame: &InterruptFrame, address: u64, outcome: PageFaultOutcome) -> ! {
     if frame.cs & 3 == 3 {
         crate::kprintln!(
             "Rabbit: user program FAILED: page fault at 0x{:016x}: {} (RIP=0x{:016x})",
+            address,
+            outcome.describe(),
+            frame.rip
+        );
+        crate::console::console().flush();
+        crate::debug_exit::exit(crate::debug_exit::EXIT_USER_FAILED);
+    }
+
+    // The null page stays a kernel bug: no program can map it.
+    if (PAGE_SIZE..USER_SPACE_END).contains(&address) {
+        crate::kprintln!(
+            "Rabbit: user program FAILED: kernel access to unmapped user memory at 0x{:016x}: {} (RIP=0x{:016x})",
             address,
             outcome.describe(),
             frame.rip

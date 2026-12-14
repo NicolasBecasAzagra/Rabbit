@@ -628,11 +628,15 @@ run-smp: build
 SMP_USER_DIR := $(TARGET_DIR)/smp-user
 
 # It boots once for each way the program ends while threads of it are running,
-# named by the file /exit of the archive.
+# named by the file /exit of the archive. In the last one a thread unmaps memory
+# that a call of another one is using, and the kernel has to end the program,
+# which QEMU reports as status 41.
+SMP_USER_FAULT := user program FAILED: kernel access to unmapped user memory
+
 run-smp-user: build
 	@rm -rf $(SMP_USER_DIR) && mkdir -p $(SMP_USER_DIR)/extra
 	@head -c 8388608 /dev/urandom > $(SMP_USER_DIR)/extra/large
-	@for mode in join main spin; do \
+	@for mode in join main spin unmapped; do \
 		echo "$$mode" > $(SMP_USER_DIR)/extra/exit; \
 		TMPDIR=$(SMP_USER_DIR) EXTRA_DIR=$(SMP_USER_DIR)/extra \
 			sh bench/mkinitramfs.sh $(SMP_USER_DIR)/initramfs.cpio $(USERLAND_ELF) || exit 1; \
@@ -640,12 +644,19 @@ run-smp-user: build
 			-m $(or $(QEMU_MEM),512M) \
 			-kernel $(KERNEL) -initrd $(SMP_USER_DIR)/initramfs.cpio \
 			-display none -monitor none -no-reboot \
-			-serial stdio \
+			-serial file:$(SMP_USER_DIR)/serial.log \
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
-		if [ $$status -ne 33 ]; then \
+		cat $(SMP_USER_DIR)/serial.log; \
+		expected=33; \
+		if [ $$mode = unmapped ]; then \
+			expected=41; \
+			grep -q '$(SMP_USER_FAULT)' $(SMP_USER_DIR)/serial.log || \
+				{ echo "no line with: $(SMP_USER_FAULT)"; exit 1; }; \
+		fi; \
+		if [ $$status -ne $$expected ]; then \
 			echo "unexpected QEMU exit status $$status with exit mode $$mode"; exit 1; \
 		fi; \
-		echo "boot OK with $(SMP) processors and the userland, exit mode $$mode (QEMU exit status 33)"; \
+		echo "boot OK with $(SMP) processors and the userland, exit mode $$mode (QEMU exit status $$status)"; \
 	done
 
 run: build

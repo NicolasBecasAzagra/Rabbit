@@ -739,6 +739,26 @@ jobs:
             grep -qxF "[user] threads running at return: 0" smp-user-boot.log
             grep -qxF "USER OK exit=0" smp-user-boot.log
           done
+          # A thread unmaps memory that a call of another one is using. The
+          # kernel ends the program instead of halting, with status 41.
+          echo unmapped > "$RUNNER_TEMP/userland-extra/exit"
+          EXTRA_DIR="$RUNNER_TEMP/userland-extra" \
+          sh bench/mkinitramfs.sh "$RUNNER_TEMP/smp-user.cpio" \
+            rabbit-userland/rabbit-userland.elf
+          set +e
+          timeout 120 qemu-system-x86_64 -M q35 -cpu Skylake-Client -smp 4 \
+            -accel tcg,thread=multi -m 512M \
+            -kernel "$(make -s print-kernel-path)" \
+            -initrd "$RUNNER_TEMP/smp-user.cpio" \
+            -display none -monitor none -no-reboot \
+            -serial file:smp-user.log \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          status=$?
+          echo "QEMU exit status: $status"
+          set -e
+          cat smp-user.log
+          test "$status" -eq 41
+          grep -qF "user program FAILED: kernel access to unmapped user memory" smp-user.log
 
       - name: Boot the inference runtime in the guest
         run: |
