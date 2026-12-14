@@ -129,8 +129,9 @@ jobs:
           set +e
           # A broken kernel would hang here forever, so the boot is bounded.
           # The card gives the user program a socket, which the checks of its
-          # capability policy on connect and sendto need.
-          timeout 60 qemu-system-x86_64 -M q35 -m 512M \
+          # capability policy on connect and sendto need. Nothing answers the
+          # datagram of the kernel here, so it waits for its limit first.
+          timeout 120 qemu-system-x86_64 -M q35 -m 512M \
             -kernel "$(make -s print-kernel-path)" \
             -display none -monitor none -no-reboot \
             -serial file:serial.log \
