@@ -4,7 +4,9 @@
 
 import unittest
 
-from compare import agreement, configurations, parse_log, summarize, table
+from compare import (
+    agreement, configurations, parse_log, rabbit_config, summarize, table,
+)
 
 RABBIT = """[    0.000000] [time] TSC 3593 MHz\r
 INFER prompt=10 tokens source=config
@@ -70,7 +72,11 @@ class TableTest(unittest.TestCase):
     def test_rows_and_agreement(self):
         self.assertEqual([name for name, _, _ in configurations(1)],
                          ["rabbit", "llama-t1-mlock", "llama-t1-default"])
-        self.assertEqual(len(configurations(4)), 4)
+        self.assertEqual([name for name, _, _ in configurations(4)],
+                         ["rabbit", "rabbit-t4", "llama-t1-mlock", "llama-t4-mlock",
+                          "llama-t4-default"])
+        self.assertEqual(rabbit_config([1], 2, ""), '{"prompt_ids": [1], "new_tokens": 2}')
+        self.assertIn('"threads": 4', rabbit_config([1], 2, "4"))
         self.assertEqual(agreement("1 2 3", "1 2 4"), 2)
 
 

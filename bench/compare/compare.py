@@ -52,11 +52,23 @@ METRICS = ["load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb"]
 
 def configurations(threads: int) -> list[tuple[str, str, str]]:
     """(name, kernel, arguments of init) for every row of the comparison."""
-    rows = [("rabbit", "rabbit", ""), ("llama-t1-mlock", "mainline", "1 mmap+mlock")]
+    rows = [("rabbit", "rabbit", "")]
+    if threads > 1:
+        # The arguments of a Rabbit row are the threads of its config.json.
+        rows.append((f"rabbit-t{threads}", "rabbit", str(threads)))
+    rows.append(("llama-t1-mlock", "mainline", "1 mmap+mlock"))
     if threads > 1:
         rows.append((f"llama-t{threads}-mlock", "mainline", f"{threads} mmap+mlock"))
     rows.append((f"llama-t{threads}-default", "mainline", f"{threads} auto"))
     return rows
+
+
+def rabbit_config(prompt: list[int], tokens: int, threads: str) -> str:
+    """The config.json of a Rabbit row; no threads means the default of one."""
+    config = {"prompt_ids": prompt, "new_tokens": tokens}
+    if threads:
+        config["threads"] = int(threads)
+    return json.dumps(config)
 
 
 def read_prompt(path: Path) -> list[int]:
@@ -224,20 +236,24 @@ def main(argv: list[str]) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     prompt = read_prompt(args.prompts)
     model = args.model_dir / "model.gguf"
-    rabbit_cpio = args.out / "rabbit.cpio"
+    configs = configurations(args.smp)
+    rabbit_cpios = {
+        name: args.out / f"{name}.cpio" for name, kernel, _ in configs if kernel == "rabbit"
+    }
     llama_cpio = args.out / "llama.cpio"
-    build_initramfs(rabbit_cpio, args.rabbit_elf, {
-        "model.gguf": model,
-        "vocab.json": args.model_dir / "vocab.json",
-        "config.json": json.dumps({"prompt_ids": prompt, "new_tokens": args.tokens}),
-    })
+    for name, kernel, threads in configs:
+        if kernel == "rabbit":
+            build_initramfs(rabbit_cpios[name], args.rabbit_elf, {
+                "model.gguf": model,
+                "vocab.json": args.model_dir / "vocab.json",
+                "config.json": rabbit_config(prompt, args.tokens, threads),
+            })
     build_initramfs(llama_cpio, args.llama, {
         "model.gguf": model,
         "bench.conf": "\n".join(["/model.gguf", str(args.tokens), *map(str, prompt)]) + "\n",
     })
 
     rows: list[dict[str, str]] = []
-    configs = configurations(args.smp)
     for run in range(1, args.runs + 1):
         for name, kernel, arguments in configs:
             log = args.out / f"{name}-{run}.serial.log"
@@ -248,7 +264,7 @@ def main(argv: list[str]) -> int:
             command = qemu_command(
                 args.qemu,
                 args.mainline if kernel == "mainline" else args.rabbit,
-                llama_cpio if kernel == "mainline" else rabbit_cpio,
+                llama_cpio if kernel == "mainline" else rabbit_cpios[name],
                 log, args.accel, append, args.memory, str(args.smp), False, args.cpu,
             )
             status, peak = boot(command, args.timeout)
@@ -262,6 +278,12 @@ def main(argv: list[str]) -> int:
         (r["token_ids"] for r in rows if r["config"] == "llama-t1-mlock" and r["ok"] == "True"), "")
     for row in rows:
         row["agree_prefix"] = str(agreement(row["token_ids"], reference))
+    # Threads must not change what Rabbit writes (issue 58).
+    alone = next(
+        (r["token_ids"] for r in rows if r["config"] == "rabbit" and r["ok"] == "True"), "")
+    for row in rows:
+        if row["config"].startswith("rabbit-t") and row["token_ids"] != alone:
+            row["ok"] = "False"
     summary = summarize(rows)
     write_csv(args.out / "runs.csv", COLUMNS, rows)
     write_csv(args.out / "summary.csv",
@@ -270,8 +292,8 @@ def main(argv: list[str]) -> int:
     (args.out / "table.md").write_text(table(summary, args.accel))
     print(table(summary, args.accel))
     # The archives hold the model; the logs and tables are the result.
-    rabbit_cpio.unlink()
-    llama_cpio.unlink()
+    for cpio in [*rabbit_cpios.values(), llama_cpio]:
+        cpio.unlink()
     return 0 if all(row["ok"] == "True" for row in rows) else 1
 
 
