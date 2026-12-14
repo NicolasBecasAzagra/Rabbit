@@ -153,32 +153,19 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 
 ## What comes next
 
-In the order it has to happen, one row per milestone of the tracker. The
-reasoning and the exit criteria of each one are in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the issues carry the same
-criteria.
+Five steps, in this order. The work of each one and the proof that closes it are
+in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Milestone | Issues | Why it is next |
 |---|---|---|
-| **v0.8 Policy hardening** | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21), [#22](https://github.com/NicolasBecasAzagra/Rabbit/issues/22), [#23](https://github.com/NicolasBecasAzagra/Rabbit/issues/23), [#24](https://github.com/NicolasBecasAzagra/Rabbit/issues/24), [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25) | The gaps the policy report names: `bind`, the copies of user memory, the descriptors open before the install, the log of denials, and the same tables on a kernel with Landlock ABI 10. |
-| **v0.5 An agent that finishes** | [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) | The agent finishes one task. The tools that need a writable file system, `write_file` and `list_dir`, are left. |
-| **v0.6 Reach the world** | [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18), [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19) | The model context protocol, so the agent works with the clients people already have, and TLS, because almost every API people call is HTTPS. |
-| **v0.9 Real hardware** | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) | No physical machine has booted Rabbit. A UEFI entry (it boots under emulated firmware), a disk driver and a first boot on a named machine are what turn the experiment into an operating system. |
-| **v0.10 Fast on the CPU** | [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39) | Done: the SSE2 and AVX2 kernels of Q8 and Q4, the GGUF format and a model of 1.7 billion parameters under KVM ([the dataset](bench/results/qwen3-kvm/README.md)). AVX-512 waits for a machine that can run it. |
-| **v0.11 The fair comparison** | [#32](https://github.com/NicolasBecasAzagra/Rabbit/issues/32), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) | **Measured once: llama.cpp is faster in every timed row** ([the report](REPORT.md#results-the-same-weights-against-llamacpp-under-kvm)). Next, the experiments that separate the kernel from the runtime, with a written rule that stops the claim of speed. |
-| **v0.12 One accelerator** | [#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34), [#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35) | Most of the speed of local inference is in the accelerator. One is chosen with a written go or no-go before any driver code. |
-| **v1.0 The standard** | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36), [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37), [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) | A bootable image, the API the clients already speak and a hardware matrix that lists only tested machines. |
-| **Deferred** | [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16) | Processes, signals, dynamic linking and a shell test suite: named so they are not lost. |
+| **1. Fast on the CPU** | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55), [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56), [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57), [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58), [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) | **Now.** llama.cpp on Linux is faster in every timed figure, and every thread of a program runs on one processor. |
+| **2. An agent you can trust** | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21), [#22](https://github.com/NicolasBecasAzagra/Rabbit/issues/22), [#23](https://github.com/NicolasBecasAzagra/Rabbit/issues/23), [#24](https://github.com/NicolasBecasAzagra/Rabbit/issues/24), [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25), [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15), [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19), [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18) | Real work, with files and HTTPS, without getting out of the rules of its tools. |
+| **3. A real computer** | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#60](https://github.com/NicolasBecasAzagra/Rabbit/issues/60), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) | No physical machine has booted Rabbit. |
+| **4. An accelerator** | [#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34), [#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35) | Most of the speed of local inference is there. It starts with a written go or no-go. |
+| **5. A system people install** | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36), [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37), [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38), [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16), [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39), [#41](https://github.com/NicolasBecasAzagra/Rabbit/issues/41), [#42](https://github.com/NicolasBecasAzagra/Rabbit/issues/42) | The API the apps already speak, an image to boot and a list of tested machines. |
 
-The aim behind the order is to be the fastest system for local AI. That is a
-goal, not a result: the only run on hardware acceleration is one host, and on it
-Rabbit is ahead on some operations, level on the model and behind on the cost of
-a fault in memory. [docs/ROADMAP.md](docs/ROADMAP.md) states the
-ladder, the proof that closes each rung and the rule that stops the project if
-an operating system turns out not to be where the speed is.
-
-A scheduler with a better tail, for batching inference requests, is the work
-after these.
+The goal is a computer you own that runs AI agents fast, and whose kernel keeps
+them to their rules. It is a goal, not a result.
 
 ## Build and run
 

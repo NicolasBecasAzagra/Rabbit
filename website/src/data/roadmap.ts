@@ -1,0 +1,73 @@
+// The five steps of docs/ROADMAP.md, in plain words. The issue numbers are the
+// ones of the README table.
+export type RoadmapStep = {
+  title: string;
+  question: string;
+  proof: string;
+  work: { text: string; issues: number[] }[];
+};
+
+export const goal = 'A computer you own that runs AI agents fast, and whose kernel keeps them to their rules.';
+
+export const roadmapSteps: RoadmapStep[] = [
+  {
+    title: 'Fast on the CPU',
+    question: 'Can it be as fast as what people use?',
+    proof: 'The same file on the same server, within 10% of llama.cpp. A proposed target.',
+    work: [
+      { text: 'Fix a thread the scheduler lost once', issues: [55] },
+      { text: 'Let one program use every processor', issues: [56] },
+      { text: 'Run llama.cpp itself on Rabbit', issues: [57] },
+      { text: 'Make our own program use every processor, then faster arithmetic', issues: [58, 59] },
+      { text: 'Measure where the kernel helps and where it does not', issues: [33] },
+    ],
+  },
+  {
+    title: 'An agent you can trust',
+    question: 'Can it do real work without breaking its rules?',
+    proof: 'A task with files and HTTPS finished, and a published set of attacks, all refused.',
+    work: [
+      { text: 'Close the gaps of the tool policy', issues: [21, 22, 23, 24, 25] },
+      { text: 'Write and list files', issues: [15] },
+      { text: 'HTTPS', issues: [19] },
+      { text: 'The Model Context Protocol, so existing apps can use its tools', issues: [18] },
+    ],
+  },
+  {
+    title: 'A real computer',
+    question: 'Does it run on hardware?',
+    proof: 'A named machine starts from a USB stick and the agent finishes a task on it.',
+    work: [
+      { text: 'Start through UEFI, with a screen', issues: [26] },
+      { text: 'Load models from an NVMe disk', issues: [27] },
+      { text: 'Drive that machine’s network card', issues: [60] },
+      { text: 'First start on the machine', issues: [28] },
+    ],
+  },
+  {
+    title: 'An accelerator',
+    question: 'Can it use the hardware that does most of the work?',
+    proof: 'One computation on the device matches the processor, then a model runs on it.',
+    work: [
+      { text: 'Decide which one, in writing', issues: [34] },
+      { text: 'The first computation on it', issues: [35] },
+    ],
+  },
+  {
+    title: 'A system people install',
+    question: 'Can someone else use it?',
+    proof: 'A downloadable image, the API their apps speak and a list of tested machines.',
+    work: [
+      { text: 'An API compatible with OpenAI’s', issues: [36] },
+      { text: 'Run ordinary software', issues: [16] },
+      { text: 'An image to install, and the list of tested machines', issues: [37, 38] },
+    ],
+  },
+];
+
+export const rules = [
+  'One step at a time. Work of a later step waits, unless it blocks the current one.',
+  'Every speed claim comes from the same file on the same host, against llama.cpp, with the losses.',
+  'If llama.cpp runs on Rabbit and is not faster there than on Linux, the claim of speed is dropped.',
+  'A machine is listed only when it has been tested.',
+];
