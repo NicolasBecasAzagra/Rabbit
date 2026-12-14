@@ -674,6 +674,20 @@ fn parent_settid() -> Option<()> {
     (CHILD_SAW.load(Ordering::Acquire) == child).then_some(())
 }
 
+/// Threads of the standard library, which go through `pthread_create` of musl
+/// and are joined by it.
+fn std_threads() -> Option<()> {
+    let workers: Vec<_> = (0..3u64)
+        .map(|value| std::thread::Builder::new().spawn(move || value + 1))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let mut sum = 0;
+    for worker in workers {
+        sum += worker.join().ok()?;
+    }
+    (sum == 6).then_some(())
+}
+
 /// Processors the threads of [`thread_processors`] ran on, one bit each.
 static CPUS: AtomicU64 = AtomicU64::new(0);
 /// Set when `getcpu` did not answer.
@@ -1039,6 +1053,11 @@ fn main() {
         std::process::exit(1);
     }
     println!("SMP USER parent-settid OK");
+    if std_threads().is_none() {
+        println!("SMP USER FAIL std-threads");
+        std::process::exit(1);
+    }
+    println!("SMP USER std-threads OK");
     smp::run();
     if exit_mode == "unmapped" {
         unmap_under_a_call();

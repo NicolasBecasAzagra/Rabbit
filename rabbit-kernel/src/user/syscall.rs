@@ -299,6 +299,9 @@ const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 /// Clear `child_tid` and wake its futex when the child exits.
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 
+/// A bit Linux ignores, which `pthread_create` of musl sets.
+const CLONE_DETACHED: u64 = 0x0040_0000;
+
 /// Flags this kernel implements for `clone`.
 const CLONE_SUPPORTED: u64 = CLONE_VM
     | CLONE_FS
@@ -308,7 +311,8 @@ const CLONE_SUPPORTED: u64 = CLONE_VM
     | CLONE_SYSVSEM
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
-    | CLONE_CHILD_CLEARTID;
+    | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED;
 
 /// Number of bytes in each `utsname` field, including the terminating NUL.
 const UTS_FIELD: usize = 65;
@@ -1494,6 +1498,11 @@ fn user_timeout(address: u64) -> Result<Option<u64>, i64> {
 /// the parent receives the child thread identifier.
 fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
     if flags & !CLONE_SUPPORTED != 0 {
+        crate::kprintln!(
+            "syscall unimplemented: {} (clone flags {:#x})",
+            SYS_CLONE,
+            flags
+        );
         return EINVAL;
     }
     if flags & (CLONE_VM | CLONE_THREAD) != (CLONE_VM | CLONE_THREAD) {
