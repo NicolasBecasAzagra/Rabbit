@@ -26,6 +26,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include "ggml-cpu.h"
 #include "llama.h"
 
 namespace {
@@ -55,6 +56,14 @@ llama_token argmax(const float * logits, int n) {
         }
     }
     return best;
+}
+
+// llama.cpp logs every tensor group while it loads. In the guest that goes to
+// the serial port, inside the time that is measured, so only errors are kept.
+void errors_only(ggml_log_level level, const char * text, void *) {
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        std::fputs(text, stderr);
+    }
 }
 
 bool decode(llama_context * ctx, const std::vector<llama_token> & tokens, int position) {
@@ -116,6 +125,7 @@ int run(int argc, char ** argv) {
         return 2;
     }
 
+    llama_log_set(errors_only, nullptr);
     llama_backend_init();
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = 0;
@@ -145,6 +155,15 @@ int run(int argc, char ** argv) {
         return 1;
     }
 
+    // Without a pool of its own, every decode starts and joins its threads.
+    ggml_threadpool_params pool_params = ggml_threadpool_params_default(threads);
+    ggml_threadpool * pool = ggml_threadpool_new(&pool_params);
+    if (pool == nullptr) {
+        std::fprintf(stderr, "cannot create the thread pool\n");
+        return 1;
+    }
+    llama_attach_threadpool(ctx, pool, pool);
+
     const Clock::time_point start = Clock::now();
     Clock::time_point first = start;
     std::vector<llama_token> tokens;
@@ -162,7 +181,8 @@ int run(int argc, char ** argv) {
         if (tokens.size() == 1) {
             first = Clock::now();
         }
-        if (llama_vocab_is_eog(vocab, next)) {
+        // The end of sequence id alone, which is where Rabbit stops too.
+        if (next == llama_vocab_eos(vocab)) {
             break;
         }
         pending = {next};
@@ -188,6 +208,7 @@ int run(int argc, char ** argv) {
     std::printf("\nLLAMA OK\n");
 
     llama_free(ctx);
+    ggml_threadpool_free(pool);
     llama_model_free(model);
     llama_backend_free();
     return 0;

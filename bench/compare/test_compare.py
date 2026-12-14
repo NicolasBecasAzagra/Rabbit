@@ -30,10 +30,15 @@ class ParseTest(unittest.TestCase):
     def test_rabbit_prefill_leaves_the_pin_out(self):
         row = parse_log(RABBIT, "rabbit")
         self.assertEqual(row["ok"], "True")
+        self.assertEqual(row["load_ms"], "60.000")
         self.assertEqual(row["first_ms"], "110.000")
         self.assertEqual(row["prefill_tps"], "200.000")
         self.assertEqual(row["tsc_mhz"], "3593")
         self.assertEqual(row["tokens"], "3")
+
+    def test_a_run_without_the_pin_does_not_count(self):
+        failed = RABBIT.replace("bytes=100 ms", "bytes=0 error=-12 ms")
+        self.assertEqual(parse_log(failed, "rabbit")["ok"], "False")
 
     def test_llama_prefill_is_the_whole_first_token(self):
         row = parse_log(LLAMA, "mainline")

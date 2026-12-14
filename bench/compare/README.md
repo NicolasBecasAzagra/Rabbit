@@ -27,6 +27,10 @@ measure an operating system alone (that is issue 33):
 * llama.cpp quantizes the activations before it multiplies; Rabbit keeps them in
   `float32`. So the tokens can differ, and `agree_prefix` says how many of the
   first ones are the same as in `llama-t1-mlock`.
+* llama.cpp keeps its key and value cache in `f16` and may use flash attention;
+  Rabbit keeps the cache in `float32`.
+* Peak memory is that of QEMU. Mainline unpacks the initramfs into a file
+  system, so the model is in its guest twice; Rabbit maps it where it is.
 * llama.cpp is built for SSE4.2, AVX, AVX2, FMA, F16C and BMI2, without
   OpenMP and without AVX-512.
 
@@ -41,7 +45,8 @@ bench/kvm/bundle.sh compare "$(make -s print-kernel-path)" rabbit-infer/rabbit-i
 scp $HOME/.cache/rabbit/rabbit-compare.tar baremetal:
 ```
 
-On a bare metal x86_64 host with `/dev/kvm` and Ubuntu 24.04:
+On a bare metal x86_64 host with Ubuntu 24.04, as root or as a user that can
+write `/dev/kvm`:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y qemu-system-x86 python3 python3-venv cpio curl \
@@ -58,7 +63,7 @@ time it takes has not been measured. Then copy
 `bench/results/compare-kvm/<UTC>.tar.gz` back and delete the server: nothing
 powers it off.
 
-`CORES` picks the host cores (default `2,3`, so the guest has two processors) and
+`CORES` picks the host cores as a comma list (default `2,3`, so the guest has two processors) and
 `RUNS` the boots per configuration (default 5).
 
 ## Before publishing

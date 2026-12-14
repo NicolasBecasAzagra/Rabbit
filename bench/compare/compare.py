@@ -13,11 +13,11 @@ Usage: bench/compare/compare.py --rabbit KERNEL --rabbit-elf ELF \
 DIR of --model-dir holds model.gguf and vocab.json.
 
 What the columns mean:
-  load_ms      program start to the start of the timed decode. llama.cpp with
-               mmap+mlock pins here; Rabbit pins inside its first token.
+  load_ms      program start to the start of the timed decode, the pin of the
+               weights included on both sides.
   first_ms     load_ms + ttft_ms: program start to the first token. This is
                the column that is comparable across the two.
-  prefill_tps  prompt tokens over the time to the first token, without the pin.
+  prefill_tps  prompt tokens over the time to the first token after the load.
   decode_tps   tokens after the first over their time.
   peak_rss_mb  the peak resident memory of QEMU on the host, the one memory
                figure that is measured the same way for both guests.
@@ -90,12 +90,21 @@ def parse_log(text: str, kernel: str) -> dict[str, str]:
     pin = value(r"^INFER pinned bytes=\d+ (?:error=\S+ )?ms=([0-9.]+)", text)
     if kernel == "rabbit":
         row["tsc_mhz"] = value(r"\[time\] TSC (\d+) MHz", text)
+        # A run without its weights pinned does not compare with the rows that
+        # lock them.
+        if not pin or re.search(r"^INFER pinned .* error=", text, re.M):
+            row["ok"] = "False"
     else:
         row["tsc_mhz"] = value(r"tsc: Detected ([0-9.]+) MHz", text)
         pin = "0"
-    if ttft and row["load_ms"]:
-        row["first_ms"] = f"{float(row['load_ms']) + float(ttft):.3f}"
-    prefill = float(ttft) - float(pin) if ttft and pin else 0.0
+    prefill = 0.0
+    if ttft and pin and row["load_ms"]:
+        # Rabbit pins inside its first token and llama.cpp while it loads, so
+        # the pin moves to the load.
+        load = float(row["load_ms"]) + float(pin)
+        prefill = float(ttft) - float(pin)
+        row["load_ms"] = f"{load:.3f}"
+        row["first_ms"] = f"{load + prefill:.3f}"
     if prefill > 0 and row["prompt_tokens"]:
         row["prefill_tps"] = f"{1000 * int(row['prompt_tokens']) / prefill:.3f}"
     return row
@@ -145,6 +154,12 @@ def table(summary: list[dict[str, str]], accel: str) -> str:
             f"| {entry['config']} | {entry['counted']}/{entry['runs']} | "
             + " | ".join(cells) + " |"
         )
+    lines += [
+        "",
+        "peak_rss_mb is the memory of QEMU. Mainline unpacks the initramfs into "
+        "a file system, so the model is in its guest twice; Rabbit maps it where "
+        "it is. That difference is not one of the runtimes.",
+    ]
     return "\n".join(lines) + "\n"
 
 
