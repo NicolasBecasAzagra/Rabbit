@@ -2,7 +2,6 @@
 // The benchmark chart: one card per timing, three bars on a linear scale from
 // zero that belongs to that card. (The file keeps its old name.)
 import { benchmarks, meta, benchmarkContext } from '../../data/project';
-import SeamEars from '../SeamEars.astro';
 import { url } from '../../lib/paths';
 
 export interface Props {
@@ -160,7 +159,6 @@ const groups = [
 ---
 
 <section id="benchmarks" class="bench-section bench-band on-paper" aria-labelledby="benchmarks-chart-title">
-  <SeamEars edge="top" side="right" reach="12rem" />
   <div class="wrapper">
     <header class="section-header">
       <h2 id="benchmarks-chart-title" class="text-title">{headline}</h2>
@@ -480,8 +478,6 @@ const groups = [
     font-family: var(--font-mono);
     font-weight: var(--font-medium);
     color: var(--ink-secondary);
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
     font-size: var(--text-caption);
   }
 
@@ -584,8 +580,6 @@ const groups = [
     font-family: var(--font-mono);
     font-size: var(--text-caption);
     font-weight: var(--font-medium);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
   }
 
   .raw-table tbody th {

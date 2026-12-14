@@ -5,6 +5,7 @@ import Footer from '../components/Footer.astro';
 import ScrollReveal from '../components/ScrollReveal.astro';
 import DotPlot from '../components/benchmarks/DotPlot.astro';
 import KvmTable from '../components/benchmarks/KvmTable.astro';
+import ServerResults from '../components/ServerResults.astro';
 import MethodCard from '../components/benchmarks/MethodCard.astro';
 import Caveats from '../components/benchmarks/Caveats.astro';
 import Datasets from '../components/benchmarks/Datasets.astro';
@@ -23,16 +24,28 @@ const description =
         <header class="section-header">
           <h1 id="benchmarks-title" class="text-display">Rabbit against mainline Linux</h1>
           <p class="text-lead">
-            Same initramfs, same benchmark binary, same QEMU rig, same machine model. The only thing
-            that changes is the kernel.
+            The same program and data run on both, in the same kind of virtual machine, so what changes
+            is the kernel. Figures from a physical server come first, emulator figures after.
           </p>
         </header>
       </div>
     </section>
 
-    <MethodCard />
-    <DotPlot openTable={true} />
+    <ServerResults />
     <KvmTable />
+
+    <section id="emulation" class="emulation" aria-labelledby="emulation-title">
+      <div class="wrapper">
+        <h2 id="emulation-title" class="band-title">Emulator figures, not hardware speeds</h2>
+        <p class="band-lead">
+          Everything from here to the method ran under QEMU TCG, which imitates the processor in
+          software.
+        </p>
+      </div>
+    </section>
+    <DotPlot openTable={true} />
+
+    <MethodCard />
     <Caveats />
     <Datasets />
 
@@ -58,8 +71,7 @@ const description =
 
 <style>
   .page-hero {
-    padding-block-start: calc(4rem + var(--space-3xl));
-    padding-block-end: var(--space-xl);
+    padding-block-start: var(--space-2xl);
   }
 
   .section-header {
@@ -68,6 +80,21 @@ const description =
 
   .section-header h1 {
     margin-block-end: var(--space-md);
+  }
+
+  .emulation {
+    padding-block-start: var(--space-2xl);
+    border-block-start: 2px dashed var(--rule);
+  }
+
+  /* The chart's own headline is a sub-head of the emulator section here */
+  :global(#benchmarks .bench-section), :global(#benchmarks.bench-section) {
+    padding-block-start: var(--space-xl);
+  }
+
+  :global(#benchmarks-chart-title) {
+    font-size: var(--text-lg);
+    line-height: 1.3;
   }
 
   .cta-section {

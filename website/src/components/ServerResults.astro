@@ -1,0 +1,399 @@
+---
+// The figures measured with KVM on a physical server: wins, ties and losses,
+// read from bench/results/ at build time.
+import Verdict, { type VerdictKind } from './Verdict.astro';
+import { meta } from '../data/project';
+import { url } from '../lib/paths';
+import { loadKvm } from '../lib/kvm';
+import { loadPaths, loadQwen } from '../lib/results';
+
+interface Props {
+  /** Show the link to the benchmarks page (on the home page). */
+  more?: boolean;
+}
+
+const { more = false } = Astro.props;
+const rows = loadKvm();
+const paths = loadPaths();
+const qwen = loadQwen();
+
+// The plain name of each row of the table, and the group it belongs to. Level is
+// the model and the agent: the report reads 0.98x to 1.04x there as no ranking.
+const plain: Record<string, { name: string; level?: boolean }> = {
+  'System call': { name: 'Asking the kernel for something (system call)' },
+  'Map and touch memory, per MiB': { name: 'Reserving memory and using it, per MiB' },
+  'Futex round trip': { name: 'Waking a waiting thread (futex round trip)' },
+  'Four threads, spawn to join': { name: 'Starting four threads and waiting for them' },
+  'Slowest single fault, 2 MiB': { name: 'Worst single wait for memory, large pages' },
+  'Fault in memory, 4 KiB pages, per MiB': { name: 'Loading memory on first use, small pages, per MiB' },
+  'Fault in memory, 2 MiB pages, per MiB': { name: 'Loading memory on first use, large pages, per MiB' },
+  'Slowest single fault, 4 KiB': { name: 'Worst single wait for memory, small pages' },
+  'Time to the first token': { name: '135M Instruct model: time until the first token', level: true },
+  'Tokens per second': { name: '135M Instruct model: tokens written per second', level: true },
+  'Seconds of an agent loop': { name: 'Short agent loop of the 135M model, which never finishes its task', level: true },
+};
+
+const items = rows.map((row) => {
+  const label = plain[row.metric];
+  if (!label) throw new Error(`[server results] no plain name for "${row.metric}"`);
+  const ratio = parseFloat(row.ratioKvm);
+  if (!Number.isFinite(ratio)) throw new Error(`[server results] no ratio for "${row.metric}"`);
+  const kind: VerdictKind = label.level ? 'level' : ratio > 1 ? 'ahead' : 'behind';
+  return { ...row, name: label.name, kind };
+});
+
+const groups = [
+  { kind: 'ahead' as const, title: 'Where Rabbit is ahead', chip: 'Ahead' },
+  { kind: 'level' as const, title: 'Where the two are about level', chip: 'About level' },
+  { kind: 'behind' as const, title: 'Where Rabbit is behind', chip: 'Behind' },
+].map((group) => ({ ...group, items: items.filter((i) => i.kind === group.kind) }));
+
+const formats = { bf16: '16-bit (bfloat16)', q8: '8-bit (Q8)', q4: '4-bit (Q4)' } as const;
+const tree = (path: string) => `${meta.repo}/tree/main/${path}`;
+const file = (path: string) => `${meta.repo}/blob/main/${path}`;
+---
+
+<section id="results" class="band results on-paper" aria-labelledby="results-title">
+  <div class="wrapper">
+    <h2 id="results-title" class="band-title">Measured on a physical server</h2>
+    <p class="band-lead">
+      Rabbit and Linux 7.3.0 ran one after the other in the same kind of KVM virtual machine on a
+      physical x86 server, with the same program and the same data. KVM runs the virtual machine on
+      the real processor, so the times mean something.
+    </p>
+
+    <p class="boundary">
+      <strong>Rabbit has never booted directly on hardware.</strong> These are figures from inside a
+      virtual machine, on one server with one processor model (AMD Ryzen 5 PRO 3600) and one virtual
+      processor. Linux ran with its security mitigations off, the harder comparison for Rabbit.
+    </p>
+
+    {
+      groups.map((group) => (
+        <div class={`group group-${group.kind}`}>
+          <div class="group-head">
+            <h3>{group.title}</h3>
+            <Verdict kind={group.kind} label={`${group.chip}: ${group.items.length}`} />
+          </div>
+          <table role="table">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th scope="col" role="columnheader">What was timed</th>
+                <th scope="col" role="columnheader" class="num">Rabbit</th>
+                <th scope="col" role="columnheader" class="num">Linux</th>
+                <th scope="col" role="columnheader" class="num">Ratio</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup">
+              {group.items.map((item) => (
+                <tr role="row">
+                  <th scope="row" role="rowheader">{item.name}</th>
+                  <td role="cell" class="num" data-label="Rabbit">{item.rabbitKvm}</td>
+                  <td role="cell" class="num" data-label="Linux">{item.referenceKvm}</td>
+                  <td role="cell" class="num ratio" data-label="Ratio">{item.ratioKvm}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ))
+    }
+
+    <p class="source">
+      Ratio above 1 means Rabbit is better, below 1 means Linux is better. Each figure is the median
+      of five runs. Source: <a href={file('bench/results/kvm/README.md')}>bench/results/kvm</a> (table
+      from <code>ratios.csv</code> and <code>rows.csv</code>).
+    </p>
+
+    <div class="extra">
+      <div class="panel">
+        <div class="panel-head">
+          <h3>The larger model finishes its task, a little slower</h3>
+          <Verdict kind="behind" label="Behind" />
+        </div>
+        <p>
+          Qwen3-1.7B as an agent: {qwen.steps} steps, {qwen.tokens} tokens, median of 3 runs.
+        </p>
+        <dl class="loop">
+          <div><dt>Rabbit</dt><dd>{qwen.loop.rabbit} s</dd></div>
+          <div><dt>Linux</dt><dd>{qwen.loop.mainline} s</dd></div>
+          <div><dt>Linux, mitigations off</dt><dd>{qwen.loop.nomitig} s</dd></div>
+        </dl>
+        <p>
+          About 3% slower as measured. Rabbit’s clock read slow in that run; taking the error out by
+          arithmetic, not by a new measurement, gives about 1% slower.
+        </p>
+        <p class="source">
+          Source: <a href={tree('bench/results/qwen3-kvm')}>bench/results/qwen3-kvm</a> (session
+          20261213T190602Z) and <a href={file('REPORT.md')}>REPORT.md</a>.
+        </p>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h3>Writing speed depends on the program, not on the kernel</h3>
+          <Verdict kind="level" label="About level" />
+        </div>
+        <p>SmolLM2-135M, tokens per second with the fastest code path (AVX2).</p>
+        <table class="mini">
+          <thead>
+            <tr>
+              <th scope="col">Format</th>
+              <th scope="col" class="num">Rabbit</th>
+              <th scope="col" class="num">Linux</th>
+              <th scope="col" class="num">Ratio</th>
+            </tr>
+          </thead>
+          <tbody>
+            {paths.map((p) => (
+              <tr>
+                <th scope="row">{formats[p.format]}</th>
+                <td class="num">{p.avx2}</td>
+                <td class="num">{p.linuxAvx2}</td>
+                <td class="num">{p.rabbitOverLinux}x</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <p class="source">
+          A separate run from the table above. Source:{' '}
+          <a href={tree('bench/results/paths-kvm')}>bench/results/paths-kvm</a>, median of five runs.
+        </p>
+      </div>
+    </div>
+
+    <p class="pending">
+      <strong>Not measured yet:</strong> the comparison with llama.cpp, the program most people use to
+      run these models, is prepared and has not run.{' '}
+      <a href={file('bench/compare/README.md')}>How it will be compared</a>.
+    </p>
+
+    {more && <p class="more"><a href={url('/benchmarks')}>All benchmarks, with the method and the limits</a></p>}
+  </div>
+</section>
+
+<style>
+  .boundary {
+    margin-block-start: var(--space-md);
+    max-width: 68ch;
+    padding: var(--space) var(--space-md);
+    border: 2px solid var(--ink);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    line-height: var(--leading-relaxed);
+    text-wrap: pretty;
+  }
+
+  .group {
+    margin-block-start: var(--space-lg);
+    padding: var(--space-md) var(--space-lg) var(--space-sm);
+    background: var(--surface);
+    border-radius: var(--radius-lg);
+  }
+
+  .results .group:first-of-type {
+    margin-block-start: var(--space-xl);
+  }
+
+  .group + .source {
+    margin-block-start: var(--space);
+    max-width: 75ch;
+  }
+
+  .group-head,
+  .panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm) var(--space);
+    padding-block-end: var(--space-sm);
+  }
+
+  h3 {
+    font-size: var(--text-lg);
+    line-height: 1.2;
+    text-wrap: balance;
+  }
+
+  th,
+  td {
+    height: auto;
+    padding: 0.75rem 0 0.75rem var(--space);
+  }
+
+  th:first-child {
+    padding-inline-start: 0;
+  }
+
+  thead th {
+    border-block-end: 1px solid var(--ink);
+    padding-block: var(--space-sm);
+  }
+
+  tbody tr:last-child > * {
+    border-block-end: 0;
+  }
+
+  tbody th {
+    font-size: var(--text-base);
+    font-weight: var(--font-regular);
+    text-wrap: pretty;
+  }
+
+  .num {
+    text-align: right;
+    width: 8.5rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  td.num {
+    font-family: var(--font-mono);
+    white-space: nowrap;
+  }
+
+  td.ratio {
+    font-size: var(--text-md);
+    font-weight: 700;
+  }
+
+  .group-ahead td.ratio {
+    color: var(--ahead);
+  }
+
+  .group-behind td.ratio {
+    color: var(--behind);
+  }
+
+  .extra {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-md);
+    margin-block-start: var(--space-xl);
+  }
+
+  .panel {
+    min-width: 0;
+    padding: var(--space-lg);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+
+  .panel > p {
+    color: var(--ink-secondary);
+    text-wrap: pretty;
+  }
+
+  .panel > p + p,
+  .panel > dl + p,
+  .panel > table + p {
+    margin-block-start: var(--space);
+  }
+
+  .loop {
+    margin-block: var(--space);
+    border-block-start: 1px solid var(--ink);
+  }
+
+  .loop > div {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space);
+    padding-block: var(--space-sm);
+    border-block-end: 1px solid var(--hairline);
+  }
+
+  .loop dd {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .mini {
+    margin-block-start: var(--space);
+  }
+
+  .mini .num {
+    width: auto;
+  }
+
+  .mini tbody th {
+    font-size: var(--text-sm);
+  }
+
+  .mini th,
+  .mini td {
+    padding-inline-start: var(--space-sm);
+    font-size: var(--text-sm);
+  }
+
+  .mini th:first-child {
+    padding-inline-start: 0;
+  }
+
+  .pending,
+  .more {
+    margin-block-start: var(--space-lg);
+    max-width: 68ch;
+  }
+
+  .more {
+    font-weight: var(--font-semibold);
+  }
+
+  @media (max-width: 900px) {
+    .extra {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 640px) {
+    .group,
+    .panel {
+      padding-inline: var(--space);
+    }
+
+    .group table,
+    .group tbody {
+      display: block;
+    }
+
+    .group thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+    }
+
+    .group tbody tr {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      padding-block: var(--space-sm);
+      border-block-start: 1px solid var(--hairline);
+    }
+
+    .group tbody tr > * {
+      display: block;
+      padding: var(--space-xs) 0;
+      border: 0;
+      width: auto;
+      text-align: left;
+    }
+
+    .group tbody th {
+      grid-column: 1 / -1;
+      font-weight: var(--font-medium);
+    }
+
+    .group td::before {
+      content: attr(data-label);
+      display: block;
+      font-family: var(--font-body);
+      font-size: var(--text-xs);
+      font-weight: var(--font-regular);
+      color: var(--ink-secondary);
+    }
+  }
+</style>

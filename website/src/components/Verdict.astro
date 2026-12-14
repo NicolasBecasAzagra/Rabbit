@@ -1,0 +1,69 @@
+---
+// A state in words with a drawn sign. The word and the shape carry it; the
+// colour only helps to scan.
+export type VerdictKind = 'ahead' | 'level' | 'behind' | 'works' | 'fails' | 'changes' | 'check';
+
+interface Props {
+  kind: VerdictKind;
+  label: string;
+}
+
+const paths: Record<VerdictKind, string> = {
+  ahead: 'M6 2.5 11 10H1Z',
+  behind: 'M6 9.5 1 2h10Z',
+  level: 'M2 3.5h8v1.8H2zM2 6.7h8v1.8H2z',
+  works: 'M4.6 9.8 1 6.2l1.4-1.4 2.2 2.2 5-5L11 3.4Z',
+  fails: 'M2.4 1 6 4.6 9.6 1 11 2.4 7.4 6 11 9.6 9.6 11 6 7.4 2.4 11 1 9.6 4.6 6 1 2.4Z',
+  changes: 'M6 1 11 6 6 11 1 6Z',
+  check: 'M6 1a5 5 0 1 0 0 10A5 5 0 0 0 6 1Zm0 1.8a3.2 3.2 0 1 1 0 6.4 3.2 3.2 0 0 1 0-6.4Z',
+};
+
+const { kind, label } = Astro.props;
+---
+
+<span class={`verdict-chip verdict-${kind}`}>
+  <svg viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d={paths[kind]} fill="currentColor" fill-rule="evenodd" /></svg>
+  {label}
+</span>
+
+<style>
+  .verdict-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.2rem 0.625rem 0.2rem 0.5rem;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    font-family: var(--font-body);
+    font-size: var(--text-caption);
+    font-weight: var(--font-semibold);
+    line-height: 1.4;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+
+  svg {
+    width: 0.75rem;
+    height: 0.75rem;
+    flex: none;
+  }
+
+  .verdict-ahead,
+  .verdict-works {
+    color: var(--ahead);
+    background: var(--ahead-soft);
+  }
+
+  .verdict-behind,
+  .verdict-fails,
+  .verdict-changes {
+    color: var(--behind);
+    background: var(--behind-soft);
+  }
+
+  .verdict-level,
+  .verdict-check {
+    color: var(--ink);
+    background: var(--surface);
+  }
+</style>

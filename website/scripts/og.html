@@ -31,13 +31,13 @@
       .brand svg {
         width: 48px;
         height: 96px;
-        color: var(--ink);
+        color: var(--accent);
       }
 
       .brand-name {
         font-family: var(--font-display);
         font-size: 48px;
-        font-weight: 500;
+        font-weight: 800;
         letter-spacing: -0.04em;
         color: var(--ink);
       }
@@ -50,33 +50,17 @@
       }
 
       .headline {
+        max-width: 20ch;
         font-family: var(--font-display);
-        font-size: 96px;
-        font-weight: 500;
-        letter-spacing: -0.05em;
-        line-height: 1;
-        color: var(--ink);
-      }
-
-      .headline-accent {
-        color: var(--accent);
+        font-size: 72px;
+        font-weight: 750;
+        letter-spacing: -0.03em;
+        line-height: 1.04;
       }
 
       .compare {
-        margin-block-start: 24px;
-        font-family: var(--font-body);
-        font-size: 32px;
-        color: var(--ink-secondary);
-      }
-
-      .compare-strong {
-        color: var(--ink);
-      }
-
-      .context {
-        margin-block-start: 16px;
-        font-family: var(--font-mono);
-        font-size: 24px;
+        margin-block-start: 28px;
+        font-size: 28px;
         color: var(--ink-secondary);
       }
 
@@ -98,14 +82,8 @@
 
       <div class="rule"></div>
 
-      <p class="headline">
-        <span class="headline-accent">376 ns</span> system call
-      </p>
-      <p class="compare">
-        <span class="compare-strong">vs 29.3 µs</span> on mainline Linux 7.3.0,
-        <span class="compare-strong">1.04 µs</span> with mitigations off
-      </p>
-      <p class="context">QEMU TCG, an emulator</p>
+      <p class="headline">A kernel built to run AI models locally</p>
+      <p class="compare">Written in Rust. Runs in virtual machines today.</p>
     </div>
 
     <p class="footer">github.com/NicolasBecasAzagra/Rabbit</p>

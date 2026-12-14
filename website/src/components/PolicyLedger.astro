@@ -1,6 +1,5 @@
 ---
 import Mark from './Mark.astro';
-import SeamEars from './SeamEars.astro';
 import { meta } from '../data/project';
 import { loadPolicy } from '../lib/policy';
 
@@ -58,7 +57,7 @@ const words = ['Zero', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'E
 const countWord = words[counts.differByPolicy] ?? String(counts.differByPolicy);
 
 const titleText = `${countWord} calls differ by policy: Rabbit refuses them. On Linux, ${counts.linuxLetThrough} were let through and ${counts.linuxFailedOnItsOwn} failed on their own.`;
-const leadText = `Two adversaries written for this dataset ran ${counts.totalCases} cases on Rabbit and on Linux ${environment.linuxRelease}, with Landlock ABI ${environment.landlockAbi} and seccomp; ABI ${udpAbi} adds UDP port rules, which that runner does not have. ${counts.sameOnBothSides} were the same on both sides, ${counts.differByPolicy} differ by policy and the other ${counts.differForOtherReasons} differ for other reasons and are not claimed here. None of the ${countWord.toLowerCase()} is a missing system call: Rabbit answered each one with a refusal by its policy.`;
+const leadText = `An agent acts through tools, so this test asks whether the kernel can stop it from doing more than its tools allow. Two adversaries written for this dataset ran ${counts.totalCases} cases on Rabbit and on Linux ${environment.linuxRelease}, with Landlock ABI ${environment.landlockAbi} and seccomp; ABI ${udpAbi} adds UDP port rules, which that runner does not have. ${counts.sameOnBothSides} were the same on both sides, ${counts.differByPolicy} differ by policy and the other ${counts.differForOtherReasons} differ for other reasons and are not claimed here. None of the ${countWord.toLowerCase()} is a missing system call: Rabbit answered each one with a refusal by its policy.`;
 const unavailableText = `Not in the table: Rabbit answers ${counts.rabbitUnavailable} of the ${counts.compromisedCalls} raw calls of the compromised binary with unavailable (ENOSYS). An unavailable call is a missing system call, not protection.`;
 
 const repoFile = (path: string) => `${meta.repo}/blob/main/${path}`;
@@ -69,8 +68,7 @@ const links = [
 ];
 ---
 
-<section id="policy" class="policy on-paper" aria-labelledby="policy-title" data-policy>
-  <SeamEars edge="top" side="right" reach="12rem" />
+<section id="policy" class="band policy on-paper" aria-labelledby="policy-title" data-policy>
   <div class="wrapper">
     <header class="policy-head">
       <h2 id="policy-title" class="policy-title">
@@ -149,7 +147,7 @@ const links = [
         <strong>Environment.</strong>{' '}
         The Linux side ran on kernel <span class="data">{environment.linuxRelease}</span> with Landlock ABI{' '}
         <span class="data">{environment.landlockAbi}</span> and seccomp, in CI run{' '}
-        <span class="data">{environment.ciRunId}</span> at commit <span class="data">{environment.commit}</span>.
+        <span class="data">{environment.ciRunId}</span> at commit <span class="data">{environment.commit}</span>. The Rabbit side ran in the QEMU emulator, not on the physical server.
       </p>
       <p>
         <strong>UDP ports.</strong>{' '}
@@ -197,29 +195,17 @@ const links = [
 </script>
 
 <style>
-  .policy {
-    position: relative;
-    isolation: isolate;
-    padding-block: var(--space-3xl) var(--space-2xl);
-  }
-
   .policy-head {
     max-width: 56rem;
     margin-block-end: var(--space-xl);
   }
 
-  /* Keep clear of the seam ears, which only show from this width up */
-  @media (min-width: 1100px) {
-    .policy-head {
-      max-width: min(56rem, calc(100% - 15rem));
-    }
-  }
-
   .policy-title {
-    font-size: clamp(2rem, 1.1rem + 3.2vw, 4rem);
-    line-height: 1.05;
-    font-weight: 800;
-    letter-spacing: -0.04em;
+    max-width: 24ch;
+    font-size: clamp(1.875rem, 1.1rem + 2.6vw, 3.25rem);
+    line-height: 1.08;
+    font-weight: 750;
+    letter-spacing: -0.028em;
   }
 
   .policy-lead {
@@ -257,7 +243,9 @@ const links = [
 
   /* The verdict ledger */
   .verdicts {
-    border-block-start: 1px solid var(--ink);
+    background: var(--surface);
+    border-radius: var(--radius-lg);
+    padding: var(--space-sm) var(--space-lg);
   }
 
   .verdict {
@@ -278,6 +266,14 @@ const links = [
 
   .verdict p {
     margin: 0;
+  }
+
+  .verdict:last-child {
+    border-block-end: 0;
+  }
+
+  .verdict-head {
+    border-block-end: 2px solid var(--ink);
   }
 
   .verdict-case {
@@ -321,8 +317,9 @@ const links = [
     display: none;
   }
 
-  .verdict-cell :global(.verdict-mark) {
-    --mark-size: 1.5rem;
+  /* Refused is the state the section is about; its word says it too */
+  .verdict-cell :global(.mark[data-kind='solid']) {
+    color: var(--behind);
   }
 
   .vt {
@@ -407,6 +404,10 @@ const links = [
     --mark-size: 1rem;
   }
 
+  .legend :global(.mark[data-kind='solid']) {
+    color: var(--behind);
+  }
+
   /* The honest limits: one typographic unit on the measure */
   .limits {
     margin-block-start: var(--space-xl);
@@ -473,10 +474,6 @@ const links = [
   }
 
   @media (max-width: 640px) {
-    .policy {
-      padding-block: var(--space-xl);
-    }
-
     .policy-head {
       margin-block-end: var(--space-lg);
     }
@@ -498,6 +495,10 @@ const links = [
 
     .verdict-head {
       display: none;
+    }
+
+    .verdicts {
+      padding-inline: var(--space);
     }
 
     /* one line per row: both squares, one word each, and the evidence tag */
@@ -545,10 +546,6 @@ const links = [
 
     .rt-short {
       display: inline;
-    }
-
-    .policy-title {
-      font-size: 1.875rem;
     }
 
     .verdict-reached {

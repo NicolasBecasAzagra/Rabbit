@@ -7,10 +7,10 @@ const pathname = Astro.url.pathname.replace(/\/$/, '') || url('');
 const home = url('/');
 // Sections of the home page are anchors; the pages mark themselves current.
 const links = [
-  { label: 'Aim', href: `${home}#aim`, section: 'aim' },
+  { label: 'What it is', href: `${home}#what`, section: 'what' },
+  { label: 'Models', href: `${home}#models`, section: 'models' },
+  { label: 'Benchmarks', href: `${home}#results`, section: 'results', page: url('/benchmarks') },
   { label: 'Tool policy', href: `${home}#policy`, section: 'policy' },
-  { label: 'Layers', href: `${home}#layers`, section: 'layers' },
-  { label: 'Benchmarks', href: `${home}#benchmarks`, section: 'benchmarks', page: url('/benchmarks') },
   { label: 'Roadmap', href: `${home}#roadmap`, section: 'roadmap', page: url('/roadmap') },
   { label: 'Docs', href: url('/docs'), page: url('/docs') },
   { label: 'Download', href: url('/download'), page: url('/download') },
@@ -20,7 +20,7 @@ const links = [
 const isPage = (link: { page?: string }) => Boolean(link.page && pathname.startsWith(link.page));
 ---
 
-<header class="site-header on-ink">
+<header class="site-header">
   <div class="wrapper header-inner">
     <a class="wordmark" href={url('/')} aria-label={`${meta.name} home`}>
       <EarsMark class="wordmark-icon" />
@@ -40,7 +40,7 @@ const isPage = (link: { page?: string }) => Boolean(link.page && pathname.starts
     </nav>
 
     <div class="header-actions">
-      <a class="button button-primary button-small" href={meta.repo}>GitHub</a>
+      <a class="button" href={meta.repo}>GitHub</a>
     </div>
 
     <details class="mobile-menu">
@@ -60,7 +60,7 @@ const isPage = (link: { page?: string }) => Boolean(link.page && pathname.starts
             }
           </ul>
           <div class="mobile-actions">
-            <a class="button button-primary" href={meta.repo}>GitHub</a>
+            <a class="button" href={meta.repo}>GitHub</a>
           </div>
         </div>
       </div>
@@ -94,8 +94,8 @@ const isPage = (link: { page?: string }) => Boolean(link.page && pathname.starts
     gap: var(--space-sm);
     color: var(--ink);
     font-family: var(--font-display);
-    font-size: var(--text-base);
-    font-weight: var(--font-medium);
+    font-size: var(--text-lg);
+    font-weight: 750;
     letter-spacing: -0.02em;
     text-decoration: none;
   }
@@ -106,9 +106,9 @@ const isPage = (link: { page?: string }) => Boolean(link.page && pathname.starts
 
   :global(.wordmark-icon) {
     flex: none;
-    width: 24px;
-    height: 24px;
-    color: var(--ink);
+    width: 28px;
+    height: 28px;
+    color: var(--accent);
   }
 
   .site-nav {
@@ -160,7 +160,7 @@ const isPage = (link: { page?: string }) => Boolean(link.page && pathname.starts
   .menu-toggle {
     display: none;
     align-items: center;
-    height: 2.25rem;
+    min-height: 2.75rem;
     padding-inline: 0.875rem;
     border: 1px solid var(--rule);
     border-radius: var(--radius);
@@ -217,6 +217,7 @@ const isPage = (link: { page?: string }) => Boolean(link.page && pathname.starts
 
   .mobile-nav-list a {
     display: block;
+    min-height: 2.75rem;
     padding: var(--space-sm) 0;
     color: var(--ink-secondary);
     font-family: var(--font-body);
@@ -243,7 +244,7 @@ const isPage = (link: { page?: string }) => Boolean(link.page && pathname.starts
     gap: var(--space-sm);
   }
 
-  @media (max-width: 900px) {
+  @media (max-width: 960px) {
     .site-nav,
     .header-actions {
       display: none;

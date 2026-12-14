@@ -7,8 +7,7 @@ import { risks, stopRules } from '../../data/project';
     <header class="section-header">
       <h2 id="risks-title" class="text-title">What can go wrong, and what gets cut</h2>
       <p class="text-lead">
-        The stop rules are the promise: if the schedule slips, the scope shrinks, but the kernel that
-        remains still ships.
+        Taken from the current roadmap, docs/ROADMAP.md.
       </p>
     </header>
 
@@ -28,11 +27,7 @@ import { risks, stopRules } from '../../data/project';
       </div>
 
       <div class="column">
-        <h3 class="column-title">Stop rules</h3>
-        <p class="column-intro">
-          If a milestone slips, these items are the first to leave. They are not abandoned; they are
-          deferred until the core kernel is done.
-        </p>
+        <h3 class="column-title">Stop rule</h3>
         <ol class="stop-list">
           {stopRules.map((rule) => <li>{rule}</li>)}
         </ol>
@@ -111,7 +106,7 @@ import { risks, stopRules } from '../../data/project';
 
   .stop-list li {
     position: relative;
-    padding-inline-start: 2.5rem;
+    padding-inline-start: 3.25rem;
   }
 
   .stop-list li::before {

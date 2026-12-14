@@ -1,5 +1,26 @@
-/* Rabbit visual system: white first, brown second, black third */
-/* Inter for prose; JetBrains Mono for code, data and technical labels only. */
+/* Rabbit visual system: Daylight. A cool blue-white page, white surfaces, navy
+   text and slabs, one cobalt accent; teal is ahead or allowed, orange is behind
+   or blocked, and neither is ever the only carrier of a state. */
+/* Bricolage Grotesque for headings, Inter for prose, JetBrains Mono for code
+   and data. */
+
+@font-face {
+  font-family: "Bricolage Grotesque Variable";
+  src: url("/Rabbit/fonts/bricolage-grotesque-latin.woff2") format("woff2-variations");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Bricolage Grotesque Variable";
+  src: url("/Rabbit/fonts/bricolage-grotesque-latin-ext.woff2") format("woff2-variations");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
 
 @font-face {
   font-family: "Inter Variable";
@@ -46,28 +67,26 @@
 }
 
 :root {
-  /* White is the canvas, brown is the accent and the brown slab, black is the
-     text and the footer. Colours are written as literals below so the contrast
-     check can read them. */
-
-  /* Semantic pair on white: --ink is text, --paper is the canvas */
-  --ink: #000000;
-  --paper: #FFFFFF;
-  --canvas: #FFFFFF;
-  --surface: #F7F2ED;
-  --surface-2: #EFE7E0;
-  --ink-secondary: #4A3B32;
-  --muted: #75655A;
-  --hairline: rgba(111, 69, 40, 0.18);
-  --rule: rgba(111, 69, 40, 0.18);
-  --border-subtle: rgba(111, 69, 40, 0.09);
+  /* Colours are literals so scripts/contrast-check.mjs can read them. */
+  --ink: #0C1A40;
+  --paper: #EEF3FB;
+  --canvas: #EEF3FB;
+  --surface: #FFFFFF;
+  --surface-2: #E2E9F7;
+  --ink-secondary: #4A5A82;
+  --muted: #4A5A82;
+  --hairline: rgba(12, 26, 64, 0.14);
+  --rule: rgba(12, 26, 64, 0.3);
+  --border-subtle: rgba(12, 26, 64, 0.08);
   --ink-inverse: #FFFFFF;
-
-  /* Brown accent: actions, links of emphasis and highlighted values */
-  --accent: #6F4528;
-  --accent-hover: #52321C;
-  --accent-soft: #F7F2ED;
+  --accent: #2B47F5;
+  --accent-hover: #1B32C4;
+  --accent-soft: #E6EBFE;
   --on-accent: #FFFFFF;
+  --ahead: #007A6E;
+  --ahead-soft: #E5F5F2;
+  --behind: #C4400F;
+  --behind-soft: #FDF1EB;
 
   /* Legacy aliases so existing component styles keep working */
   --bg: var(--canvas);
@@ -87,12 +106,12 @@
   --accent-on-dark-hover: var(--accent-hover);
 
   --shadow: none;
-  --shadow-float: 0 24px 48px rgba(0, 0, 0, 0.10);
+  --shadow-float: 0 24px 48px rgba(12, 26, 64, 0.16);
 
   --radius-sm: 6px;
-  --radius: 8px;
-  --radius-card: 10px;
-  --radius-lg: 14px;
+  --radius: 10px;
+  --radius-card: 14px;
+  --radius-lg: 20px;
 
   /* 4px grid spacing */
   --space-xs: 0.25rem;   /* 4 */
@@ -111,7 +130,7 @@
   /* Typography */
   --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-body: var(--font-sans);
-  --font-display: var(--font-sans);
+  --font-display: "Bricolage Grotesque Variable", var(--font-sans);
   --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
 
   --text-xs: 0.75rem;    /* 12 */
@@ -142,100 +161,67 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --ink: #FFFFFF;
-    --paper: #000000;
-    --canvas: #000000;
-    --surface: #0F0B08;
-    --surface-2: #1C1511;
-    --ink-secondary: #EDE4DC;
-    --muted: #A8968A;
-    --hairline: rgba(255, 255, 255, 0.16);
-    --rule: rgba(255, 255, 255, 0.16);
-    --border-subtle: rgba(255, 255, 255, 0.07);
-    --ink-inverse: #000000;
+    --ink: #EEF3FB;
+    --paper: #08112B;
+    --canvas: #08112B;
+    --surface: #101D45;
+    --surface-2: #1A2955;
+    --ink-secondary: #B7C2DF;
+    --muted: #B7C2DF;
+    --hairline: rgba(238, 243, 251, 0.16);
+    --rule: rgba(238, 243, 251, 0.32);
+    --border-subtle: rgba(238, 243, 251, 0.08);
+    --ink-inverse: #08112B;
+    --accent: #9AAAFF;
+    --accent-hover: #C0CAFF;
+    --accent-soft: #1A2955;
+    --on-accent: #08112B;
+    --ahead: #5AD3C3;
+    --ahead-soft: #0E2B41;
+    --behind: #FF9B70;
+    --behind-soft: #2B1F38;
 
-    --accent: #C99A73;
-    --accent-hover: #DDB896;
-    --accent-soft: #1C1511;
-    --on-accent: #000000;
-
-    --shadow-float: 0 24px 48px rgba(0, 0, 0, 0.45);
+    --shadow-float: 0 24px 48px rgba(3, 8, 24, 0.55);
   }
 }
 
 /* Slabs force their palette whatever the system theme: each one sets the
    whole semantic pair inside its scope. */
 
-/* The brown slab */
+/* The navy slab */
 .on-ink {
   --ink: #FFFFFF;
-  --paper: #52321C;
-  --canvas: #52321C;
-  --surface: #482B17;
-  --surface-2: #5E3B22;
-  --ink-secondary: #EDE4DC;
-  --muted: #D6C3B4;
+  --paper: #0C1A40;
+  --canvas: #0C1A40;
+  --surface: #15265A;
+  --surface-2: #1D316E;
+  --ink-secondary: #C3CDEA;
+  --muted: #C3CDEA;
   --hairline: rgba(255, 255, 255, 0.16);
-  --rule: rgba(255, 255, 255, 0.16);
-  --border-subtle: rgba(255, 255, 255, 0.07);
-  --ink-inverse: #52321C;
-  --accent: #FFFFFF;
-  --accent-hover: #EDE4DC;
-  --accent-soft: #5E3B22;
-  --on-accent: #52321C;
+  --rule: rgba(255, 255, 255, 0.32);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --ink-inverse: #0C1A40;
+  --accent: #A9B7FF;
+  --accent-hover: #CDD5FF;
+  --accent-soft: #1D316E;
+  --on-accent: #0C1A40;
+  --ahead: #5AD3C3;
+  --ahead-soft: #102F4E;
+  --behind: #FF9B70;
+  --behind-soft: #2C2346;
   background: var(--canvas);
   color: var(--ink);
   color-scheme: dark;
 }
 
-/* The black slab, for the footer */
-.on-black {
-  --ink: #FFFFFF;
-  --paper: #000000;
-  --canvas: #000000;
-  --surface: #0F0B08;
-  --surface-2: #1C1511;
-  --ink-secondary: #EDE4DC;
-  --muted: #A8968A;
-  --hairline: rgba(255, 255, 255, 0.16);
-  --rule: rgba(255, 255, 255, 0.16);
-  --border-subtle: rgba(255, 255, 255, 0.07);
-  --ink-inverse: #000000;
-  --accent: #C99A73;
-  --accent-hover: #DDB896;
-  --accent-soft: #1C1511;
-  --on-accent: #000000;
+/* A plain section of the page: it follows the theme of the page. */
+.on-paper {
   background: var(--canvas);
   color: var(--ink);
-  color-scheme: dark;
 }
 
-/* The white slab: the light values of :root */
-.on-paper {
-  --ink: #000000;
-  --paper: #FFFFFF;
-  --canvas: #FFFFFF;
-  --surface: #F7F2ED;
-  --surface-2: #EFE7E0;
-  --ink-secondary: #4A3B32;
-  --muted: #75655A;
-  --hairline: rgba(111, 69, 40, 0.18);
-  --rule: rgba(111, 69, 40, 0.18);
-  --border-subtle: rgba(111, 69, 40, 0.09);
-  --ink-inverse: #FFFFFF;
-  --accent: #6F4528;
-  --accent-hover: #52321C;
-  --accent-soft: #F7F2ED;
-  --on-accent: #FFFFFF;
-  background: var(--canvas);
-  color: var(--ink);
-  color-scheme: light;
-}
-
-/* Aliases resolve where they are declared, so each slab declares them again */
-.on-ink,
-.on-black,
-.on-paper {
+/* Aliases resolve where they are declared, so the slab declares them again */
+.on-ink {
   --bg: var(--canvas);
   --bg-elevated: var(--surface);
   --bg-sunk: var(--surface-2);
@@ -253,11 +239,6 @@
   --accent-on-dark-hover: var(--accent-hover);
 }
 
-/* Two white slabs in a row still need a seam */
-:where(.on-paper + .on-paper) {
-  border-block-start: 1px solid var(--rule);
-}
-
 * {
   box-sizing: border-box;
   margin: 0;
@@ -265,6 +246,8 @@
 
 html {
   scroll-behavior: smooth;
+  /* Keeps anchors and focused controls clear of the sticky bar */
+  scroll-padding-top: 5rem;
   -webkit-text-size-adjust: 100%;
   color-scheme: light dark;
 }
@@ -303,7 +286,6 @@ body {
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  overflow-x: hidden;
 }
 
 img,
@@ -314,7 +296,7 @@ video {
 }
 
 a {
-  color: var(--ink);
+  color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 0.15em;
   text-decoration-thickness: 1px;
@@ -324,7 +306,7 @@ a {
 }
 
 a:hover {
-  color: var(--ink);
+  color: var(--accent-hover);
   text-decoration-thickness: 2px;
 }
 
@@ -334,7 +316,7 @@ input:focus-visible,
 textarea:focus-visible,
 summary:focus-visible,
 [tabindex]:not([tabindex="-1"]):focus-visible {
-  outline: 2px solid var(--ink);
+  outline: 3px solid var(--accent);
   outline-offset: 3px;
   box-shadow: none;
 }
@@ -348,9 +330,9 @@ button {
 
 h1, h2, h3, h4, h5, h6 {
   color: var(--ink);
-  font-weight: var(--font-medium);
-  letter-spacing: -0.02em;
-  scroll-margin-top: 5rem;
+  font-family: var(--font-display);
+  font-weight: var(--font-semibold);
+  letter-spacing: -0.015em;
   text-wrap: balance;
 }
 
@@ -415,22 +397,18 @@ h1, h2, h3, h4, h5, h6 {
 }
 
 .text-caption {
-  font-family: var(--font-mono);
+  font-family: var(--font-body);
   font-size: var(--text-caption);
   line-height: var(--leading-normal);
   color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
   font-weight: var(--font-medium);
 }
 
 .text-label {
-  font-family: var(--font-mono);
+  font-family: var(--font-body);
   font-size: var(--text-xs);
   line-height: var(--leading-normal);
   color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
   font-weight: var(--font-medium);
 }
 
@@ -477,8 +455,8 @@ h1, h2, h3, h4, h5, h6 {
   align-items: center;
   justify-content: center;
   gap: var(--space-xs);
-  height: 2.25rem;
-  padding-inline: 0.875rem;
+  min-height: 2.75rem;
+  padding-inline: 1.25rem;
   border-radius: var(--radius);
   font-family: var(--font-body);
   font-weight: var(--font-medium);
@@ -499,7 +477,7 @@ h1, h2, h3, h4, h5, h6 {
 
 .button-secondary {
   background: transparent;
-  border-color: var(--hairline);
+  border-color: var(--rule);
   color: var(--ink);
 }
 
@@ -507,25 +485,6 @@ h1, h2, h3, h4, h5, h6 {
   background: var(--surface);
   border-color: var(--rule);
   color: var(--ink);
-}
-
-@media (prefers-color-scheme: dark) {
-  .button {
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-  .button:hover {
-    background: var(--accent-hover);
-  }
-  .button-secondary {
-    background: transparent;
-    border-color: var(--hairline);
-    color: var(--ink);
-  }
-  .button-secondary:hover {
-    background: var(--surface);
-    border-color: var(--rule);
-  }
 }
 
 /* Cards */
@@ -556,10 +515,8 @@ td {
 th {
   color: var(--muted);
   font-weight: var(--font-medium);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
   background: transparent;
 }
 
@@ -574,11 +531,6 @@ tbody th {
 td.numeric,
 th.numeric {
   text-align: right;
-}
-
-/* Anchored sections clear the sticky bar */
-section[id] {
-  scroll-margin-top: 4rem;
 }
 
 /* Visually hidden */
@@ -620,7 +572,41 @@ section[id] {
 }
 
 /* Selection */
+/* One section rhythm and one heading voice for the sections of the home page */
+.band {
+  padding-block: clamp(2.75rem, 5vw, 4.5rem);
+}
+
+.band-title {
+  max-width: 24ch;
+  font-size: clamp(2.125rem, 1.2rem + 3.4vw, 3.75rem);
+  line-height: 1.04;
+  font-weight: 750;
+  letter-spacing: -0.028em;
+}
+
+.band-lead {
+  margin-block-start: var(--space);
+  max-width: 62ch;
+  font-size: var(--text-md);
+  line-height: var(--leading-relaxed);
+  color: var(--ink-secondary);
+  text-wrap: pretty;
+}
+
+.source {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* Browser surfaces take the palette too */
+html {
+  accent-color: var(--accent);
+  scrollbar-color: var(--rule) var(--canvas);
+}
+
 ::selection {
-  background: var(--ink);
-  color: var(--ink-inverse);
+  background: var(--accent);
+  color: var(--on-accent);
 }

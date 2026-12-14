@@ -1,0 +1,152 @@
+---
+// The older figures from the emulator, closed by default and labelled as such.
+import { benchmarks, meta } from '../data/project';
+import { url } from '../lib/paths';
+
+const tree = (path: string) => `${meta.repo}/tree/main/${path}`;
+---
+
+<section id="emulator" class="emulator on-paper" aria-labelledby="emulator-title">
+  <div class="wrapper">
+    <details>
+      <summary>
+        <h2 id="emulator-title">Older figures from an emulator (not hardware speeds)</h2>
+        <span class="hint">QEMU TCG imitates the processor in software. Open to read the table.</span>
+      </summary>
+      <div class="body">
+        <p>
+          These show large advantages for Rabbit. On the physical server several of them shrank and
+          three reversed, so they say how the two kernels compare inside an emulator and nothing
+          about speed on a processor.
+        </p>
+        <p class="scroll-hint" aria-hidden="true">Scroll sideways to see the Linux columns.</p>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Emulator measurements table">
+          <table>
+            <caption class="sr-only">Measurements under the QEMU TCG emulator, one run each.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Emulated (QEMU TCG)</th>
+                <th scope="col">Rabbit</th>
+                <th scope="col">Linux 7.3.0</th>
+                <th scope="col">Linux, mitigations off</th>
+              </tr>
+            </thead>
+            <tbody>
+              {benchmarks.map((row) => (
+                <tr>
+                  <th scope="row">{row.metric}</th>
+                  <td>{row.rabbit}</td>
+                  <td>{row.mainline}</td>
+                  <td>{row.mainlineNoMitigations}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p class="source">
+          The boot time is recorded and is not a comparison of the kernels; memory use is a
+          description, not a win. Sources:{' '}
+          <a href={tree('bench/results/vps-1cpu')}>vps-1cpu</a> (operations),{' '}
+          <a href={tree('bench/results/inference-native')}>inference-native</a> (model) and{' '}
+          <a href={tree('bench/results/agent')}>agent</a>. <a href={url('/benchmarks#emulation')}>Charts and method</a>.
+        </p>
+      </div>
+    </details>
+  </div>
+</section>
+
+<style>
+  .emulator {
+    padding-block: clamp(1.5rem, 3vw, 2.5rem);
+  }
+
+  details {
+    border: 2px dashed var(--rule);
+    border-radius: var(--radius-lg);
+  }
+
+  summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: var(--space);
+    padding: var(--space-md) var(--space-lg);
+    cursor: pointer;
+    list-style: none;
+    border-radius: var(--radius-lg);
+  }
+
+  summary::-webkit-details-marker {
+    display: none;
+  }
+
+  summary::after {
+    content: '';
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    width: 0.625rem;
+    height: 0.625rem;
+    border: solid var(--accent);
+    border-width: 0 2.5px 2.5px 0;
+    transform: rotate(45deg);
+  }
+
+  details[open] summary::after {
+    transform: rotate(225deg);
+  }
+
+  h2 {
+    font-size: var(--text-lg);
+    line-height: 1.2;
+  }
+
+  .hint {
+    grid-column: 1;
+    margin-block-start: var(--space-xs);
+    font-size: var(--text-sm);
+    color: var(--ink-secondary);
+  }
+
+  .body {
+    padding: 0 var(--space-lg) var(--space-lg);
+  }
+
+  .body > p {
+    max-width: 68ch;
+    color: var(--ink-secondary);
+  }
+
+  .table-wrap {
+    overflow-x: auto;
+    margin-block: var(--space-md);
+    background: var(--surface);
+    border-radius: var(--radius-card);
+    padding-inline: var(--space);
+  }
+
+  table {
+    min-width: 36rem;
+  }
+
+  td {
+    font-family: var(--font-mono);
+    white-space: nowrap;
+  }
+
+  .scroll-hint {
+    display: none;
+    margin-block-start: var(--space);
+    font-size: var(--text-sm);
+  }
+
+  @media (max-width: 640px) {
+    .scroll-hint {
+      display: block;
+    }
+
+    summary,
+    .body {
+      padding-inline: var(--space);
+    }
+  }
+</style>

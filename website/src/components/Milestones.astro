@@ -8,9 +8,9 @@ const { status, next } = loadReadme();
 const [upNext, ...later] = next;
 ---
 
-<section class="road on-paper" id="roadmap" aria-labelledby="road-title">
+<section class="band road on-paper" id="roadmap" aria-labelledby="road-title">
   <div class="wrapper">
-    <h2 id="road-title" class="road-title">What is delivered, and what comes next</h2>
+    <h2 id="road-title" class="band-title road-title">What is delivered, and what comes next</h2>
 
     <div class="road-grid">
       <div class="road-done">
@@ -82,16 +82,7 @@ const [upNext, ...later] = next;
 </section>
 
 <style>
-  .road {
-    padding-block: var(--space-3xl);
-  }
-
   .road-title {
-    font-size: clamp(2rem, 1.1rem + 3.2vw, 4rem);
-    line-height: 1.05;
-    font-weight: 800;
-    letter-spacing: -0.04em;
-    max-width: 18ch;
     margin-block-end: var(--space-xl);
   }
 
@@ -144,7 +135,7 @@ const [upNext, ...later] = next;
   }
 
   .delivered summary {
-    padding-block: var(--space-sm);
+    padding-block: 0.75rem;
     font-size: var(--text-sm);
     font-weight: var(--font-medium);
     cursor: pointer;
@@ -262,10 +253,6 @@ const [upNext, ...later] = next;
   }
 
   @media (max-width: 640px) {
-    .road {
-      padding-block: var(--space-2xl);
-    }
-
     .up-title {
       font-size: 1.75rem;
     }

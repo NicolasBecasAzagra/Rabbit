@@ -61,6 +61,12 @@ const combos = [
   ['accent-hover', 'surface-2'],
   ['ink-inverse', 'accent'],
   ['ink-inverse', 'accent-hover'],
+  ['ahead', 'canvas'],
+  ['ahead', 'surface'],
+  ['ahead', 'ahead-soft'],
+  ['behind', 'canvas'],
+  ['behind', 'surface'],
+  ['behind', 'behind-soft'],
 ];
 
 let fail = false;

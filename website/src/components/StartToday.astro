@@ -1,7 +1,6 @@
 ---
 import { meta, build } from '../data/project';
 import { url } from '../lib/paths';
-import SeamEars from './SeamEars.astro';
 
 // Real commands only: the clone of the repository and the two commands of the data.
 const [buildCmd, runCmd] = build.commands;
@@ -12,11 +11,10 @@ const commands = [
 ];
 ---
 
-<section id="run" class="run on-ink" data-runit aria-labelledby="start-title">
-  <SeamEars edge="bottom" side="left" reach="9rem" />
+<section id="run" class="band run on-ink" data-runit aria-labelledby="start-title">
   <div class="wrapper run-grid">
     <header class="run-head">
-      <h2 id="start-title" class="run-title">Run it today</h2>
+      <h2 id="start-title" class="band-title">Run it today</h2>
       <p class="run-lead">
         Clone, build, boot. The repository has everything: the kernel, the runtime, the agent, the
         benchmark rig.
@@ -54,24 +52,11 @@ const commands = [
 </section>
 
 <style>
-  .run {
-    position: relative;
-    isolation: isolate;
-    padding-block: var(--space-3xl);
-  }
-
   .run-grid {
     display: grid;
     grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
     gap: var(--space-2xl);
     align-items: start;
-  }
-
-  .run-title {
-    font-size: clamp(2rem, 1.1rem + 3.2vw, 4rem);
-    line-height: 1.05;
-    font-weight: 800;
-    letter-spacing: -0.04em;
   }
 
   .run-lead {
@@ -137,7 +122,7 @@ const commands = [
 
   .copy {
     min-width: 4.5rem;
-    height: 2rem;
+    height: 2.75rem;
     padding-inline: 0.875rem;
     border: 1px solid var(--rule);
     border-radius: var(--radius);
@@ -179,11 +164,6 @@ const commands = [
     }
   }
 
-  @media (max-width: 640px) {
-    .run {
-      padding-block: var(--space-2xl);
-    }
-  }
 </style>
 
 <script>
