@@ -236,9 +236,12 @@ pub fn spawn_user(
     fs_base: u64,
     clear_child_tid: u64,
     kernel_gs_base: u64,
+    publish: impl FnOnce(usize),
 ) -> Result<usize, thread::SpawnError> {
     thread::reclaim_finished();
     let id = thread::spawn_user(name, start, fs_base, clear_child_tid, kernel_gs_base)?;
+    // Before the thread is in a queue, so it cannot run yet.
+    publish(id);
     let target = claim_processor();
     thread::set_cpu(id, target);
     if !push_to(target, id, Priority::DEFAULT) {

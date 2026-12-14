@@ -102,22 +102,23 @@ const COMMAND_LINE_LIMIT: usize = 1024;
 
 /// Copy the NUL terminated command line at `paddr` into `out`.
 ///
-/// `out` is zeroed by the caller. A longer line is cut, which can only drop
-/// arguments from its end. Zero means the loader passed none.
-fn copy_command_line(paddr: u64, out: &mut [u8; COMMAND_LINE_LIMIT]) {
-    let limit = out.len() as u64 - 1;
-    if paddr == 0 || paddr.saturating_add(limit) >= DIRECT_MAP_SPAN {
-        return;
+/// `out` is zeroed by the caller. Zero means the loader passed none. Returns
+/// `false` for a line that does not fit, which could cut an argument in two.
+fn copy_command_line(paddr: u64, out: &mut [u8; COMMAND_LINE_LIMIT]) -> bool {
+    let length = out.len() as u64;
+    if paddr == 0 || paddr.saturating_add(length) >= DIRECT_MAP_SPAN {
+        return true;
     }
-    for (offset, slot) in out.iter_mut().take(limit as usize).enumerate() {
+    for (offset, slot) in out.iter_mut().enumerate() {
         // SAFETY: the address is inside the direct map, checked above, and
         // nothing writes the loader's string at this point of the boot.
         let byte = unsafe { (phys_to_virt(paddr + offset as u64) as *const u8).read_volatile() };
         if byte == 0 {
-            break;
+            return true;
         }
         *slot = byte;
     }
+    false
 }
 
 /// # Safety
@@ -262,7 +263,11 @@ unsafe extern "C" fn _start(
 
     // Copied before the allocator owns the memory the loader left it in.
     let mut command_line = [0u8; COMMAND_LINE_LIMIT];
-    copy_command_line(start.cmdline_paddr, &mut command_line);
+    if !copy_command_line(start.cmdline_paddr, &mut command_line) {
+        kprintln!("Rabbit: boot FAILED: the kernel command line is too long");
+        uart.flush();
+        debug_exit::exit(debug_exit::EXIT_BOOT_INFO_INVALID);
+    }
 
     if let Err(error) = memory::init(&boot_info) {
         kprintln!("Rabbit: boot FAILED: memory manager: {}", error);

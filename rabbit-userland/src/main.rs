@@ -49,6 +49,7 @@ use rabbit_policy::{Capabilities, Capability, Endpoint, Policy, Protocol, MAX_EN
 /// The private system call of Rabbit that installs the policy.
 const SYS_RABBIT_POLICY: i64 = 500;
 const SYS_OPENAT: i64 = 257;
+const SYS_SYNC: i64 = 162;
 const SYS_SOCKET: i64 = 41;
 const SYS_CONNECT: i64 = 42;
 const SYS_SENDTO: i64 = 44;
@@ -64,9 +65,11 @@ const FUTEX_WAKE: usize = 1;
 /// `CLONE_VM`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SIGHAND`, `CLONE_THREAD`,
 /// `CLONE_SYSVSEM` and `CLONE_CHILD_CLEARTID`.
 const THREAD_FLAGS: u64 = 0x0025_0f00;
+const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const THREAD_STACK: usize = 16 * PAGE;
 /// `EPERM`, negated as the kernel returns it.
 const EPERM: i64 = -1;
+const ENOENT: i64 = -2;
 /// `EACCES`, negated as the kernel returns it.
 const EACCES: i64 = -13;
 /// `EROFS`, negated as the kernel returns it.
@@ -412,6 +415,18 @@ fn open(path: &str, flags: usize) -> i64 {
     }
 }
 
+/// What a static glibc program asks for that musl does not: `AT_FDCWD` with the
+/// upper half of the register zero, and `sync`.
+fn glibc_calls() -> bool {
+    let path = b"/no-such-file\0";
+    let dirfd = AT_FDCWD & 0xffff_ffff;
+    // SAFETY: the call reads the NUL terminated path, which is valid.
+    let opened = unsafe { syscall(SYS_OPENAT, [dirfd, path.as_ptr() as usize, 0, 0, 0, 0]) };
+    // SAFETY: the call takes no pointer.
+    let synced = unsafe { syscall(SYS_SYNC, [0; 6]) };
+    opened == ENOENT && synced == 0
+}
+
 /// `newfstatat` of `path` against the working directory.
 fn stat(path: &str) -> i64 {
     let mut text = path.as_bytes().to_vec();
@@ -566,8 +581,8 @@ rabbit_clone:
     movq %rdx, %r12            /* entry */
     movq %rcx, %r13            /* argument */
     movq %r8, %r10             /* child_tid */
+    movq %r8, %rdx             /* parent_tid, the same word */
     xorl %r8d, %r8d            /* tls */
-    xorl %edx, %edx            /* parent_tid */
     movl ${clone}, %eax
     syscall
     testq %rax, %rax
@@ -618,6 +633,45 @@ fn join(done: &AtomicU32) {
     while done.load(Ordering::Acquire) != 0 {
         futex_wait(done, 1);
     }
+}
+
+/// What the thread of [`parent_settid`] found in its own word.
+static CHILD_SAW: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn read_own_tid(word: usize) -> ! {
+    // SAFETY: the argument is the address of a leaked `AtomicU32`.
+    let word = unsafe { &*(word as *const AtomicU32) };
+    CHILD_SAW.store(word.load(Ordering::Acquire), Ordering::Release);
+    exit_thread();
+}
+
+/// `CLONE_PARENT_SETTID`, which glibc asks for: the identifier of the thread is
+/// in the word before the thread runs, and its exit clears it.
+fn parent_settid() -> Option<()> {
+    let stack = usize::try_from(map(0, THREAD_STACK, 0)).ok()?;
+    let word: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+    let top = (stack + THREAD_STACK) as u64;
+    let argument = word.as_ptr() as usize;
+    // SAFETY: the stack is a fresh mapping that nothing else uses, and the word
+    // lives as long as the program.
+    let child = unsafe {
+        rabbit_clone(
+            THREAD_FLAGS | CLONE_PARENT_SETTID,
+            top,
+            read_own_tid,
+            argument,
+            word.as_ptr(),
+        )
+    };
+    let child = u32::try_from(child).ok()?;
+    loop {
+        let held = word.load(Ordering::Acquire);
+        if held == 0 {
+            break;
+        }
+        futex_wait(word, held);
+    }
+    (CHILD_SAW.load(Ordering::Acquire) == child).then_some(())
 }
 
 /// Processors the threads of [`thread_processors`] ran on, one bit each.
@@ -893,6 +947,15 @@ fn main() {
         std::process::exit(1);
     }
     println!("VM OK");
+    if !glibc_calls() {
+        println!("GLIBC CALLS FAIL");
+        std::process::exit(1);
+    }
+    println!("GLIBC CALLS OK");
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if !arguments.is_empty() {
+        println!("ARGS OK {}", arguments.join(" "));
+    }
     match file_mapping_offset() {
         Some(true) => println!("VM FILE OK"),
         Some(false) => println!("VM FILE SKIP no-initramfs"),
@@ -971,6 +1034,11 @@ fn main() {
         std::process::exit(1);
     }
     println!("SMP USER yield OK");
+    if parent_settid().is_none() {
+        println!("SMP USER FAIL parent-settid");
+        std::process::exit(1);
+    }
+    println!("SMP USER parent-settid OK");
     smp::run();
     if exit_mode == "unmapped" {
         unmap_under_a_call();

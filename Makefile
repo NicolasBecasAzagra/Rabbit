@@ -643,6 +643,7 @@ run-smp-user: build
 		$(QEMU) -M q35 -cpu Skylake-Client -smp $(SMP) -accel tcg,thread=multi \
 			-m $(or $(QEMU_MEM),512M) \
 			-kernel $(KERNEL) -initrd $(SMP_USER_DIR)/initramfs.cpio \
+			-append "-- one two" \
 			-display none -monitor none -no-reboot \
 			-serial file:$(SMP_USER_DIR)/serial.log \
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
@@ -656,6 +657,8 @@ run-smp-user: build
 		if [ $$status -ne $$expected ]; then \
 			echo "unexpected QEMU exit status $$status with exit mode $$mode"; exit 1; \
 		fi; \
+		grep -q '^ARGS OK one two' $(SMP_USER_DIR)/serial.log || \
+			{ echo "the program did not get its arguments"; exit 1; }; \
 		echo "boot OK with $(SMP) processors and the userland, exit mode $$mode (QEMU exit status $$status)"; \
 	done
 
