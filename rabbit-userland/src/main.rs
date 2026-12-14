@@ -702,6 +702,47 @@ extern "C" fn exiter(_argument: usize) -> ! {
     std::process::exit(0)
 }
 
+/// A page whose word [`unmapped_waiter`] sleeps on.
+static UNMAPPED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn unmapped_waiter(_argument: usize) -> ! {
+    let address = UNMAPPED.load(Ordering::Acquire) as usize;
+    // Long enough for the parent to unmap the page under the wait.
+    let timeout = [0u64, 200_000_000];
+    STARTED.fetch_add(1, Ordering::AcqRel);
+    // SAFETY: the call reads the sixteen bytes of `timeout`, which are valid,
+    // and the word, whose page the parent takes away to see what the kernel
+    // does about it.
+    unsafe {
+        syscall(
+            SYS_FUTEX,
+            [address, FUTEX_WAIT, 0, timeout.as_ptr() as usize, 0, 0],
+        )
+    };
+    exit_thread()
+}
+
+/// Unmap a page while the kernel uses it for a call of another thread. The
+/// kernel ends the program; a return from here is a failure.
+fn unmap_under_a_call() -> ! {
+    if let Ok(page) = usize::try_from(map(0, PAGE, 0)) {
+        set_byte(page, 0);
+        UNMAPPED.store(page as u64, Ordering::Release);
+        if let Some(done) = spawn(unmapped_waiter, 0) {
+            while STARTED.load(Ordering::Acquire) == 0 {
+                sched_yield();
+            }
+            // Long enough for the thread to be inside its wait.
+            nanosleep(Duration::from_millis(20));
+            println!("SMP USER unmap under a call");
+            memory(SYS_MUNMAP, page, PAGE, 0);
+            join(done);
+        }
+    }
+    println!("SMP USER FAIL unmap");
+    std::process::exit(1)
+}
+
 /// End the program while threads of it that never return are running.
 ///
 /// With `main` the first thread calls `exit_group`. Otherwise another thread
@@ -848,5 +889,8 @@ fn main() {
         std::process::exit(1);
     }
     println!("SMP USER yield OK");
+    if exit_mode == "unmapped" {
+        unmap_under_a_call();
+    }
     exit_with_threads(exit_mode);
 }
