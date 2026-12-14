@@ -166,6 +166,7 @@ jobs:
           grep -qxF "SMP USER cpus={0}" serial-clean.log
           grep -qxF "SMP USER yield OK" serial-clean.log
           grep -qxF "SMP USER parent-settid OK" serial-clean.log
+          grep -qxF "SMP USER std-threads OK" serial-clean.log
           # A thread calls exit while the first one is in a join, and the other
           # threads of the program stop before the kernel goes on.
           grep -qxF "SMP USER exit mode=join" serial-clean.log
