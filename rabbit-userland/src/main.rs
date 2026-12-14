@@ -633,6 +633,36 @@ fn nanosleep(duration: Duration) {
     unsafe { syscall(SYS_NANOSLEEP, [request.as_ptr() as usize, 0, 0, 0, 0, 0]) };
 }
 
+/// Rounds of the thread of [`yield_hands_over`].
+static ROUNDS: AtomicU64 = AtomicU64::new(0);
+static ROUNDS_STOP: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn count_rounds(_argument: usize) -> ! {
+    while ROUNDS_STOP.load(Ordering::Acquire) == 0 {
+        ROUNDS.fetch_add(1, Ordering::AcqRel);
+    }
+    exit_thread()
+}
+
+/// `sched_yield` gives the processor to a thread that is waiting for it. A call
+/// that only returns leaves the other thread where it was, but for a timer tick
+/// that falls inside it.
+fn yield_hands_over() -> Option<()> {
+    let thread = spawn(count_rounds, 0)?;
+    while ROUNDS.load(Ordering::Acquire) == 0 {
+        sched_yield();
+    }
+    let mut handed_over = true;
+    for _ in 0..20 {
+        let before = ROUNDS.load(Ordering::Acquire);
+        sched_yield();
+        handed_over &= ROUNDS.load(Ordering::Acquire) != before;
+    }
+    ROUNDS_STOP.store(1, Ordering::Release);
+    join(thread);
+    handed_over.then_some(())
+}
+
 /// Threads of [`exit_with_threads`] that are running.
 static STARTED: AtomicU32 = AtomicU32::new(0);
 /// A word nobody wakes.
@@ -813,5 +843,10 @@ fn main() {
             std::process::exit(1);
         }
     }
+    if yield_hands_over().is_none() {
+        println!("SMP USER FAIL yield");
+        std::process::exit(1);
+    }
+    println!("SMP USER yield OK");
     exit_with_threads(exit_mode);
 }

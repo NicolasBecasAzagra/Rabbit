@@ -162,6 +162,7 @@ jobs:
           grep -q "Hello from Rabbit userland" serial-clean.log
           grep -q "USER OK exit=0" serial-clean.log
           grep -qxF "SMP USER cpus={0}" serial-clean.log
+          grep -qxF "SMP USER yield OK" serial-clean.log
           # A thread calls exit while the first one is in a join, and the other
           # threads of the program stop before the kernel goes on.
           grep -qxF "SMP USER exit mode=join" serial-clean.log
@@ -692,6 +693,7 @@ jobs:
           grep -qxF "VM FILE OK" userland-boot.log
           grep -qxF "VM LARGE OK" userland-boot.log
           grep -qxF "SMP USER cpus={0}" userland-boot.log
+          grep -qxF "SMP USER yield OK" userland-boot.log
           grep -qxF "[user] threads running at return: 0" userland-boot.log
           grep -qxF "USER OK exit=0" userland-boot.log
 
@@ -732,6 +734,7 @@ jobs:
             grep -qxF "VM LARGE OK" smp-user-boot.log
             # The threads of a program stay on the processor of their parent.
             grep -qxF "SMP USER cpus={0}" smp-user-boot.log
+            grep -qxF "SMP USER yield OK" smp-user-boot.log
             grep -qxF "SMP USER exit mode=$mode" smp-user-boot.log
             grep -qxF "[user] threads running at return: 0" smp-user-boot.log
             grep -qxF "USER OK exit=0" smp-user-boot.log
