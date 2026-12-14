@@ -509,6 +509,9 @@ jobs:
           test "$status" -eq 33
           grep -q "SMP processors=4" smp.log
           grep -q "SMP OK cpus=4" smp.log
+          for cpu in 1 2 3; do
+            grep -q "SMP syscall msrs cpu=$cpu OK" smp.log
+          done
 
       - name: Install the UEFI firmware
         run: sudo apt-get install -y ovmf
@@ -703,6 +706,9 @@ jobs:
           test "$status" -eq 33
           tr -d '\r' < smp-user.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > smp-user-boot.log
           grep -qxF "SMP OK cpus=4" smp-user-boot.log
+          for cpu in 1 2 3; do
+            grep -qxF "SMP syscall msrs cpu=$cpu OK" smp-user-boot.log
+          done
           grep -qxF "VM FILE OK" smp-user-boot.log
           grep -qxF "VM LARGE OK" smp-user-boot.log
           # The threads of a program stay on the processor of their parent.

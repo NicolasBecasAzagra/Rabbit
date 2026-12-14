@@ -27,7 +27,7 @@
 //! sitting silently in the idle loop.
 
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_mm::phys_to_virt;
@@ -429,21 +429,26 @@ pub fn wake_test() -> Option<usize> {
     {
         return None;
     }
+    wait_finished(before).then_some(target)
+}
+
+/// Wait up to half a second for one more thread to retire than `before`.
+fn wait_finished(before: usize) -> bool {
     let hertz = clock::tsc_hz();
     let deadline = hertz / 2;
     let start = cpu::read_tsc();
     let mut spins = 0u64;
     loop {
         if sched::finished_threads() > before {
-            return Some(target);
+            return true;
         }
         if hertz == 0 {
             spins += 1;
             if spins > 100_000_000 {
-                return None;
+                return false;
             }
         } else if cpu::read_tsc().wrapping_sub(start) > deadline {
-            return None;
+            return false;
         }
         core::hint::spin_loop();
     }
@@ -451,6 +456,36 @@ pub fn wake_test() -> Option<usize> {
 
 /// Entry function of the cross processor probe.
 fn probe_thread(_name: &'static str) {}
+
+/// Set by [`msr_probe`] on a processor that is not set up for system calls.
+static MSRS_MISSING: AtomicBool = AtomicBool::new(false);
+
+/// Have a thread on every application processor read its system call registers
+/// back. Returns `false` when one of them does not hold the kernel's values.
+pub fn syscall_msr_test() -> bool {
+    for index in 1..MAX_CPUS {
+        if !percpu::get(index).is_some_and(|processor| processor.online.load(Ordering::Acquire)) {
+            continue;
+        }
+        let before = sched::finished_threads();
+        if sched::spawn_on_cpu(index, "msrs", msr_probe, rabbit_sched::Priority::DEFAULT).is_err()
+            || !wait_finished(before)
+        {
+            return false;
+        }
+    }
+    !MSRS_MISSING.load(Ordering::Acquire)
+}
+
+fn msr_probe(_name: &'static str) {
+    let index = percpu::this().index;
+    if crate::user::syscall_msrs_programmed() {
+        crate::kprintln!("SMP syscall msrs cpu={} OK", index);
+    } else {
+        MSRS_MISSING.store(true, Ordering::Release);
+        crate::kprintln!("SMP syscall msrs cpu={} FAILED", index);
+    }
+}
 
 /// Print one heartbeat line with the processor that reported it.
 pub fn report_heartbeats() {
@@ -489,6 +524,7 @@ pub extern "C" fn ap_main(index: u64) -> ! {
         crate::kprintln!("SMP cpu {}: the local APIC timer did not start", index);
         cpu::halt_loop();
     }
+    crate::user::init_cpu();
     crate::kprintln!("SMP cpu {} up APIC {}", index, lapic::id());
     sched::ap_start(index)
 }

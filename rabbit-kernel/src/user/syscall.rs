@@ -311,15 +311,20 @@ extern "C" {
     fn rabbit_user_return(status: u64) -> !;
 }
 
-/// Enable `SYSCALL`/`SYSRET` and point the entry at the assembly stub.
-pub fn init() {
-    let entry = rabbit_syscall_entry as *const () as u64;
+/// The value of `IA32_STAR`.
+///
+/// STAR[47:32] is the kernel code selector and STAR[63:48] the base the SYSRET
+/// selectors are derived from: code is base + 16 and stack is base + 8. With
+/// the ring 3 data selector at 0x23 the base is the ring 3 code selector 0x1B,
+/// so SYSRET returns to code 0x2B and stack 0x23.
+const STAR: u64 = ((CODE_SELECTOR as u64) << 32) | ((USER_CODE_SELECTOR as u64) << 48);
 
-    // STAR[47:32] is the kernel code selector and STAR[63:48] the base the
-    // SYSRET selectors are derived from: code is base + 16 and stack is
-    // base + 8. With the ring 3 data selector at 0x23 the base is the ring 3
-    // code selector 0x1B, so SYSRET returns to code 0x2B and stack 0x23.
-    let star = (u64::from(CODE_SELECTOR) << 32) | (u64::from(USER_CODE_SELECTOR) << 48);
+/// Enable `SYSCALL`/`SYSRET` on the calling processor and point the entry at
+/// the assembly stub.
+///
+/// The registers belong to one processor, so every processor calls this.
+pub fn init_cpu() {
+    let entry = rabbit_syscall_entry as *const () as u64;
 
     let efer = cpu::read_msr(MSR_EFER);
     // SAFETY: EFER exists on every x86_64 CPU that has SYSCALL, and only the
@@ -328,14 +333,19 @@ pub fn init() {
     // address.
     unsafe {
         cpu::write_msr(MSR_EFER, efer | EFER_SYSCALL_ENABLE);
-        cpu::write_msr(MSR_STAR, star);
+        cpu::write_msr(MSR_STAR, STAR);
         cpu::write_msr(MSR_LSTAR, entry);
         cpu::write_msr(MSR_SFMASK, RFLAGS_INTERRUPT_FLAG);
     }
+}
 
-    // The boot thread starts without thread local storage; `arch_prctl` moves
-    // the base once the program asks for it.
-    load_fs_base(0);
+/// `true` when the registers of the calling processor hold what [`init_cpu`]
+/// writes.
+pub fn msrs_programmed() -> bool {
+    cpu::read_msr(MSR_EFER) & EFER_SYSCALL_ENABLE != 0
+        && cpu::read_msr(MSR_STAR) == STAR
+        && cpu::read_msr(MSR_LSTAR) == rabbit_syscall_entry as *const () as u64
+        && cpu::read_msr(MSR_SFMASK) == RFLAGS_INTERRUPT_FLAG
 }
 
 /// Address of the per-CPU block, for a new user thread's initial GS state.
