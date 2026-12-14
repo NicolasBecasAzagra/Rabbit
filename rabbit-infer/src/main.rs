@@ -6,9 +6,9 @@
 //! reference prompt, so the same binary serves the small synthetic model and
 //! the real checkpoint.
 //!
-//! An optional positional argument is the number of tokens to generate, eight
-//! when it is absent. The guest passes no arguments, so its run is unchanged;
-//! a native run can ask for more tokens to make its token rate stable. The
+//! An optional positional argument is the number of tokens to generate. When it
+//! is absent the count is `new_tokens` of `config.json`, or eight. The guest
+//! passes no arguments; a native run can ask for more tokens to make its token rate stable. The
 //! model root comes from `RABBIT_INFER_ROOT` when the environment defines it,
 //! and from the initramfs root otherwise.
 

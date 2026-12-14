@@ -7,8 +7,8 @@
 #
 # Usage: bench/compare/session.sh
 # Environment:
-#   CORES  host cores of the guest and QEMU (default 2,3); the guest gets as
-#          many processors as cores are named
+#   CORES  host cores of the guest and QEMU as a comma list (default 2,3); the
+#          guest gets as many processors as cores are named
 #   RUNS   boots per configuration (default 5)
 #   WORK   where the trees and the model go (default ~/compare-work)
 
@@ -19,6 +19,9 @@ cd "$root"
 CORES=${CORES:-2,3}
 RUNS=${RUNS:-5}
 WORK=${WORK:-$HOME/compare-work}
+case $CORES in
+    *[!0-9,]*) echo "session: CORES is a comma list, such as 2,3" >&2; exit 2 ;;
+esac
 SMP=$(echo "$CORES" | tr ',' '\n' | grep -c .)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 out="$root/bench/results/compare-kvm/$stamp"

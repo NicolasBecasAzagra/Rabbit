@@ -236,7 +236,7 @@ fn load_gguf_config(file: &ModelFile, path: &str) -> Result<Config> {
         .ok_or_else(|| Error::new("runtime: the GGUF file has no config"))?;
     let bytes = read_optional(path)?;
     if bytes.is_some() {
-        println!("INFER config={path} gguf model, only prompt_ids and expected_tokens are read");
+        println!("INFER config={path} gguf model, only prompt_ids, expected_tokens and new_tokens are read");
     } else {
         println!("INFER config={path} missing, using the gguf metadata");
     }
