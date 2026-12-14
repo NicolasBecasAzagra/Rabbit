@@ -79,6 +79,27 @@ rabbit_enter_user_mode:
     pushq $0x202         /* RFLAGS: reserved bit 1 and IF */
     pushq $0x1b          /* CS: ring 3 code */
     pushq %rax           /* RIP: program entry point */
+
+    /*
+     * A program starts with every general purpose register zero, like on
+     * Linux: RDX is a function glibc registers with atexit when it is not
+     * zero, and the rest would hand kernel values to ring 3.
+     */
+    xorl %eax, %eax
+    xorl %ebx, %ebx
+    xorl %ecx, %ecx
+    xorl %edx, %edx
+    xorl %esi, %esi
+    xorl %edi, %edi
+    xorl %ebp, %ebp
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    xorl %r10d, %r10d
+    xorl %r11d, %r11d
+    xorl %r12d, %r12d
+    xorl %r13d, %r13d
+    xorl %r14d, %r14d
+    xorl %r15d, %r15d
     iretq
 
 /*
