@@ -22,7 +22,7 @@
 //! * Memory: `brk`, `mmap`, `munmap`, `mprotect`, `madvise`, `mlock` and
 //!   `munlock`, with the implementation in [`super::vm`]. Anonymous mappings
 //!   reserve address space and fault in their frames on first touch; `mremap`
-//!   is not supported and reports `EINVAL`.
+//!   is not supported and reports `EINVAL`. `sysinfo` reports the free memory.
 //! * Threads and signals: `arch_prctl` (thread local storage), the signal
 //!   calls, `futex` (with the wait queue in [`super::futex`]), `getcpu` and
 //!   `rseq`.
@@ -160,6 +160,10 @@ const SYS_READLINK: u64 = 89;
 const SYS_GETTIMEOFDAY: u64 = 96;
 /// `getrusage` system call number.
 const SYS_GETRUSAGE: u64 = 98;
+/// `sysinfo` system call number.
+const SYS_SYSINFO: u64 = 99;
+/// Size of `struct sysinfo` on x86-64.
+const SYSINFO_SIZE: usize = 112;
 /// `getuid` system call number.
 const SYS_GETUID: u64 = 102;
 /// `getgid` system call number.
@@ -544,6 +548,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_NANOSLEEP => sys_nanosleep(argument1, argument2),
         SYS_CLOCK_NANOSLEEP => sys_nanosleep(argument3, argument4),
         SYS_GETRUSAGE => sys_getrusage(argument2),
+        SYS_SYSINFO => sys_sysinfo(argument1),
         SYS_MEMBARRIER => 0,
         _ => {
             crate::kprintln!("syscall unimplemented: {}", number);
@@ -1175,12 +1180,13 @@ fn sys_prlimit64(resource: u64, new_limit: u64, old_limit: u64) -> i64 {
     }
 }
 
-/// `sched_getaffinity`: report a single online CPU.
+/// `sched_getaffinity`: report the processors the threads of the program are
+/// placed on.
 fn sys_sched_getaffinity(size: u64, address: u64) -> i64 {
     if size < 8 {
         return EINVAL;
     }
-    if !write_user_bytes(address, &1u64.to_le_bytes()) {
+    if !write_user_bytes(address, &sched::user_processors().to_le_bytes()) {
         return EFAULT;
     }
     8
@@ -1373,8 +1379,35 @@ fn sys_getrandom(buffer: u64, length: u64) -> i64 {
             return EFAULT;
         }
         offset += count;
+        // A long fill keeps interrupts off.
+        crate::tlb::service_pending();
     }
     i64::try_from(length).unwrap_or(i64::MAX)
+}
+
+/// `sysinfo`: the uptime and the physical memory, in bytes.
+///
+/// The stacks of the threads that exited are taken back first, so they are not
+/// counted as memory in use.
+fn sys_sysinfo(address: u64) -> i64 {
+    crate::thread::reclaim_finished();
+    let (total, free) =
+        crate::memory::with(|manager| (manager.managed_frames(), manager.free_frames()))
+            .unwrap_or((0, 0));
+    let free = free as u64 + crate::memory::cached_frames();
+    let (seconds, _) = clock_now();
+    let mut block = [0u8; SYSINFO_SIZE];
+    block[0..8].copy_from_slice(&seconds.to_le_bytes());
+    block[32..40].copy_from_slice(&(total as u64 * PAGE_SIZE).to_le_bytes());
+    block[40..48].copy_from_slice(&(free * PAGE_SIZE).to_le_bytes());
+    // One process, and the sizes above are in bytes.
+    block[80..82].copy_from_slice(&1u16.to_le_bytes());
+    block[104..108].copy_from_slice(&1u32.to_le_bytes());
+    if write_user_bytes(address, &block) {
+        0
+    } else {
+        EFAULT
+    }
 }
 
 /// `futex`: wait on or wake a futex word.
@@ -1539,6 +1572,9 @@ fn sys_exit(status: u64) -> ! {
             // A thread created by `clone` wakes whoever waits on its
             // `child_tid` futex, then retires without touching the boot frame.
             let address = crate::thread::clear_child_tid(id);
+            // Before the joiner wakes, so the thread it creates next sees this
+            // processor as free.
+            crate::sched::release_user_thread();
             if address != 0 && write_user_bytes(address, &0u32.to_le_bytes()) {
                 futex::wake(address, u64::MAX);
             }

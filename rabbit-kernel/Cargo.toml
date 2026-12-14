@@ -16,6 +16,8 @@ bench = false
 # Cycle counters on the page fault path, printed at the end of the user run.
 # Off in every published build: it adds timestamp reads to a hot path.
 fault-profile = []
+# Keep every thread of the user program on the processor of its first one.
+single-cpu-user = []
 
 [dependencies]
 rabbit-arch = { path = "../rabbit-arch" }

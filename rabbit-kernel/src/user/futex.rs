@@ -288,13 +288,13 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
 /// Read the futex word.
 ///
 /// The caller checked that `address` is a mapped user address before it
-/// entered the wait. Every thread of a program runs on the processor of its
-/// parent, where none runs while the system call does, so the page is still
-/// there.
+/// entered the wait. Another thread can unmap it while this one sleeps, and the
+/// read then ends the program, like any kernel access to unmapped user memory.
 fn read_word(address: u64) -> u32 {
     // SAFETY: the address was validated as mapped user memory by the system
-    // call dispatcher and stays mapped for the whole wait. The read is
-    // volatile, so every pass of the wait loop sees a new store.
+    // call dispatcher. A page unmapped since faults, and the fault handler ends
+    // the program. The read is volatile, so every pass of the wait loop sees a
+    // new store.
     unsafe { (address as *const u32).read_volatile() }
 }
 
