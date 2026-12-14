@@ -27,6 +27,11 @@ Large pages for the weights need no second copy where the initramfs holds them
 on a 2 MiB boundary; otherwise each block is copied once while enough memory is
 free. The figures above were measured before large pages in place.
 
+The first comparison with llama.cpp over Linux, same weights on one host under
+KVM, is published in the report: llama.cpp is faster in every timed row. It
+compares two programs and not only two kernels; the experiments of issue 33
+separate them.
+
 ## The ladder
 
 | Rung | Milestone | Proof that closes it | Issues |
