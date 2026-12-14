@@ -1,0 +1,5 @@
+config,runs,counted,load_ms,load_ms_min,load_ms_max,first_ms,first_ms_min,first_ms_max,prefill_tps,prefill_tps_min,prefill_tps_max,decode_tps,decode_tps_min,decode_tps_max,peak_rss_mb,peak_rss_mb_min,peak_rss_mb_max
+rabbit,5,5,95.36,95.17,95.68,1100.31,1098.20,1107.03,58.70,58.34,58.83,52.65,52.21,52.74,349.80,349.70,349.80
+llama-t1-mlock,5,5,51.34,51.02,51.60,256.10,255.77,257.47,288.14,286.59,288.45,96.01,94.60,98.06,677.90,677.60,679.40
+llama-t2-mlock,5,5,51.26,51.17,51.47,163.63,162.83,166.13,525.06,514.15,528.38,146.95,145.71,148.24,677.70,677.40,678.70
+llama-t2-default,5,5,48.34,47.76,48.79,162.49,158.89,165.19,516.86,504.12,530.91,147.47,145.17,148.23,677.80,677.50,681.30

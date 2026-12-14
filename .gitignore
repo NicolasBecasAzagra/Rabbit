@@ -31,5 +31,7 @@ skills-lock.json
 # Design previews
 website/.preview/
 
-# The comparison of issue 32: read the files before publishing them.
-bench/results/compare-kvm/
+# The comparison of issue 32: the archive and the log of the host stay local.
+bench/results/compare-kvm/*.tar.gz
+bench/results/compare-kvm/session.log
+!bench/results/compare-kvm/**/*.log
