@@ -12,8 +12,9 @@
  * A brand new thread instead has `Context::rip` set to
  * `rabbit_thread_trampoline` and `Context::rsp` pointing at a return address
  * placed at the top of its stack. The trampoline receives the thread index in
- * R12, enables interrupts (the switch runs with them disabled), runs the entry
- * function, and returns to that address once the entry function returns.
+ * R12, runs the entry function with the interrupts that rabbit_thread_start
+ * enables (the switch runs with them disabled), and returns to that address
+ * once the entry function returns.
  */
 
     .section .text.context, "ax", @progbits
@@ -79,7 +80,6 @@ rabbit_context_resume:
     .global rabbit_thread_trampoline
     .type rabbit_thread_trampoline, @function
 rabbit_thread_trampoline:
-    sti
     movq %r12, %rdi
     call rabbit_thread_start
     ret

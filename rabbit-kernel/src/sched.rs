@@ -544,6 +544,10 @@ fn lost_thread(current: usize, next: usize) -> ! {
 /// and never comes back through this path.
 #[no_mangle]
 pub extern "C" fn rabbit_thread_start(id: usize) {
+    // The first run of a thread does not return into `schedule`, so it takes
+    // the departures here, with interrupts still disabled by the switch.
+    percpu::this().take_departures(|out| thread::set_on_cpu(out, None));
+    cpu::enable_interrupts();
     match thread::entry(id) {
         Some(entry) if entry.id == id => match entry.start {
             Start::Kernel { function, name } => function(name),
