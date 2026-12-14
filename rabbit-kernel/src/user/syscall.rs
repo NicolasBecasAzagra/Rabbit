@@ -477,7 +477,10 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_FCNTL => fd::fcntl(argument1, argument2, argument3),
         SYS_PRLIMIT64 => sys_prlimit64(argument2, argument3, argument4),
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(argument2, argument3),
-        SYS_SCHED_YIELD => 0,
+        SYS_SCHED_YIELD => {
+            sched::yield_now();
+            0
+        }
         SYS_GETCPU => sys_getcpu(argument1, argument2),
         SYS_BRK => i64::try_from(vm::sys_brk(argument1)).unwrap_or(i64::MAX),
         SYS_MMAP => sys_mmap(

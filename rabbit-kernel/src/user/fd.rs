@@ -23,8 +23,8 @@
 //! reached through the acceptance boot waits on one; blocking pipe waits would
 //! need a second wait queue next to the futex one.
 //!
-//! The table is protected by the interrupt flag, like the futex wait queue:
-//! every operation is a few array writes and no operation blocks.
+//! The table is behind one spinlock, shared by every processor: every operation
+//! is a few array writes or one copy, and no operation blocks while it holds it.
 
 use core::cell::UnsafeCell;
 
@@ -33,7 +33,7 @@ use rabbit_mm::virt_to_phys;
 
 use crate::console::console;
 use crate::net;
-use crate::sync;
+use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
     EAGAIN, EBADF, EINVAL, EISDIR, EMFILE, ENODEV, ENOENT, ENOSYS, ENOTSOCK, ENOTTY, EOPNOTSUPP,
@@ -154,31 +154,28 @@ impl Table {
 
 struct Cell(UnsafeCell<Table>);
 
-// SAFETY: the table is only reached through `lock`, which holds the interrupt
-// flag for the duration of one operation.
+// SAFETY: the table is only reached through `lock`, which holds [`TABLE_LOCK`]
+// for as long as the borrow lives.
 unsafe impl Sync for Cell {}
 
 static TABLE: Cell = Cell(UnsafeCell::new(Table::new()));
 
+/// Serialises the descriptor table between processors.
+static TABLE_LOCK: IrqSpinLock = IrqSpinLock::new("descriptor table");
+
 /// Short critical section over the descriptor table.
 struct Guard<'a> {
     table: &'a mut Table,
-    flags: u64,
-}
-
-impl Drop for Guard<'_> {
-    fn drop(&mut self) {
-        sync::interrupt_restore(self.flags);
-    }
+    _held: IrqLockGuard<'static>,
 }
 
 /// Enter the critical section.
 fn lock() -> Guard<'static> {
-    let flags = sync::interrupt_save_disable();
-    // SAFETY: interrupts are disabled, so no other path can borrow the table
-    // until the guard is dropped.
+    let held = TABLE_LOCK.lock();
+    // SAFETY: the lock is held, so no other path can borrow the table until the
+    // guard is dropped.
     let table = unsafe { &mut *TABLE.0.get() };
-    Guard { table, flags }
+    Guard { table, _held: held }
 }
 
 /// `openat`: open a read only file of the initramfs.

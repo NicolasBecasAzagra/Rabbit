@@ -16,6 +16,7 @@ use rabbit_arch::cpu;
 use rabbit_mm::{phys_to_virt, DIRECT_MAP_SPAN};
 
 use crate::pit;
+use crate::sync;
 use crate::vectors::{LAPIC_TIMER_VECTOR, SPURIOUS_VECTOR};
 
 /// MSR that holds the local APIC base and enable bits.
@@ -216,9 +217,13 @@ fn wait_for_delivery() {
 
 /// Send one fixed vector to a processor.
 pub fn send_ipi(destination: u32, vector: u8) {
+    // The command takes two registers, so an interrupt of this processor must
+    // not send one of its own between them.
+    let flags = sync::interrupt_save_disable();
     wait_for_delivery();
     write(REG_ICR_HIGH, destination << 24);
     write(REG_ICR_LOW, u32::from(vector) | ICR_ASSERT);
+    sync::interrupt_restore(flags);
 }
 
 /// Send an INIT inter processor interrupt to a processor.
@@ -240,7 +245,9 @@ pub fn send_startup(destination: u32, page: u8) {
 
 /// Send one fixed vector to every processor except the caller.
 pub fn broadcast_ipi(vector: u8) {
+    let flags = sync::interrupt_save_disable();
     wait_for_delivery();
     write(REG_ICR_HIGH, 0);
     write(REG_ICR_LOW, u32::from(vector) | ICR_ASSERT | (3 << 18));
+    sync::interrupt_restore(flags);
 }
