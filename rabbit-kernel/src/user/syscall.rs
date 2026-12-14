@@ -24,7 +24,8 @@
 //!   reserve address space and fault in their frames on first touch; `mremap`
 //!   is not supported and reports `EINVAL`.
 //! * Threads and signals: `arch_prctl` (thread local storage), the signal
-//!   calls, `futex` (with the wait queue in [`super::futex`]) and `rseq`.
+//!   calls, `futex` (with the wait queue in [`super::futex`]), `getcpu` and
+//!   `rseq`.
 //! * Input and output: the descriptor calls, `write`, `read`, `lseek`,
 //!   `uname`, the clocks, `getrandom`, `nanosleep` and `getrusage`.
 //!
@@ -208,6 +209,8 @@ const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
 /// `prlimit64` system call number.
 const SYS_PRLIMIT64: u64 = 302;
+/// `getcpu` system call number.
+const SYS_GETCPU: u64 = 309;
 /// `getrandom` system call number.
 const SYS_GETRANDOM: u64 = 318;
 /// `membarrier` system call number.
@@ -453,6 +456,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_PRLIMIT64 => sys_prlimit64(argument2, argument3, argument4),
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(argument2, argument3),
         SYS_SCHED_YIELD => 0,
+        SYS_GETCPU => sys_getcpu(argument1, argument2),
         SYS_BRK => i64::try_from(vm::sys_brk(argument1)).unwrap_or(i64::MAX),
         SYS_MMAP => sys_mmap(
             argument1, argument2, argument3, argument4, argument5, argument6,
@@ -1152,6 +1156,18 @@ fn sys_sched_getaffinity(size: u64, address: u64) -> i64 {
         return EFAULT;
     }
     8
+}
+
+/// `getcpu`: report the index of the calling processor, and node zero.
+fn sys_getcpu(cpu_address: u64, node_address: u64) -> i64 {
+    let index = crate::percpu::this().index as u32;
+    if cpu_address != 0 && !write_user_bytes(cpu_address, &index.to_le_bytes()) {
+        return EFAULT;
+    }
+    if node_address != 0 && !write_user_bytes(node_address, &0u32.to_le_bytes()) {
+        return EFAULT;
+    }
+    0
 }
 
 /// `mmap`: create a mapping through [`vm::mmap`].

@@ -161,6 +161,7 @@ jobs:
           # through exit_group; the kernel reports the status it received.
           grep -q "Hello from Rabbit userland" serial-clean.log
           grep -q "USER OK exit=0" serial-clean.log
+          grep -qxF "SMP USER cpus={0}" serial-clean.log
           # The program installs a capability policy through the private call:
           # garbage is refused, a valid policy is accepted once and a second
           # install is refused.
@@ -680,7 +681,33 @@ jobs:
           tr -d '\r' < userland.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > userland-boot.log
           grep -qxF "VM FILE OK" userland-boot.log
           grep -qxF "VM LARGE OK" userland-boot.log
+          grep -qxF "SMP USER cpus={0}" userland-boot.log
           grep -qxF "USER OK exit=0" userland-boot.log
+
+      - name: Boot the user program on four processors
+        run: |
+          # The same program and archive, with four processors that run at the
+          # same time: each one is emulated on a host thread of its own.
+          set +e
+          timeout 120 qemu-system-x86_64 -M q35 -cpu Skylake-Client -smp 4 \
+            -accel tcg,thread=multi -m 512M \
+            -kernel "$(make -s print-kernel-path)" \
+            -initrd "$RUNNER_TEMP/userland.cpio" \
+            -display none -monitor none -no-reboot \
+            -serial file:smp-user.log \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          status=$?
+          echo "QEMU exit status: $status"
+          set -e
+          cat smp-user.log
+          test "$status" -eq 33
+          tr -d '\r' < smp-user.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > smp-user-boot.log
+          grep -qxF "SMP OK cpus=4" smp-user-boot.log
+          grep -qxF "VM FILE OK" smp-user-boot.log
+          grep -qxF "VM LARGE OK" smp-user-boot.log
+          # The threads of a program stay on the processor of their parent.
+          grep -qxF "SMP USER cpus={0}" smp-user-boot.log
+          grep -qxF "USER OK exit=0" smp-user-boot.log
 
       - name: Boot the inference runtime in the guest
         run: |
