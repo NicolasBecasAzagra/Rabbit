@@ -15,7 +15,7 @@ data, and a loss is published like a win. There are no dates.
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
 | speed against llama.cpp on Linux | **slower**: writes at 0.55x and reads the prompt at 0.20x, SmolLM2-135M, one thread ([data](../bench/results/compare-kvm/README.md)) |
-| processors | the kernel starts four, but **every thread of a program runs on one** |
+| processors | the threads of a program run on every processor the kernel starts; checked under emulation, **the speed gain is not measured** |
 | physical machine, accelerator | none |
 
 ## The five steps
@@ -34,8 +34,8 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 
 | order | work | issue |
 |---|---|---|
-| 1 | Find why the scheduler lost a thread once | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55) |
-| 2 | Run the threads of a program on every processor | [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56) |
+| done | Find why the scheduler lost a thread once: the boot check, not the scheduler | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55) |
+| done | Run the threads of a program on every processor | [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56) |
 | 3 | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
 | 4 | Use every processor in our runtime | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
 | 5 | Integer kernels and a batched prompt in our runtime | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |

@@ -15,8 +15,8 @@ export const roadmapSteps: RoadmapStep[] = [
     question: 'Can it be as fast as what people use?',
     proof: 'The same file on the same server, within 10% of llama.cpp. A proposed target.',
     work: [
-      { text: 'Fix a thread the scheduler lost once', issues: [55] },
-      { text: 'Let one program use every processor', issues: [56] },
+      { text: 'Done: a boot check that reported a thread as lost', issues: [55] },
+      { text: 'Done: one program can use every processor', issues: [56] },
       { text: 'Run llama.cpp itself on Rabbit', issues: [57] },
       { text: 'Make our own program use every processor, then faster arithmetic', issues: [58, 59] },
       { text: 'Measure where the kernel helps and where it does not', issues: [33] },
