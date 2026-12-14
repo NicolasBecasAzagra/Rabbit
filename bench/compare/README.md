@@ -1,8 +1,8 @@
 # The comparison with llama.cpp (issue 32)
 
 The same GGUF file and the same prompt, on Rabbit and on llama.cpp over
-mainline Linux, in the same virtual machine shape on the same host. No result is
-published yet.
+mainline Linux, in the same virtual machine shape on the same host. The first
+result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 
 ## What is compared
 
