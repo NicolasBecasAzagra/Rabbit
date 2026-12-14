@@ -1,0 +1,75 @@
+# The comparison with llama.cpp (issue 32)
+
+The same GGUF file and the same prompt, on Rabbit and on llama.cpp over
+mainline Linux, in the same virtual machine shape on the same host. No result is
+published yet.
+
+## What is compared
+
+| config | kernel | runtime | threads | load |
+|---|---|---|---|---|
+| `rabbit` | Rabbit | `rabbit-infer` | 1 | maps and locks the weights |
+| `llama-t1-mlock` | mainline | llama.cpp | 1 | `mmap+mlock` |
+| `llama-tN-mlock` | mainline | llama.cpp | one per processor | `mmap+mlock` |
+| `llama-tN-default` | mainline | llama.cpp | one per processor | the default of llama.cpp |
+
+The model is SmolLM2-135M in `Q8_0`, the prompt is the eight prompts of
+`bench/gguf/smollm2/prompts.txt` joined into one, and each run generates up to
+64 tokens. The metrics are in the docstring of `compare.py`.
+
+## Where the two differ
+
+These are differences of the runtimes, not of the kernels, so a row does not
+measure an operating system alone (that is issue 33):
+
+* Rabbit runs on one thread. The rows with more threads are published next to it.
+* Rabbit reads the prompt one token at a time; llama.cpp reads it in batches.
+* llama.cpp quantizes the activations before it multiplies; Rabbit keeps them in
+  `float32`. So the tokens can differ, and `agree_prefix` says how many of the
+  first ones are the same as in `llama-t1-mlock`.
+* llama.cpp is built for SSE4.2, AVX, AVX2, FMA, F16C and BMI2, without
+  OpenMP and without AVX-512.
+
+## A session
+
+On the machine with the toolchain, from a clean checkout:
+
+```sh
+make build
+bench/kvm/bundle.sh compare "$(make -s print-kernel-path)" rabbit-infer/rabbit-infer.elf \
+    $HOME/.cache/rabbit/rabbit-compare.tar
+scp $HOME/.cache/rabbit/rabbit-compare.tar baremetal:
+```
+
+On a bare metal x86_64 host with `/dev/kvm` and Ubuntu 24.04:
+
+```sh
+sudo apt-get update && sudo apt-get install -y qemu-system-x86 python3 python3-venv cpio curl \
+    git build-essential cmake flex bison libssl-dev libelf-dev bc
+# A new server resynchronises its disks for hours, which disturbs the numbers.
+echo frozen | sudo tee /sys/block/md1/md/sync_action
+mkdir -p ~/compare && tar -xf rabbit-compare.tar -C ~/compare && cd ~/compare/rabbit-kvm
+nohup bench/compare/session.sh > session.log 2>&1 &
+tail -f session.log
+```
+
+The host builds the reference kernel and llama.cpp and downloads the model; the
+time it takes has not been measured. Then copy
+`bench/results/compare-kvm/<UTC>.tar.gz` back and delete the server: nothing
+powers it off.
+
+`CORES` picks the host cores (default `2,3`, so the guest has two processors) and
+`RUNS` the boots per configuration (default 5).
+
+## Before publishing
+
+* Every boot that did not count stays in `runs.csv`; say why it failed.
+* `tsc_mhz` of Rabbit has to agree with mainline's. A difference means the clock
+  of Rabbit is wrong again and its times cannot be used.
+* Say that the acceleration was KVM, name the host and commit the serial logs.
+* A row where Rabbit is slower is published like any other.
+
+## Rehearsal
+
+The workflow `bench-compare.yml` runs both sides under TCG with the synthetic
+model and the kernel of the runner. Its numbers are not a speed.

@@ -30,3 +30,6 @@ skills-lock.json
 
 # Design previews
 website/.preview/
+
+# The comparison of issue 32: read the files before publishing them.
+bench/results/compare-kvm/
