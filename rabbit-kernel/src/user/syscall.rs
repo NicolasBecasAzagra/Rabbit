@@ -156,6 +156,12 @@ const SYS_FCNTL: u64 = 72;
 const SYS_GETCWD: u64 = 79;
 /// `readlink` system call number.
 const SYS_READLINK: u64 = 89;
+/// `sync` system call number.
+const SYS_SYNC: u64 = 162;
+/// `reboot` system call number.
+const SYS_REBOOT: u64 = 169;
+/// `readlinkat` system call number.
+const SYS_READLINKAT: u64 = 267;
 /// `gettimeofday` system call number.
 const SYS_GETTIMEOFDAY: u64 = 96;
 /// `getrusage` system call number.
@@ -194,6 +200,8 @@ const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_GETDENTS64: u64 = 217;
 /// `set_tid_address` system call number.
 const SYS_SET_TID_ADDRESS: u64 = 218;
+/// `fadvise64` system call number.
+const SYS_FADVISE64: u64 = 221;
 /// `clock_gettime` system call number.
 const SYS_CLOCK_GETTIME: u64 = 228;
 /// `clock_nanosleep` system call number.
@@ -224,6 +232,8 @@ const SYS_MEMBARRIER: u64 = 324;
 const SYS_STATX: u64 = 332;
 /// `rseq` system call number.
 const SYS_RSEQ: u64 = 334;
+/// `clone3` system call number.
+const SYS_CLONE3: u64 = 435;
 /// The private call that installs the capability policy of the program.
 ///
 /// The number is Rabbit's own: Linux answers `ENOSYS` for it, and the agent
@@ -242,7 +252,9 @@ const RLIMIT_NOFILE: u64 = 7;
 /// `AT_FDCWD`: resolve a path against the process working directory.
 ///
 /// The kernel has no working directory, so this value names the archive root.
-const AT_FDCWD: u64 = -100i64 as u64;
+/// A directory descriptor is an `int`: glibc leaves the upper half of the
+/// register zero and musl sign extends it, so only the low half is compared.
+const AT_FDCWD: i32 = -100;
 /// `AT_SYMLINK_NOFOLLOW`: `newfstatat` must not follow a symbolic link.
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 /// `AT_EMPTY_PATH`: `newfstatat` may describe the descriptor itself.
@@ -282,6 +294,8 @@ const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_SYSVSEM: u64 = 0x0004_0000;
 /// Store the child's thread local storage base from the fifth argument.
 const CLONE_SETTLS: u64 = 0x0008_0000;
+/// Write the child thread identifier to `parent_tid` before the child runs.
+const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 /// Clear `child_tid` and wake its futex when the child exits.
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 
@@ -293,6 +307,7 @@ const CLONE_SUPPORTED: u64 = CLONE_VM
     | CLONE_THREAD
     | CLONE_SYSVSEM
     | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID;
 
 /// Number of bytes in each `utsname` field, including the terminating NUL.
@@ -500,9 +515,13 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_RT_SIGACTION => sys_rt_sigaction(argument1, argument3),
         SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(argument3),
         SYS_SIGALTSTACK => sys_sigaltstack(argument2),
-        SYS_SET_TID_ADDRESS => 1,
+        SYS_SET_TID_ADDRESS => current_tid(),
         SYS_SET_ROBUST_LIST => 0,
-        SYS_RSEQ => 0,
+        // Nothing keeps a restartable sequence area up to date, and glibc
+        // reads the processor from it when the call says it is registered.
+        SYS_RSEQ => ENOSYS,
+        // glibc tries it first and falls back to `clone`.
+        SYS_CLONE3 => ENOSYS,
         SYS_PRCTL => 0,
         SYS_UNAME => sys_uname(argument1),
         SYS_CLOCK_GETTIME => sys_clock_gettime(argument2),
@@ -517,7 +536,15 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETTID => current_tid(),
         SYS_GETPPID => 0,
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
-        SYS_READLINK => ENOSYS,
+        // No links: glibc asks for the name of its executable and goes on.
+        SYS_READLINK | SYS_READLINKAT => ENOSYS,
+        // Nothing is ever written to a file, so there is nothing to flush.
+        SYS_SYNC => 0,
+        // Advice about reading a file: every file is in memory already.
+        SYS_FADVISE64 => 0,
+        // The program cannot restart or power off the machine. It is refused
+        // and then exits, which is what keeps its status.
+        SYS_REBOOT => EPERM,
         SYS_GETCWD => sys_getcwd(argument1, argument2),
         SYS_PIPE2 => sys_pipe2(argument1),
         SYS_DUP => fd::dup(argument1, argument2),
@@ -580,7 +607,7 @@ fn sys_write(descriptor: u64, buffer: u64, length: u64) -> i64 {
 /// The old call takes the path and the flags, and the working directory is
 /// the root of the archive. The mode is ignored: nothing can be created.
 fn sys_open(path: u64, flags: u64) -> i64 {
-    let result = sys_openat(AT_FDCWD, path, flags);
+    let result = sys_openat(AT_FDCWD as u64, path, flags);
     if result < 0 {
         crate::kprintln!("open failed: number=2 path={path:#x} flags={flags:#x} error={result}");
     }
@@ -596,7 +623,7 @@ fn sys_open(path: u64, flags: u64) -> i64 {
 /// program that uses the standard library asks for it: without it the call
 /// answers ENOSYS and the program cannot read a file.
 fn sys_openat(dirfd: u64, address: u64, flags: u64) -> i64 {
-    if dirfd != AT_FDCWD {
+    if dirfd as i32 != AT_FDCWD {
         crate::kprintln!("openat refused: dirfd={dirfd:#x} path={address:#x}");
         return EINVAL;
     }
@@ -639,7 +666,7 @@ fn sys_openat(dirfd: u64, address: u64, flags: u64) -> i64 {
 /// whether a file exists is something a program outside the read roots does
 /// not learn.
 fn sys_newfstatat(dirfd: u64, path: u64, address: u64, flags: u64) -> i64 {
-    if dirfd != AT_FDCWD {
+    if dirfd as i32 != AT_FDCWD {
         return EINVAL;
     }
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
@@ -1465,7 +1492,7 @@ fn user_timeout(address: u64) -> Result<Option<u64>, i64> {
 /// process, which this milestone does not implement. The child resumes at the
 /// `syscall` return address of the parent with RAX zero, exactly like Linux, and
 /// the parent receives the child thread identifier.
-fn sys_clone(flags: u64, child_stack: u64, _parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
+fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
     if flags & !CLONE_SUPPORTED != 0 {
         return EINVAL;
     }
@@ -1534,12 +1561,35 @@ fn sys_clone(flags: u64, child_stack: u64, _parent_tid: u64, child_tid: u64, tls
         0
     };
 
-    match crate::sched::spawn_user("user", start, fs_base, clear_child_tid, per_cpu_address()) {
+    let set_parent_tid = flags & CLONE_PARENT_SETTID != 0;
+    if set_parent_tid && user_range_faulted(parent_tid, 4).is_none() {
+        return EFAULT;
+    }
+    let publish = |id: usize| {
+        if set_parent_tid {
+            // The range was mapped above. Another thread can unmap it since,
+            // and the failed write is ignored, as Linux does.
+            let _ = write_user_bytes(parent_tid, &(id as u32 + 1).to_le_bytes());
+        }
+    };
+    let spawned = crate::sched::spawn_user(
+        "user",
+        start,
+        fs_base,
+        clear_child_tid,
+        per_cpu_address(),
+        publish,
+    );
+    match spawned {
         Ok(id) => i64::try_from(id + 1).unwrap_or(i64::MAX),
         Err(error) => {
             // The reason belongs in the log: a bare EAGAIN sends the reader
             // looking for the problem in the program instead of in the kernel.
             crate::kprintln!("[user] clone refused: {error:?}");
+            // No thread has that identifier, so the word does not keep it.
+            if set_parent_tid {
+                let _ = write_user_bytes(parent_tid, &0u32.to_le_bytes());
+            }
             EAGAIN
         }
     }
