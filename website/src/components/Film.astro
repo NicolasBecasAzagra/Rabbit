@@ -1,12 +1,12 @@
 ---
-// The 50 second film that says what Rabbit is. It plays muted on its own,
+// The 54 second film that says what Rabbit is. It plays muted on its own,
 // except for a visitor who asked for reduced motion.
 import { url } from '../lib/paths';
 ---
 
 <section class="film on-paper" aria-labelledby="film-title">
   <div class="wrapper">
-    <h2 id="film-title" class="sr-only">Rabbit in 50 seconds</h2>
+    <h2 id="film-title" class="sr-only">Rabbit in 54 seconds</h2>
     <video
       class="film-player"
       controls
@@ -17,7 +17,7 @@ import { url } from '../lib/paths';
       width="1920"
       height="1080"
       poster={url('/video/rabbit-poster.jpg')}
-      aria-label="Rabbit in 50 seconds: where it is going, a kernel that limits an agent, and the figures of today. No sound."
+      aria-label="Rabbit in 54 seconds: where it is going, a kernel that limits an agent, and the figures of today. No sound."
     >
       <source src={url('/video/rabbit.mp4')} type="video/mp4" />
       <a href={url('/video/rabbit.mp4')}>Download the film</a>
