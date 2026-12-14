@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Issue 32: the same GGUF weights and prompt on Rabbit and on llama.cpp.
+
+Rabbit boots its kernel with rabbit-infer as init; mainline Linux boots with
+llama_bench.cpp as init. Both guests get the same QEMU command line, memory,
+processors and model file. The boots are interleaved, so a drift of the host
+touches every configuration alike.
+
+Usage: bench/compare/compare.py --rabbit KERNEL --rabbit-elf ELF \
+    --mainline IMAGE --llama ELF --model-dir DIR --out DIR [--accel kvm|tcg]
+
+DIR of --model-dir holds model.gguf and vocab.json.
+
+What the columns mean:
+  load_ms      program start to the start of the timed decode. llama.cpp with
+               mmap+mlock pins here; Rabbit pins inside its first token.
+  first_ms     load_ms + ttft_ms: program start to the first token. This is
+               the column that is comparable across the two.
+  prefill_tps  prompt tokens over the time to the first token, without the pin.
+  decode_tps   tokens after the first over their time.
+  peak_rss_mb  the peak resident memory of QEMU on the host, the one memory
+               figure that is measured the same way for both guests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "bench"))
+
+from run import peak_rss_kb, qemu_command  # noqa: E402
+
+COLUMNS = [
+    "run", "config", "qemu_status", "ok", "prompt_tokens", "tokens", "agree_prefix",
+    "load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb", "tsc_mhz",
+    "token_ids",
+]
+METRICS = ["load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb"]
+
+
+def configurations(threads: int) -> list[tuple[str, str, str]]:
+    """(name, kernel, arguments of init) for every row of the comparison."""
+    rows = [("rabbit", "rabbit", ""), ("llama-t1-mlock", "mainline", "1 mmap+mlock")]
+    if threads > 1:
+        rows.append((f"llama-t{threads}-mlock", "mainline", f"{threads} mmap+mlock"))
+    rows.append((f"llama-t{threads}-default", "mainline", f"{threads} auto"))
+    return rows
+
+
+def read_prompt(path: Path) -> list[int]:
+    """Every id of a prompts file, in order, as one prompt."""
+    ids: list[int] = []
+    for line in path.read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            ids.extend(int(word) for word in line.split())
+    return ids
+
+
+def value(pattern: str, text: str) -> str:
+    match = re.search(pattern, text, re.M)
+    return match.group(1) if match else ""
+
+
+def parse_log(text: str, kernel: str) -> dict[str, str]:
+    """The columns one serial log states, empty when it does not."""
+    # Mainline prefixes its own lines with a time stamp.
+    text = re.sub(r"^\[ *\d+\.\d+\] ", "", text.replace("\r", ""), flags=re.M)
+    tag = "INFER" if kernel == "rabbit" else "LLAMA"
+    row = {
+        "ok": str(bool(re.search(rf"^{tag} OK$", text, re.M))),
+        "prompt_tokens": value(rf"^{tag} prompt=(\d+)", text),
+        "load_ms": value(rf"^{tag} load_ms ([0-9.]+)$", text),
+        "token_ids": value(rf"^{tag} tokens ([0-9 ]+)$", text).strip(),
+        "decode_tps": value(rf"^{tag} tok_per_s ([0-9.]+)$", text),
+    }
+    row["tokens"] = str(len(row["token_ids"].split()))
+    ttft = value(rf"^{tag} ttft_ms ([0-9.]+)$", text)
+    pin = value(r"^INFER pinned bytes=\d+ (?:error=\S+ )?ms=([0-9.]+)", text)
+    if kernel == "rabbit":
+        row["tsc_mhz"] = value(r"\[time\] TSC (\d+) MHz", text)
+    else:
+        row["tsc_mhz"] = value(r"tsc: Detected ([0-9.]+) MHz", text)
+        pin = "0"
+    if ttft and row["load_ms"]:
+        row["first_ms"] = f"{float(row['load_ms']) + float(ttft):.3f}"
+    prefill = float(ttft) - float(pin) if ttft and pin else 0.0
+    if prefill > 0 and row["prompt_tokens"]:
+        row["prefill_tps"] = f"{1000 * int(row['prompt_tokens']) / prefill:.3f}"
+    return row
+
+
+def agreement(first: str, second: str) -> int:
+    """How many leading tokens two runs share."""
+    count = 0
+    for a, b in zip(first.split(), second.split()):
+        if a != b:
+            break
+        count += 1
+    return count
+
+
+def summarize(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Median, lowest and highest of every metric over the runs that count."""
+    summary = []
+    for config in dict.fromkeys(row["config"] for row in rows):
+        mine = [row for row in rows if row["config"] == config]
+        good = [row for row in mine if row["ok"] == "True"]
+        entry = {"config": config, "runs": str(len(mine)), "counted": str(len(good))}
+        for metric in METRICS:
+            values = [float(row[metric]) for row in good if row.get(metric)]
+            if values:
+                entry[metric] = f"{statistics.median(values):.2f}"
+                entry[f"{metric}_min"] = f"{min(values):.2f}"
+                entry[f"{metric}_max"] = f"{max(values):.2f}"
+        summary.append(entry)
+    return summary
+
+
+def table(summary: list[dict[str, str]], accel: str) -> str:
+    """The markdown table: median and range, with every configuration in it."""
+    lines = [
+        f"Acceleration: {accel}." + (" Emulation: not a speed." if accel == "tcg" else ""),
+        "",
+        "| config | counted | " + " | ".join(METRICS) + " |",
+        "|---" * (len(METRICS) + 2) + "|",
+    ]
+    for entry in summary:
+        cells = [
+            f"{entry[m]} ({entry[m + '_min']} to {entry[m + '_max']})" if m in entry else "-"
+            for m in METRICS
+        ]
+        lines.append(
+            f"| {entry['config']} | {entry['counted']}/{entry['runs']} | "
+            + " | ".join(cells) + " |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def write_csv(path: Path, columns: list[str], rows: list[dict[str, str]]) -> None:
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, restval="", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def build_initramfs(out: Path, elf: Path, files: dict[str, Path | str]) -> None:
+    stage = out.with_suffix(".stage")
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True)
+    for name, source in files.items():
+        if isinstance(source, Path):
+            try:
+                os.link(source, stage / name)
+            except OSError:
+                shutil.copy(source, stage / name)
+        else:
+            (stage / name).write_text(source)
+    subprocess.run(
+        ["sh", str(ROOT / "bench" / "mkinitramfs.sh"), str(out), str(elf)],
+        check=True,
+        env={**os.environ, "EXTRA_DIR": str(stage)},
+    )
+    shutil.rmtree(stage)
+
+
+def boot(command: list[str], timeout: float) -> tuple[int | str, int]:
+    """Run one guest to its end. The second value is the peak RSS in KiB."""
+    process = subprocess.Popen(command, stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + timeout
+    peak = 0
+    while process.poll() is None:
+        if time.monotonic() > deadline:
+            process.kill()
+            process.wait()
+            return "timeout", peak
+        peak = max(peak, peak_rss_kb(process.pid))
+        time.sleep(0.05)
+    return process.returncode, peak
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    for name in ("rabbit", "rabbit-elf", "mainline", "llama", "model-dir", "out"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--prompts", type=Path,
+                        default=ROOT / "bench" / "gguf" / "smollm2" / "prompts.txt")
+    parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
+    parser.add_argument("--cpu", default="Skylake-Client")
+    parser.add_argument("--memory", default="2048M")
+    parser.add_argument("--smp", type=int, default=2)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--tokens", type=int, default=64)
+    parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--qemu", default="qemu-system-x86_64")
+    args = parser.parse_args(argv)
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    prompt = read_prompt(args.prompts)
+    model = args.model_dir / "model.gguf"
+    rabbit_cpio = args.out / "rabbit.cpio"
+    llama_cpio = args.out / "llama.cpio"
+    build_initramfs(rabbit_cpio, args.rabbit_elf, {
+        "model.gguf": model,
+        "vocab.json": args.model_dir / "vocab.json",
+        "config.json": json.dumps({"prompt_ids": prompt, "new_tokens": args.tokens}),
+    })
+    build_initramfs(llama_cpio, args.llama, {
+        "model.gguf": model,
+        "bench.conf": "\n".join(["/model.gguf", str(args.tokens), *map(str, prompt)]) + "\n",
+    })
+
+    rows: list[dict[str, str]] = []
+    configs = configurations(args.smp)
+    for run in range(1, args.runs + 1):
+        for name, kernel, arguments in configs:
+            log = args.out / f"{name}-{run}.serial.log"
+            log.write_bytes(b"")
+            # Mainline hands what follows `--` to init; `panic=-1` ends a
+            # guest whose init died, together with -no-reboot.
+            append = f"panic=-1 -- {arguments}" if kernel == "mainline" else ""
+            command = qemu_command(
+                args.qemu,
+                args.mainline if kernel == "mainline" else args.rabbit,
+                llama_cpio if kernel == "mainline" else rabbit_cpio,
+                log, args.accel, append, args.memory, str(args.smp), False, args.cpu,
+            )
+            status, peak = boot(command, args.timeout)
+            row = parse_log(log.read_text(errors="replace"), kernel)
+            row.update(run=str(run), config=name, qemu_status=str(status),
+                       peak_rss_mb=f"{peak / 1024:.1f}" if peak else "")
+            rows.append(row)
+            print(f"[compare] run {run} {name}: status={status} ok={row['ok']}", flush=True)
+
+    reference = next(
+        (r["token_ids"] for r in rows if r["config"] == "llama-t1-mlock" and r["ok"] == "True"), "")
+    for row in rows:
+        row["agree_prefix"] = str(agreement(row["token_ids"], reference))
+    summary = summarize(rows)
+    write_csv(args.out / "runs.csv", COLUMNS, rows)
+    write_csv(args.out / "summary.csv",
+              ["config", "runs", "counted"]
+              + [f"{m}{s}" for m in METRICS for s in ("", "_min", "_max")], summary)
+    (args.out / "table.md").write_text(table(summary, args.accel))
+    print(table(summary, args.accel))
+    # The archives hold the model; the logs and tables are the result.
+    rabbit_cpio.unlink()
+    llama_cpio.unlink()
+    return 0 if all(row["ok"] == "True" for row in rows) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
