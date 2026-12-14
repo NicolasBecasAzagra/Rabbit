@@ -12,27 +12,29 @@
 //!
 //! ## Locking
 //!
-//! The table is protected by the interrupt flag, exactly like the run queue:
-//! the check of the futex word, the insertion of the waiter and the change of
-//! the thread state happen in one critical section, so a `FUTEX_WAKE` on the
-//! same CPU cannot observe a half installed waiter. The sleeping loop runs
-//! with interrupts enabled again, so the timer keeps ticking and the timeout
-//! can expire.
+//! The table is behind one spinlock, shared by every processor. The check of
+//! the futex word, the change of the thread state and the insertion of the
+//! waiter happen while it is held, in that order: a waiter a `FUTEX_WAKE` can
+//! see is already blocked and out of its run queue, so the wakeup is not lost.
+//! The lock is dropped before a thread is woken. The sleeping loop runs with
+//! interrupts enabled again, so the timer keeps ticking and the timeout can
+//! expire.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering;
 
 use rabbit_arch::cpu;
+use rabbit_sched::MAX_THREADS;
 
 use crate::pit;
 use crate::sched;
-use crate::sync;
+use crate::sync::{self, IrqSpinLock};
 
 use super::errno::{EAGAIN, ETIMEDOUT};
 use super::syscall;
 
 /// Maximum number of threads that can wait on a futex at the same time.
-const MAX_WAITERS: usize = 8;
+const MAX_WAITERS: usize = MAX_THREADS;
 
 /// One blocked thread.
 #[derive(Clone, Copy)]
@@ -59,18 +61,21 @@ const EMPTY: Waiter = Waiter {
 
 struct Table(UnsafeCell<[Waiter; MAX_WAITERS]>);
 
-// SAFETY: the table is only reached through the helpers below, each of which
-// runs with interrupts disabled for the whole mutation.
+// SAFETY: the table is only reached while [`TABLE_LOCK`] is held.
 unsafe impl Sync for Table {}
 
 static TABLE: Table = Table(UnsafeCell::new([EMPTY; MAX_WAITERS]));
+
+/// Serialises the waiter table between processors. The thread table and the run
+/// queue locks are taken inside it, never the other way round.
+static TABLE_LOCK: IrqSpinLock = IrqSpinLock::new("futex table");
 
 /// Exclusive view of the table.
 ///
 /// # Safety
 ///
-/// The caller must have interrupts disabled and must not keep the borrow while
-/// it blocks.
+/// The caller must hold [`TABLE_LOCK`] and must not keep the borrow after it
+/// drops it.
 unsafe fn table() -> &'static mut [Waiter; MAX_WAITERS] {
     // SAFETY: the caller upholds the exclusivity rule stated above.
     unsafe { &mut *TABLE.0.get() }
@@ -78,14 +83,14 @@ unsafe fn table() -> &'static mut [Waiter; MAX_WAITERS] {
 
 /// `FUTEX_WAIT`: block until the futex word changes or the timeout expires.
 ///
-/// `value` is the word the caller just read at `address`; the wait fails with
-/// `EAGAIN` when the word no longer matches `expected`, which is what makes the
+/// The word at `address` is read with the table locked; the wait fails with
+/// `EAGAIN` when it does not match `expected`, which is what makes the
 /// operation race free.
 ///
 /// `timeout` is an optional duration in nanoseconds, already converted from
 /// the `struct timespec` the program passed.
-pub fn wait(address: u64, value: u32, expected: u32, timeout: Option<u64>) -> i64 {
-    wait_inner(address, value, expected, timeout, None)
+pub fn wait(address: u64, expected: u32, timeout: Option<u64>) -> i64 {
+    wait_inner(address, expected, timeout, None)
 }
 
 /// [`wait`] that records the time stamp of the successful wake.
@@ -95,32 +100,20 @@ pub fn wait(address: u64, value: u32, expected: u32, timeout: Option<u64>) -> i6
 /// the wakeup and not the interrupt that happened to arrive after it.
 pub fn wait_stamped(
     address: u64,
-    value: u32,
     expected: u32,
     timeout: Option<u64>,
     stamp: &core::sync::atomic::AtomicU64,
 ) -> i64 {
-    wait_inner(address, value, expected, timeout, Some(stamp))
+    wait_inner(address, expected, timeout, Some(stamp))
 }
 
 fn wait_inner(
     address: u64,
-    value: u32,
     expected: u32,
     timeout: Option<u64>,
     stamp: Option<&core::sync::atomic::AtomicU64>,
 ) -> i64 {
-    if value != expected {
-        return EAGAIN;
-    }
-
     let caller_flags = sync::interrupt_save_disable();
-
-    // A thread of a program that is exiting does not go to sleep.
-    if syscall::exit_requested() {
-        sync::interrupt_restore(caller_flags);
-        return 0;
-    }
 
     let thread = sched::current_token();
     let deadline = match timeout {
@@ -128,30 +121,34 @@ fn wait_inner(
         None => 0,
     };
 
-    // SAFETY: interrupts are disabled, so this is the only access to the
-    // table, and no borrow survives the end of this block.
-    let slot = {
+    let refused = {
+        let _guard = TABLE_LOCK.lock();
+        // SAFETY: the guard owns the table lock and the borrow ends with it.
         let waiters = unsafe { table() };
-        match waiters.iter().position(|waiter| !waiter.active) {
-            Some(index) => {
-                waiters[index] = Waiter {
-                    address,
-                    thread,
-                    deadline,
-                    expired: false,
-                    active: true,
-                };
-                Some(index)
-            }
-            None => None,
+        // A thread of a program that is exiting does not go to sleep.
+        if syscall::exit_requested() {
+            Some(0)
+        } else if read_word(address) != expected {
+            Some(EAGAIN)
+        } else if let Some(index) = waiters.iter().position(|waiter| !waiter.active) {
+            sched::block_current();
+            waiters[index] = Waiter {
+                address,
+                thread,
+                deadline,
+                expired: false,
+                active: true,
+            };
+            None
+        } else {
+            Some(EAGAIN)
         }
     };
-    if slot.is_none() {
+    if let Some(result) = refused {
         sync::interrupt_restore(caller_flags);
-        return EAGAIN;
+        return result;
     }
 
-    sched::block_current();
     // Let a runnable thread take the CPU immediately instead of waiting for
     // the next timer tick: a wakeup that arrived before the block is already
     // queued, and a waker that blocks right after its `FUTEX_WAKE` should hand
@@ -165,34 +162,43 @@ fn wait_inner(
         // Interrupts stay disabled from the block path through this check, so a
         // pending timer cannot postpone the wakeup stamp or the return.
         let _flags = sync::interrupt_save_disable();
-        // SAFETY: interrupts are disabled for the whole check.
-        let waiters = unsafe { table() };
-        let index = waiters
-            .iter()
-            .position(|waiter| waiter.active && waiter.thread == thread);
-        let Some(index) = index else {
-            // `FUTEX_WAKE` removed the entry: the wakeup succeeded.
-            if let Some(slot) = stamp {
-                slot.store(cpu::read_tsc(), Ordering::Release);
+        let finished = {
+            let _guard = TABLE_LOCK.lock();
+            // SAFETY: the guard owns the table lock and the borrow ends with it.
+            let waiters = unsafe { table() };
+            let index = waiters
+                .iter()
+                .position(|waiter| waiter.active && waiter.thread == thread);
+            match index {
+                // `FUTEX_WAKE` removed the entry: the wakeup succeeded.
+                None => Some(0),
+                Some(index) => {
+                    let expired = waiters[index].expired;
+                    // A store to the futex word without a wake is not supposed
+                    // to end the wait on Linux, but treating it as a wakeup is
+                    // harmless: the futex contract already allows a spurious
+                    // return, and it lets a program that never calls
+                    // `FUTEX_WAKE` make progress.
+                    let changed = read_word(address) != expected;
+                    if expired || changed || syscall::exit_requested() {
+                        waiters[index] = EMPTY;
+                        Some(if expired { ETIMEDOUT } else { 0 })
+                    } else {
+                        // A wakeup meant for an earlier wait made the thread
+                        // runnable.
+                        sched::block_current();
+                        None
+                    }
+                }
             }
-            sched::resume_current();
-            sync::interrupt_restore(caller_flags);
-            return 0;
         };
-        let expired = waiters[index].expired;
-        // A store to the futex word without a wake is not supposed to end the
-        // wait on Linux, but treating it as a wakeup is harmless: the futex
-        // contract already allows a spurious return, and it lets a program that
-        // never calls `FUTEX_WAKE` make progress.
-        let changed = read_word(address) != expected;
-        if expired || changed || syscall::exit_requested() {
+        if let Some(result) = finished {
             if let Some(slot) = stamp {
                 slot.store(cpu::read_tsc(), Ordering::Release);
             }
-            waiters[index] = EMPTY;
             sched::resume_current();
             sync::interrupt_restore(caller_flags);
-            return if expired { ETIMEDOUT } else { 0 };
+            return result;
         }
 
         // Sleep until the next timer tick or a wakeup; the loop rechecks.
@@ -212,9 +218,9 @@ pub fn on_tick() {
     let mut tokens = [0u64; MAX_WAITERS];
     let mut expired = 0;
     {
-        // SAFETY: interrupts are disabled for the whole scan, so this is the
-        // only access to the table and the borrow ends before a woken thread
-        // runs or the timer preempts.
+        let _guard = TABLE_LOCK.lock();
+        // SAFETY: the guard owns the table lock and the borrow ends before a
+        // woken thread runs.
         let waiters = unsafe { table() };
         for waiter in waiters.iter_mut() {
             if waiter.active
@@ -251,10 +257,10 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
     let mut tokens = [0u64; MAX_WAITERS];
     let mut woken = 0usize;
     {
-        // SAFETY: interrupts are disabled for the whole mutation, so this is
-        // the only access to the table. The borrow ends before a woken thread
-        // runs: `wake_thread` may preempt the caller, and the woken thread may
-        // enter this table on its own wait path.
+        let _guard = TABLE_LOCK.lock();
+        // SAFETY: the guard owns the table lock. The lock is dropped before a
+        // thread is woken: `wake_thread` may preempt the caller, and the woken
+        // thread may enter this table on its own wait path.
         let waiters = unsafe { table() };
         for waiter in waiters.iter_mut() {
             if woken >= MAX_WAITERS {
@@ -282,8 +288,9 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
 /// Read the futex word.
 ///
 /// The caller checked that `address` is a mapped user address before it
-/// entered the wait, and the user program cannot run while the system call is
-/// in progress, so the page is still there.
+/// entered the wait. Every thread of a program runs on the processor of its
+/// parent, where none runs while the system call does, so the page is still
+/// there.
 fn read_word(address: u64) -> u32 {
     // SAFETY: the address was validated as mapped user memory by the system
     // call dispatcher and stays mapped for the whole wait. The read is

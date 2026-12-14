@@ -80,7 +80,127 @@ static SLICE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Run both measurements and the checks. Returns `false` when an assertion fails.
 pub fn run() -> bool {
-    wakeup_test() && slice_test() && vector_test() && burst_test()
+    wakeup_test() && slice_test() && vector_test() && burst_test() && futex_smp_test()
+}
+
+/// Round trips of the futex ping-pong between two processors.
+const PINGPONG_ROUNDS: u32 = 10_000;
+
+/// Waiters of the broadcast, half on each processor.
+const BROADCAST_WAITERS: usize = 16;
+
+/// Upper bound on one of the two futex checks, in timer ticks (20 seconds). A
+/// lost wakeup leaves a thread asleep for ever and ends here.
+const FUTEX_TIMEOUT_TICKS: u64 = 20 * pit::TICK_HZ;
+
+static PINGPONG_WORD: AtomicU32 = AtomicU32::new(0);
+static BROADCAST_WORD: AtomicU32 = AtomicU32::new(0);
+
+/// Exercise the futex table from two application processors at once.
+fn futex_smp_test() -> bool {
+    if !online(1) || !online(2) {
+        crate::kprintln!("SCHED futex-smp SKIP fewer-than-three-processors");
+        return true;
+    }
+    pingpong_test() && broadcast_test()
+}
+
+/// Two threads on two processors take turns through one futex word.
+fn pingpong_test() -> bool {
+    let finished_before = sched::finished_threads();
+    if sched::spawn_on_cpu(1, "ping", ping_thread, Priority::DEFAULT).is_err()
+        || sched::spawn_on_cpu(2, "pong", pong_thread, Priority::DEFAULT).is_err()
+    {
+        crate::kprintln!("SCHED futex pingpong FAILED: cannot create the threads");
+        return false;
+    }
+    if !wait_until_finished(finished_before + 2, FUTEX_TIMEOUT_TICKS) {
+        crate::kprintln!(
+            "SCHED futex pingpong FAILED: stopped at step {} of {}",
+            PINGPONG_WORD.load(Ordering::Acquire),
+            2 * PINGPONG_ROUNDS
+        );
+        return false;
+    }
+    crate::kprintln!(
+        "SCHED futex pingpong OK cpus=1,2 rounds={}",
+        PINGPONG_ROUNDS
+    );
+    true
+}
+
+/// Sleep until the ping-pong word reaches `value`.
+fn wait_for_step(value: u32) {
+    let address = &PINGPONG_WORD as *const AtomicU32 as u64;
+    loop {
+        let seen = PINGPONG_WORD.load(Ordering::Acquire);
+        if seen == value {
+            break;
+        }
+        futex::wait(address, seen, None);
+    }
+}
+
+/// Store `value` in the ping-pong word and wake the other thread.
+fn take_step(value: u32) {
+    PINGPONG_WORD.store(value, Ordering::Release);
+    futex::wake(&PINGPONG_WORD as *const AtomicU32 as u64, 1);
+}
+
+fn ping_thread(_name: &'static str) {
+    for round in 0..PINGPONG_ROUNDS {
+        take_step(2 * round + 1);
+        wait_for_step(2 * round + 2);
+    }
+}
+
+fn pong_thread(_name: &'static str) {
+    for round in 0..PINGPONG_ROUNDS {
+        wait_for_step(2 * round + 1);
+        take_step(2 * round + 2);
+    }
+}
+
+/// One wake reaches every waiter of a word, on two processors.
+fn broadcast_test() -> bool {
+    let finished_before = sched::finished_threads();
+    let mut ids = [usize::MAX; BROADCAST_WAITERS];
+    for (position, slot) in ids.iter_mut().enumerate() {
+        let target = 1 + position % 2;
+        let Ok(id) = sched::spawn_on_cpu(target, "waiter", broadcast_waiter, Priority::DEFAULT)
+        else {
+            crate::kprintln!("SCHED futex broadcast FAILED: cannot create the waiters");
+            return false;
+        };
+        *slot = id;
+    }
+    // A waiter is blocked before it is in the table, and it is in the table
+    // before the lock the wake takes is free.
+    let deadline = pit::ticks() + FUTEX_TIMEOUT_TICKS;
+    while !ids.iter().all(|id| thread_blocked(*id)) {
+        if pit::ticks() >= deadline {
+            crate::kprintln!("SCHED futex broadcast FAILED: the waiters did not block");
+            return false;
+        }
+        cpu::hlt();
+    }
+    BROADCAST_WORD.store(1, Ordering::Release);
+    let woken = futex::wake(&BROADCAST_WORD as *const AtomicU32 as u64, u64::MAX);
+    if woken != BROADCAST_WAITERS as i64
+        || !wait_until_finished(finished_before + BROADCAST_WAITERS, FUTEX_TIMEOUT_TICKS)
+    {
+        crate::kprintln!("SCHED futex broadcast FAILED: woken={}", woken);
+        return false;
+    }
+    crate::kprintln!("SCHED futex broadcast OK woken={}", woken);
+    true
+}
+
+fn broadcast_waiter(_name: &'static str) {
+    let address = &BROADCAST_WORD as *const AtomicU32 as u64;
+    while BROADCAST_WORD.load(Ordering::Acquire) == 0 {
+        futex::wait(address, 0, None);
+    }
 }
 
 /// Threads of the burst.
@@ -321,13 +441,13 @@ fn wake_waiter(_name: &'static str) {
         let value = WAKE_WORD.load(Ordering::Acquire);
         let expected = iteration as u32;
         if iteration < WAKE_WARMUP {
-            if futex::wait(address, value, expected, None) != 0 {
+            if futex::wait(address, expected, None) != 0 {
                 WAKE_FAILED.store(true, Ordering::Release);
                 return;
             }
             continue;
         }
-        let result = futex::wait_stamped(address, value, expected, None, &WAKE_STAMP);
+        let result = futex::wait_stamped(address, expected, None, &WAKE_STAMP);
         let now = WAKE_STAMP.load(Ordering::Acquire);
         if result != 0 || value != expected || now == 0 {
             WAKE_FAILED.store(true, Ordering::Release);
@@ -484,8 +604,13 @@ fn thread_blocked(id: usize) -> bool {
 /// The boot thread runs at the default priority, so the timer parks it here
 /// while the high priority test threads run.
 fn wait_for_threads(finished_before: usize, count: usize) -> bool {
-    let deadline = pit::ticks() + TEST_TIMEOUT_TICKS;
-    while sched::finished_threads() < finished_before + count {
+    wait_until_finished(finished_before + count, TEST_TIMEOUT_TICKS)
+}
+
+/// Wait up to `ticks` until `total` threads have retired.
+fn wait_until_finished(total: usize, ticks: u64) -> bool {
+    let deadline = pit::ticks() + ticks;
+    while sched::finished_threads() < total {
         if pit::ticks() >= deadline {
             return false;
         }

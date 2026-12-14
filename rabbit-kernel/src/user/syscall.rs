@@ -1376,9 +1376,9 @@ fn sys_getrandom(buffer: u64, length: u64) -> i64 {
 
 /// `futex`: wait on or wake a futex word.
 fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
-    let Some(value) = read_user_u32(address) else {
+    if read_user_u32(address).is_none() {
         return EFAULT;
-    };
+    }
     match operation & FUTEX_OPERATION_MASK {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let timeout = match user_timeout(timeout) {
@@ -1388,7 +1388,7 @@ fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
             let Ok(expected) = u32::try_from(expected) else {
                 return EINVAL;
             };
-            futex::wait(address, value, expected, timeout)
+            futex::wait(address, expected, timeout)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => futex::wake(address, expected),
         _ => {
