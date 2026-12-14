@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Comparison rehearsal
+
+# Runs the whole comparison of issue 32 once under QEMU TCG with the synthetic
+# model, so a session on a rented host does not fail on the rig. It publishes no
+# number: an emulator says nothing about speed. It builds llama.cpp, so it runs
+# on demand and when one of its own inputs changes.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/bench-compare.yml
+      - bench/compare/**
+      - bench/mkinitramfs.sh
+      - bench/gguf/provenance.json
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    name: both sides of the comparison under TCG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio
+
+      - name: Test the rig
+        run: python3 bench/compare/test_compare.py
+
+      - name: Build Rabbit and the runtime
+        run: make build
+
+      - name: Build llama.cpp and the harness
+        run: sh bench/compare/prepare-llama.sh "$RUNNER_TEMP/llama"
+
+      - name: Make the synthetic model
+        run: |
+          cargo run --release --manifest-path rabbit-infer/Cargo.toml \
+            --target "$(rustc -vV | sed -n 's/^host: //p')" \
+            --target-dir "$RUNNER_TEMP/target" --bin rabbit-infer-gen -- \
+            --gguf --hidden 256 --ffn 384 --heads 4 --kv-heads 2 \
+            --vocab 512 --layers 4 --out "$RUNNER_TEMP/gen"
+          mkdir "$RUNNER_TEMP/model"
+          "$RUNNER_TEMP/llama/llama-quantize" "$RUNNER_TEMP/gen/model.gguf" \
+            "$RUNNER_TEMP/model/model.gguf" Q8_0
+          cp "$RUNNER_TEMP/gen/vocab.json" "$RUNNER_TEMP/model/"
+
+      - name: Compare under TCG
+        run: |
+          # The reference kernel of a session is built from a pinned tag, which
+          # takes long; the rehearsal boots the kernel of the runner instead.
+          sudo cp "/boot/vmlinuz-$(uname -r)" "$RUNNER_TEMP/vmlinuz"
+          sudo chmod 644 "$RUNNER_TEMP/vmlinuz"
+          python3 bench/compare/compare.py --accel tcg --runs 1 \
+            --rabbit "$(make -s print-kernel-path)" \
+            --rabbit-elf rabbit-infer/rabbit-infer.elf \
+            --mainline "$RUNNER_TEMP/vmlinuz" \
+            --llama "$RUNNER_TEMP/llama/llama-bench.elf" \
+            --model-dir "$RUNNER_TEMP/model" \
+            --prompts bench/gguf/synthetic/prompts.txt \
+            --out "$RUNNER_TEMP/compare"
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comparison-rehearsal
+          path: ${{ runner.temp }}/compare
+          if-no-files-found: warn
