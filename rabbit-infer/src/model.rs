@@ -75,6 +75,8 @@ use crate::mapping::Mapping;
 use crate::math::{argmax, rms_norm, rope, silu, softmax};
 use crate::matvec;
 use crate::pool::Pool;
+
+mod integer;
 use crate::quant;
 use crate::safetensors::{self, DType, TensorInfo};
 
@@ -692,6 +694,12 @@ pub struct Model<'a> {
     emulate_llama: bool,
     /// Threads of the sessions started from now on.
     threads: usize,
+    /// Integer activations for the `Q8B32` matrices, in the sessions started
+    /// from now on.
+    integer: bool,
+    /// Tokens of the prompt that go through a layer together, with integer
+    /// activations. One means each token alone.
+    batch: usize,
 }
 
 impl<'a> Model<'a> {
@@ -813,7 +821,22 @@ impl<'a> Model<'a> {
             tensor_count: file.tensor_count(),
             emulate_llama: false,
             threads: 1,
+            integer: false,
+            batch: 1,
         })
+    }
+
+    /// Quantize the activation of every product with a `Q8B32` matrix and use
+    /// the integer kernel, for the sessions started after the call. The tokens
+    /// can differ from the `f32` path: `llama.cpp` is the reference.
+    pub fn set_integer(&mut self, on: bool) {
+        self.integer = on;
+    }
+
+    /// Tokens of the prompt that go through the layers together when the
+    /// activations are integers, for the sessions started after the call.
+    pub fn set_batch(&mut self, tokens: usize) {
+        self.batch = tokens;
     }
 
     /// Threads that share the rows of each matrix product, the caller
@@ -928,6 +951,25 @@ impl<'a> Model<'a> {
                 1 => None,
                 threads => Some(Pool::new(threads)?),
             },
+            int: if self.integer {
+                if self.batch == 0 || self.batch > integer::MAX_BATCH {
+                    return Err(Error::new(format!(
+                        "model: a batch of {} tokens is outside 1 to {}",
+                        self.batch,
+                        integer::MAX_BATCH
+                    )));
+                }
+                Some(integer::Scratch::new(
+                    self.batch,
+                    dims.hidden,
+                    dims.q_heads * dims.head_dim,
+                    kv_dim,
+                    dims.ffn,
+                    dims.vocab,
+                )?)
+            } else {
+                None
+            },
             matmul_macs: 0,
             matmul_nanos: 0,
         })
@@ -962,6 +1004,8 @@ pub struct Session<'a> {
     emulate_llama: bool,
     /// The threads of the products; `None` for the calling thread alone.
     pool: Option<Pool>,
+    /// The buffers of the integer forward pass, when it is on.
+    int: Option<integer::Scratch>,
     matmul_macs: u64,
     matmul_nanos: u128,
 }
@@ -1007,6 +1051,9 @@ impl Session<'_> {
 
     /// Run one token through the decoder and keep its logits.
     pub fn forward(&mut self, token: u32) -> Result<()> {
+        if self.int.is_some() {
+            return self.forward_batch(&[token], true);
+        }
         let dims = self.model.dims;
         if token as usize >= dims.vocab {
             return Err(Error::new(format!(
@@ -1211,6 +1258,26 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// Read a prompt. With integer activations the tokens go through the layers
+    /// in batches and only the last one gets its logits; otherwise each goes
+    /// through [`Self::forward`]. The logits afterwards are those of the last
+    /// token either way.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+        let batch = self.int.as_ref().map_or(1, |scratch| scratch.batch);
+        if self.int.is_none() {
+            for &token in tokens {
+                self.forward(token)?;
+            }
+            return Ok(());
+        }
+        let chunks = tokens.chunks(batch);
+        let last = chunks.len().saturating_sub(1);
+        for (index, chunk) in chunks.enumerate() {
+            self.forward_batch(chunk, index == last)?;
+        }
+        Ok(())
+    }
+
     /// Greedy sample: the largest logit wins, the first index wins a tie.
     pub fn sample(&self) -> Result<u32> {
         self.sample_below(self.logits.len())
@@ -1275,6 +1342,22 @@ fn shared_rows(
     match pool {
         Some(pool) if out.len().saturating_mul(columns) >= MIN_SHARED_MACS => {
             pool.split_rows(out, matvec::ROW_TILE, product)
+        }
+        _ => product(0, out),
+    }
+}
+
+/// [`shared_rows`] for an output of `stride` values per row.
+fn shared_rows_strided(
+    pool: &mut Option<Pool>,
+    out: &mut [f32],
+    stride: usize,
+    columns: usize,
+    product: impl Fn(usize, &mut [f32]) -> Result<()> + Sync,
+) -> Result<()> {
+    match pool {
+        Some(pool) if out.len().saturating_mul(columns) >= MIN_SHARED_MACS => {
+            pool.split_rows_strided(out, stride, matvec::ROW_TILE, product)
         }
         _ => product(0, out),
     }

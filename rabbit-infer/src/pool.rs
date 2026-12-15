@@ -139,7 +139,24 @@ impl Pool {
         grain: usize,
         product: impl Fn(usize, &mut [f32]) -> Result<()> + Sync,
     ) -> Result<()> {
-        let rows = out.len();
+        self.split_rows_strided(out, 1, grain, product)
+    }
+
+    /// [`Self::split_rows`] for an output that holds `stride` values per row,
+    /// such as the products of several tokens: `product` gets the first row and
+    /// the `stride` values of each row of its run.
+    pub fn split_rows_strided(
+        &mut self,
+        out: &mut [f32],
+        stride: usize,
+        grain: usize,
+        product: impl Fn(usize, &mut [f32]) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let stride = stride.max(1);
+        if !out.len().is_multiple_of(stride) {
+            return Err(Error::new("pool: the output is not a whole number of rows"));
+        }
+        let rows = out.len() / stride;
         let grain = grain.max(1);
         let groups = rows.div_ceil(grain);
         let parts = self.threads().min(groups);
@@ -156,8 +173,12 @@ impl Pool {
             let end = (groups * (index + 1) / parts * grain).min(rows);
             // SAFETY: the ranges of the indices do not overlap and lie inside
             // `out`, which is borrowed until `run` returns.
-            let chunk =
-                unsafe { std::slice::from_raw_parts_mut(slots.get().add(first), end - first) };
+            let chunk = unsafe {
+                std::slice::from_raw_parts_mut(
+                    slots.get().add(first * stride),
+                    (end - first) * stride,
+                )
+            };
             if let Err(error) = product(first, chunk) {
                 if let Ok(mut slot) = failure.lock() {
                     slot.get_or_insert(error);

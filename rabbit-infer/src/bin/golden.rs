@@ -2,7 +2,7 @@
 //! Decode a GGUF file greedily and print what `llama_golden` prints, to compare.
 //!
 //! ```sh
-//! rabbit-infer-golden [--emulate-llama] MODEL.gguf STEPS PROMPTS.txt [GOLDEN.json]
+//! rabbit-infer-golden [--emulate-llama] [--int8-batch N] MODEL.gguf STEPS PROMPTS.txt [GOLDEN.json]
 //! rabbit-infer-golden --compare RUN.json GOLDEN.json [--cap float|quantized]
 //! rabbit-infer-golden --verify-tensors MODEL.gguf REFERENCE.json
 //! rabbit-infer-golden --root MODEL_DIR STEPS [--prompts PROMPTS.txt] [--logits OUT.bin]
@@ -96,6 +96,7 @@ fn decode_file(
     steps: usize,
     prompts_path: &str,
     emulate: bool,
+    integer: Option<usize>,
 ) -> Result<Document> {
     let prompts = golden_compare::parse_prompts(&read(prompts_path)?)?;
     if prompts.is_empty() {
@@ -109,6 +110,10 @@ fn decode_file(
         .ok_or_else(|| Error::new("the file is not a GGUF file"))?;
     let mut model = Model::new(&file, &config)?;
     model.set_emulate_llama(emulate);
+    if let Some(batch) = integer {
+        model.set_integer(true);
+        model.set_batch(batch);
+    }
     eprintln!(
         "golden: {} loaded in {:.1} s ({} tensors, embedding {}, quantized matrices {})",
         base_name(model_path),
@@ -245,6 +250,14 @@ fn run(arguments: &[String]) -> Result<ExitCode> {
         .filter(|argument| *argument != "--emulate-llama")
         .cloned()
         .collect();
+    // Integer activations, with this many tokens of the prompt per batch: the
+    // arithmetic of `llama.cpp` for a `Q8_0` matrix, compared with its goldens.
+    let integer = take_option(&mut arguments, "--int8-batch")?
+        .map(|word| {
+            word.parse::<usize>()
+                .map_err(|_| Error::new("--int8-batch is a number of tokens"))
+        })
+        .transpose()?;
     let cap = match take_option(&mut arguments, "--cap")? {
         None => None,
         Some(word) => Some(
@@ -293,7 +306,7 @@ fn run(arguments: &[String]) -> Result<ExitCode> {
                 .ok()
                 .filter(|&steps| steps > 0)
                 .ok_or_else(|| Error::new("STEPS must be a positive number"))?;
-            let document = decode_file(model_path, steps, prompts_path, emulate)?;
+            let document = decode_file(model_path, steps, prompts_path, emulate, integer)?;
             // A run with a logit that is not finite has no document to write: it
             // is reported and the run fails, but it is still compared if it can be.
             let written = document.to_json();
