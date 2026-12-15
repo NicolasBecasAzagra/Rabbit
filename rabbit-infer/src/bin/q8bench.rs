@@ -62,12 +62,31 @@ fn time(mut work: impl FnMut()) -> f64 {
 /// 1 GB in all, more than any cache holds, as the weights of a model are.
 const COLD_COPIES: usize = 1024;
 
+/// The shapes of the kernel that are tried: rows together, tokens together,
+/// blocks prefetched ahead.
+const VARIANTS: [(usize, usize, usize); 12] = [
+    (4, 1, 0),
+    (1, 1, 0),
+    (1, 1, 16),
+    (1, 1, 32),
+    (2, 1, 16),
+    (1, 2, 16),
+    (1, 4, 16),
+    (1, 8, 16),
+    (2, 2, 16),
+    (2, 4, 16),
+    (2, 8, 16),
+    (4, 4, 16),
+];
+
+fn name(shape: (usize, usize, usize)) -> String {
+    format!("rabbit-r{}-t{}-p{}", shape.0, shape.1, shape.2)
+}
+
 /// Multiply every copy in turn, one token each, as a forward pass streams the
-/// weights of its layers, and print the time per matrix and the rate of the
-/// weights.
+/// weights of its layers, with every shape of the kernel.
 fn cold_sweep() {
     let (rows, columns) = (1536, 576);
-    // Every shape of the kernel, hot (the first copy alone) and cold.
     // One allocation for all the copies, as ggml makes one arena, so that the
     // two programs get the same kind of pages from the system.
     let one = weights(rows, columns);
@@ -80,48 +99,61 @@ fn cold_sweep() {
     act.quantize(&input).expect("lengths agree");
     let acts = [act];
     let mut out = vec![0.0f32; rows];
-    for (tile, prefetch) in [
-        (4, 0),
-        (1, 0),
-        (2, 0),
-        (1, 4),
-        (1, 8),
-        (1, 16),
-        (2, 8),
-        (4, 4),
-        (4, 8),
-        (4, 16),
-    ] {
+    for shape in VARIANTS {
         let sweep = |out: &mut Vec<f32>| {
             for matrix in &matrices {
-                matmul_variant(black_box(matrix), rows, columns, &acts, out, tile, prefetch)
+                matmul_variant(black_box(matrix), rows, columns, &acts, out, shape)
                     .expect("shapes agree");
             }
         };
         sweep(&mut out);
         let start = Instant::now();
         let mut sweeps = 0u32;
-        while start.elapsed() < BUDGET * 3 {
+        while start.elapsed() < BUDGET * 2 {
             sweep(&mut out);
             sweeps += 1;
         }
         let us =
             start.elapsed().as_secs_f64() * 1.0e6 / f64::from(sweeps.max(1)) / COLD_COPIES as f64;
-        // The default shape is the row that ggml is compared with.
-        let name = if (tile, prefetch) == (4, 0) {
-            "rabbit".to_string()
-        } else {
-            format!("rabbit-tile{tile}-prefetch{prefetch}")
-        };
         println!(
-            "Q8BENCH impl={name} rows={rows} cols={columns} n=1 cold={COLD_COPIES} us={us:.2}"
+            "Q8BENCH impl={} rows={rows} cols={columns} n=1 cold={COLD_COPIES} us={us:.2}",
+            name(shape)
         );
     }
-    let _ = matmul;
+}
+
+/// The product of 16 tokens, hot, with every shape of the kernel.
+fn batch_shapes() {
+    for (rows, columns) in [(576, 576), (1536, 576), (576, 1536)] {
+        let matrix = weights(rows, columns);
+        let tokens = 16;
+        let mut acts: Vec<Activation> = (0..tokens)
+            .map(|_| Activation::new(columns).expect("columns are a whole number of blocks"))
+            .collect();
+        for (token, act) in acts.iter_mut().enumerate() {
+            let input: Vec<f32> = (0..columns)
+                .map(|index| ((index * 31 + token * 17) % 211) as f32 / 211.0 - 0.5)
+                .collect();
+            act.quantize(&input).expect("lengths agree");
+        }
+        let mut out = vec![0.0f32; rows * tokens];
+        for shape in VARIANTS {
+            let us = time(|| {
+                matmul_variant(black_box(&matrix), rows, columns, &acts, &mut out, shape)
+                    .expect("shapes agree");
+                black_box(&out);
+            });
+            println!(
+                "Q8BENCH impl={} rows={rows} cols={columns} n={tokens} us={us:.2}",
+                name(shape)
+            );
+        }
+    }
 }
 
 fn main() {
     cold_sweep();
+    batch_shapes();
     for (rows, columns) in SHAPES {
         let matrix = weights(rows, columns);
         for tokens in TOKENS {
