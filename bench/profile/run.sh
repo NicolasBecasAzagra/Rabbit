@@ -38,20 +38,8 @@ cargo build -q --release --manifest-path "$repo/rabbit-infer/Cargo.toml" \
 infer="$out/target/$host/release/rabbit-infer"
 q8bench="$out/target/$host/release/rabbit-infer-q8bench"
 
-src="$llama/llama.cpp"
-libraries=$(find "$src/build" -name 'libggml*.a')
-# shellcheck disable=SC2086
-g++ -O2 -std=c++17 -static -Wno-deprecated-declarations \
-    -I"$src/ggml/include" "$repo/bench/profile/ggml_q8_bench.cpp" \
-    -o "$out/ggml-q8-bench" \
-    -Wl,--start-group $libraries -Wl,--end-group -lpthread -ldl -lm
-
 echo "== the Q8_0 product, one thread, microseconds per call (quantize and multiply)"
-for round in $(seq 1 "$runs"); do
-    "$q8bench"
-    "$out/ggml-q8-bench"
-done > "$out/q8bench.txt"
-python3 -I "$repo/bench/profile/tables.py" q8bench "$out/q8bench.txt" | tee "$out/q8bench.md"
+RUNS=$runs sh "$repo/bench/profile/kernels.sh" "$llama" "$q8bench" "$out"
 
 # The root of a native run: the model, its vocabulary and a config with the
 # prompt of the comparison.

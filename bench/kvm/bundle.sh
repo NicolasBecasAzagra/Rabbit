@@ -9,9 +9,11 @@
 #
 # Usage: bench/kvm/bundle.sh RABBIT_KERNEL VMLINUX OPS_CPIO INFER_CPIO AGENT_CPIO OUT.tar
 #        bench/kvm/bundle.sh qwen3 RABBIT_KERNEL INFER_ELF QUANTIZE GOLDEN [AGENT_ELF [VMLINUX]] OUT.tar
-#        bench/kvm/bundle.sh compare RABBIT_KERNEL INFER_ELF OUT.tar
+#        bench/kvm/bundle.sh compare RABBIT_KERNEL INFER_ELF [Q8BENCH_ELF] OUT.tar
 # The third form packs the comparison of issue 32, bench/compare/session.sh; the
-# host builds the reference kernel, llama.cpp and the model.
+# host builds the reference kernel, llama.cpp and the model. With the program of
+# `make infer-q8bench` the session also runs the kernel benchmarks of
+# bench/profile/kernels.sh on the host.
 # The second form packs the Qwen3 session: the runtime of the guest and the two
 # host tools, static x86_64 programs of `make infer`. The host downloads the
 # model itself. With the agent, the session runs it on both kernels too, with
@@ -26,18 +28,23 @@ set -eu
 usage() {
     echo "usage: $0 RABBIT_KERNEL VMLINUX OPS_CPIO INFER_CPIO AGENT_CPIO OUT.tar" >&2
     echo "       $0 qwen3 RABBIT_KERNEL INFER_ELF QUANTIZE GOLDEN [AGENT_ELF [VMLINUX]] OUT.tar" >&2
-    echo "       $0 compare RABBIT_KERNEL INFER_ELF OUT.tar" >&2
+    echo "       $0 compare RABBIT_KERNEL INFER_ELF [Q8BENCH_ELF] OUT.tar" >&2
     exit 2
 }
 if [ "${1:-}" = compare ]; then
-    [ "$#" -eq 4 ] || usage
+    [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || usage
 elif [ "${1:-}" = qwen3 ]; then
     [ "$#" -ge 6 ] && [ "$#" -le 8 ] || usage
 else
     [ "$#" -eq 6 ] || usage
 fi
 if [ "$1" = compare ]; then
-    set -- "rabbit-kernel=$2" "rabbit-infer.elf=$3" "$4"
+    if [ "$#" -eq 5 ]; then
+        # The microbenchmark of the Q8_0 product runs on the host too.
+        set -- "rabbit-kernel=$2" "rabbit-infer.elf=$3" "rabbit-infer-q8bench=$4" "$5"
+    else
+        set -- "rabbit-kernel=$2" "rabbit-infer.elf=$3" "$4"
+    fi
     SOURCES=bench
 elif [ "$1" = qwen3 ]; then
     # What goes into artifacts/, as name=source.
