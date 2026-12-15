@@ -30,13 +30,19 @@ use crate::error::{Error, Result};
 use crate::matvec::Path;
 use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
 
-/// Rows the AVX2 kernel takes together.
+/// Rows the AVX2 kernel takes together. One: the weights are then read in order,
+/// which is what the hardware prefetcher follows; four rows at a time read them
+/// three times slower from memory (issue 72).
 #[cfg(target_arch = "x86_64")]
-const TILE_ROWS: usize = 4;
+const TILE_ROWS: usize = 1;
+
+/// Tokens the AVX2 kernel multiplies with each weight block.
+#[cfg(target_arch = "x86_64")]
+const TILE_TOKENS: usize = 1;
 
 /// Blocks ahead that the AVX2 kernel asks the cache for, none when zero.
 #[cfg(target_arch = "x86_64")]
-const PREFETCH_BLOCKS: usize = 0;
+const PREFETCH_BLOCKS: usize = 16;
 
 /// An activation vector in blocks of 32 signed bytes with one scale each.
 #[derive(Clone, Debug)]
@@ -142,7 +148,11 @@ pub fn matmul_with(
         // SAFETY: `select` only returns this path when the processor reports
         // `avx2` and `fma`, `f16c` was just checked, and `validate` checked
         // every length the kernel reads and writes.
-        unsafe { x86::matmul::<TILE_ROWS, PREFETCH_BLOCKS>(weights, rows, columns, acts, out) };
+        unsafe {
+            x86::matmul::<TILE_ROWS, TILE_TOKENS, PREFETCH_BLOCKS>(
+                weights, rows, columns, acts, out,
+            )
+        };
         return Ok(());
     }
     let _ = path;
@@ -150,9 +160,9 @@ pub fn matmul_with(
     Ok(())
 }
 
-/// [`matmul`] with the shape of the AVX2 kernel chosen by the caller: rows taken
-/// together (1, 2 or 4) and blocks to prefetch ahead (0, 4, 8 or 16). Every
-/// choice gives the same bits; it is for the benchmark that picks them.
+/// [`matmul`] with the shape of the AVX2 kernel chosen by the caller: rows and
+/// tokens taken together and blocks to prefetch ahead. Every choice gives the
+/// same bits; it is for the benchmark that picks them.
 #[doc(hidden)]
 pub fn matmul_variant(
     weights: &[u8],
@@ -160,30 +170,40 @@ pub fn matmul_variant(
     columns: usize,
     acts: &[Activation],
     out: &mut [f32],
-    tile: usize,
-    prefetch: usize,
+    shape: (usize, usize, usize),
 ) -> Result<()> {
     validate(weights, rows, columns, acts, out)?;
     #[cfg(target_arch = "x86_64")]
     if crate::matvec::active() == Path::Avx2 && std::is_x86_feature_detected!("f16c") {
         macro_rules! pick {
-            ($($tile:literal, $prefetch:literal);* $(;)?) => {
-                match (tile, prefetch) {
-                    $(($tile, $prefetch) => {
+            ($(($r:literal, $t:literal, $p:literal)),* $(,)?) => {
+                match shape {
+                    $(($r, $t, $p) => {
                         // SAFETY: as in `matmul_with`.
-                        unsafe {
-                            x86::matmul::<$tile, $prefetch>(weights, rows, columns, acts, out)
-                        };
+                        unsafe { x86::matmul::<$r, $t, $p>(weights, rows, columns, acts, out) };
                         return Ok(());
                     })*
                     _ => {}
                 }
             };
         }
-        pick!(1, 0; 1, 4; 1, 8; 1, 16; 2, 0; 2, 4; 2, 8; 2, 16; 4, 0; 4, 4; 4, 8; 4, 16);
+        pick!(
+            (4, 1, 0),
+            (1, 1, 0),
+            (1, 1, 16),
+            (1, 1, 32),
+            (2, 1, 16),
+            (1, 2, 16),
+            (1, 4, 16),
+            (1, 8, 16),
+            (2, 2, 16),
+            (2, 4, 16),
+            (2, 8, 16),
+            (4, 4, 16),
+        );
         return Err(Error::new("q8int: no such kernel shape"));
     }
-    let _ = (tile, prefetch);
+    let _ = shape;
     matmul_scalar_unchecked(weights, rows, columns, acts, out);
     Ok(())
 }
@@ -248,9 +268,9 @@ mod x86 {
     use core::arch::x86_64::{
         __m256, __m256i, _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps,
         _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
-        _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps, _mm256_sign_epi8, _mm_add_ps,
-        _mm_add_ss, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
-        _mm_prefetch, _MM_HINT_T0,
+        _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps, _mm256_setzero_si256,
+        _mm256_sign_epi8, _mm_add_ps, _mm_add_ss, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtss_f32,
+        _mm_movehdup_ps, _mm_movehl_ps, _mm_prefetch, _MM_HINT_T0,
     };
 
     /// The sum of the eight lanes, in the order of `reduce8`.
@@ -274,43 +294,40 @@ mod x86 {
         }
     }
 
-    /// The 32 products of a weight block and an activation block as eight
-    /// integer sums of four, converted to `f32`.
-    #[inline(always)]
-    unsafe fn block_sums(weights: __m256i, other: __m256i) -> __m256 {
-        // SAFETY: only register operations; the caller has `avx2`.
-        unsafe {
-            let magnitude = _mm256_sign_epi8(weights, weights);
-            let signed = _mm256_sign_epi8(other, weights);
-            let pairs = _mm256_maddubs_epi16(magnitude, signed);
-            _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_set1_epi16(1), pairs))
-        }
-    }
-
-    /// `ROWS` rows, one token.
+    /// `ROWS` rows times `TOKENS` tokens: each weight block is read once and
+    /// multiplied with the block of every token, and every (row, token) pair
+    /// keeps its own eight lanes in the order of `matmul_scalar`.
     ///
     /// # Safety
     ///
-    /// The lengths were validated, `avx2`, `fma` and `f16c` are present and the
-    /// rows from `first` exist.
+    /// The lengths were validated, `avx2`, `fma` and `f16c` are present, the
+    /// rows from `first` and the tokens from `first_token` exist.
     #[inline(always)]
-    unsafe fn tile<const ROWS: usize, const PREFETCH: usize>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tile<const ROWS: usize, const TOKENS: usize, const PREFETCH: usize>(
         weights: &[u8],
         first: usize,
         blocks: usize,
-        act: &Activation,
+        acts: &[Activation],
+        first_token: usize,
         out: &mut [f32],
         stride: usize,
-        token: usize,
     ) {
         // SAFETY: see above; every load is inside a block of the matrix or of
-        // the activation.
+        // an activation.
         unsafe {
-            let mut lane = [_mm256_setzero_ps(); ROWS];
+            let ones = _mm256_set1_epi16(1);
+            let mut lane = [[_mm256_setzero_ps(); TOKENS]; ROWS];
             for block in 0..blocks {
-                let other =
-                    _mm256_loadu_si256(act.quants.as_ptr().add(block * BLOCK) as *const __m256i);
-                let other_scale = act.scales[block];
+                let mut other = [_mm256_setzero_si256(); TOKENS];
+                let mut other_scale = [0.0f32; TOKENS];
+                for token in 0..TOKENS {
+                    let act = &acts[first_token + token];
+                    other[token] = _mm256_loadu_si256(
+                        act.quants.as_ptr().add(block * BLOCK) as *const __m256i
+                    );
+                    other_scale[token] = act.scales[block];
+                }
                 for (index, lane) in lane.iter_mut().enumerate() {
                     let start = weights
                         .as_ptr()
@@ -322,13 +339,52 @@ mod x86 {
                             start.wrapping_add(PREFETCH * Q8_BLOCK_BYTES) as *const i8
                         );
                     }
-                    let scale = _mm256_set1_ps(weight_scale(start) * other_scale);
+                    let scale = weight_scale(start);
                     let bytes = _mm256_loadu_si256(start.add(SCALE_BYTES) as *const __m256i);
-                    *lane = _mm256_fmadd_ps(scale, block_sums(bytes, other), *lane);
+                    let magnitude = _mm256_sign_epi8(bytes, bytes);
+                    for token in 0..TOKENS {
+                        let signed = _mm256_sign_epi8(other[token], bytes);
+                        let pairs = _mm256_maddubs_epi16(magnitude, signed);
+                        let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, pairs));
+                        let both = _mm256_set1_ps(scale * other_scale[token]);
+                        lane[token] = _mm256_fmadd_ps(both, sums, lane[token]);
+                    }
                 }
             }
             for (index, lane) in lane.iter().enumerate() {
-                out[(first + index) * stride + token] = hsum(*lane);
+                for (token, lane) in lane.iter().enumerate() {
+                    out[(first + index) * stride + first_token + token] = hsum(*lane);
+                }
+            }
+        }
+    }
+
+    /// The rows from `first`, `ROWS` at a time and the rest one by one, each
+    /// with the tokens `TOKENS` at a time and the rest one by one.
+    ///
+    /// # Safety
+    ///
+    /// The lengths were validated and the processor reports `avx2`, `fma` and
+    /// `f16c`.
+    #[inline(always)]
+    unsafe fn rows<const ROWS: usize, const TOKENS: usize, const PREFETCH: usize>(
+        weights: &[u8],
+        first: usize,
+        blocks: usize,
+        acts: &[Activation],
+        out: &mut [f32],
+    ) {
+        let stride = acts.len();
+        let mut token = 0;
+        // SAFETY: the tiles stay inside the rows and the tokens.
+        unsafe {
+            while token + TOKENS <= acts.len() {
+                tile::<ROWS, TOKENS, PREFETCH>(weights, first, blocks, acts, token, out, stride);
+                token += TOKENS;
+            }
+            while token < acts.len() {
+                tile::<ROWS, 1, PREFETCH>(weights, first, blocks, acts, token, out, stride);
+                token += 1;
             }
         }
     }
@@ -338,28 +394,23 @@ mod x86 {
     /// The lengths were validated and the processor reports `avx2`, `fma` and
     /// `f16c`.
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub(super) unsafe fn matmul<const TILE: usize, const PREFETCH: usize>(
+    pub(super) unsafe fn matmul<const ROWS: usize, const TOKENS: usize, const PREFETCH: usize>(
         weights: &[u8],
-        rows: usize,
+        rows_count: usize,
         columns: usize,
         acts: &[Activation],
         out: &mut [f32],
     ) {
         let blocks = columns / BLOCK;
-        let stride = acts.len();
         let mut first = 0;
-        // SAFETY: the tiles stay inside `rows`.
+        // SAFETY: the tiles stay inside `rows_count`.
         unsafe {
-            while first + TILE <= rows {
-                for (token, act) in acts.iter().enumerate() {
-                    tile::<TILE, PREFETCH>(weights, first, blocks, act, out, stride, token);
-                }
-                first += TILE;
+            while first + ROWS <= rows_count {
+                rows::<ROWS, TOKENS, PREFETCH>(weights, first, blocks, acts, out);
+                first += ROWS;
             }
-            while first < rows {
-                for (token, act) in acts.iter().enumerate() {
-                    tile::<1, PREFETCH>(weights, first, blocks, act, out, stride, token);
-                }
+            while first < rows_count {
+                rows::<1, TOKENS, PREFETCH>(weights, first, blocks, acts, out);
                 first += 1;
             }
         }
@@ -477,17 +528,20 @@ mod tests {
         let acts = activations(tokens, columns);
         let mut expected = vec![0.0f32; rows * tokens];
         matmul_scalar(&weights, rows, columns, &acts, &mut expected).unwrap();
-        for tile in [1, 2, 4] {
-            for prefetch in [0, 4, 8, 16] {
-                let mut out = vec![0.0f32; rows * tokens];
-                matmul_variant(&weights, rows, columns, &acts, &mut out, tile, prefetch).unwrap();
-                let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-                assert_eq!(
-                    bits(&out),
-                    bits(&expected),
-                    "tile={tile} prefetch={prefetch}"
-                );
-            }
+        for shape in [
+            (4, 1, 0),
+            (1, 1, 16),
+            (2, 1, 16),
+            (1, 2, 16),
+            (1, 4, 16),
+            (1, 8, 16),
+            (2, 4, 16),
+            (4, 4, 16),
+        ] {
+            let mut out = vec![0.0f32; rows * tokens];
+            matmul_variant(&weights, rows, columns, &acts, &mut out, shape).unwrap();
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&out), bits(&expected), "shape={shape:?}");
         }
     }
 
