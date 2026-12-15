@@ -56,10 +56,12 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     if threads > 1:
         # The arguments of a Rabbit row are the threads of its config.json.
         rows.append((f"rabbit-t{threads}", "rabbit", str(threads)))
-    rows.append(("llama-t1-mlock", "mainline", "1 mmap+mlock"))
-    if threads > 1:
-        rows.append((f"llama-t{threads}-mlock", "mainline", f"{threads} mmap+mlock"))
-    rows.append((f"llama-t{threads}-default", "mainline", f"{threads} auto"))
+    # The same llama-bench.elf on both kernels: what differs is the kernel.
+    for prefix, kernel in (("llama", "mainline"), ("rabbit-llama", "rabbit-llama")):
+        rows.append((f"{prefix}-t1-mlock", kernel, "1 mmap+mlock"))
+        if threads > 1:
+            rows.append((f"{prefix}-t{threads}-mlock", kernel, f"{threads} mmap+mlock"))
+        rows.append((f"{prefix}-t{threads}-default", kernel, f"{threads} auto"))
     return rows
 
 
@@ -90,6 +92,7 @@ def parse_log(text: str, kernel: str) -> dict[str, str]:
     # Mainline prefixes its own lines with a time stamp.
     text = re.sub(r"^\[ *\d+\.\d+\] ", "", text.replace("\r", ""), flags=re.M)
     tag = "INFER" if kernel == "rabbit" else "LLAMA"
+    on_rabbit = kernel in ("rabbit", "rabbit-llama")
     row = {
         "ok": str(bool(re.search(rf"^{tag} OK$", text, re.M))),
         "prompt_tokens": value(rf"^{tag} prompt=(\d+)", text),
@@ -100,12 +103,16 @@ def parse_log(text: str, kernel: str) -> dict[str, str]:
     row["tokens"] = str(len(row["token_ids"].split()))
     ttft = value(rf"^{tag} ttft_ms ([0-9.]+)$", text)
     pin = value(r"^INFER pinned bytes=\d+ (?:error=\S+ )?ms=([0-9.]+)", text)
-    if kernel == "rabbit":
+    if on_rabbit:
         row["tsc_mhz"] = value(r"\[time\] TSC (\d+) MHz", text)
+    if kernel == "rabbit":
         # A run without its weights pinned does not compare with the rows that
         # lock them.
         if not pin or re.search(r"^INFER pinned .* error=", text, re.M):
             row["ok"] = "False"
+    elif on_rabbit:
+        # llama.cpp pins its own weights while it loads.
+        pin = "0"
     else:
         row["tsc_mhz"] = value(r"tsc: Detected ([0-9.]+) MHz", text)
         pin = "0"
@@ -261,10 +268,12 @@ def main(argv: list[str]) -> int:
             # Mainline hands what follows `--` to init; `panic=-1` ends a
             # guest whose init died, together with -no-reboot.
             append = f"panic=-1 -- {arguments}" if kernel == "mainline" else ""
+            if kernel == "rabbit-llama":
+                append = f"-- {arguments}"
             command = qemu_command(
                 args.qemu,
                 args.mainline if kernel == "mainline" else args.rabbit,
-                llama_cpio if kernel == "mainline" else rabbit_cpios[name],
+                rabbit_cpios[name] if kernel == "rabbit" else llama_cpio,
                 log, args.accel, append, args.memory, str(args.smp), False, args.cpu,
             )
             status, peak = boot(command, args.timeout)
@@ -278,11 +287,15 @@ def main(argv: list[str]) -> int:
         (r["token_ids"] for r in rows if r["config"] == "llama-t1-mlock" and r["ok"] == "True"), "")
     for row in rows:
         row["agree_prefix"] = str(agreement(row["token_ids"], reference))
-    # Threads must not change what Rabbit writes (issue 58).
+    # Threads must not change what Rabbit writes (issue 58), and the same
+    # llama.cpp binary must write the same tokens on Rabbit as on Linux
+    # (issue 57).
     alone = next(
         (r["token_ids"] for r in rows if r["config"] == "rabbit" and r["ok"] == "True"), "")
     for row in rows:
         if row["config"].startswith("rabbit-t") and row["token_ids"] != alone:
+            row["ok"] = "False"
+        if row["config"].startswith("rabbit-llama") and row["token_ids"] != reference:
             row["ok"] = "False"
     summary = summarize(rows)
     write_csv(args.out / "runs.csv", COLUMNS, rows)

@@ -48,6 +48,12 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(row["prefill_tps"], "400.000")
         self.assertEqual(row["tsc_mhz"], "3593.248")
 
+    def test_llama_on_rabbit_reads_the_clock_of_rabbit_and_has_no_pin(self):
+        row = parse_log("[    0.000000] [time] TSC 3593 MHz\r\n" + LLAMA, "rabbit-llama")
+        self.assertEqual(row["ok"], "True")
+        self.assertEqual(row["tsc_mhz"], "3593")
+        self.assertEqual(row["first_ms"], "125.000")
+
     def test_a_log_without_ok_does_not_count(self):
         row = parse_log("INFER ERR no model\n", "rabbit")
         self.assertEqual(row["ok"], "False")
@@ -71,10 +77,12 @@ class TableTest(unittest.TestCase):
 
     def test_rows_and_agreement(self):
         self.assertEqual([name for name, _, _ in configurations(1)],
-                         ["rabbit", "llama-t1-mlock", "llama-t1-default"])
+                         ["rabbit", "llama-t1-mlock", "llama-t1-default",
+                          "rabbit-llama-t1-mlock", "rabbit-llama-t1-default"])
         self.assertEqual([name for name, _, _ in configurations(4)],
                          ["rabbit", "rabbit-t4", "llama-t1-mlock", "llama-t4-mlock",
-                          "llama-t4-default"])
+                          "llama-t4-default", "rabbit-llama-t1-mlock",
+                          "rabbit-llama-t4-mlock", "rabbit-llama-t4-default"])
         self.assertEqual(rabbit_config([1], 2, ""), '{"prompt_ids": [1], "new_tokens": 2}')
         self.assertIn('"threads": 4', rabbit_config([1], 2, "4"))
         self.assertEqual(agreement("1 2 3", "1 2 4"), 2)
