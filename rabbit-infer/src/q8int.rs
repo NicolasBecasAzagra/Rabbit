@@ -30,6 +30,14 @@ use crate::error::{Error, Result};
 use crate::matvec::Path;
 use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
 
+/// Rows the AVX2 kernel takes together.
+#[cfg(target_arch = "x86_64")]
+const TILE_ROWS: usize = 4;
+
+/// Blocks ahead that the AVX2 kernel asks the cache for, none when zero.
+#[cfg(target_arch = "x86_64")]
+const PREFETCH_BLOCKS: usize = 0;
+
 /// An activation vector in blocks of 32 signed bytes with one scale each.
 #[derive(Clone, Debug)]
 pub struct Activation {
@@ -134,10 +142,48 @@ pub fn matmul_with(
         // SAFETY: `select` only returns this path when the processor reports
         // `avx2` and `fma`, `f16c` was just checked, and `validate` checked
         // every length the kernel reads and writes.
-        unsafe { x86::matmul(weights, rows, columns, acts, out) };
+        unsafe { x86::matmul::<TILE_ROWS, PREFETCH_BLOCKS>(weights, rows, columns, acts, out) };
         return Ok(());
     }
     let _ = path;
+    matmul_scalar_unchecked(weights, rows, columns, acts, out);
+    Ok(())
+}
+
+/// [`matmul`] with the shape of the AVX2 kernel chosen by the caller: rows taken
+/// together (1, 2 or 4) and blocks to prefetch ahead (0, 4, 8 or 16). Every
+/// choice gives the same bits; it is for the benchmark that picks them.
+#[doc(hidden)]
+pub fn matmul_variant(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    acts: &[Activation],
+    out: &mut [f32],
+    tile: usize,
+    prefetch: usize,
+) -> Result<()> {
+    validate(weights, rows, columns, acts, out)?;
+    #[cfg(target_arch = "x86_64")]
+    if crate::matvec::active() == Path::Avx2 && std::is_x86_feature_detected!("f16c") {
+        macro_rules! pick {
+            ($($tile:literal, $prefetch:literal);* $(;)?) => {
+                match (tile, prefetch) {
+                    $(($tile, $prefetch) => {
+                        // SAFETY: as in `matmul_with`.
+                        unsafe {
+                            x86::matmul::<$tile, $prefetch>(weights, rows, columns, acts, out)
+                        };
+                        return Ok(());
+                    })*
+                    _ => {}
+                }
+            };
+        }
+        pick!(1, 0; 1, 4; 1, 8; 1, 16; 2, 0; 2, 4; 2, 8; 2, 16; 4, 0; 4, 4; 4, 8; 4, 16);
+        return Err(Error::new("q8int: no such kernel shape"));
+    }
+    let _ = (tile, prefetch);
     matmul_scalar_unchecked(weights, rows, columns, acts, out);
     Ok(())
 }
@@ -204,6 +250,7 @@ mod x86 {
         _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
         _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps, _mm256_sign_epi8, _mm_add_ps,
         _mm_add_ss, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
+        _mm_prefetch, _MM_HINT_T0,
     };
 
     /// The sum of the eight lanes, in the order of `reduce8`.
@@ -247,7 +294,7 @@ mod x86 {
     /// The lengths were validated, `avx2`, `fma` and `f16c` are present and the
     /// rows from `first` exist.
     #[inline(always)]
-    unsafe fn tile<const ROWS: usize>(
+    unsafe fn tile<const ROWS: usize, const PREFETCH: usize>(
         weights: &[u8],
         first: usize,
         blocks: usize,
@@ -268,6 +315,13 @@ mod x86 {
                     let start = weights
                         .as_ptr()
                         .add(((first + index) * blocks + block) * Q8_BLOCK_BYTES);
+                    if PREFETCH > 0 {
+                        // A hint: it does not fault, so a block past the end
+                        // of the matrix is harmless.
+                        _mm_prefetch::<_MM_HINT_T0>(
+                            start.wrapping_add(PREFETCH * Q8_BLOCK_BYTES) as *const i8
+                        );
+                    }
                     let scale = _mm256_set1_ps(weight_scale(start) * other_scale);
                     let bytes = _mm256_loadu_si256(start.add(SCALE_BYTES) as *const __m256i);
                     *lane = _mm256_fmadd_ps(scale, block_sums(bytes, other), *lane);
@@ -284,7 +338,7 @@ mod x86 {
     /// The lengths were validated and the processor reports `avx2`, `fma` and
     /// `f16c`.
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub(super) unsafe fn matmul(
+    pub(super) unsafe fn matmul<const TILE: usize, const PREFETCH: usize>(
         weights: &[u8],
         rows: usize,
         columns: usize,
@@ -296,15 +350,15 @@ mod x86 {
         let mut first = 0;
         // SAFETY: the tiles stay inside `rows`.
         unsafe {
-            while first + 4 <= rows {
+            while first + TILE <= rows {
                 for (token, act) in acts.iter().enumerate() {
-                    tile::<4>(weights, first, blocks, act, out, stride, token);
+                    tile::<TILE, PREFETCH>(weights, first, blocks, act, out, stride, token);
                 }
-                first += 4;
+                first += TILE;
             }
             while first < rows {
                 for (token, act) in acts.iter().enumerate() {
-                    tile::<1>(weights, first, blocks, act, out, stride, token);
+                    tile::<1, PREFETCH>(weights, first, blocks, act, out, stride, token);
                 }
                 first += 1;
             }
@@ -411,6 +465,27 @@ mod tests {
                     bits(&out),
                     bits(&expected),
                     "{path:?} {rows}x{columns}x{tokens}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_shape_of_the_kernel_has_the_bits_of_the_scalar_one() {
+        let (rows, columns, tokens) = (37, 256, 3);
+        let weights = matrix(rows, columns);
+        let acts = activations(tokens, columns);
+        let mut expected = vec![0.0f32; rows * tokens];
+        matmul_scalar(&weights, rows, columns, &acts, &mut expected).unwrap();
+        for tile in [1, 2, 4] {
+            for prefetch in [0, 4, 8, 16] {
+                let mut out = vec![0.0f32; rows * tokens];
+                matmul_variant(&weights, rows, columns, &acts, &mut out, tile, prefetch).unwrap();
+                let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&out),
+                    bits(&expected),
+                    "tile={tile} prefetch={prefetch}"
                 );
             }
         }
