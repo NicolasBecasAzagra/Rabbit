@@ -77,14 +77,17 @@ class TableTest(unittest.TestCase):
 
     def test_rows_and_agreement(self):
         self.assertEqual([name for name, _, _ in configurations(1)],
-                         ["rabbit", "llama-t1-mlock", "llama-t1-default",
-                          "rabbit-llama-t1-mlock", "rabbit-llama-t1-default"])
+                         ["rabbit", "rabbit-i8", "rabbit-i8-b16", "llama-t1-mlock",
+                          "llama-t1-default", "rabbit-llama-t1-mlock",
+                          "rabbit-llama-t1-default"])
         self.assertEqual([name for name, _, _ in configurations(4)],
-                         ["rabbit", "rabbit-t4", "llama-t1-mlock", "llama-t4-mlock",
+                         ["rabbit", "rabbit-t4", "rabbit-i8", "rabbit-i8-b16",
+                          "rabbit-i8-b16-t4", "llama-t1-mlock", "llama-t4-mlock",
                           "llama-t4-default", "rabbit-llama-t1-mlock",
                           "rabbit-llama-t4-mlock", "rabbit-llama-t4-default"])
         self.assertEqual(rabbit_config([1], 2, ""), '{"prompt_ids": [1], "new_tokens": 2}')
-        self.assertIn('"threads": 4', rabbit_config([1], 2, "4"))
+        self.assertIn('"threads": 4', rabbit_config([1], 2, '{"threads": 4}'))
+        self.assertIn('"int8": true', rabbit_config([1], 2, '{"int8": true}'))
         self.assertEqual(agreement("1 2 3", "1 2 4"), 2)
 
 

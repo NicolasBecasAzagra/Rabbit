@@ -50,12 +50,21 @@ COLUMNS = [
 METRICS = ["load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb"]
 
 
+# Tokens of the prompt that go through a layer together in the batch rows.
+BATCH = 16
+
+
 def configurations(threads: int) -> list[tuple[str, str, str]]:
     """(name, kernel, arguments of init) for every row of the comparison."""
+    # The arguments of a Rabbit row are the fields it adds to its config.json.
     rows = [("rabbit", "rabbit", "")]
     if threads > 1:
-        # The arguments of a Rabbit row are the threads of its config.json.
-        rows.append((f"rabbit-t{threads}", "rabbit", str(threads)))
+        rows.append((f"rabbit-t{threads}", "rabbit", f'{{"threads": {threads}}}'))
+    rows.append(("rabbit-i8", "rabbit", '{"int8": true}'))
+    rows.append(("rabbit-i8-b16", "rabbit", f'{{"int8": true, "batch": {BATCH}}}'))
+    if threads > 1:
+        rows.append((f"rabbit-i8-b16-t{threads}", "rabbit",
+                     f'{{"int8": true, "batch": {BATCH}, "threads": {threads}}}'))
     # The same llama-bench.elf on both kernels: what differs is the kernel.
     for prefix, kernel in (("llama", "mainline"), ("rabbit-llama", "rabbit-llama")):
         rows.append((f"{prefix}-t1-mlock", kernel, "1 mmap+mlock"))
@@ -65,11 +74,11 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     return rows
 
 
-def rabbit_config(prompt: list[int], tokens: int, threads: str) -> str:
-    """The config.json of a Rabbit row; no threads means the default of one."""
+def rabbit_config(prompt: list[int], tokens: int, extra: str) -> str:
+    """The config.json of a Rabbit row, with the fields its arguments add."""
     config = {"prompt_ids": prompt, "new_tokens": tokens}
-    if threads:
-        config["threads"] = int(threads)
+    if extra:
+        config.update(json.loads(extra))
     return json.dumps(config)
 
 
@@ -287,15 +296,17 @@ def main(argv: list[str]) -> int:
         (r["token_ids"] for r in rows if r["config"] == "llama-t1-mlock" and r["ok"] == "True"), "")
     for row in rows:
         row["agree_prefix"] = str(agreement(row["token_ids"], reference))
-    # Threads must not change what Rabbit writes (issue 58), and the same
-    # llama.cpp binary must write the same tokens on Rabbit as on Linux
-    # (issue 57).
+    # Threads must not change what Rabbit writes (issue 58); with integer
+    # activations and batches (issue 59) the tokens are those of llama.cpp, the
+    # reference; and the same llama.cpp binary must write the same tokens on
+    # Rabbit as on Linux (issue 57).
     alone = next(
         (r["token_ids"] for r in rows if r["config"] == "rabbit" and r["ok"] == "True"), "")
     for row in rows:
         if row["config"].startswith("rabbit-t") and row["token_ids"] != alone:
             row["ok"] = "False"
-        if row["config"].startswith("rabbit-llama") and row["token_ids"] != reference:
+        integer = row["config"].startswith("rabbit-i8")
+        if (integer or row["config"].startswith("rabbit-llama")) and row["token_ids"] != reference:
             row["ok"] = "False"
     summary = summarize(rows)
     write_csv(args.out / "runs.csv", COLUMNS, rows)
