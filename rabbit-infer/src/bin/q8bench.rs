@@ -58,7 +58,41 @@ fn time(mut work: impl FnMut()) -> f64 {
     start.elapsed().as_secs_f64() * 1.0e6 / f64::from(calls.max(1))
 }
 
+/// Matrices of the cold sweep: distinct copies of the gate projection, about
+/// 1 GB in all, more than any cache holds, as the weights of a model are.
+const COLD_COPIES: usize = 1024;
+
+/// Multiply every copy in turn, one token each, as a forward pass streams the
+/// weights of its layers, and print the time per matrix and the rate of the
+/// weights.
+fn cold_sweep() {
+    let (rows, columns) = (1536, 576);
+    let matrices: Vec<Vec<u8>> = (0..COLD_COPIES).map(|_| weights(rows, columns)).collect();
+    let input: Vec<f32> = (0..columns)
+        .map(|index| (index % 211) as f32 / 211.0 - 0.5)
+        .collect();
+    let mut act = Activation::new(columns).expect("columns are a whole number of blocks");
+    act.quantize(&input).expect("lengths agree");
+    let acts = [act];
+    let mut out = vec![0.0f32; rows];
+    let sweep = |out: &mut Vec<f32>| {
+        for matrix in &matrices {
+            matmul(black_box(matrix), rows, columns, &acts, out).expect("shapes agree");
+        }
+    };
+    sweep(&mut out);
+    let start = Instant::now();
+    let mut sweeps = 0u32;
+    while start.elapsed() < BUDGET * 4 {
+        sweep(&mut out);
+        sweeps += 1;
+    }
+    let us = start.elapsed().as_secs_f64() * 1.0e6 / f64::from(sweeps.max(1)) / COLD_COPIES as f64;
+    println!("Q8BENCH impl=rabbit rows={rows} cols={columns} n=1 cold={COLD_COPIES} us={us:.2}");
+}
+
 fn main() {
+    cold_sweep();
     for (rows, columns) in SHAPES {
         let matrix = weights(rows, columns);
         for tokens in TOKENS {
