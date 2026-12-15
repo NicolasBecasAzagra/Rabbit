@@ -806,6 +806,40 @@ parameters, one prompt and two virtual processors. Only writing and reading were
 run: weights without a copy, large pages, the jitter of the decoding thread, a
 cold first token and idle power are still to do, so issue 33 is open.
 
+## Results: integer activations and batches, under KVM
+
+Issue 59 asked for each change of the runtime measured alone, with the tokens
+checked against the reference. The session of 2026-12-15 on a second server of
+the same type (commit `0e304b6`, data in
+`bench/results/compare-kvm/20261215T164328Z/`) ran all 55 boots with the same
+64 tokens. Medians of five, one thread, SmolLM2-135M `Q8_0`:
+
+| | tokens written / s | prompt tokens read / s | first token |
+|---|---|---|---|
+| `rabbit-infer`, `f32` activations | 51.57 | 57.24 | 1131 ms |
+| integer activations | 58.61 | 77.06 | 865 ms |
+| integer, prompt in batches of 16 | 58.46 | 163.29 | 461 ms |
+| the same, 2 threads | 92.31 | 245.52 | 341 ms |
+| llama.cpp on Rabbit | 95.92 | 280.03 | 270 ms |
+| llama.cpp on Linux | 96.77 | 281.67 | 261 ms |
+
+Integer activations give 1.14x when writing and 1.35x when reading the prompt;
+batches add 2.12x when reading it and nothing when writing. Against llama.cpp on
+the same kernel, `rabbit-infer` went from 0.54x to **0.61x** when writing and
+from 0.20x to **0.58x** when reading the prompt. It is still behind, and the
+target of step 1 (within 10%) is not reached.
+
+The integer rows write the tokens of llama.cpp, which is their reference
+because the activation is rounded and `reference.json` no longer applies. For
+the kernel, the result of the session before holds: the same llama.cpp binary
+writes 0.99x to 1.01x as fast on Rabbit as on Linux. Reading the prompt with two
+threads was 1.13x to 1.22x as fast on Rabbit in the last two sessions and not in
+the first (the Linux row read 525 tokens per second there, 423 and 425 later);
+the cause was not looked for and the figure is not claimed.
+
+Limits: one model, one prompt, one processor model, two servers of the same
+type, two virtual processors. The remaining gap is issue 72.
+
 ## A correction: the clock of Rabbit read slow
 
 Under KVM, Rabbit calibrated its time stamp counter at 3525 to 3560 MHz on the
