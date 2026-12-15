@@ -21,7 +21,7 @@ def q8bench(path):
     quantize = {}
     for line in Path(path).read_text().splitlines():
         match = re.match(
-            r"Q8BENCH impl=(\w+) rows=(\d+) cols=(\d+) n=(\d+)(?: cold=(\d+))? us=([0-9.]+)(?: quantize_us=([0-9.]+))?",
+            r"Q8BENCH impl=([\w-]+) rows=(\d+) cols=(\d+) n=(\d+)(?: cold=(\d+))? us=([0-9.]+)(?: quantize_us=([0-9.]+))?",
             line)
         if not match:
             continue
@@ -30,6 +30,11 @@ def q8bench(path):
         cells.setdefault(key, {}).setdefault(impl, []).append(float(us))
         if quant:
             quantize.setdefault(key, []).append(float(quant))
+    variants = {}
+    for line in Path(path).read_text().splitlines():
+        match = re.match(r"Q8BENCH impl=(rabbit-tile[\w-]+) rows=\d+ cols=\d+ n=1 cold=\d+ us=([0-9.]+)", line)
+        if match:
+            variants.setdefault(match.group(1), []).append(float(match.group(2)))
     print("| rows x cols | tokens | rabbit-infer, us | ggml, us | rabbit-infer / ggml | of which quantizing, us |")
     print("|---|---|---|---|---|---|")
     for key in sorted(cells):
@@ -42,6 +47,21 @@ def q8bench(path):
             f"weights read at {gbps:.1f} GB/s by rabbit-infer, "
             f"{rows * cols / 32 * 34 / (theirs * 1e3):.1f} GB/s by ggml")
         print(f"| {label} | {n} | {mine:.1f} | {theirs:.1f} | {mine / theirs:.2f}x | {extra} |")
+    if variants:
+        cold = [key for key in cells if key[3]]
+        ggml = median(cells[cold[0]].get("ggml", [])) if cold else float("nan")
+        mine = median(cells[cold[0]].get("rabbit", [])) if cold else float("nan")
+        size = cold[0][0] * cold[0][1] / 32 * 34 if cold else 0
+        print()
+        print("The cold sweep with other shapes of the kernel of `rabbit-infer` (rows together, blocks prefetched):")
+        print()
+        print("| shape | us per matrix | GB/s | against ggml |")
+        print("|---|---|---|---|")
+        print(f"| 4 rows, no prefetch (today) | {mine:.1f} | {size / (mine * 1e3):.1f} | {mine / ggml:.2f}x |")
+        for name, values in sorted(variants.items(), key=lambda item: median(item[1])):
+            us = median(values)
+            label = name.replace("rabbit-tile", "").replace("-prefetch", " rows, prefetch ")
+            print(f"| {label} | {us:.1f} | {size / (us * 1e3):.1f} | {us / ggml:.2f}x |")
 
 
 def infer_value(text, pattern):

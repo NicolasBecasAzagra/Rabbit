@@ -16,7 +16,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use rabbit_infer::q8int::{matmul, Activation};
+use rabbit_infer::q8int::{matmul, matmul_variant, Activation};
 use rabbit_infer::quant::{f32_to_half, BLOCK, Q8_BLOCK_BYTES};
 
 /// The shapes of one decoder layer and of the output projection: rows, columns.
@@ -67,6 +67,7 @@ const COLD_COPIES: usize = 1024;
 /// weights.
 fn cold_sweep() {
     let (rows, columns) = (1536, 576);
+    // Every shape of the kernel, hot (the first copy alone) and cold.
     // One allocation for all the copies, as ggml makes one arena, so that the
     // two programs get the same kind of pages from the system.
     let one = weights(rows, columns);
@@ -79,20 +80,44 @@ fn cold_sweep() {
     act.quantize(&input).expect("lengths agree");
     let acts = [act];
     let mut out = vec![0.0f32; rows];
-    let sweep = |out: &mut Vec<f32>| {
-        for matrix in &matrices {
-            matmul(black_box(matrix), rows, columns, &acts, out).expect("shapes agree");
-        }
-    };
-    sweep(&mut out);
-    let start = Instant::now();
-    let mut sweeps = 0u32;
-    while start.elapsed() < BUDGET * 4 {
+    for (tile, prefetch) in [
+        (4, 0),
+        (1, 0),
+        (2, 0),
+        (1, 4),
+        (1, 8),
+        (1, 16),
+        (2, 8),
+        (4, 4),
+        (4, 8),
+        (4, 16),
+    ] {
+        let sweep = |out: &mut Vec<f32>| {
+            for matrix in &matrices {
+                matmul_variant(black_box(matrix), rows, columns, &acts, out, tile, prefetch)
+                    .expect("shapes agree");
+            }
+        };
         sweep(&mut out);
-        sweeps += 1;
+        let start = Instant::now();
+        let mut sweeps = 0u32;
+        while start.elapsed() < BUDGET * 3 {
+            sweep(&mut out);
+            sweeps += 1;
+        }
+        let us =
+            start.elapsed().as_secs_f64() * 1.0e6 / f64::from(sweeps.max(1)) / COLD_COPIES as f64;
+        // The default shape is the row that ggml is compared with.
+        let name = if (tile, prefetch) == (4, 0) {
+            "rabbit".to_string()
+        } else {
+            format!("rabbit-tile{tile}-prefetch{prefetch}")
+        };
+        println!(
+            "Q8BENCH impl={name} rows={rows} cols={columns} n=1 cold={COLD_COPIES} us={us:.2}"
+        );
     }
-    let us = start.elapsed().as_secs_f64() * 1.0e6 / f64::from(sweeps.max(1)) / COLD_COPIES as f64;
-    println!("Q8BENCH impl=rabbit rows={rows} cols={columns} n=1 cold={COLD_COPIES} us={us:.2}");
+    let _ = matmul;
 }
 
 fn main() {
