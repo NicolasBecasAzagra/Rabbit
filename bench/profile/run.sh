@@ -89,4 +89,18 @@ for round in $(seq 1 "$runs"); do
     "$llama/llama-bench.elf" 1 mmap "$out/bench.conf" > "$out/llama-$round.txt"
 done
 
+# The tokens of every rabbit-infer run are those of llama.cpp on this file, on
+# this processor: the integer paths are checked against it, not against
+# reference.json.
+expected=$(grep '^LLAMA tokens ' "$out/llama-1.txt" | sed 's/^LLAMA tokens //')
+[ -n "$expected" ] || { echo "profile: llama.cpp wrote no tokens" >&2; exit 1; }
+for name in f32 i8 i8-b16; do
+    for round in $(seq 1 "$runs"); do
+        got=$(grep '^INFER tokens ' "$out/infer-$name-$round.txt" | sed 's/^INFER tokens //')
+        [ "$got" = "$expected" ] ||
+            { echo "profile: $name round $round writes other tokens than llama.cpp" >&2; exit 1; }
+    done
+done
+echo "profile: every rabbit-infer run writes the tokens of llama.cpp"
+
 python3 -I "$repo/bench/profile/tables.py" runs "$out" "$runs" | tee "$out/runs.md"
