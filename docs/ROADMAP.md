@@ -39,7 +39,7 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | done | Run the threads of a program on every processor | [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56) |
 | done | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
 | done | Use every processor in our runtime: two threads write 1.60x as fast as one | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
-| 5 | Integer kernels and a batched prompt in our runtime | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
+| 5 | Integer kernels and a batched prompt in our runtime: built and checked (same tokens as llama.cpp on one prompt), **not measured** | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
 | 6 | Measure where the kernel helps and where it does not: writing and reading done, the rest to do | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
 
 Item 3 is the shortest way to know the truth. llama.cpp packs its weights and
