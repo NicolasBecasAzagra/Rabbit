@@ -67,7 +67,11 @@ const COLD_COPIES: usize = 1024;
 /// weights.
 fn cold_sweep() {
     let (rows, columns) = (1536, 576);
-    let matrices: Vec<Vec<u8>> = (0..COLD_COPIES).map(|_| weights(rows, columns)).collect();
+    // One allocation for all the copies, as ggml makes one arena, so that the
+    // two programs get the same kind of pages from the system.
+    let one = weights(rows, columns);
+    let arena: Vec<u8> = (0..COLD_COPIES).flat_map(|_| one.iter().copied()).collect();
+    let matrices: Vec<&[u8]> = arena.chunks_exact(one.len()).collect();
     let input: Vec<f32> = (0..columns)
         .map(|index| (index % 211) as f32 / 211.0 - 0.5)
         .collect();
