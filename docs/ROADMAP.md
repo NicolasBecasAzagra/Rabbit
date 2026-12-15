@@ -14,8 +14,8 @@ data, and a loss is published like a win. There are no dates.
 | the kernel | boots in virtual machines, runs static Linux binaries, llama.cpp among them |
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
-| llama.cpp on Rabbit | the same tokens as on Linux, checked under emulation ([how](../bench/compare/README.md#the-same-binary-on-rabbit)); **its speed is not measured** |
-| our runtime against llama.cpp on Linux | **slower**: writes at 0.55x and reads the prompt at 0.20x, SmolLM2-135M, one thread ([data](../bench/results/compare-kvm/README.md)) |
+| llama.cpp on Rabbit | the same tokens as on Linux and **within 2% of its speed when it writes**, KVM, one host ([data](../bench/results/compare-kvm/README.md)); reading the prompt with two threads was faster on Rabbit, not claimed |
+| our runtime against llama.cpp on Linux | **slower**: writes at 0.53x and reads the prompt at 0.20x of llama.cpp on the same kernel, SmolLM2-135M, one thread ([data](../bench/results/compare-kvm/README.md)) |
 | processors | the threads of a program run on every processor the kernel starts; checked under emulation, **the speed gain is not measured** |
 | physical machine, accelerator | none |
 
@@ -38,9 +38,9 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | done | Find why the scheduler lost a thread once: the boot check, not the scheduler | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55) |
 | done | Run the threads of a program on every processor | [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56) |
 | done | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
-| 4 | Use every processor in our runtime: built, same tokens under emulation, **the gain is not measured** | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
+| done | Use every processor in our runtime: two threads write 1.60x as fast as one | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
 | 5 | Integer kernels and a batched prompt in our runtime | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
-| 6 | Measure where the kernel helps and where it does not | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
+| 6 | Measure where the kernel helps and where it does not: writing and reading done, the rest to do | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
 
 Item 3 is the shortest way to know the truth. llama.cpp packs its weights and
 quantized activations for its own kernels
@@ -108,6 +108,8 @@ work.
 * **When to drop the claim of speed.** If llama.cpp runs on Rabbit and is not
   faster there than on Linux beyond the spread of the runs, the operating system
   is not where the speed is. The project then says so and keeps the trust goal.
+  **This holds for writing** (2026-12-15: within 2%). The speed of our runtime is
+  a matter of its own arithmetic, which is issue 59, not of the kernel.
 * **Hardware is added only when it is tested.** "All hardware" is the last claim.
 
 ## Done so far

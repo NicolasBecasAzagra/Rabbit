@@ -30,7 +30,7 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | runs Linux binaries | yes, in virtual machines (QEMU and KVM) |
 | runs an agent that finishes a task | yes, on one task and one host |
 | limits what the tools may do | yes: which files are read and which addresses are reached |
-| as fast as llama.cpp on Linux | **no** |
+| as fast as llama.cpp on Linux | **no**: our runtime writes at about half the speed. The kernel is not the cause |
 | physical machine, accelerator | no |
 
 ## Models it has run
@@ -59,14 +59,18 @@ Figures from a KVM virtual machine on one physical server (AMD Ryzen 5 PRO
 **The model, against llama.cpp on Linux**, same GGUF file, SmolLM2-135M
 ([data](bench/results/compare-kvm/README.md)):
 
-| median of five | Rabbit, 1 thread | llama.cpp, 1 thread | llama.cpp, 2 threads |
+| median of five, 1 thread | `rabbit-infer` on Rabbit | llama.cpp on Rabbit | llama.cpp on Linux |
 |---|---|---|---|
-| tokens written per second | 52.65 | **96.01** | **146.95** |
-| prompt tokens read per second | 58.70 | **288.14** | **525.06** |
-| program start to first token | 1100 ms | **256 ms** | **164 ms** |
+| tokens written per second | 51.27 | 96.34 | 95.06 |
+| prompt tokens read per second | 57.12 | 279.82 | 280.73 |
+| program start to first token | 1134 ms | 268 ms | 263 ms |
 
-These are two different programs, so this table does not say how much of the gap
-belongs to the kernel. Separating them is the next experiment.
+The same llama.cpp binary writes within 2% of the same speed on both kernels, so
+the kernel is not where the speed of writing is; the gap is our runtime, which
+writes at 0.53x. With two threads `rabbit-infer` writes 1.60x as fast as with
+one. Reading the prompt with two threads was 12 to 20% faster on Rabbit, which
+is not claimed: it did not repeat across sessions on the same Linux row. One
+host, one model, one prompt ([data](bench/results/compare-kvm/README.md)).
 
 The first figures of the project were taken under QEMU TCG, an emulator, and are
 kept, labelled, in [REPORT.md](REPORT.md).

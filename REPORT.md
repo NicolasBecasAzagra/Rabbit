@@ -768,6 +768,44 @@ vector kernels, on other weights, the same `rabbit-infer` wrote at the same
 speed on both kernels. It is one model, one prompt, one host and one processor.
 The experiments that isolate the kernel are issue 33.
 
+## Results: the same program on both kernels, under KVM
+
+The session of 2026-12-15 (issues 57, 58 and the first experiment of 33) runs
+the same `llama-bench.elf` of llama.cpp on Rabbit and on Linux 7.3.0, with the
+same file, prompt, virtual machine and host model as the session above, and
+`rabbit-infer` with two threads. All 40 boots count and write the same 64
+tokens; the clocks agree (3593 and 3593.248 MHz). A new server of the same type
+was used. The data is in `bench/results/compare-kvm/20261215T130703Z/`.
+
+| median of five | Linux, 1 thread | Rabbit, 1 thread | Linux, 2 threads | Rabbit, 2 threads |
+|---|---|---|---|---|
+| llama.cpp, tokens written per second | 95.06 | 96.34 | 146.97 | 149.63 |
+| llama.cpp, prompt tokens read per second | 280.73 | 279.82 | 424.67 | 511.03 |
+| llama.cpp, program start to first token (ms) | 262.8 | 268.1 | 191.6 | 173.5 |
+| `rabbit-infer`, tokens written per second | | 51.27 | | 82.05 |
+| `rabbit-infer`, prompt tokens read per second | | 57.12 | | 98.94 |
+
+| experiment | verdict |
+|---|---|
+| writing, same program, one thread | tie: Rabbit 1.3% faster, ranges overlap |
+| writing, same program, two threads | Rabbit 1.8% faster, ranges do not overlap, and small |
+| reading the prompt, one thread | tie (0.997x) |
+| reading the prompt, two threads | Rabbit 1.12x to 1.20x faster, **not claimed**: the same Linux row read 525 tokens per second in the earlier session and 425 in this one |
+| load of the weights | loss: 9% to 15% slower on Rabbit |
+
+**What it says.** For writing, where the time goes to the memory and the
+kernels, the operating system is worth about 1% to 2%: by the stop rule of
+issue 33 it is not where that speed is. The gap to llama.cpp is the runtime:
+`rabbit-infer` writes at 0.53x of the same llama.cpp on the same kernel and
+reads the prompt at 0.20x. Two threads make `rabbit-infer` 1.60x faster at
+writing and 1.73x at reading the prompt, against 1.55x and 1.51x for llama.cpp
+on Linux.
+
+**What it does not show.** One host, one processor model, a model of 135M
+parameters, one prompt and two virtual processors. Only writing and reading were
+run: weights without a copy, large pages, the jitter of the decoding thread, a
+cold first token and idle power are still to do, so issue 33 is open.
+
 ## A correction: the clock of Rabbit read slow
 
 Under KVM, Rabbit calibrated its time stamp counter at 3525 to 3560 MHz on the
