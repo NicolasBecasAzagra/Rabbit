@@ -9,6 +9,7 @@
 //! ```text
 //! MATVEC q8 path=<name> shapes=<n> bit_exact=<true|false>
 //! MATVEC q8int path=<name> shapes=<n> bit_exact=<true|false>
+//! MATVEC attn shapes=<n> bit_exact=<true|false>
 //! MATVEC q4 path=<name> shapes=<n> bit_exact=<true|false>
 //! ```
 //!
@@ -272,6 +273,37 @@ fn check_q8int(path: Path) -> (usize, bool) {
                     exact = false;
                 }
             }
+        }
+    }
+    (shapes, exact)
+}
+
+/// The scores and the weighted values of the attention against the scalar order,
+/// with the head sizes of the real models and some that are not a multiple of
+/// eight; the number of shapes and whether all were exact.
+fn check_attention() -> (usize, bool) {
+    use rabbit_infer::attn::{scores, scores_scalar, weighted, weighted_scalar};
+    let mut stream = Stream(0x00c0_ffee_f00d_0005);
+    let mut shapes = 0;
+    let mut exact = true;
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for size in [8usize, 12, 64, 72, 128] {
+        for positions in [1usize, 3, 4, 5, 31, 123] {
+            let stride = size * 3;
+            let start = size;
+            let query = input(&mut stream, size, false);
+            let keys = input(&mut stream, positions * stride + 2 * size, true);
+            let mut fast = vec![0.0f32; positions];
+            let mut slow = vec![0.0f32; positions];
+            scores(&query, &keys, start, stride, 0.125, &mut fast);
+            scores_scalar(&query, &keys, start, stride, 0.125, &mut slow);
+            let weights = input(&mut stream, positions, false);
+            let mut sum_fast = input(&mut stream, size, false);
+            let mut sum_slow = sum_fast.clone();
+            weighted(&weights, &keys, start, stride, &mut sum_fast);
+            weighted_scalar(&weights, &keys, start, stride, &mut sum_slow);
+            shapes += 1;
+            exact &= bits(&fast) == bits(&slow) && bits(&sum_fast) == bits(&sum_slow);
         }
     }
     (shapes, exact)
@@ -753,6 +785,9 @@ fn main() {
         );
         all &= exact;
     }
+    let (shapes, exact) = check_attention();
+    println!("MATVEC attn shapes={shapes} bit_exact={exact}");
+    all &= exact;
     #[cfg(target_os = "linux")]
     {
         all &= model_check::run();

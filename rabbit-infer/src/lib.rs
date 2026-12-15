@@ -91,6 +91,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod attn;
 pub mod bpe;
 pub mod chat;
 pub mod cli;
