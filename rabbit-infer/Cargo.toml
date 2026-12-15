@@ -46,6 +46,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "rabbit-infer-q8bench"
+path = "src/bin/q8bench.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "rabbit-infer-quantize"
 path = "src/bin/quantize.rs"
 test = false

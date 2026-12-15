@@ -296,6 +296,7 @@ fn load_model<'a>(
         println!("INFER int8=true batch={batch}");
         model.set_integer(true);
         model.set_batch(batch);
+        model.set_profile(config.profile == Some(true));
     }
     let dims = model.dims();
     let vocab = {
@@ -616,6 +617,19 @@ fn generate_with_prompt(
 /// [`generate_with`] passes the instant before the pin, so the first token
 /// includes it; a server passes the instant after its pin, because the pin
 /// belongs to the open.
+/// Print the profile of the integer forward pass since the last call, one line
+/// per part, when it was asked for with `"profile": true`.
+fn print_profile(stage: &str, session: &mut crate::model::Session<'_>) {
+    let Some(report) = session.take_profile() else {
+        return;
+    };
+    let total: f64 = report.iter().map(|(_, ms)| ms).sum();
+    for (phase, ms) in report {
+        let share = if total > 0.0 { 100.0 * ms / total } else { 0.0 };
+        println!("INFER profile stage={stage} phase={phase} ms={ms:.3} share={share:.1}");
+    }
+}
+
 fn generate_session(
     prompt: &[u32],
     count: usize,
@@ -632,6 +646,7 @@ fn generate_session(
     let mut session = model.session(capacity)?;
     let dims = model.dims();
     session.prefill(prompt)?;
+    print_profile("prefill", &mut session);
     let mut state = grammar.map(Grammar::start);
     let mut grammar_stopped = false;
     let mut tokens = Vec::with_capacity(count);
@@ -689,6 +704,7 @@ fn generate_session(
         tokens.push(next);
     }
     let total = start.elapsed();
+    print_profile("decode", &mut session);
 
     let stop_reason = if grammar_stopped {
         "grammar"
