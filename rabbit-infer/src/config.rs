@@ -238,6 +238,8 @@ pub struct Config {
     pub int8: Option<bool>,
     /// Tokens of the prompt that go through a layer together, with `int8`.
     pub batch: Option<usize>,
+    /// Print the time of each part of the integer forward pass.
+    pub profile: Option<bool>,
     generation_eos: Vec<u32>,
     sources: [Source; 13],
 }
@@ -263,6 +265,7 @@ impl Default for Config {
             threads: None,
             int8: None,
             batch: None,
+            profile: None,
             generation_eos: Vec::new(),
             sources: [Source::Default; 13],
         }
@@ -374,6 +377,7 @@ impl Config {
                 "threads" => config.threads = parse_optional_usize(&mut scanner)?,
                 "int8" => config.int8 = parse_optional_bool(&mut scanner)?,
                 "batch" => config.batch = parse_optional_usize(&mut scanner)?,
+                "profile" => config.profile = parse_optional_bool(&mut scanner)?,
                 _ => scanner.skip_value()?,
             }
             scanner.skip_whitespace();
@@ -476,6 +480,7 @@ impl Config {
             config.threads = file.threads;
             config.int8 = file.int8;
             config.batch = file.batch;
+            config.profile = file.profile;
         }
         Ok(config)
     }

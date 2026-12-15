@@ -700,6 +700,8 @@ pub struct Model<'a> {
     /// Tokens of the prompt that go through a layer together, with integer
     /// activations. One means each token alone.
     batch: usize,
+    /// Time the parts of the integer forward pass.
+    profile: bool,
 }
 
 impl<'a> Model<'a> {
@@ -823,6 +825,7 @@ impl<'a> Model<'a> {
             threads: 1,
             integer: false,
             batch: 1,
+            profile: false,
         })
     }
 
@@ -831,6 +834,12 @@ impl<'a> Model<'a> {
     /// can differ from the `f32` path: `llama.cpp` is the reference.
     pub fn set_integer(&mut self, on: bool) {
         self.integer = on;
+    }
+
+    /// Time the parts of the integer forward pass, for the sessions started
+    /// after the call. See [`Session::take_profile`].
+    pub fn set_profile(&mut self, on: bool) {
+        self.profile = on;
     }
 
     /// Tokens of the prompt that go through the layers together when the
@@ -966,6 +975,7 @@ impl<'a> Model<'a> {
                     kv_dim,
                     dims.ffn,
                     dims.vocab,
+                    self.profile,
                 )?)
             } else {
                 None
@@ -1256,6 +1266,13 @@ impl Session<'_> {
         self.matmul_nanos = self.matmul_nanos.saturating_add(clock.nanos);
         self.position = positions;
         Ok(())
+    }
+
+    /// The milliseconds each part of the integer forward pass took since the
+    /// last call, in the order of the pass, or `None` when no profile was asked
+    /// for. The counters go back to zero.
+    pub fn take_profile(&mut self) -> Option<Vec<(&'static str, f64)>> {
+        self.int.as_mut()?.take_profile()
     }
 
     /// Read a prompt. With integer activations the tokens go through the layers

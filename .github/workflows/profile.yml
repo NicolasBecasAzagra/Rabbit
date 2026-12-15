@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Profile
+
+# Issue 72: where the time of rabbit-infer goes, next to llama.cpp, natively on
+# the processor of the runner (x86_64 with AVX2), one thread. The runner is a
+# shared virtual machine, so the figures are for comparing the programs with
+# each other in one run, not for quoting as speeds: the session on a KVM host is
+# the measurement. It builds llama.cpp and downloads the model, so it runs on
+# demand and when one of its own inputs changes.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/profile.yml
+      - bench/profile/**
+      - rabbit-infer/src/q8int.rs
+      - rabbit-infer/src/model/**
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    name: where the time goes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+
+      - name: Build llama.cpp and its harness
+        run: sh bench/compare/prepare-llama.sh "$RUNNER_TEMP/llama"
+
+      - name: Make the model
+        run: sh bench/compare/prepare-model.sh "$RUNNER_TEMP/llama" "$RUNNER_TEMP/model"
+
+      - name: Profile
+        run: |
+          sh bench/profile/run.sh "$RUNNER_TEMP/llama" "$RUNNER_TEMP/model" "$RUNNER_TEMP/profile" \
+            | tee "$RUNNER_TEMP/profile.log"
+          {
+            echo "## Where the time goes"
+            echo
+            echo "A shared runner, one thread, SmolLM2-135M Q8_0: the programs against each other, not speeds."
+            echo
+            cat "$RUNNER_TEMP/profile/q8bench.md"
+            echo
+            cat "$RUNNER_TEMP/profile/runs.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: profile
+          path: |
+            ${{ runner.temp }}/profile/*.txt
+            ${{ runner.temp }}/profile/*.md
+            ${{ runner.temp }}/profile.log
+          if-no-files-found: warn

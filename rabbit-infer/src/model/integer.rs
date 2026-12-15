@@ -23,6 +23,44 @@ use crate::q8int::{self, Activation};
 /// Most tokens of a batch.
 pub(super) const MAX_BATCH: usize = 256;
 
+/// The parts of the forward pass the profile times separately.
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    Embed,
+    Norm,
+    Quantize,
+    ProductsQkv,
+    ProductO,
+    ProductsGateUp,
+    ProductDown,
+    ProductOutput,
+    RopeCache,
+    Attention,
+    Silu,
+    Residual,
+}
+
+const PHASE_NAMES: [&str; 12] = [
+    "embed",
+    "norm",
+    "quantize",
+    "products_qkv",
+    "product_o",
+    "products_gate_up",
+    "product_down",
+    "product_output",
+    "rope_cache",
+    "attention",
+    "silu",
+    "residual",
+];
+
+/// Time spent in each [`Phase`], when the profile is on.
+struct Clock {
+    nanos: [u128; PHASE_NAMES.len()],
+    mark: std::time::Instant,
+}
+
 /// The buffers of a batch, allocated once with the session.
 pub(super) struct Scratch {
     /// Most tokens of a batch.
@@ -41,9 +79,39 @@ pub(super) struct Scratch {
     projected: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
+    /// `None` unless the model asked for a profile.
+    clock: Option<Clock>,
+}
+
+/// Charge the time since the last lap, or since the start of the pass, to
+/// `phase`. Nothing happens when the profile is off.
+fn lap(clock: &mut Option<Clock>, phase: Phase) {
+    if let Some(clock) = clock {
+        let now = std::time::Instant::now();
+        clock.nanos[phase as usize] += now.duration_since(clock.mark).as_nanos();
+        clock.mark = now;
+    }
+}
+
+/// Start timing a pass.
+fn start(clock: &mut Option<Clock>) {
+    if let Some(clock) = clock {
+        clock.mark = std::time::Instant::now();
+    }
 }
 
 impl Scratch {
+    /// The milliseconds of each phase since the last call, and zero them.
+    pub(super) fn take_profile(&mut self) -> Option<Vec<(&'static str, f64)>> {
+        let clock = self.clock.as_mut()?;
+        let report = PHASE_NAMES
+            .iter()
+            .zip(clock.nanos.iter_mut())
+            .map(|(name, nanos)| (*name, std::mem::take(nanos) as f64 / 1.0e6))
+            .collect();
+        Some(report)
+    }
+
     pub(super) fn new(
         batch: usize,
         hidden: usize,
@@ -51,6 +119,7 @@ impl Scratch {
         kv_dim: usize,
         ffn: usize,
         vocab: usize,
+        profile: bool,
     ) -> Result<Self> {
         let slots = |columns: usize| -> Result<Vec<Activation>> {
             (0..batch).map(|_| Activation::new(columns)).collect()
@@ -71,6 +140,10 @@ impl Scratch {
             projected: vec![0.0; batch * hidden],
             gate: vec![0.0; batch * ffn],
             up: vec![0.0; batch * ffn],
+            clock: profile.then(|| Clock {
+                nanos: [0; PHASE_NAMES.len()],
+                mark: std::time::Instant::now(),
+            }),
         })
     }
 }
@@ -199,10 +272,12 @@ impl Session<'_> {
         let ffn = dims.ffn;
         let cache_stride = self.capacity * kv_dim;
         let mut clock = MatmulClock::new();
+        start(&mut s.clock);
 
         for (token, x) in tokens.iter().zip(s.x.chunks_exact_mut(hidden)) {
             model.embed.read_row(*token as usize, x)?;
         }
+        lap(&mut s.clock, Phase::Embed);
 
         for (index, layer) in model.layers.iter().enumerate() {
             self.attention_block(s, layer, index, first, count, cache_stride, &mut clock)?;
@@ -216,7 +291,9 @@ impl Session<'_> {
                 hidden,
                 count,
             )?;
+            lap(&mut s.clock, Phase::Norm);
             quantize_all(&mut s.act_hidden, &s.norm[..count * hidden], hidden)?;
+            lap(&mut s.clock, Phase::Quantize);
             clock.run(|| {
                 project_tokens(
                     &layer.gate_proj,
@@ -239,10 +316,13 @@ impl Session<'_> {
                     &mut s.up[..count * ffn],
                 )
             })?;
+            lap(&mut s.clock, Phase::ProductsGateUp);
             for (gate, up) in s.gate[..count * ffn].iter_mut().zip(&s.up) {
                 *gate = silu(*gate) * up;
             }
+            lap(&mut s.clock, Phase::Silu);
             quantize_all(&mut s.act_ffn, &s.gate[..count * ffn], ffn)?;
+            lap(&mut s.clock, Phase::Quantize);
             clock.run(|| {
                 project_tokens(
                     &layer.down_proj,
@@ -254,9 +334,11 @@ impl Session<'_> {
                     &mut s.projected[..count * hidden],
                 )
             })?;
+            lap(&mut s.clock, Phase::ProductDown);
             for (slot, value) in s.x[..count * hidden].iter_mut().zip(&s.projected) {
                 *slot += value;
             }
+            lap(&mut s.clock, Phase::Residual);
         }
 
         if keep_logits {
@@ -269,7 +351,9 @@ impl Session<'_> {
                 dims.eps,
                 &mut s.norm[..hidden],
             )?;
+            lap(&mut s.clock, Phase::Norm);
             quantize_all(&mut s.act_hidden[..1], &s.norm[..hidden], hidden)?;
+            lap(&mut s.clock, Phase::Quantize);
             clock.run(|| {
                 project_tokens(
                     &model.output,
@@ -281,6 +365,7 @@ impl Session<'_> {
                     &mut self.logits,
                 )
             })?;
+            lap(&mut s.clock, Phase::ProductOutput);
         }
         self.matmul_macs = self.matmul_macs.saturating_add(clock.macs);
         self.matmul_nanos = self.matmul_nanos.saturating_add(clock.nanos);
@@ -316,7 +401,9 @@ impl Session<'_> {
             hidden,
             count,
         )?;
+        lap(&mut s.clock, Phase::Norm);
         quantize_all(&mut s.act_hidden, &s.norm[..count * hidden], hidden)?;
+        lap(&mut s.clock, Phase::Quantize);
         let inputs = &s.norm[..count * hidden];
         clock.run(|| {
             project_tokens(
@@ -351,6 +438,7 @@ impl Session<'_> {
                 &mut s.v[..count * kv_dim],
             )
         })?;
+        lap(&mut s.clock, Phase::ProductsQkv);
 
         let layer_base = index * cache_stride;
         for token in 0..count {
@@ -375,6 +463,7 @@ impl Session<'_> {
                 .copy_from_slice(&s.v[token * kv_dim..(token + 1) * kv_dim]);
         }
 
+        lap(&mut s.clock, Phase::RopeCache);
         let scale = 1.0 / (dims.head_dim as f32).sqrt();
         let group = dims.group_size();
         for token in 0..count {
@@ -406,7 +495,9 @@ impl Session<'_> {
             }
         }
 
+        lap(&mut s.clock, Phase::Attention);
         quantize_all(&mut s.act_attn, &s.attn[..count * q_dim], q_dim)?;
+        lap(&mut s.clock, Phase::Quantize);
         clock.run(|| {
             project_tokens(
                 &layer.o_proj,
@@ -418,9 +509,11 @@ impl Session<'_> {
                 &mut s.projected[..count * hidden],
             )
         })?;
+        lap(&mut s.clock, Phase::ProductO);
         for (slot, value) in s.x[..count * hidden].iter_mut().zip(&s.projected) {
             *slot += value;
         }
+        lap(&mut s.clock, Phase::Residual);
         Ok(())
     }
 }
