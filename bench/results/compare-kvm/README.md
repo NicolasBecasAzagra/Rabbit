@@ -1,9 +1,59 @@
 # Rabbit and llama.cpp on the same weights, under KVM
 
-Two sessions on the same model, each in its own folder: the first (issue 32)
+Three sessions on the same model, each in its own folder: the first (issue 32)
 compared two different programs; the second (issues 57, 58 and part of 33) runs
 **the same llama.cpp binary on both kernels**, and `rabbit-infer` with two
-threads.
+threads; the third (issue 59) measures integer activations and batches in
+`rabbit-infer`, alone and together, and repeats the rows of the second.
+
+## Session of 2026-12-15, second: integer activations and batches
+
+| | |
+|---|---|
+| machine | a second server of the same type as the session before (EM-A215R-HDD, Ryzen 5 PRO 3600, 16 GB, Ubuntu 24.04, Linux 6.8.0-146, QEMU 8.2.2), KVM, same guest shape |
+| governor | not reported by the host; the disk resynchronisation frozen by hand |
+| code | commit `0e304b66b227c3410e8cd4e21f1fbcf6f0f3e334` |
+| data | `20261215T164328Z/` (the empty folder `20261215T164315Z/` is a launch that stopped because `/dev/kvm` was not writable) |
+
+All 55 boots count (eleven configurations, five rounds, interleaved), all with
+64 tokens and all the same ones, including every integer row, which are checked
+against llama.cpp. Rabbit calibrated 3592 to 3593 MHz and Linux detected
+3593.250 MHz. Medians of five, one thread unless it says otherwise:
+
+| config | tokens written / s | prompt tokens read / s | first token, ms |
+|---|---|---|---|
+| `rabbit-infer`, `f32` activations | 51.57 | 57.24 | 1131 |
+| `rabbit-infer`, integer activations | 58.61 | 77.06 | 865 |
+| `rabbit-infer`, integer, prompt in batches of 16 | 58.46 | 163.29 | 461 |
+| `rabbit-infer`, the same, 2 threads | 92.31 | 245.52 | 341 |
+| llama.cpp on Rabbit | 95.92 | 280.03 | 270 |
+| llama.cpp on Rabbit, 2 threads | 149.53 | 514.30 | 174 |
+| llama.cpp on Linux | 96.77 | 281.67 | 261 |
+| llama.cpp on Linux, 2 threads | 147.60 | 422.70 | 192 |
+
+### What it says
+
+* **Each change alone** (issue 59). Integer activations: writing 1.14x, reading
+  the prompt 1.35x. The prompt in batches of 16, on top of them: reading 2.12x,
+  writing unchanged (a batch only helps the prompt). Both together: reading
+  2.85x, first token 2.45x sooner, writing 1.13x.
+* **Against llama.cpp on the same kernel, one thread:** writing 0.54x before and
+  **0.61x** now, reading the prompt 0.20x before and **0.58x** now, first token
+  4.2 times as long before and **1.7 times** now. With two threads: 0.62x, 0.48x
+  and 2.0 times. **Rabbit is still behind**; the target of the roadmap (within
+  10%) is not reached. Where the rest goes was not profiled.
+* **Threads in `rabbit-infer`** keep paying: two threads write 1.58x and read the
+  prompt 1.50x as fast, with integer activations and batches.
+* **The kernel, again:** the same llama.cpp binary writes 0.99x (one thread) to
+  1.01x (two) as fast on Rabbit as on Linux, as in the session before. Reading
+  the prompt with two threads is 1.22x (`mmap+mlock`) and 1.13x (default) as fast
+  on Rabbit, on this second server too, with the same Linux figure as in the
+  session before (423 and 425 tokens per second). The session of 2026-12-14
+  read 525 on Linux, so the effect is seen in the last two sessions and not in
+  the first one. The cause was not looked for, and it is still not claimed.
+* One model, one prompt, two virtual processors on two physical cores, two
+  servers of the same type. Integer rows write the tokens of llama.cpp for this
+  prompt; that is not a proof for other models or prompts.
 
 ## Session of 2026-12-15: the same program on both kernels
 

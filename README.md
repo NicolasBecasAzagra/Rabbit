@@ -59,18 +59,19 @@ Figures from a KVM virtual machine on one physical server (AMD Ryzen 5 PRO
 **The model, against llama.cpp on Linux**, same GGUF file, SmolLM2-135M
 ([data](bench/results/compare-kvm/README.md)):
 
-| median of five, 1 thread | `rabbit-infer` on Rabbit | llama.cpp on Rabbit | llama.cpp on Linux |
-|---|---|---|---|
-| tokens written per second | 51.27 | 96.34 | 95.06 |
-| prompt tokens read per second | 57.12 | 279.82 | 280.73 |
-| program start to first token | 1134 ms | 268 ms | 263 ms |
+| median of five, 1 thread | `rabbit-infer`, `f32` | `rabbit-infer`, integer + batches | llama.cpp on Rabbit | llama.cpp on Linux |
+|---|---|---|---|---|
+| tokens written per second | 51.57 | 58.46 | 95.92 | 96.77 |
+| prompt tokens read per second | 57.24 | 163.29 | 280.03 | 281.67 |
+| program start to first token | 1131 ms | 461 ms | 270 ms | 261 ms |
 
-The same llama.cpp binary writes within 2% of the same speed on both kernels, so
-the kernel is not where the speed of writing is; the gap is our runtime, which
-writes at 0.53x. With two threads `rabbit-infer` writes 1.60x as fast as with
-one. Reading the prompt with two threads was 12 to 20% faster on Rabbit, which
-is not claimed: it did not repeat across sessions on the same Linux row. One
-host, one model, one prompt ([data](bench/results/compare-kvm/README.md)).
+The same llama.cpp binary writes within 1% of the same speed on both kernels, so
+the kernel is not where the speed of writing is. The gap is our runtime: with
+integer activations and the prompt in batches it writes at 0.61x of llama.cpp
+(0.54x before) and reads the prompt at 0.58x (0.20x before). Two threads make it
+about 1.5x faster. Reading the prompt with two threads was 13 to 22% faster on
+Rabbit in the last two sessions and not in the first, so it is not claimed. One
+model, one prompt, two servers of one type ([data](bench/results/compare-kvm/README.md)).
 
 The first figures of the project were taken under QEMU TCG, an emulator, and are
 kept, labelled, in [REPORT.md](REPORT.md).
