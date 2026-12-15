@@ -249,6 +249,13 @@ fn check_q8int(path: Path) -> (usize, bool) {
                         return (shapes, false);
                     };
                     exact &= act.quantize(&values).is_ok();
+                    // The quantizer of the path has the bytes and the scales of
+                    // the scalar one.
+                    let Ok(mut slow) = Activation::new(columns) else {
+                        return (shapes, false);
+                    };
+                    exact &= slow.quantize_scalar(&values).is_ok()
+                        && format!("{act:?}") == format!("{slow:?}");
                     acts.push(act);
                 }
                 let mut expected = vec![0.0f32; rows * tokens];

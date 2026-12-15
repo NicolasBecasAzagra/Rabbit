@@ -30,17 +30,18 @@ use crate::error::{Error, Result};
 use crate::matvec::Path;
 use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
 
-/// Rows the AVX2 kernel takes together. One: the weights are then read in order,
-/// which is what the hardware prefetcher follows; four rows at a time read them
-/// three times slower from memory (issue 72).
+/// Tokens from which the AVX2 kernel takes four rows and four tokens at a time.
+///
+/// Fewer tokens read the weights from memory, and four rows at a time read them
+/// three times slower than one row at a time, which the hardware prefetcher
+/// follows (issue 72). With four tokens or more each weight block serves several
+/// products, the time is that of the arithmetic, and a block of four rows by
+/// four tokens is as fast as ggml. The bits are the same either way.
 #[cfg(target_arch = "x86_64")]
-const TILE_ROWS: usize = 1;
+const BATCH_TOKENS: usize = 4;
 
-/// Tokens the AVX2 kernel multiplies with each weight block.
-#[cfg(target_arch = "x86_64")]
-const TILE_TOKENS: usize = 1;
-
-/// Blocks ahead that the AVX2 kernel asks the cache for, none when zero.
+/// Blocks ahead that the AVX2 kernel asks the cache for, none when zero. Not
+/// shown to matter in the measurements of issue 72: two runs disagreed.
 #[cfg(target_arch = "x86_64")]
 const PREFETCH_BLOCKS: usize = 16;
 
@@ -72,6 +73,20 @@ impl Activation {
 
     /// Quantize `input`, which has [`Self::columns`] values.
     pub fn quantize(&mut self, input: &[f32]) -> Result<()> {
+        if input.len() != self.quants.len() {
+            return Err(Error::new("q8int: the activation length disagrees"));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` was just detected and the lengths were checked.
+            unsafe { x86::quantize(input, &mut self.quants, &mut self.scales) };
+            return Ok(());
+        }
+        self.quantize_scalar(input)
+    }
+
+    /// [`Self::quantize`] one value at a time, which defines the result.
+    pub fn quantize_scalar(&mut self, input: &[f32]) -> Result<()> {
         if input.len() != self.quants.len() {
             return Err(Error::new("q8int: the activation length disagrees"));
         }
@@ -149,9 +164,11 @@ pub fn matmul_with(
         // `avx2` and `fma`, `f16c` was just checked, and `validate` checked
         // every length the kernel reads and writes.
         unsafe {
-            x86::matmul::<TILE_ROWS, TILE_TOKENS, PREFETCH_BLOCKS>(
-                weights, rows, columns, acts, out,
-            )
+            if acts.len() >= BATCH_TOKENS {
+                x86::matmul::<4, 4, PREFETCH_BLOCKS>(weights, rows, columns, acts, out)
+            } else {
+                x86::matmul::<1, 1, PREFETCH_BLOCKS>(weights, rows, columns, acts, out)
+            }
         };
         return Ok(());
     }
@@ -264,14 +281,67 @@ fn matmul_scalar_unchecked(
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{Activation, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
+    use super::{f32_to_half, half_to_f32, Activation, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
     use core::arch::x86_64::{
-        __m256, __m256i, _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps,
-        _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
-        _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps, _mm256_setzero_si256,
-        _mm256_sign_epi8, _mm_add_ps, _mm_add_ss, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtss_f32,
-        _mm_movehdup_ps, _mm_movehl_ps, _mm_prefetch, _MM_HINT_T0,
+        __m256, __m256i, _mm256_andnot_ps, _mm256_castps256_ps128, _mm256_cvtepi32_ps,
+        _mm256_cvtps_epi32, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_ps, _mm256_mul_ps,
+        _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permutevar8x32_epi32, _mm256_round_ps,
+        _mm256_set1_epi16, _mm256_set1_ps, _mm256_setr_epi32, _mm256_setzero_ps,
+        _mm256_setzero_si256, _mm256_sign_epi8, _mm256_storeu_si256, _mm_add_ps, _mm_add_ss,
+        _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtss_f32, _mm_max_ps, _mm_max_ss, _mm_movehdup_ps,
+        _mm_movehl_ps, _mm_prefetch, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, _MM_HINT_T0,
     };
+
+    /// The quantizer of the AVX2 build of `llama.cpp`, for the blocks of `input`:
+    /// the scale and the bytes of [`super::Activation::quantize_scalar`].
+    ///
+    /// # Safety
+    ///
+    /// The processor reports `avx2`, and `quants` and `scales` hold a whole
+    /// number of blocks of `input`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn quantize(input: &[f32], quants: &mut [i8], scales: &mut [f32]) {
+        // SAFETY: every load and store is inside a block of the slices, whose
+        // lengths the caller checked.
+        unsafe {
+            let sign_bit = _mm256_set1_ps(-0.0);
+            let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            for (index, scale) in scales.iter_mut().enumerate() {
+                let x = input.as_ptr().add(index * BLOCK);
+                let v0 = _mm256_loadu_ps(x);
+                let v1 = _mm256_loadu_ps(x.add(8));
+                let v2 = _mm256_loadu_ps(x.add(16));
+                let v3 = _mm256_loadu_ps(x.add(24));
+                let mut largest = _mm256_andnot_ps(sign_bit, v0);
+                largest = _mm256_max_ps(largest, _mm256_andnot_ps(sign_bit, v1));
+                largest = _mm256_max_ps(largest, _mm256_andnot_ps(sign_bit, v2));
+                largest = _mm256_max_ps(largest, _mm256_andnot_ps(sign_bit, v3));
+                let mut four = _mm_max_ps(
+                    _mm256_extractf128_ps(largest, 1),
+                    _mm256_castps256_ps128(largest),
+                );
+                four = _mm_max_ps(four, _mm_movehl_ps(four, four));
+                four = _mm_max_ss(four, _mm_movehdup_ps(four));
+                let largest = _mm_cvtss_f32(four);
+                *scale = half_to_f32(f32_to_half(largest / 127.0));
+                let multiplier = _mm256_set1_ps(if largest != 0.0 { 127.0 / largest } else { 0.0 });
+                let round = |v: __m256| {
+                    _mm256_cvtps_epi32(_mm256_round_ps::<
+                        { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                    >(_mm256_mul_ps(v, multiplier)))
+                };
+                let low = _mm256_packs_epi32(round(v0), round(v1));
+                let high = _mm256_packs_epi32(round(v2), round(v3));
+                let bytes = _mm256_packs_epi16(low, high);
+                let bytes = _mm256_permutevar8x32_epi32(bytes, order);
+                _mm256_storeu_si256(
+                    quants.as_mut_ptr().add(index * BLOCK) as *mut __m256i,
+                    bytes,
+                );
+            }
+        }
+    }
 
     /// The sum of the eight lanes, in the order of `reduce8`.
     #[inline(always)]
@@ -483,6 +553,41 @@ mod tests {
         act.quantize(&[0.0; 32]).unwrap();
         assert!(act.quants.iter().all(|&q| q == 0));
         assert_eq!(act.scales[0], 0.0);
+    }
+
+    #[test]
+    fn the_quantizer_has_the_bytes_and_scales_of_the_scalar_one() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32
+        };
+        for columns in [32usize, 96, 576, 1536] {
+            for round in 0..40 {
+                let values: Vec<f32> = (0..columns)
+                    .map(|index| {
+                        let unit = (next() % 20_001) as f32 / 10_000.0 - 1.0;
+                        match (round, index % 7) {
+                            // Ties: multiples of one half of a step.
+                            (0..=9, _) => (next() % 255) as f32 - 127.0,
+                            (10..=19, 0) => 0.0,
+                            (10..=19, _) => unit * 1.0e-3,
+                            (20..=29, 3) => unit * 4096.0,
+                            _ => unit,
+                        }
+                    })
+                    .collect();
+                let mut fast = Activation::new(columns).unwrap();
+                let mut slow = Activation::new(columns).unwrap();
+                fast.quantize(&values).unwrap();
+                slow.quantize_scalar(&values).unwrap();
+                assert_eq!(fast.quants, slow.quants, "columns={columns} round={round}");
+                let bits = |scales: &[f32]| scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&fast.scales), bits(&slow.scales));
+            }
+        }
     }
 
     #[test]
