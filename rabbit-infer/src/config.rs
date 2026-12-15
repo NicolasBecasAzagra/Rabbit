@@ -234,6 +234,10 @@ pub struct Config {
     pub new_tokens: Option<usize>,
     /// Threads that share each matrix product. One when the file says nothing.
     pub threads: Option<usize>,
+    /// Integer activations for the `Q8B32` matrices. Off when the file says nothing.
+    pub int8: Option<bool>,
+    /// Tokens of the prompt that go through a layer together, with `int8`.
+    pub batch: Option<usize>,
     generation_eos: Vec<u32>,
     sources: [Source; 13],
 }
@@ -257,6 +261,8 @@ impl Default for Config {
             expected_tokens: None,
             new_tokens: None,
             threads: None,
+            int8: None,
+            batch: None,
             generation_eos: Vec::new(),
             sources: [Source::Default; 13],
         }
@@ -366,6 +372,8 @@ impl Config {
                 }
                 "new_tokens" => config.new_tokens = parse_optional_usize(&mut scanner)?,
                 "threads" => config.threads = parse_optional_usize(&mut scanner)?,
+                "int8" => config.int8 = parse_optional_bool(&mut scanner)?,
+                "batch" => config.batch = parse_optional_usize(&mut scanner)?,
                 _ => scanner.skip_value()?,
             }
             scanner.skip_whitespace();
@@ -466,6 +474,8 @@ impl Config {
             config.expected_tokens = file.expected_tokens;
             config.new_tokens = file.new_tokens;
             config.threads = file.threads;
+            config.int8 = file.int8;
+            config.batch = file.batch;
         }
         Ok(config)
     }
@@ -1248,10 +1258,13 @@ mod tests {
     #[test]
     fn a_gguf_run_takes_the_token_count_from_config_json() {
         let merged = gguf_metadata()
-            .with_run_fields(Some(br#"{"new_tokens":64,"threads":2}"#))
+            .with_run_fields(Some(
+                br#"{"new_tokens":64,"threads":2,"int8":true,"batch":8}"#,
+            ))
             .unwrap();
         assert_eq!(merged.new_tokens, Some(64));
         assert_eq!(merged.threads, Some(2));
+        assert_eq!((merged.int8, merged.batch), (Some(true), Some(8)));
         assert_eq!(gguf_metadata().new_tokens, None);
     }
 

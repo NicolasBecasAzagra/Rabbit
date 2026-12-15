@@ -111,6 +111,7 @@ pub mod paths;
 pub mod pool;
 pub mod power_off;
 pub mod prompt;
+pub mod q8int;
 pub mod quant;
 pub mod quantize;
 pub mod reference;

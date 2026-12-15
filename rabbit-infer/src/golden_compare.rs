@@ -318,9 +318,7 @@ pub fn decode(model: &Model<'_>, prompt: &[u32], steps: usize) -> Result<Trace> 
         return Err(Error::new("golden: a prompt and a step count are needed"));
     }
     let mut session = model.session(prompt.len() + steps)?;
-    for &token in prompt {
-        session.forward(token)?;
-    }
+    session.prefill(prompt)?;
     let mut trace = Trace {
         prompt_ids: prompt.to_vec(),
         tokens: Vec::with_capacity(steps),

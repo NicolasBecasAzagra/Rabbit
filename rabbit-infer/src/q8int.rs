@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The product of a `Q8B32` matrix with an activation that is quantized too.
+//!
+//! The kernels of [`crate::matvec`] keep the activation in `f32` and widen every
+//! weight. This module does what `llama.cpp` does for a `Q8_0` weight: the
+//! activation is cut into blocks of 32, each block gets a binary16 scale and 32
+//! signed bytes, and a block of the product is an integer dot product of two
+//! byte blocks, which is exact, times the two scales. The tokens can differ from
+//! the `f32` path, because the activation is rounded; they are checked against
+//! `llama.cpp`, not against `reference.json`.
+//!
+//! ## The canonical order
+//!
+//! The result of one row is defined by [`matmul_scalar`] and every kernel gives
+//! the same bits. For each block of 32 columns: the scale is the product, in
+//! `f32`, of the two binary16 scales; the block is split into eight groups of
+//! four consecutive columns, each group sums its four products as an exact
+//! integer; and each of eight lane accumulators takes
+//! `lane[j] = fma(scale, group_sum[j] as f32, lane[j])`. After the last block
+//! the lanes are added by the tree of [`reduce8`]. This is the order of the AVX2
+//! kernel of `llama.cpp` at the commit of `bench/gguf/provenance.json`.
+//!
+//! The quantizer is the one of its AVX2 build (`quantize_row_q8_0` in
+//! `ggml-cpu/arch/x86/quants.c`): the scale is `max / 127` rounded to binary16,
+//! the multiplier is `127 / max`, and a value goes to the nearest integer, a tie
+//! to the even one. The generic version of `ggml-quants.c` takes `1 / scale`
+//! instead, which is not the arithmetic of the build the comparison uses.
+
+use crate::error::{Error, Result};
+use crate::matvec::Path;
+use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
+
+/// An activation vector in blocks of 32 signed bytes with one scale each.
+#[derive(Clone, Debug)]
+pub struct Activation {
+    quants: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+impl Activation {
+    /// Room for an activation of `columns` values, a whole number of blocks.
+    pub fn new(columns: usize) -> Result<Self> {
+        if columns == 0 || !columns.is_multiple_of(BLOCK) {
+            return Err(Error::new(format!(
+                "q8int: {columns} columns is not a multiple of the {BLOCK} weight block"
+            )));
+        }
+        Ok(Self {
+            quants: vec![0; columns],
+            scales: vec![0.0; columns / BLOCK],
+        })
+    }
+
+    /// The number of values.
+    pub fn columns(&self) -> usize {
+        self.quants.len()
+    }
+
+    /// Quantize `input`, which has [`Self::columns`] values.
+    pub fn quantize(&mut self, input: &[f32]) -> Result<()> {
+        if input.len() != self.quants.len() {
+            return Err(Error::new("q8int: the activation length disagrees"));
+        }
+        for ((block, quants), scale) in input
+            .as_chunks::<BLOCK>()
+            .0
+            .iter()
+            .zip(self.quants.as_chunks_mut::<BLOCK>().0.iter_mut())
+            .zip(self.scales.iter_mut())
+        {
+            let largest = block
+                .iter()
+                .fold(0.0f32, |largest, value| largest.max(value.abs()));
+            *scale = half_to_f32(f32_to_half(largest / 127.0));
+            let multiplier = if largest != 0.0 { 127.0 / largest } else { 0.0 };
+            for (slot, value) in quants.iter_mut().zip(block) {
+                let rounded = (value * multiplier).round_ties_even();
+                *slot = rounded.clamp(-128.0, 127.0) as i8;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sum eight lanes with the fixed tree of the product.
+fn reduce8(lane: [f32; 8]) -> f32 {
+    let t0 = lane[0] + lane[4];
+    let t1 = lane[1] + lane[5];
+    let t2 = lane[2] + lane[6];
+    let t3 = lane[3] + lane[7];
+    (t0 + t2) + (t1 + t3)
+}
+
+fn validate(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    acts: &[Activation],
+    out: &[f32],
+) -> Result<()> {
+    if rows == 0 || columns == 0 || acts.is_empty() {
+        return Err(Error::new("q8int: an empty product"));
+    }
+    if acts.iter().any(|act| act.columns() != columns) {
+        return Err(Error::new(
+            "q8int: an activation disagrees with the columns",
+        ));
+    }
+    if out.len() < rows * acts.len() {
+        return Err(Error::new("q8int: the output is shorter than the product"));
+    }
+    if weights.len() < crate::quant::q8_matrix_bytes(rows, columns)? {
+        return Err(Error::new("q8int: the weights are shorter than the matrix"));
+    }
+    Ok(())
+}
+
+/// The product of `rows` rows of a `Q8B32` matrix with every activation of
+/// `acts`, on the best path of `path` the processor has.
+///
+/// `out[row * acts.len() + token]` is the dot product of the row with the
+/// activation of the token. Every value has the bits of [`matmul_scalar`].
+pub fn matmul_with(
+    path: Path,
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    acts: &[Activation],
+    out: &mut [f32],
+) -> Result<()> {
+    validate(weights, rows, columns, acts, out)?;
+    #[cfg(target_arch = "x86_64")]
+    if crate::matvec::select(path) == Path::Avx2 && std::is_x86_feature_detected!("f16c") {
+        // SAFETY: `select` only returns this path when the processor reports
+        // `avx2` and `fma`, `f16c` was just checked, and `validate` checked
+        // every length the kernel reads and writes.
+        unsafe { x86::matmul(weights, rows, columns, acts, out) };
+        return Ok(());
+    }
+    let _ = path;
+    matmul_scalar_unchecked(weights, rows, columns, acts, out);
+    Ok(())
+}
+
+/// [`matmul_with`] on the active path.
+pub fn matmul(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    acts: &[Activation],
+    out: &mut [f32],
+) -> Result<()> {
+    matmul_with(crate::matvec::active(), weights, rows, columns, acts, out)
+}
+
+/// The scalar kernel, which defines the order of the operations.
+pub fn matmul_scalar(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    acts: &[Activation],
+    out: &mut [f32],
+) -> Result<()> {
+    validate(weights, rows, columns, acts, out)?;
+    matmul_scalar_unchecked(weights, rows, columns, acts, out);
+    Ok(())
+}
+
+fn matmul_scalar_unchecked(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    acts: &[Activation],
+    out: &mut [f32],
+) {
+    let blocks = columns / BLOCK;
+    for row in 0..rows {
+        for (token, act) in acts.iter().enumerate() {
+            let mut lane = [0.0f32; 8];
+            for block in 0..blocks {
+                let offset = (row * blocks + block) * Q8_BLOCK_BYTES;
+                let weight_scale =
+                    half_to_f32(u16::from_le_bytes([weights[offset], weights[offset + 1]]));
+                let scale = weight_scale * act.scales[block];
+                let bytes = &weights[offset + SCALE_BYTES..offset + Q8_BLOCK_BYTES];
+                let other = &act.quants[block * BLOCK..(block + 1) * BLOCK];
+                for (j, slot) in lane.iter_mut().enumerate() {
+                    let group: i32 = (4 * j..4 * j + 4)
+                        .map(|k| i32::from(bytes[k] as i8) * i32::from(other[k]))
+                        .sum();
+                    *slot = scale.mul_add(group as f32, *slot);
+                }
+            }
+            out[row * acts.len() + token] = reduce8(lane);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{Activation, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
+    use core::arch::x86_64::{
+        __m256, __m256i, _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps,
+        _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+        _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps, _mm256_sign_epi8, _mm_add_ps,
+        _mm_add_ss, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
+    };
+
+    /// The sum of the eight lanes, in the order of `reduce8`.
+    #[inline(always)]
+    unsafe fn hsum(lane: __m256) -> f32 {
+        // SAFETY: only register operations; the caller has `avx2`.
+        unsafe {
+            let sum = _mm_add_ps(_mm256_extractf128_ps(lane, 1), _mm256_castps256_ps128(lane));
+            let sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+            _mm_cvtss_f32(_mm_add_ss(sum, _mm_movehdup_ps(sum)))
+        }
+    }
+
+    /// The scale at the start of the block at `block`, which is a binary16.
+    #[inline(always)]
+    unsafe fn weight_scale(block: *const u8) -> f32 {
+        // SAFETY: the caller guarantees the two bytes; `f16c` is enabled.
+        unsafe {
+            let bits = u16::from_le_bytes([*block, *block.add(1)]);
+            _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(bits))))
+        }
+    }
+
+    /// The 32 products of a weight block and an activation block as eight
+    /// integer sums of four, converted to `f32`.
+    #[inline(always)]
+    unsafe fn block_sums(weights: __m256i, other: __m256i) -> __m256 {
+        // SAFETY: only register operations; the caller has `avx2`.
+        unsafe {
+            let magnitude = _mm256_sign_epi8(weights, weights);
+            let signed = _mm256_sign_epi8(other, weights);
+            let pairs = _mm256_maddubs_epi16(magnitude, signed);
+            _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_set1_epi16(1), pairs))
+        }
+    }
+
+    /// `ROWS` rows, one token.
+    ///
+    /// # Safety
+    ///
+    /// The lengths were validated, `avx2`, `fma` and `f16c` are present and the
+    /// rows from `first` exist.
+    #[inline(always)]
+    unsafe fn tile<const ROWS: usize>(
+        weights: &[u8],
+        first: usize,
+        blocks: usize,
+        act: &Activation,
+        out: &mut [f32],
+        stride: usize,
+        token: usize,
+    ) {
+        // SAFETY: see above; every load is inside a block of the matrix or of
+        // the activation.
+        unsafe {
+            let mut lane = [_mm256_setzero_ps(); ROWS];
+            for block in 0..blocks {
+                let other =
+                    _mm256_loadu_si256(act.quants.as_ptr().add(block * BLOCK) as *const __m256i);
+                let other_scale = act.scales[block];
+                for (index, lane) in lane.iter_mut().enumerate() {
+                    let start = weights
+                        .as_ptr()
+                        .add(((first + index) * blocks + block) * Q8_BLOCK_BYTES);
+                    let scale = _mm256_set1_ps(weight_scale(start) * other_scale);
+                    let bytes = _mm256_loadu_si256(start.add(SCALE_BYTES) as *const __m256i);
+                    *lane = _mm256_fmadd_ps(scale, block_sums(bytes, other), *lane);
+                }
+            }
+            for (index, lane) in lane.iter().enumerate() {
+                out[(first + index) * stride + token] = hsum(*lane);
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The lengths were validated and the processor reports `avx2`, `fma` and
+    /// `f16c`.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn matmul(
+        weights: &[u8],
+        rows: usize,
+        columns: usize,
+        acts: &[Activation],
+        out: &mut [f32],
+    ) {
+        let blocks = columns / BLOCK;
+        let stride = acts.len();
+        let mut first = 0;
+        // SAFETY: the tiles stay inside `rows`.
+        unsafe {
+            while first + 4 <= rows {
+                for (token, act) in acts.iter().enumerate() {
+                    tile::<4>(weights, first, blocks, act, out, stride, token);
+                }
+                first += 4;
+            }
+            while first < rows {
+                for (token, act) in acts.iter().enumerate() {
+                    tile::<1>(weights, first, blocks, act, out, stride, token);
+                }
+                first += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Weights of `rows` rows with scales and bytes that exercise the extremes.
+    fn matrix(rows: usize, columns: usize) -> Vec<u8> {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let mut bytes = Vec::new();
+        for _ in 0..rows * columns / BLOCK {
+            let scale = f32_to_half(0.001 + (next() % 1000) as f32 / 4000.0);
+            bytes.extend_from_slice(&scale.to_le_bytes());
+            for _ in 0..BLOCK {
+                // Include -128, which a quantizer never writes but a file can.
+                bytes.push(match next() % 16 {
+                    0 => 0x80,
+                    1 => 0x7f,
+                    _ => next() as u8,
+                });
+            }
+        }
+        bytes
+    }
+
+    fn activations(count: usize, columns: usize) -> Vec<Activation> {
+        (0..count)
+            .map(|token| {
+                let values: Vec<f32> = (0..columns)
+                    .map(|index| {
+                        let x = ((index * 31 + token * 17) % 211) as f32 / 211.0 - 0.5;
+                        if index % 29 == 0 {
+                            x * 40.0
+                        } else {
+                            x
+                        }
+                    })
+                    .collect();
+                let mut act = Activation::new(columns).unwrap();
+                act.quantize(&values).unwrap();
+                act
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_quantizer_follows_llama_cpp() {
+        let mut act = Activation::new(32).unwrap();
+        // The largest value is 12.7: scale 0.1, multiplier 10.
+        let mut values = [0.0f32; 32];
+        values[0] = 12.7;
+        values[1] = -12.7;
+        values[2] = 0.25; // 2.5, a tie that goes to the even integer 2
+        values[3] = 0.35; // 3.5 goes to 4
+        values[4] = -0.25;
+        act.quantize(&values).unwrap();
+        assert_eq!(&act.quants[..5], &[127, -127, 2, 4, -2]);
+        assert_eq!(act.scales[0], half_to_f32(f32_to_half(12.7 / 127.0)));
+        // A block of zeros has the scale zero and zero bytes.
+        act.quantize(&[0.0; 32]).unwrap();
+        assert!(act.quants.iter().all(|&q| q == 0));
+        assert_eq!(act.scales[0], 0.0);
+    }
+
+    #[test]
+    fn the_scalar_kernel_is_the_sum_of_the_integer_blocks() {
+        // One block, one row: 32 weights of 1 against 32 activations that
+        // quantize to 1, with both scales 1.
+        let mut weights = f32_to_half(1.0).to_le_bytes().to_vec();
+        weights.extend(std::iter::repeat_n(1u8, BLOCK));
+        let mut act = Activation::new(32).unwrap();
+        act.quantize(&[1.0; 32]).unwrap();
+        // 127 / 1 quantizes 1.0 to 127, and the scale is 1/127 in binary16.
+        let mut out = [0.0f32; 1];
+        matmul_scalar(&weights, 1, 32, std::slice::from_ref(&act), &mut out).unwrap();
+        let expected = 32.0 * 127.0 * half_to_f32(f32_to_half(1.0 / 127.0));
+        assert!((out[0] - expected).abs() < 1e-3, "{} {expected}", out[0]);
+    }
+
+    #[test]
+    fn every_path_has_the_bits_of_the_scalar_kernel() {
+        // Rows that leave a remainder after the tiles, several tokens.
+        for (rows, columns, tokens) in [(1, 32, 1), (7, 96, 1), (13, 64, 3), (37, 256, 4)] {
+            let weights = matrix(rows, columns);
+            let acts = activations(tokens, columns);
+            let mut expected = vec![0.0f32; rows * tokens];
+            matmul_scalar(&weights, rows, columns, &acts, &mut expected).unwrap();
+            for path in [Path::Scalar, crate::matvec::detected()] {
+                let mut out = vec![0.0f32; rows * tokens];
+                matmul_with(path, &weights, rows, columns, &acts, &mut out).unwrap();
+                let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&out),
+                    bits(&expected),
+                    "{path:?} {rows}x{columns}x{tokens}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_has_the_same_bits_alone_and_in_a_batch() {
+        let (rows, columns) = (21, 128);
+        let weights = matrix(rows, columns);
+        let acts = activations(5, columns);
+        let mut together = vec![0.0f32; rows * 5];
+        matmul(&weights, rows, columns, &acts, &mut together).unwrap();
+        for (token, act) in acts.iter().enumerate() {
+            let mut alone = vec![0.0f32; rows];
+            matmul(
+                &weights,
+                rows,
+                columns,
+                std::slice::from_ref(act),
+                &mut alone,
+            )
+            .unwrap();
+            for row in 0..rows {
+                assert_eq!(alone[row].to_bits(), together[row * 5 + token].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn a_shape_that_disagrees_is_refused() {
+        let weights = matrix(2, 64);
+        let acts = activations(1, 32);
+        let mut out = [0.0f32; 2];
+        assert!(matmul(&weights, 2, 64, &acts, &mut out).is_err());
+        assert!(Activation::new(33).is_err());
+    }
+}

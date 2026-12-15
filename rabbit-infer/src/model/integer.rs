@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The forward pass with integer activations, for one token or for a batch.
+//!
+//! The activation that goes into a matrix is quantized once and shared by the
+//! products that read it (the query, key and value; the gate and the up
+//! projection), and the product of a `Q8B32` matrix with it is the integer
+//! kernel of [`crate::q8int`]. A matrix of another type takes the `f32` path.
+//!
+//! A batch is several tokens that go through every layer together: each weight
+//! is read once for all of them, and the attention of a token sees the keys of
+//! the tokens before it, those of the batch included. A product gives the same
+//! bits for a token whatever the batch holds, so a prompt read in batches ends
+//! in the same logits as the same prompt read one token at a time.
+
+use super::{
+    norm_heads, project, quantized_layout, shared_rows_strided, DType, Error, Layer, MatmulClock,
+    Pool, Result, Session, Tensor,
+};
+use crate::math::{rms_norm, rope, silu, softmax};
+use crate::matvec;
+use crate::q8int::{self, Activation};
+
+/// Most tokens of a batch.
+pub(super) const MAX_BATCH: usize = 256;
+
+/// The buffers of a batch, allocated once with the session.
+pub(super) struct Scratch {
+    /// Most tokens of a batch.
+    pub(super) batch: usize,
+    act_hidden: Vec<Activation>,
+    act_attn: Vec<Activation>,
+    act_ffn: Vec<Activation>,
+    /// The products as `[row][token]`, before they are put in token order.
+    tmp: Vec<f32>,
+    x: Vec<f32>,
+    norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    projected: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+}
+
+impl Scratch {
+    pub(super) fn new(
+        batch: usize,
+        hidden: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        ffn: usize,
+        vocab: usize,
+    ) -> Result<Self> {
+        let slots = |columns: usize| -> Result<Vec<Activation>> {
+            (0..batch).map(|_| Activation::new(columns)).collect()
+        };
+        let widest = hidden.max(q_dim).max(kv_dim).max(ffn);
+        Ok(Self {
+            batch,
+            act_hidden: slots(hidden)?,
+            act_attn: slots(q_dim)?,
+            act_ffn: slots(ffn)?,
+            tmp: vec![0.0; (widest * batch).max(vocab)],
+            x: vec![0.0; batch * hidden],
+            norm: vec![0.0; batch * hidden],
+            q: vec![0.0; batch * q_dim],
+            k: vec![0.0; batch * kv_dim],
+            v: vec![0.0; batch * kv_dim],
+            attn: vec![0.0; batch * q_dim],
+            projected: vec![0.0; batch * hidden],
+            gate: vec![0.0; batch * ffn],
+            up: vec![0.0; batch * ffn],
+        })
+    }
+}
+
+/// Multiply `matrix` by `count` vectors of `inputs` (token order), writing
+/// `count` vectors of `out` (token order), and return the multiply accumulates.
+///
+/// A `Q8B32` matrix is multiplied with the quantized `acts`; any other matrix
+/// takes the `f32` product for each vector.
+fn project_tokens(
+    matrix: &Tensor<'_>,
+    acts: &[Activation],
+    inputs: &[f32],
+    count: usize,
+    pool: &mut Option<Pool>,
+    tmp: &mut [f32],
+    out: &mut [f32],
+) -> Result<u64> {
+    let rows = matrix.shape().first().copied().unwrap_or(0);
+    let columns = matrix.shape().last().copied().unwrap_or(0);
+    if rows == 0 || columns == 0 || inputs.len() != count * columns || out.len() != count * rows {
+        return Err(Error::new(format!(
+            "model: projection of {} has a shape that disagrees with its buffers",
+            matrix.name
+        )));
+    }
+    if matrix.dtype() != DType::Q8B32 || matrix.float_kernel {
+        let mut macs = 0;
+        for (input, out) in inputs.chunks_exact(columns).zip(out.chunks_exact_mut(rows)) {
+            macs += project(matrix, input, pool, out)?;
+        }
+        return Ok(macs);
+    }
+    let acts = &acts[..count];
+    let tmp = &mut tmp[..rows * count];
+    let mut mapped = 0;
+    if let Some((weights, rows_in_mapping)) = matrix.contiguous_quantized() {
+        let row_bytes = quantized_layout(DType::Q8B32, columns)?.0;
+        shared_rows_strided(
+            pool,
+            &mut tmp[..rows_in_mapping * count],
+            count,
+            columns,
+            |first, chunk| {
+                let rows = chunk.len() / count;
+                let weights = &weights[first * row_bytes..][..rows * row_bytes];
+                q8int::matmul(weights, rows, columns, acts, chunk)
+            },
+        )?;
+        mapped = rows_in_mapping;
+    }
+    if mapped < rows {
+        // The rows that are not whole in the mapping are copied out one by one.
+        let row_bytes = quantized_layout(DType::Q8B32, columns)?.0;
+        let mut row_data = vec![0u8; row_bytes];
+        for row in mapped..rows {
+            matrix
+                .mapping
+                .copy_bytes(matrix.file_offset + row * row_bytes, &mut row_data)?;
+            q8int::matmul(
+                &row_data,
+                1,
+                columns,
+                acts,
+                &mut tmp[row * count..(row + 1) * count],
+            )?;
+        }
+    }
+    for row in 0..rows {
+        for token in 0..count {
+            out[token * rows + row] = tmp[row * count + token];
+        }
+    }
+    Ok(matvec::macs(rows, columns) * count as u64)
+}
+
+/// Quantize each of the `count` vectors of `values`, `columns` wide.
+fn quantize_all(acts: &mut [Activation], values: &[f32], columns: usize) -> Result<()> {
+    for (act, value) in acts.iter_mut().zip(values.chunks_exact(columns)) {
+        act.quantize(value)?;
+    }
+    Ok(())
+}
+
+impl Session<'_> {
+    /// Run `tokens` through the decoder together. Their logits are not kept,
+    /// except those of the last one when `keep_logits` is set.
+    pub(super) fn forward_batch(&mut self, tokens: &[u32], keep_logits: bool) -> Result<()> {
+        let Some(mut scratch) = self.int.take() else {
+            return Err(Error::new("model: the session has no integer scratch"));
+        };
+        let result = self.forward_batch_with(&mut scratch, tokens, keep_logits);
+        self.int = Some(scratch);
+        result
+    }
+
+    fn forward_batch_with(
+        &mut self,
+        s: &mut Scratch,
+        tokens: &[u32],
+        keep_logits: bool,
+    ) -> Result<()> {
+        let model = self.model;
+        let dims = model.dims;
+        let count = tokens.len();
+        if count == 0 || count > s.batch {
+            return Err(Error::new(format!(
+                "model: a batch of {count} tokens does not fit {}",
+                s.batch
+            )));
+        }
+        if let Some(&token) = tokens.iter().find(|&&token| token as usize >= dims.vocab) {
+            return Err(Error::new(format!(
+                "model: token {token} is outside the vocabulary"
+            )));
+        }
+        let first = self.position;
+        let end = first
+            .checked_add(count)
+            .ok_or_else(|| Error::new("model: context position overflow"))?;
+        if end > self.capacity {
+            return Err(Error::new("model: context exceeds the key value cache"));
+        }
+        let hidden = dims.hidden;
+        let kv_dim = dims.kv_heads * dims.head_dim;
+        let ffn = dims.ffn;
+        let cache_stride = self.capacity * kv_dim;
+        let mut clock = MatmulClock::new();
+
+        for (token, x) in tokens.iter().zip(s.x.chunks_exact_mut(hidden)) {
+            model.embed.read_row(*token as usize, x)?;
+        }
+
+        for (index, layer) in model.layers.iter().enumerate() {
+            self.attention_block(s, layer, index, first, count, cache_stride, &mut clock)?;
+
+            layer.post_norm.read_vector(&mut self.norm_weight)?;
+            norm_all(
+                &s.x,
+                &self.norm_weight,
+                dims.eps,
+                &mut s.norm,
+                hidden,
+                count,
+            )?;
+            quantize_all(&mut s.act_hidden, &s.norm[..count * hidden], hidden)?;
+            clock.run(|| {
+                project_tokens(
+                    &layer.gate_proj,
+                    &s.act_hidden,
+                    &s.norm[..count * hidden],
+                    count,
+                    &mut self.pool,
+                    &mut s.tmp,
+                    &mut s.gate[..count * ffn],
+                )
+            })?;
+            clock.run(|| {
+                project_tokens(
+                    &layer.up_proj,
+                    &s.act_hidden,
+                    &s.norm[..count * hidden],
+                    count,
+                    &mut self.pool,
+                    &mut s.tmp,
+                    &mut s.up[..count * ffn],
+                )
+            })?;
+            for (gate, up) in s.gate[..count * ffn].iter_mut().zip(&s.up) {
+                *gate = silu(*gate) * up;
+            }
+            quantize_all(&mut s.act_ffn, &s.gate[..count * ffn], ffn)?;
+            clock.run(|| {
+                project_tokens(
+                    &layer.down_proj,
+                    &s.act_ffn,
+                    &s.gate[..count * ffn],
+                    count,
+                    &mut self.pool,
+                    &mut s.tmp,
+                    &mut s.projected[..count * hidden],
+                )
+            })?;
+            for (slot, value) in s.x[..count * hidden].iter_mut().zip(&s.projected) {
+                *slot += value;
+            }
+        }
+
+        if keep_logits {
+            // Only the last token has logits.
+            let last = (count - 1) * hidden;
+            model.final_norm.read_vector(&mut self.norm_weight)?;
+            rms_norm(
+                &s.x[last..last + hidden],
+                &self.norm_weight,
+                dims.eps,
+                &mut s.norm[..hidden],
+            )?;
+            quantize_all(&mut s.act_hidden[..1], &s.norm[..hidden], hidden)?;
+            clock.run(|| {
+                project_tokens(
+                    &model.output,
+                    &s.act_hidden,
+                    &s.norm[..hidden],
+                    1,
+                    &mut self.pool,
+                    &mut s.tmp,
+                    &mut self.logits,
+                )
+            })?;
+        }
+        self.matmul_macs = self.matmul_macs.saturating_add(clock.macs);
+        self.matmul_nanos = self.matmul_nanos.saturating_add(clock.nanos);
+        self.position = end;
+        Ok(())
+    }
+
+    /// The attention half of a layer for a batch: norm, the three projections,
+    /// rotary embedding, the key value cache, the attention itself and the
+    /// output projection, added to the residual.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_block(
+        &mut self,
+        s: &mut Scratch,
+        layer: &Layer<'_>,
+        index: usize,
+        first: usize,
+        count: usize,
+        cache_stride: usize,
+        clock: &mut MatmulClock,
+    ) -> Result<()> {
+        let dims = self.model.dims;
+        let hidden = dims.hidden;
+        let q_dim = dims.q_heads * dims.head_dim;
+        let kv_dim = dims.kv_heads * dims.head_dim;
+
+        layer.input_norm.read_vector(&mut self.norm_weight)?;
+        norm_all(
+            &s.x,
+            &self.norm_weight,
+            dims.eps,
+            &mut s.norm,
+            hidden,
+            count,
+        )?;
+        quantize_all(&mut s.act_hidden, &s.norm[..count * hidden], hidden)?;
+        let inputs = &s.norm[..count * hidden];
+        clock.run(|| {
+            project_tokens(
+                &layer.q_proj,
+                &s.act_hidden,
+                inputs,
+                count,
+                &mut self.pool,
+                &mut s.tmp,
+                &mut s.q[..count * q_dim],
+            )
+        })?;
+        clock.run(|| {
+            project_tokens(
+                &layer.k_proj,
+                &s.act_hidden,
+                inputs,
+                count,
+                &mut self.pool,
+                &mut s.tmp,
+                &mut s.k[..count * kv_dim],
+            )
+        })?;
+        clock.run(|| {
+            project_tokens(
+                &layer.v_proj,
+                &s.act_hidden,
+                inputs,
+                count,
+                &mut self.pool,
+                &mut s.tmp,
+                &mut s.v[..count * kv_dim],
+            )
+        })?;
+
+        let layer_base = index * cache_stride;
+        for token in 0..count {
+            let position = first + token;
+            let q = &mut s.q[token * q_dim..(token + 1) * q_dim];
+            let k = &mut s.k[token * kv_dim..(token + 1) * kv_dim];
+            if let Some(weight) = &layer.q_norm {
+                norm_heads(weight, q, dims, &mut self.norm_weight, &mut self.norm)?;
+            }
+            if let Some(weight) = &layer.k_norm {
+                norm_heads(weight, k, dims, &mut self.norm_weight, &mut self.norm)?;
+            }
+            for head in q.chunks_exact_mut(dims.head_dim) {
+                rope(head, position, dims.rope_theta, dims.rope_interleaved)?;
+            }
+            for head in k.chunks_exact_mut(dims.head_dim) {
+                rope(head, position, dims.rope_theta, dims.rope_interleaved)?;
+            }
+            let base = layer_base + position * kv_dim;
+            self.keys[base..base + kv_dim].copy_from_slice(k);
+            self.values[base..base + kv_dim]
+                .copy_from_slice(&s.v[token * kv_dim..(token + 1) * kv_dim]);
+        }
+
+        let scale = 1.0 / (dims.head_dim as f32).sqrt();
+        let group = dims.group_size();
+        for token in 0..count {
+            let positions = first + token + 1;
+            let attn = &mut s.attn[token * q_dim..(token + 1) * q_dim];
+            attn.fill(0.0);
+            for head in 0..dims.q_heads {
+                let kv_start = (head / group) * dims.head_dim;
+                let q_start = head * dims.head_dim;
+                let q = &s.q[token * q_dim + q_start..][..dims.head_dim];
+                for (position, score) in self.scores[..positions].iter_mut().enumerate() {
+                    let key =
+                        &self.keys[layer_base + position * kv_dim + kv_start..][..dims.head_dim];
+                    let mut sum = 0.0f32;
+                    for element in 0..dims.head_dim {
+                        sum += q[element] * key[element];
+                    }
+                    *score = sum * scale;
+                }
+                softmax(&mut self.scores[..positions])?;
+                for position in 0..positions {
+                    let value =
+                        &self.values[layer_base + position * kv_dim + kv_start..][..dims.head_dim];
+                    let weight = self.scores[position];
+                    for element in 0..dims.head_dim {
+                        attn[q_start + element] += weight * value[element];
+                    }
+                }
+            }
+        }
+
+        quantize_all(&mut s.act_attn, &s.attn[..count * q_dim], q_dim)?;
+        clock.run(|| {
+            project_tokens(
+                &layer.o_proj,
+                &s.act_attn,
+                &s.attn[..count * q_dim],
+                count,
+                &mut self.pool,
+                &mut s.tmp,
+                &mut s.projected[..count * hidden],
+            )
+        })?;
+        for (slot, value) in s.x[..count * hidden].iter_mut().zip(&s.projected) {
+            *slot += value;
+        }
+        Ok(())
+    }
+}
+
+/// RMSNorm each of the `count` vectors of `x` into `out`.
+fn norm_all(
+    x: &[f32],
+    weight: &[f32],
+    eps: f32,
+    out: &mut [f32],
+    hidden: usize,
+    count: usize,
+) -> Result<()> {
+    for token in 0..count {
+        let range = token * hidden..(token + 1) * hidden;
+        rms_norm(&x[range.clone()], weight, eps, &mut out[range])?;
+    }
+    Ok(())
+}

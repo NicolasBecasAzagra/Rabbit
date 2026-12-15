@@ -236,7 +236,7 @@ fn load_gguf_config(file: &ModelFile, path: &str) -> Result<Config> {
         .ok_or_else(|| Error::new("runtime: the GGUF file has no config"))?;
     let bytes = read_optional(path)?;
     if bytes.is_some() {
-        println!("INFER config={path} gguf model, only prompt_ids, expected_tokens, new_tokens and threads are read");
+        println!("INFER config={path} gguf model, only prompt_ids, expected_tokens, new_tokens, threads, int8 and batch are read");
     } else {
         println!("INFER config={path} missing, using the gguf metadata");
     }
@@ -290,6 +290,12 @@ fn load_model<'a>(
         }
         println!("INFER threads={threads}");
         model.set_threads(threads);
+    }
+    if config.int8 == Some(true) {
+        let batch = config.batch.unwrap_or(1);
+        println!("INFER int8=true batch={batch}");
+        model.set_integer(true);
+        model.set_batch(batch);
     }
     let dims = model.dims();
     let vocab = {
@@ -625,9 +631,7 @@ fn generate_session(
         .ok_or_else(|| Error::new("runtime: context length overflow"))?;
     let mut session = model.session(capacity)?;
     let dims = model.dims();
-    for &token in prompt {
-        session.forward(token)?;
-    }
+    session.prefill(prompt)?;
     let mut state = grammar.map(Grammar::start);
     let mut grammar_stopped = false;
     let mut tokens = Vec::with_capacity(count);

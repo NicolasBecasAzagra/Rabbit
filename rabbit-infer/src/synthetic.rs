@@ -925,6 +925,59 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_in_batches_has_the_logits_of_one_token_at_a_time() {
+        let spec = Spec {
+            hidden: 256,
+            ffn: 384,
+            vocab: 515,
+            ..small()
+        };
+        let tensors = weights(&spec);
+        let config = config(&spec, false).unwrap();
+        let file =
+            crate::model::ModelFile::from_bytes(safetensors_q8_bytes(&spec, &tensors)).unwrap();
+        let prompt: Vec<u32> = (0..11).map(|index| (index * 37 + 5) % 515).collect();
+        let mut model = crate::model::Model::new(&file, &config).unwrap();
+        model.set_integer(true);
+        let run = |model: &mut crate::model::Model<'_>, threads, batch| {
+            model.set_threads(threads);
+            model.set_batch(batch);
+            let mut session = model.session(prompt.len() + 3).unwrap();
+            session.prefill(&prompt).unwrap();
+            let mut seen = session
+                .logits()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>();
+            // The cache the batch filled has to serve the tokens after it.
+            for token in [7u32, 9] {
+                session.forward(token).unwrap();
+                seen.extend(session.logits().iter().map(|v| v.to_bits()));
+            }
+            seen
+        };
+        let alone = run(&mut model, 1, 1);
+        for (threads, batch) in [(1, 2), (1, 4), (1, 11), (1, 64), (3, 1), (3, 5), (8, 11)] {
+            assert_eq!(
+                run(&mut model, threads, batch),
+                alone,
+                "threads={threads} batch={batch}"
+            );
+        }
+        // The integer path rounds the activation: it is near the `f32` one, and
+        // it is not the same function.
+        model.set_integer(false);
+        let float = run(&mut model, 1, 1);
+        assert_ne!(float, alone);
+        let largest = float
+            .iter()
+            .zip(&alone)
+            .map(|(a, b)| (f32::from_bits(*a) - f32::from_bits(*b)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(largest < 0.5, "{largest}");
+    }
+
+    #[test]
     fn the_permutation_interleaves_the_two_halves_of_every_head() {
         // Two heads of four rows, one column: row r holds the value r.
         let rows: Vec<u32> = (0..8).collect();
