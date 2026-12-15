@@ -55,6 +55,16 @@ cp "$WORK/model/model.sha256" "$out/"
 cp artifacts/kernel-version.txt "$out/" 2>/dev/null || true
 sha256sum artifacts/* "$WORK/llama/llama-bench.elf" > "$out/binaries.sha256"
 
+# The Q8_0 product of rabbit-infer against ggml's on this processor, pinned to the
+# first core of the guest: the shapes of the kernel that are tried and a cold sweep.
+if [ -f artifacts/rabbit-infer-q8bench ]; then
+    chmod +x artifacts/rabbit-infer-q8bench
+    mkdir -p "$out/kernels"
+    CPU="${CORES%%,*}" sh bench/profile/kernels.sh "$WORK/llama" "$root/artifacts/rabbit-infer-q8bench" \
+        "$out/kernels" > "$out/kernels.log" 2>&1 || echo "session: the kernel benchmarks failed, see kernels.log"
+    rm -f "$out/kernels/ggml-q8-bench"
+fi
+
 status=0
 taskset -c "$CORES" python3 bench/compare/compare.py \
     --rabbit artifacts/rabbit-kernel --rabbit-elf artifacts/rabbit-infer.elf \

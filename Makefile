@@ -188,6 +188,14 @@ infer: musl-std
 	RUSTFLAGS="$(USERLAND_RUSTFLAGS)" $(CARGO) build --release $(INFER_FLAGS)
 	cp $(INFER_TARGET_DIR)/$(USER_TARGET)/release/rabbit-infer $(INFER_ELF)
 
+# The microbenchmark of the Q8_0 product as a static program, for the rented
+# host of the comparison, where it runs next to the one of ggml
+# (bench/profile/kernels.sh).
+INFER_Q8BENCH_ELF := $(INFER_DIR)/rabbit-infer-q8bench.elf
+infer-q8bench: musl-std
+	RUSTFLAGS="$(USERLAND_RUSTFLAGS)" $(CARGO) build --release $(INFER_FLAGS) --bin rabbit-infer-q8bench
+	cp $(INFER_TARGET_DIR)/$(USER_TARGET)/release/rabbit-infer-q8bench $(INFER_Q8BENCH_ELF)
+
 # The synthetic model is a development tool, built and run on the host. Its
 # output lives outside the repository with the rest of the build products.
 # The tool that writes a quantized checkpoint. It reads the directory of a

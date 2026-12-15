@@ -13,6 +13,7 @@ rabbit-userland/rabbit-userland.elf
 rabbit-bench/rabbit-bench.elf
 rabbit-netclient/rabbit-netclient.elf
 rabbit-infer/rabbit-infer.elf
+rabbit-infer/rabbit-infer-q8bench.elf
 rabbit-infer/initramfs.cpio
 rabbit-infer/initramfs-gguf.cpio
 rabbit-agent/rabbit-agent.elf
