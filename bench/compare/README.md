@@ -10,6 +10,9 @@ result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 |---|---|---|---|---|
 | `rabbit` | Rabbit | `rabbit-infer` | 1 | maps and locks the weights |
 | `rabbit-tN` | Rabbit | `rabbit-infer` | one per processor | maps and locks the weights |
+| `rabbit-i8` | Rabbit | `rabbit-infer`, integer activations | 1 | as `rabbit` |
+| `rabbit-i8-b16` | Rabbit | `rabbit-infer`, integer activations, prompt in batches of 16 | 1 | as `rabbit` |
+| `rabbit-i8-b16-tN` | Rabbit | `rabbit-infer`, the same | one per processor | as `rabbit` |
 | `llama-t1-mlock` | mainline | llama.cpp | 1 | `mmap+mlock` |
 | `llama-tN-mlock` | mainline | llama.cpp | one per processor | `mmap+mlock` |
 | `llama-tN-default` | mainline | llama.cpp | one per processor | the default of llama.cpp |
@@ -111,6 +114,10 @@ reports zeros.
   difference is the operating system (issue 33). A `rabbit-llama` row does not
   count unless it writes the tokens of `llama-t1-mlock`.
 * `rabbit-*` against `rabbit-llama-*` is two runtimes on one kernel.
+* `rabbit`, `rabbit-i8` and `rabbit-i8-b16` measure each change of issue 59 alone:
+  the activation as integers, then the prompt in batches. A `rabbit-i8*` row
+  does not count unless it writes the tokens of `llama-t1-mlock`, because the
+  integer activation rounds and the tokens are no longer those of `reference.json`.
 * A host with only one processor leaves out the rows with more threads.
 * The `llama` rows on mainline run as PID 1 of a kernel that has a file system
   and a scheduler for ordinary software; the same binary on Rabbit finds no
