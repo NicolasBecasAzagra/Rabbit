@@ -13,6 +13,7 @@ result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 | `llama-t1-mlock` | mainline | llama.cpp | 1 | `mmap+mlock` |
 | `llama-tN-mlock` | mainline | llama.cpp | one per processor | `mmap+mlock` |
 | `llama-tN-default` | mainline | llama.cpp | one per processor | the default of llama.cpp |
+| `rabbit-llama-t1-mlock`, `-tN-mlock`, `-tN-default` | Rabbit | the same llama.cpp binary | as the `llama` rows | as the `llama` rows |
 
 The model is SmolLM2-135M in `Q8_0`, the prompt is the eight prompts of
 `bench/gguf/smollm2/prompts.txt` joined into one, and each run generates up to
@@ -103,6 +104,17 @@ What the binary asked for that Rabbit did not serve:
 It also looks for `/proc/cpuinfo` and `/proc/self/status`, which do not exist on
 Rabbit, and goes on without them. `maxrss_kb` is 0 there, because `getrusage`
 reports zeros.
+
+## What the rows say
+
+* `llama-*` against `rabbit-llama-*` is one program on two kernels, so the
+  difference is the operating system (issue 33). A `rabbit-llama` row does not
+  count unless it writes the tokens of `llama-t1-mlock`.
+* `rabbit-*` against `rabbit-llama-*` is two runtimes on one kernel.
+* A host with only one processor leaves out the rows with more threads.
+* The `llama` rows on mainline run as PID 1 of a kernel that has a file system
+  and a scheduler for ordinary software; the same binary on Rabbit finds no
+  `/proc` and reports no peak memory of its own.
 
 ## Before publishing
 
