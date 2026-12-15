@@ -29,8 +29,59 @@ double now_ms() {
 
 }  // namespace
 
+// Distinct copies of the gate projection, about 1 GB in all, each multiplied in
+// turn by one token, as a forward pass streams the weights of its layers.
+static int cold_sweep() {
+    const int rows = 1536, cols = 576, copies = 1024;
+    const size_t weight_bytes = (size_t) rows * (cols / 32) * 34;
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ (size_t) copies * (weight_bytes + 4096) + (size_t) 256 * 1024 * 1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ false,
+    };
+    struct ggml_context * ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        std::fprintf(stderr, "ggml_init failed for the cold sweep\n");
+        return 1;
+    }
+    struct ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, 1);
+    float * x = (float *) b->data;
+    for (int index = 0; index < cols; index++) {
+        x[index] = (float) (index % 211) / 211.0f - 0.5f;
+    }
+    struct ggml_cgraph * graph = ggml_new_graph_custom(ctx, 4096, false);
+    uint64_t state = 0x9e3779b97f4a7c15ULL;
+    for (int copy = 0; copy < copies; copy++) {
+        struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, cols, rows);
+        uint8_t * bytes = (uint8_t *) a->data;
+        for (size_t block = 0; block < weight_bytes / 34; block++) {
+            bytes[block * 34] = 0x1f;
+            bytes[block * 34 + 1] = 0x25;
+            for (int k = 0; k < 32; k++) {
+                state = state * 6364136223846793005ULL + 1;
+                bytes[block * 34 + 2 + k] = (uint8_t) (state >> 56);
+            }
+        }
+        ggml_build_forward_expand(graph, ggml_mul_mat(ctx, a, b));
+    }
+    ggml_graph_compute_with_ctx(ctx, graph, 1);
+    const double start = now_ms();
+    int sweeps = 0;
+    while (now_ms() - start < BUDGET_MS * 4) {
+        ggml_graph_compute_with_ctx(ctx, graph, 1);
+        sweeps++;
+    }
+    const double us = (now_ms() - start) * 1000.0 / (sweeps > 0 ? sweeps : 1) / copies;
+    std::printf("Q8BENCH impl=ggml rows=%d cols=%d n=1 cold=%d us=%.2f\n", rows, cols, copies, us);
+    ggml_free(ctx);
+    return 0;
+}
+
 int main() {
     ggml_cpu_init();
+    if (cold_sweep() != 0) {
+        return 1;
+    }
     for (const Shape & shape : SHAPES) {
         for (int n : TOKENS) {
             const size_t weight_bytes = (size_t) shape.rows * (shape.cols / 32) * 34;

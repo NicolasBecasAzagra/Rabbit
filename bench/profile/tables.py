@@ -21,23 +21,27 @@ def q8bench(path):
     quantize = {}
     for line in Path(path).read_text().splitlines():
         match = re.match(
-            r"Q8BENCH impl=(\w+) rows=(\d+) cols=(\d+) n=(\d+) us=([0-9.]+)(?: quantize_us=([0-9.]+))?",
+            r"Q8BENCH impl=(\w+) rows=(\d+) cols=(\d+) n=(\d+)(?: cold=(\d+))? us=([0-9.]+)(?: quantize_us=([0-9.]+))?",
             line)
         if not match:
             continue
-        impl, rows, cols, n, us, quant = match.groups()
-        key = (int(rows), int(cols), int(n))
+        impl, rows, cols, n, cold, us, quant = match.groups()
+        key = (int(rows), int(cols), int(n), int(cold or 0))
         cells.setdefault(key, {}).setdefault(impl, []).append(float(us))
         if quant:
             quantize.setdefault(key, []).append(float(quant))
     print("| rows x cols | tokens | rabbit-infer, us | ggml, us | rabbit-infer / ggml | of which quantizing, us |")
     print("|---|---|---|---|---|---|")
     for key in sorted(cells):
-        rows, cols, n = key
+        rows, cols, n, cold = key
         mine = median(cells[key].get("rabbit", []))
         theirs = median(cells[key].get("ggml", []))
-        print(f"| {rows} x {cols} | {n} | {mine:.1f} | {theirs:.1f} | {mine / theirs:.2f}x "
-              f"| {median(quantize.get(key, [])):.1f} |")
+        label = f"{rows} x {cols}" + (f", {cold} distinct copies, about 1 GB" if cold else "")
+        gbps = rows * cols / 32 * 34 / (mine * 1e3) if cold else None
+        extra = f"{median(quantize.get(key, [])):.1f}" if not cold else (
+            f"weights read at {gbps:.1f} GB/s by rabbit-infer, "
+            f"{rows * cols / 32 * 34 / (theirs * 1e3):.1f} GB/s by ggml")
+        print(f"| {label} | {n} | {mine:.1f} | {theirs:.1f} | {mine / theirs:.2f}x | {extra} |")
 
 
 def infer_value(text, pattern):
