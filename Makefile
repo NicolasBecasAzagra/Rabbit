@@ -438,7 +438,7 @@ matvec-check-run:
 		echo "matvec-check: no line equal to '$(MATVEC_OK_LINE)'"; exit 1; \
 	fi; \
 	for path in $(MATVEC_REQUIRE); do \
-		for format in q8 q4; do \
+		for format in q8 q8int q4; do \
 			if ! tr -d '\r' < $(MATVEC_LOG) | grep -q "^MATVEC $$format path=$$path shapes=[0-9]* bit_exact=true$$"; then \
 				echo "matvec-check: path $$path was not checked as exact for $$format"; exit 1; \
 			fi; \

@@ -8,6 +8,7 @@
 //!
 //! ```text
 //! MATVEC q8 path=<name> shapes=<n> bit_exact=<true|false>
+//! MATVEC q8int path=<name> shapes=<n> bit_exact=<true|false>
 //! MATVEC q4 path=<name> shapes=<n> bit_exact=<true|false>
 //! ```
 //!
@@ -225,6 +226,46 @@ fn check_q8(path: Path) -> (usize, bool) {
         .and_then(|()| matvec_q8_with(path, &sweep, 1, columns, &input, &mut actual));
     if done.is_err() || expected[0].to_bits() != actual[0].to_bits() {
         exact = false;
+    }
+    (shapes, exact)
+}
+
+/// Run every shape of the integer product on `path` against the scalar order of
+/// `q8int`, with one to four tokens, the awkward weights and the awkward inputs.
+fn check_q8int(path: Path) -> (usize, bool) {
+    use rabbit_infer::q8int::{matmul_scalar, matmul_with, Activation};
+    let mut stream = Stream(0x00c0_ffee_f00d_0003);
+    let mut shapes = 0;
+    let mut exact = select(path) == path;
+    for rows in [1usize, 3, ROW_TILE, ROW_TILE + 1, 37] {
+        for blocks in [1usize, 2, 18, 48] {
+            for tokens in [1usize, 2, 4] {
+                let columns = blocks * BLOCK;
+                let weights = matrix(&mut stream, rows * blocks, true);
+                let mut acts = Vec::new();
+                for _ in 0..tokens {
+                    let values = input(&mut stream, columns, false);
+                    let Ok(mut act) = Activation::new(columns) else {
+                        return (shapes, false);
+                    };
+                    exact &= act.quantize(&values).is_ok();
+                    acts.push(act);
+                }
+                let mut expected = vec![0.0f32; rows * tokens];
+                let mut actual = vec![0.0f32; rows * tokens];
+                shapes += 1;
+                let done = matmul_scalar(&weights, rows, columns, &acts, &mut expected)
+                    .and_then(|()| matmul_with(path, &weights, rows, columns, &acts, &mut actual));
+                if done.is_err()
+                    || expected
+                        .iter()
+                        .zip(&actual)
+                        .any(|(left, right)| left.to_bits() != right.to_bits())
+                {
+                    exact = false;
+                }
+            }
+        }
     }
     (shapes, exact)
 }
@@ -682,12 +723,19 @@ fn main() {
             // Makefile fails when it requires a path that was skipped.
             println!("MATVEC q8 path={} skipped", path.name());
             println!("MATVEC q4 path={} skipped", path.name());
+            println!("MATVEC q8int path={} skipped", path.name());
             continue;
         }
         checked.push(path.name());
         let (shapes, exact) = check_q8(path);
         println!(
             "MATVEC q8 path={} shapes={shapes} bit_exact={exact}",
+            path.name()
+        );
+        all &= exact;
+        let (shapes, exact) = check_q8int(path);
+        println!(
+            "MATVEC q8int path={} shapes={shapes} bit_exact={exact}",
             path.name()
         );
         all &= exact;
