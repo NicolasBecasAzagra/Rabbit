@@ -16,6 +16,7 @@ use super::{
     norm_heads, project, quantized_layout, shared_rows_strided, DType, Error, Layer, MatmulClock,
     Pool, Result, Session, Tensor,
 };
+use crate::attn;
 use crate::math::{rms_norm, rope, silu, softmax};
 use crate::matvec;
 use crate::q8int::{self, Activation};
@@ -35,12 +36,14 @@ pub(super) enum Phase {
     ProductDown,
     ProductOutput,
     RopeCache,
-    Attention,
+    AttentionScores,
+    AttentionSoftmax,
+    AttentionValues,
     Silu,
     Residual,
 }
 
-const PHASE_NAMES: [&str; 12] = [
+const PHASE_NAMES: [&str; 14] = [
     "embed",
     "norm",
     "quantize",
@@ -50,7 +53,9 @@ const PHASE_NAMES: [&str; 12] = [
     "product_down",
     "product_output",
     "rope_cache",
-    "attention",
+    "attention_scores",
+    "attention_softmax",
+    "attention_values",
     "silu",
     "residual",
 ];
@@ -474,28 +479,28 @@ impl Session<'_> {
                 let kv_start = (head / group) * dims.head_dim;
                 let q_start = head * dims.head_dim;
                 let q = &s.q[token * q_dim + q_start..][..dims.head_dim];
-                for (position, score) in self.scores[..positions].iter_mut().enumerate() {
-                    let key =
-                        &self.keys[layer_base + position * kv_dim + kv_start..][..dims.head_dim];
-                    let mut sum = 0.0f32;
-                    for element in 0..dims.head_dim {
-                        sum += q[element] * key[element];
-                    }
-                    *score = sum * scale;
-                }
+                attn::scores(
+                    q,
+                    &self.keys[layer_base..],
+                    kv_start,
+                    kv_dim,
+                    scale,
+                    &mut self.scores[..positions],
+                );
+                lap(&mut s.clock, Phase::AttentionScores);
                 softmax(&mut self.scores[..positions])?;
-                for position in 0..positions {
-                    let value =
-                        &self.values[layer_base + position * kv_dim + kv_start..][..dims.head_dim];
-                    let weight = self.scores[position];
-                    for element in 0..dims.head_dim {
-                        attn[q_start + element] += weight * value[element];
-                    }
-                }
+                lap(&mut s.clock, Phase::AttentionSoftmax);
+                attn::weighted(
+                    &self.scores[..positions],
+                    &self.values[layer_base..],
+                    kv_start,
+                    kv_dim,
+                    &mut attn[q_start..q_start + dims.head_dim],
+                );
+                lap(&mut s.clock, Phase::AttentionValues);
             }
         }
 
-        lap(&mut s.clock, Phase::Attention);
         quantize_all(&mut s.act_attn, &s.attn[..count * q_dim], q_dim)?;
         lap(&mut s.clock, Phase::Quantize);
         clock.run(|| {
