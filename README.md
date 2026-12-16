@@ -30,7 +30,7 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | runs Linux binaries | yes, in virtual machines (QEMU and KVM) |
 | runs an agent that finishes a task | yes, on one task and one host |
 | limits what the tools may do | yes: which files are read and which addresses are reached |
-| as fast as llama.cpp on Linux | **no**: our runtime writes at about half the speed. The kernel is not the cause |
+| as fast as llama.cpp on Linux | **writing, yes on one small model** (1.26x); **reading a prompt, no** (0.80x). The kernel is not the cause |
 | physical machine, accelerator | no |
 
 ## Models it has run
@@ -61,17 +61,17 @@ Figures from a KVM virtual machine on one physical server (AMD Ryzen 5 PRO
 
 | median of five, 1 thread | `rabbit-infer`, `f32` | `rabbit-infer`, integer + batches | llama.cpp on Rabbit | llama.cpp on Linux |
 |---|---|---|---|---|
-| tokens written per second | 51.57 | 58.46 | 95.92 | 96.77 |
-| prompt tokens read per second | 57.24 | 163.29 | 280.03 | 281.67 |
-| program start to first token | 1131 ms | 461 ms | 270 ms | 261 ms |
+| tokens written per second | 51.28 | **120.89** | 96.19 | 93.61 |
+| prompt tokens read per second | 57.15 | 223.19 | **278.56** | 277.88 |
+| program start to first token | 1130 ms | 364 ms | **271 ms** | 265 ms |
 
 The same llama.cpp binary writes within 1% of the same speed on both kernels, so
-the kernel is not where the speed of writing is. The gap is our runtime: with
-integer activations and the prompt in batches it writes at 0.61x of llama.cpp
-(0.54x before) and reads the prompt at 0.58x (0.20x before). Two threads make it
-about 1.5x faster. Reading the prompt with two threads was 13 to 22% faster on
-Rabbit in the last two sessions and not in the first, so it is not claimed. One
-model, one prompt, two servers of one type ([data](bench/results/compare-kvm/README.md)).
+the kernel is not where the speed of writing is. With integer activations, a
+kernel that reads the weights in order and the prompt in batches, `rabbit-infer`
+now **writes 1.26x as fast as llama.cpp** on the same kernel, on this one small
+model, and still **reads the prompt at 0.80x** (it was 0.20x). Two threads make
+it about 1.5x faster. One model, one prompt, a third server of one type
+([data](bench/results/compare-kvm/README.md)).
 
 The first figures of the project were taken under QEMU TCG, an emulator, and are
 kept, labelled, in [REPORT.md](REPORT.md).
