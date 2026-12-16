@@ -19,6 +19,9 @@ What the columns mean:
                the column that is comparable across the two.
   prefill_tps  prompt tokens over the time to the first token after the load.
   decode_tps   tokens after the first over their time.
+  load_open_ms, load_model_ms, load_vocab_ms, load_total_ms
+               the split of the load of rabbit-infer (INFER load_split), before
+               the pin; empty for llama.cpp.
   peak_rss_mb  the peak resident memory of QEMU on the host, the one memory
                figure that is measured the same way for both guests.
 """
@@ -45,9 +48,10 @@ from run import peak_rss_kb, qemu_command  # noqa: E402
 COLUMNS = [
     "run", "config", "qemu_status", "ok", "prompt_tokens", "tokens", "agree_prefix",
     "load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb", "tsc_mhz",
-    "token_ids",
+    "token_ids", "load_open_ms", "load_model_ms", "load_vocab_ms", "load_total_ms",
 ]
-METRICS = ["load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb"]
+METRICS = ["load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb",
+           "load_open_ms", "load_model_ms", "load_vocab_ms", "load_total_ms"]
 
 
 # Tokens of the prompt that go through a layer together in the batch rows.
@@ -118,6 +122,9 @@ def parse_log(text: str, kernel: str) -> dict[str, str]:
         "decode_tps": value(rf"^{tag} tok_per_s ([0-9.]+)$", text),
     }
     row["tokens"] = str(len(row["token_ids"].split()))
+    # Only rabbit-infer splits its load; the pin is not part of these.
+    for field in ("open", "model", "vocab", "total"):
+        row[f"load_{field}_ms"] = value(rf"^{tag} load_split .*\b{field}_ms=([0-9.]+)", text)
     ttft = value(rf"^{tag} ttft_ms ([0-9.]+)$", text)
     pin = value(r"^INFER pinned bytes=\d+ (?:error=\S+ )?ms=([0-9.]+)", text)
     if on_rabbit:
