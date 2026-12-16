@@ -53,6 +53,9 @@ METRICS = ["load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb"]
 # Tokens of the prompt that go through a layer together in the batch rows.
 BATCH = 16
 
+# A batch at least as long as the prompt of the comparison (59 tokens).
+WHOLE_PROMPT = 64
+
 
 def configurations(threads: int) -> list[tuple[str, str, str]]:
     """(name, kernel, arguments of init) for every row of the comparison."""
@@ -65,6 +68,11 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     if threads > 1:
         rows.append((f"rabbit-i8-b16-t{threads}", "rabbit",
                      f'{{"int8": true, "batch": {BATCH}, "threads": {threads}}}'))
+    # The whole prompt in one batch, as llama.cpp reads it.
+    rows.append(("rabbit-i8-b64", "rabbit", f'{{"int8": true, "batch": {WHOLE_PROMPT}}}'))
+    if threads > 1:
+        rows.append((f"rabbit-i8-b64-t{threads}", "rabbit",
+                     f'{{"int8": true, "batch": {WHOLE_PROMPT}, "threads": {threads}}}'))
     # The same llama-bench.elf on both kernels: what differs is the kernel.
     for prefix, kernel in (("llama", "mainline"), ("rabbit-llama", "rabbit-llama")):
         rows.append((f"{prefix}-t1-mlock", kernel, "1 mmap+mlock"))

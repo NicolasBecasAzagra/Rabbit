@@ -13,6 +13,7 @@ result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 | `rabbit-i8` | Rabbit | `rabbit-infer`, integer activations | 1 | as `rabbit` |
 | `rabbit-i8-b16` | Rabbit | `rabbit-infer`, integer activations, prompt in batches of 16 | 1 | as `rabbit` |
 | `rabbit-i8-b16-tN` | Rabbit | `rabbit-infer`, the same | one per processor | as `rabbit` |
+| `rabbit-i8-b64`, `rabbit-i8-b64-tN` | Rabbit | `rabbit-infer`, the whole prompt in one batch (64), as llama.cpp reads it | 1, one per processor | as `rabbit` |
 | `llama-t1-mlock` | mainline | llama.cpp | 1 | `mmap+mlock` |
 | `llama-tN-mlock` | mainline | llama.cpp | one per processor | `mmap+mlock` |
 | `llama-tN-default` | mainline | llama.cpp | one per processor | the default of llama.cpp |
