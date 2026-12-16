@@ -1,12 +1,49 @@
 # Rabbit and llama.cpp on the same weights, under KVM
 
-Six sessions on the same model, each in its own folder: the first (issue 32)
+Eight sessions on the same model, each in its own folder: the first (issue 32)
 compared two different programs; the second (issues 57, 58 and part of 33) runs
 **the same llama.cpp binary on both kernels**, and `rabbit-infer` with two
 threads; the third (issue 59) measures integer activations and batches in
 `rabbit-infer`, alone and together, and repeats the rows of the second; the
 last three (issue 72), on a third server of the same type, measure the changes
 that followed a profile, back to back on one machine.
+
+## Sessions of 2026-12-16, evening: where the load and the prompt go (issue 72)
+
+A fourth server (EM-A610R-NVMe, Ryzen 5 PRO 3600, 32 GB, Ubuntu 24.04), KVM, same
+guest shape, the disk resynchronisation frozen by hand. Two sessions back to back
+on it, 5 boots per row, every row counted (same 64 tokens as llama.cpp).
+
+| folder | commit | what it is |
+|---|---|---|
+| `20261216T183603Z/` | `01d88d9` | the profile: `INFER load_split`, a `transpose` phase and the row `rabbit-i8-b16-profile`. No change of speed |
+| `20261216T185135Z/` | `bf90075` | the scales of a tensor checked without a copy per block, and one table of rotary angles per token |
+
+Medians of five, one thread, `rabbit-i8-b16`, against llama.cpp on the same kernel
+(`rabbit-llama-t1-mlock`) of the same session:
+
+| | before | after | llama.cpp on Rabbit |
+|---|---|---|---|
+| load, ms | 97.2 | 48.9 | 56.7 / 56.5 |
+| of which `Model::new`, ms | 59.5 | 10.5 | |
+| tokens written / s | 124.1 (1.27x) | 129.0 (1.32x) | 97.8 / 97.5 |
+| prompt tokens read / s | 230.6 (0.81x) | 245.8 (0.86x) | 284.5 / 284.5 |
+| first token (load included), ms | 353 (1.34x) | 289 (1.09x) | 264 / 264 |
+
+What the profile of the first session said (row with the clocks on, which cost
+about 8% of the speed, so shares are approximate): of the prompt, 83% is the Q8_0
+products, 6.4% was the rotary embedding, 3.7% silu, 2.1% the transpose, 3.7%
+attention. Of the 97 ms of load, 59 ms was `Model::new`, which checked the scale of
+each of 4.2 million blocks through a function that copies; the vocabulary, the
+first suspect, was 6 ms. Both changes were made from that. In the second session
+the rotary phase takes 2.0 ms instead of 16.7 (one boot), and `Model::new` 10.5 ms.
+
+What it does not say: the prompt is still at 0.86x, so the 10% target of step 1 is
+not met for reading. The products alone take about as long as llama.cpp's whole
+prompt, so removing the work around them cannot close the gap. One small model,
+KVM, not a physical machine. The two sessions ran on the same server one after the
+other; the llama.cpp rows agree within 1%, which is the control. The llama.cpp row
+on Linux swung between 252 and 286 tokens per second in the first session.
 
 ## Sessions of 2026-12-16: after the profile (issue 72)
 
