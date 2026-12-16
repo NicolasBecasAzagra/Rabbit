@@ -14,7 +14,7 @@ data, and a loss is published like a win. There are no dates.
 | the kernel | boots in virtual machines, runs static Linux binaries, llama.cpp among them |
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
-| llama.cpp on Rabbit | the same tokens as on Linux and **within 2% of its speed when it writes**, KVM, one host ([data](../bench/results/compare-kvm/README.md)); reading the prompt with two threads was faster on Rabbit, not claimed |
+| llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
 | our runtime against llama.cpp on Linux | **writes faster, reads a prompt slower**: 1.26x when writing and 0.80x when reading the prompt, against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x before) ([data](../bench/results/compare-kvm/README.md)); one small model |
 | processors | the threads of a program run on every processor the kernel starts; two threads make our runtime 1.5x to 1.6x faster (KVM, one model) |
 | physical machine, accelerator | none |
@@ -40,14 +40,17 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | done | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
 | done | Use every processor in our runtime: two threads write 1.60x as fast as one | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
 | done | Integer kernels and a batched prompt in our runtime: reading the prompt 2.85x, writing 1.13x, each change measured alone | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
-| 5 | Close the rest of the gap, which is reading the prompt (0.80x); writing is done (1.26x). A batch of the whole prompt was not the answer | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
-| 6 | Measure where the kernel helps and where it does not: writing and reading done, the rest to do | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
+| next | Close the rest of the gap, which is reading the prompt (0.80x); writing is done (1.26x). A batch of the whole prompt was not the answer | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
+| open | Measure where the kernel helps and where it does not: writing and reading done, the rest to do | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
 
-Item 3 is the shortest way to know the truth. llama.cpp packs its weights and
-quantized activations for its own kernels
-([an example](https://github.com/ggml-org/llama.cpp/pull/12332)); running it on
-Rabbit gets that speed without writing it again, if the kernel serves what it
-asks for. Our runtime stays as the reference that proves the tokens.
+What the work showed. Running llama.cpp unchanged on Rabbit was the shortest way
+to know where the speed is: the same program writes at the same speed on both
+kernels (within 1%), so the kernel is not the lever for the CPU. The gap was in
+our runtime, and the profile found its cause (the kernel read the weights in a
+pattern the memory system handles badly). The runtime now writes faster than
+llama.cpp on one small model and still reads a prompt slower. The runtime stays
+as the reference that proves the tokens: every integer row of the comparison has
+to write the tokens of llama.cpp.
 
 ### 2. An agent you can trust
 
