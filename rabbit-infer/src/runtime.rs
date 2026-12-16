@@ -279,8 +279,10 @@ fn load_model<'a>(
     file: &'a ModelFile,
     config: &Config,
     paths: &Paths,
-) -> Result<(Vocab, Model<'a>)> {
+) -> Result<(Vocab, Model<'a>, f64, f64)> {
+    let model_start = Instant::now();
     let mut model = Model::new(file, config)?;
+    let model_ms = model_start.elapsed().as_secs_f64() * 1000.0;
     if let Some(threads) = config.threads {
         if !(1..=crate::pool::MAX_THREADS).contains(&threads) {
             return Err(Error::new(format!(
@@ -299,6 +301,7 @@ fn load_model<'a>(
         model.set_profile(config.profile == Some(true));
     }
     let dims = model.dims();
+    let vocab_start = Instant::now();
     let vocab = {
         let bytes = read_file(&paths.vocab)?;
         let mut vocab = Vocab::parse(&bytes)?;
@@ -314,6 +317,7 @@ fn load_model<'a>(
             vocab.token_count() <= dims.vocab && vocab.covers(vocab.token_count())
         }
     };
+    let vocab_ms = vocab_start.elapsed().as_secs_f64() * 1000.0;
     if !covered {
         return Err(Error::new(format!(
             "runtime: vocab.json does not cover the {} ids the model expects",
@@ -360,7 +364,7 @@ fn load_model<'a>(
         dims.tie_word_embeddings,
         dims.eos_token_id
     );
-    Ok((vocab, model))
+    Ok((vocab, model, model_ms, vocab_ms))
 }
 
 /// The `INFER pinned` line of one pin attempt.
@@ -408,7 +412,9 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
     let (paths, root_source) = resolve()?;
     apply_path_request(&paths)?;
     println!("INFER root source={} path={}", root_source, paths.root);
+    let open_start = Instant::now();
     let (file, config) = open_model(&paths)?;
+    let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
     // As in [`Server`], the weights stay mapped until the process leaves, so the
     // memory the kernel reports at exit holds them.
     let file = Box::leak(Box::new(file));
@@ -419,7 +425,15 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
     let count = requested
         .or(config.new_tokens)
         .unwrap_or(crate::cli::DEFAULT_TOKENS);
-    generate_with_prompt(prompt, count, &config, file, &paths, grammar, entered)
+    generate_with_prompt(
+        prompt,
+        count,
+        &config,
+        file,
+        &paths,
+        grammar,
+        (entered, open_ms),
+    )
 }
 
 /// Generate from a prompt the caller built, optionally constrained by a
@@ -510,7 +524,7 @@ impl Server {
         println!("INFER root source={} path={}", root_source, paths.root);
         let (file, config) = open_model(&paths)?;
         let file = Box::leak(Box::new(file));
-        let (vocab, model) = load_model(file, &config, &paths)?;
+        let (vocab, model, _, _) = load_model(file, &config, &paths)?;
 
         let start = Instant::now();
         let pinned = file.pin();
@@ -584,13 +598,13 @@ fn generate_with_prompt(
     file: &ModelFile,
     paths: &Paths,
     grammar: Option<&Grammar>,
-    entered: Instant,
+    (entered, open_ms): (Instant, f64),
 ) -> Result<Generation> {
     if prompt.is_empty() {
         return Err(Error::new("runtime: the prompt is empty"));
     }
 
-    let (vocab, model) = load_model(file, config, paths)?;
+    let (vocab, model, model_ms, vocab_ms) = load_model(file, config, paths)?;
     println!(
         "INFER prompt={} tokens source={}",
         prompt.len(),
@@ -600,9 +614,10 @@ fn generate_with_prompt(
     // The pin happens after the mapping exists and before the first forward,
     // and it is inside the first token measurement because `mlock` faults the
     // weights in: the cost of the promise is part of the first token.
+    let total_ms = entered.elapsed().as_secs_f64() * 1000.0;
+    println!("INFER load_ms {total_ms:.3}");
     println!(
-        "INFER load_ms {:.3}",
-        entered.elapsed().as_secs_f64() * 1000.0
+        "INFER load_split open_ms={open_ms:.3} model_ms={model_ms:.3} vocab_ms={vocab_ms:.3} total_ms={total_ms:.3}"
     );
     let start = Instant::now();
     let pinned = file.pin();

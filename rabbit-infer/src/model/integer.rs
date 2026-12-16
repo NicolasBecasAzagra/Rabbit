@@ -41,9 +41,10 @@ pub(super) enum Phase {
     AttentionValues,
     Silu,
     Residual,
+    Transpose,
 }
 
-const PHASE_NAMES: [&str; 14] = [
+const PHASE_NAMES: [&str; 15] = [
     "embed",
     "norm",
     "quantize",
@@ -58,11 +59,15 @@ const PHASE_NAMES: [&str; 14] = [
     "attention_values",
     "silu",
     "residual",
+    "transpose",
 ];
 
 /// Time spent in each [`Phase`], when the profile is on.
 struct Clock {
     nanos: [u128; PHASE_NAMES.len()],
+    /// Nanoseconds of transposing since the last lap, which that lap takes out
+    /// of its own phase.
+    transposed: u128,
     mark: std::time::Instant,
 }
 
@@ -93,9 +98,17 @@ pub(super) struct Scratch {
 fn lap(clock: &mut Option<Clock>, phase: Phase) {
     if let Some(clock) = clock {
         let now = std::time::Instant::now();
-        clock.nanos[phase as usize] += now.duration_since(clock.mark).as_nanos();
+        let elapsed = now.duration_since(clock.mark).as_nanos();
+        let transposed = std::mem::take(&mut clock.transposed);
+        clock.nanos[Phase::Transpose as usize] += transposed;
+        clock.nanos[phase as usize] += elapsed.saturating_sub(transposed);
         clock.mark = now;
     }
+}
+
+/// Where the transposes of a projection add their time, when the profile is on.
+fn transposed(clock: &mut Option<Clock>) -> Option<&mut u128> {
+    clock.as_mut().map(|clock| &mut clock.transposed)
 }
 
 /// Start timing a pass.
@@ -147,6 +160,7 @@ impl Scratch {
             up: vec![0.0; batch * ffn],
             clock: profile.then(|| Clock {
                 nanos: [0; PHASE_NAMES.len()],
+                transposed: 0,
                 mark: std::time::Instant::now(),
             }),
         })
@@ -157,7 +171,9 @@ impl Scratch {
 /// `count` vectors of `out` (token order), and return the multiply accumulates.
 ///
 /// A `Q8B32` matrix is multiplied with the quantized `acts`; any other matrix
-/// takes the `f32` product for each vector.
+/// takes the `f32` product for each vector. The time of the final transpose is
+/// added to `transposed` when it is given.
+#[allow(clippy::too_many_arguments)]
 fn project_tokens(
     matrix: &Tensor<'_>,
     acts: &[Activation],
@@ -166,6 +182,7 @@ fn project_tokens(
     pool: &mut Option<Pool>,
     tmp: &mut [f32],
     out: &mut [f32],
+    transposed: Option<&mut u128>,
 ) -> Result<u64> {
     let rows = matrix.shape().first().copied().unwrap_or(0);
     let columns = matrix.shape().last().copied().unwrap_or(0);
@@ -217,10 +234,14 @@ fn project_tokens(
             )?;
         }
     }
+    let started = transposed.is_some().then(std::time::Instant::now);
     for row in 0..rows {
         for token in 0..count {
             out[token * rows + row] = tmp[row * count + token];
         }
+    }
+    if let (Some(started), Some(transposed)) = (started, transposed) {
+        *transposed += started.elapsed().as_nanos();
     }
     Ok(matvec::macs(rows, columns) * count as u64)
 }
@@ -308,6 +329,7 @@ impl Session<'_> {
                     &mut self.pool,
                     &mut s.tmp,
                     &mut s.gate[..count * ffn],
+                    transposed(&mut s.clock),
                 )
             })?;
             clock.run(|| {
@@ -319,6 +341,7 @@ impl Session<'_> {
                     &mut self.pool,
                     &mut s.tmp,
                     &mut s.up[..count * ffn],
+                    transposed(&mut s.clock),
                 )
             })?;
             lap(&mut s.clock, Phase::ProductsGateUp);
@@ -337,6 +360,7 @@ impl Session<'_> {
                     &mut self.pool,
                     &mut s.tmp,
                     &mut s.projected[..count * hidden],
+                    transposed(&mut s.clock),
                 )
             })?;
             lap(&mut s.clock, Phase::ProductDown);
@@ -368,6 +392,7 @@ impl Session<'_> {
                     &mut self.pool,
                     &mut s.tmp,
                     &mut self.logits,
+                    transposed(&mut s.clock),
                 )
             })?;
             lap(&mut s.clock, Phase::ProductOutput);
@@ -419,6 +444,7 @@ impl Session<'_> {
                 &mut self.pool,
                 &mut s.tmp,
                 &mut s.q[..count * q_dim],
+                transposed(&mut s.clock),
             )
         })?;
         clock.run(|| {
@@ -430,6 +456,7 @@ impl Session<'_> {
                 &mut self.pool,
                 &mut s.tmp,
                 &mut s.k[..count * kv_dim],
+                transposed(&mut s.clock),
             )
         })?;
         clock.run(|| {
@@ -441,6 +468,7 @@ impl Session<'_> {
                 &mut self.pool,
                 &mut s.tmp,
                 &mut s.v[..count * kv_dim],
+                transposed(&mut s.clock),
             )
         })?;
         lap(&mut s.clock, Phase::ProductsQkv);
@@ -512,6 +540,7 @@ impl Session<'_> {
                 &mut self.pool,
                 &mut s.tmp,
                 &mut s.projected[..count * hidden],
+                transposed(&mut s.clock),
             )
         })?;
         lap(&mut s.clock, Phase::ProductO);
