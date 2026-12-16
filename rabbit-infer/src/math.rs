@@ -98,9 +98,66 @@ pub fn rope(vector: &mut [f32], position: usize, theta: f32, interleaved: bool) 
     Ok(())
 }
 
+/// The sine and cosine of the angles that [`rope`] uses at `position`, one
+/// pair for each of the `sin.len()` frequencies of a head.
+///
+/// The angle is computed exactly as `rope` computes it, so [`rope_with`] gives
+/// the same bits. Every head of a token, and every layer, shares one table.
+pub fn rope_angles(
+    position: usize,
+    theta: f32,
+    dimension: usize,
+    sin: &mut [f32],
+    cos: &mut [f32],
+) {
+    for (index, (sin, cos)) in sin.iter_mut().zip(cos.iter_mut()).enumerate() {
+        let exponent = -2.0 * index as f32 / dimension as f32;
+        let angle = position as f32 * theta.powf(exponent);
+        (*sin, *cos) = angle.sin_cos();
+    }
+}
+
+/// Apply RoPE to one head vector with the tables of [`rope_angles`].
+///
+/// The head dimension is even and `sin` and `cos` hold half of it.
+pub fn rope_with(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool) {
+    let half = vector.len() / 2;
+    for index in 0..half {
+        let (first, second) = if interleaved {
+            (2 * index, 2 * index + 1)
+        } else {
+            (index, index + half)
+        };
+        let a = vector[first];
+        let b = vector[second];
+        vector[first] = a * cos[index] - b * sin[index];
+        vector[second] = a * sin[index] + b * cos[index];
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{argmax, rms_norm, rope, silu, softmax};
+    use super::{argmax, rms_norm, rope, rope_angles, rope_with, silu, softmax};
+
+    #[test]
+    fn rope_with_the_tables_gives_the_bits_of_rope() {
+        for interleaved in [false, true] {
+            for position in [0usize, 1, 7, 58, 1023] {
+                let original: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin() - 0.2).collect();
+                let mut direct = original.clone();
+                rope(&mut direct, position, 10_000.0, interleaved).unwrap();
+                let (mut sin, mut cos) = (vec![0.0; 32], vec![0.0; 32]);
+                rope_angles(position, 10_000.0, 64, &mut sin, &mut cos);
+                let mut tabled = original.clone();
+                rope_with(&mut tabled, &sin, &cos, interleaved);
+                let same = direct
+                    .iter()
+                    .zip(&tabled)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "position {position}, interleaved {interleaved}");
+            }
+        }
+    }
 
     #[test]
     fn rms_norm_scales_by_the_root_mean_square() {
