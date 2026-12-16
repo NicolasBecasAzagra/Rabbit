@@ -64,17 +64,20 @@ const COLD_COPIES: usize = 1024;
 
 /// The shapes of the kernel that are tried: rows together, tokens together,
 /// blocks prefetched ahead.
-const VARIANTS: [(usize, usize, usize); 12] = [
+const VARIANTS: [(usize, usize, usize); 15] = [
     (4, 1, 0),
     (1, 1, 0),
     (1, 1, 16),
     (1, 1, 32),
+    (1, 1, 64),
     (2, 1, 16),
     (1, 2, 16),
     (1, 4, 16),
     (1, 8, 16),
     (2, 2, 16),
+    (2, 4, 8),
     (2, 4, 16),
+    (2, 4, 32),
     (2, 8, 16),
     (4, 4, 16),
 ];
