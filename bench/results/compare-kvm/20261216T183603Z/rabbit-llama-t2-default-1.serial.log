@@ -1,0 +1,144 @@
+Rabbit: x86_64 kernel, M4b (SMP)
+[mm] kernel virtual: 0xffffffff80000000
+[mm] direct map: 0xffff888000000000
+MM DIRECTMAP OK
+[mem] initramfs moved from 0x75fbd000 to 0x75e00000, a 2 MiB boundary
+[boot] hvm_start_info at physical 0x00000000000021e0: version=1 flags=0x0 modules=1
+[mem] 10 memory map entries
+[mem] RAM 0x000000000000 - 0x00000009fc00 (639 KiB)
+[mem] RAM 0x000000100000 - 0x00007ffdf000 (2095996 KiB)
+[mem] total usable RAM: 2146954240 bytes (2047 MiB)
+MEM describable: 32768 MiB (8388608 frames)
+MEM managed: 2047 MiB
+MEM metadata: 524255 bytes (1 byte per frame)
+MEM managed frames: 524255
+MEM free frames: 482455
+MEM OK
+HEAP OK 10000
+[user] initramfs: 1 module, 8 files, 12 entries
+[user] program: /bench (9853872 bytes)
+[user] arguments: 2
+[user] entry at 0x0
+[user] start at 0x4517b0 (base + e_entry)
+[cpu] vendor: AuthenticAMD
+[pci] 00:00.0 8086:29c0 class 060000
+[pci] 00:01.0 1234:1111 class 030000
+[pci] 00:02.0 8086:10d3 class 020000
+[pci] 00:1f.0 8086:2918 class 060100
+[pci] 00:1f.2 8086:2922 class 010601
+[pci] 00:1f.3 8086:2930 class 0c0500
+[arch] GDT and TSS loaded
+[arch] IDT loaded
+[irq] PIC remapped, IRQ0 unmasked
+[irq] PIT programmed at 1000 Hz (100 Hz accounting tick)
+[time] TSC 3593 MHz
+[cpu] vector state: Xsave xcr0=0x7
+[acpi] MADT: 2 processors (2 described), local APIC 0xfee00000, input output APIC 0xfec00000, timer GSI 2
+SMP cpu 1 up APIC 1
+SMP processors=2 boot=0 online=2
+SMP wake cpu=1 OK
+SMP syscall msrs cpu=1 OK
+T1 0
+T1 1
+T1 2
+T1 3
+T1 4
+T1 5
+T1 6
+T1 7
+T1 8
+T2 0
+T2 1
+T2 2
+T3 0
+T3 1
+T3 2
+T1 9
+T1 10
+T2 3
+T2 4
+T3 3
+T3 4
+T1 11
+T1 12
+T2 5
+T2 6
+T3 5
+T3 6
+T1 13
+T1 14
+T2 7
+T2 8
+T3 7
+T3 8
+T1 15
+T1 16
+T2 9
+T2 10
+T3 9
+T3 10
+T1 17
+T1 18
+T2 11
+T2 12
+T3 11
+T3 12
+T1 19
+T2 13
+T2 14
+T3 13
+T3 14
+T2 15
+T2 16
+T3 15
+T3 16
+T2 17
+T2 18
+T3 17
+T3 18
+T2 19
+T3 19
+SCHED wakeup us min=0 median=0 max=6
+SCHED slice us min=1994 median=1999 max=1999
+SCHED vector OK rounds=80
+SCHED burst OK threads=24 cpu=1
+SCHED futex-smp SKIP fewer-than-three-processors
+SMP TLB shootdown OK cpu=1
+SMP TLB lock wait OK cpu=1
+SMP VM remap OK
+SMP VM first touch 4k OK
+SMP VM first touch 2m OK
+SMP VM race OK rounds=200
+SMP VM protect OK
+SMP VM memory OK
+initramfs resolve: name=/bench.conf found=bench.conf
+initramfs resolve: name=/proc/cpuinfo found=none
+open failed: number=257 address=0xa9251f error=-2 name=/proc/cpuinfo
+initramfs resolve: name=/model.gguf found=model.gguf
+initramfs resolve: name=/model.gguf found=model.gguf
+LLAMA prompt=59 threads=2 mode=auto
+LLAMA load_ms 55.449
+LLAMA ttft_ms 120.658
+LLAMA tok_per_s 153.027
+LLAMA maxrss_kb 0
+LLAMA tokens 2365 6354 16438 27003 690 260 23790 2767 30 378 2365 6354 16438 12615 36411 418 253 2779 282 216 33 41 38 41 28 2973 808 30 378 2365 6354 16438 27003 690 260 23790 2767 30 378 2365 6354 16438 12615 36411 418 253 2779 282 216 33 41 38 41 28 2973 808 30 378 2365 6354 16438 27003 690 260
+LLAMA OK
+[user] threads running at return: 0
+[user] mappings: 2 of 1024 slots in use
+[user] large pages mapped: 1
+[user] file page faults: 34919 (0 large pages)
+[user] file large pages mapped in place: 0
+[user] file pages mapped in place by mlock: 0
+[user] pages mapped ahead of an anonymous fault: 3328
+[user] frames held in the allocation caches: 11
+[user] locked pages: 0 (0 bytes)
+[user] resident bytes: 28581888 (anonymous 28581888, copied file blocks 0, archive pages 0)
+[user] free memory: 1947086848 bytes
+USER OK exit=0
+SCHED OK
+EXCEPTION 0 DIV0 RIP=0xffffffff80027d4e
+Rabbit: exception survived
+TICKS 100
+SMP heartbeat cpu0=1399 cpu1=1427
+SMP OK cpus=2
+Rabbit: boot OK
