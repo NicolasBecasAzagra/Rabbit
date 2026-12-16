@@ -1,0 +1,243 @@
+Q8BENCH impl=rabbit-r4-t1-p0 rows=1536 cols=576 n=1 cold=1024 us=93.67
+Q8BENCH impl=rabbit-r1-t1-p0 rows=1536 cols=576 n=1 cold=1024 us=58.93
+Q8BENCH impl=rabbit-r1-t1-p16 rows=1536 cols=576 n=1 cold=1024 us=51.54
+Q8BENCH impl=rabbit-r1-t1-p32 rows=1536 cols=576 n=1 cold=1024 us=46.45
+Q8BENCH impl=rabbit-r1-t1-p64 rows=1536 cols=576 n=1 cold=1024 us=44.86
+Q8BENCH impl=rabbit-r2-t1-p16 rows=1536 cols=576 n=1 cold=1024 us=64.59
+Q8BENCH impl=rabbit-r1-t2-p16 rows=1536 cols=576 n=1 cold=1024 us=52.57
+Q8BENCH impl=rabbit-r1-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=52.08
+Q8BENCH impl=rabbit-r1-t8-p16 rows=1536 cols=576 n=1 cold=1024 us=98.48
+Q8BENCH impl=rabbit-r2-t2-p16 rows=1536 cols=576 n=1 cold=1024 us=65.43
+Q8BENCH impl=rabbit-r2-t4-p8 rows=1536 cols=576 n=1 cold=1024 us=69.21
+Q8BENCH impl=rabbit-r2-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=83.43
+Q8BENCH impl=rabbit-r2-t4-p32 rows=1536 cols=576 n=1 cold=1024 us=68.17
+Q8BENCH impl=rabbit-r2-t8-p16 rows=1536 cols=576 n=1 cold=1024 us=82.52
+Q8BENCH impl=rabbit-r4-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=77.08
+Q8BENCH impl=rabbit-r4-t1-p0 rows=576 cols=576 n=16 us=191.73
+Q8BENCH impl=rabbit-r1-t1-p0 rows=576 cols=576 n=16 us=236.72
+Q8BENCH impl=rabbit-r1-t1-p16 rows=576 cols=576 n=16 us=243.00
+Q8BENCH impl=rabbit-r1-t1-p32 rows=576 cols=576 n=16 us=243.07
+Q8BENCH impl=rabbit-r1-t1-p64 rows=576 cols=576 n=16 us=243.13
+Q8BENCH impl=rabbit-r2-t1-p16 rows=576 cols=576 n=16 us=201.39
+Q8BENCH impl=rabbit-r1-t2-p16 rows=576 cols=576 n=16 us=206.09
+Q8BENCH impl=rabbit-r1-t4-p16 rows=576 cols=576 n=16 us=182.17
+Q8BENCH impl=rabbit-r1-t8-p16 rows=576 cols=576 n=16 us=194.34
+Q8BENCH impl=rabbit-r2-t2-p16 rows=576 cols=576 n=16 us=174.83
+Q8BENCH impl=rabbit-r2-t4-p8 rows=576 cols=576 n=16 us=168.37
+Q8BENCH impl=rabbit-r2-t4-p16 rows=576 cols=576 n=16 us=168.72
+Q8BENCH impl=rabbit-r2-t4-p32 rows=576 cols=576 n=16 us=168.23
+Q8BENCH impl=rabbit-r2-t8-p16 rows=576 cols=576 n=16 us=196.79
+Q8BENCH impl=rabbit-r4-t4-p16 rows=576 cols=576 n=16 us=176.03
+Q8BENCH impl=rabbit-r4-t1-p0 rows=1536 cols=576 n=16 us=513.90
+Q8BENCH impl=rabbit-r1-t1-p0 rows=1536 cols=576 n=16 us=632.20
+Q8BENCH impl=rabbit-r1-t1-p16 rows=1536 cols=576 n=16 us=648.02
+Q8BENCH impl=rabbit-r1-t1-p32 rows=1536 cols=576 n=16 us=648.31
+Q8BENCH impl=rabbit-r1-t1-p64 rows=1536 cols=576 n=16 us=648.77
+Q8BENCH impl=rabbit-r2-t1-p16 rows=1536 cols=576 n=16 us=537.20
+Q8BENCH impl=rabbit-r1-t2-p16 rows=1536 cols=576 n=16 us=550.70
+Q8BENCH impl=rabbit-r1-t4-p16 rows=1536 cols=576 n=16 us=486.67
+Q8BENCH impl=rabbit-r1-t8-p16 rows=1536 cols=576 n=16 us=518.01
+Q8BENCH impl=rabbit-r2-t2-p16 rows=1536 cols=576 n=16 us=466.63
+Q8BENCH impl=rabbit-r2-t4-p8 rows=1536 cols=576 n=16 us=450.25
+Q8BENCH impl=rabbit-r2-t4-p16 rows=1536 cols=576 n=16 us=449.40
+Q8BENCH impl=rabbit-r2-t4-p32 rows=1536 cols=576 n=16 us=449.46
+Q8BENCH impl=rabbit-r2-t8-p16 rows=1536 cols=576 n=16 us=525.12
+Q8BENCH impl=rabbit-r4-t4-p16 rows=1536 cols=576 n=16 us=470.53
+Q8BENCH impl=rabbit-r4-t1-p0 rows=576 cols=1536 n=16 us=497.01
+Q8BENCH impl=rabbit-r1-t1-p0 rows=576 cols=1536 n=16 us=594.04
+Q8BENCH impl=rabbit-r1-t1-p16 rows=576 cols=1536 n=16 us=601.24
+Q8BENCH impl=rabbit-r1-t1-p32 rows=576 cols=1536 n=16 us=600.90
+Q8BENCH impl=rabbit-r1-t1-p64 rows=576 cols=1536 n=16 us=602.52
+Q8BENCH impl=rabbit-r2-t1-p16 rows=576 cols=1536 n=16 us=508.15
+Q8BENCH impl=rabbit-r1-t2-p16 rows=576 cols=1536 n=16 us=522.48
+Q8BENCH impl=rabbit-r1-t4-p16 rows=576 cols=1536 n=16 us=468.35
+Q8BENCH impl=rabbit-r1-t8-p16 rows=576 cols=1536 n=16 us=496.79
+Q8BENCH impl=rabbit-r2-t2-p16 rows=576 cols=1536 n=16 us=449.14
+Q8BENCH impl=rabbit-r2-t4-p8 rows=576 cols=1536 n=16 us=442.69
+Q8BENCH impl=rabbit-r2-t4-p16 rows=576 cols=1536 n=16 us=442.68
+Q8BENCH impl=rabbit-r2-t4-p32 rows=576 cols=1536 n=16 us=443.10
+Q8BENCH impl=rabbit-r2-t8-p16 rows=576 cols=1536 n=16 us=519.03
+Q8BENCH impl=rabbit-r4-t4-p16 rows=576 cols=1536 n=16 us=461.14
+Q8BENCH impl=rabbit rows=576 cols=576 n=1 us=15.78 quantize_us=0.17
+Q8BENCH impl=rabbit rows=576 cols=576 n=16 us=171.35 quantize_us=2.43
+Q8BENCH impl=rabbit rows=192 cols=576 n=1 us=5.37 quantize_us=0.17
+Q8BENCH impl=rabbit rows=192 cols=576 n=16 us=58.55 quantize_us=2.42
+Q8BENCH impl=rabbit rows=1536 cols=576 n=1 us=42.09 quantize_us=0.17
+Q8BENCH impl=rabbit rows=1536 cols=576 n=16 us=451.98 quantize_us=2.42
+Q8BENCH impl=rabbit rows=576 cols=1536 n=1 us=38.39 quantize_us=0.39
+Q8BENCH impl=rabbit rows=576 cols=1536 n=16 us=447.94 quantize_us=6.05
+Q8BENCH impl=rabbit rows=49152 cols=576 n=1 us=1483.03 quantize_us=0.17
+Q8BENCH impl=rabbit rows=49152 cols=576 n=16 us=14451.02 quantize_us=2.43
+Q8BENCH impl=ggml rows=1536 cols=576 n=1 cold=1024 us=61.40
+Q8BENCH impl=ggml rows=576 cols=576 n=1 us=16.81
+Q8BENCH impl=ggml rows=576 cols=576 n=16 us=162.12
+Q8BENCH impl=ggml rows=192 cols=576 n=1 us=6.23
+Q8BENCH impl=ggml rows=192 cols=576 n=16 us=58.37
+Q8BENCH impl=ggml rows=1536 cols=576 n=1 us=43.79
+Q8BENCH impl=ggml rows=1536 cols=576 n=16 us=423.45
+Q8BENCH impl=ggml rows=576 cols=1536 n=1 us=39.97
+Q8BENCH impl=ggml rows=576 cols=1536 n=16 us=415.00
+Q8BENCH impl=ggml rows=49152 cols=576 n=1 us=1941.42
+Q8BENCH impl=ggml rows=49152 cols=576 n=16 us=15044.03
+Q8BENCH impl=rabbit-r4-t1-p0 rows=1536 cols=576 n=1 cold=1024 us=93.81
+Q8BENCH impl=rabbit-r1-t1-p0 rows=1536 cols=576 n=1 cold=1024 us=59.26
+Q8BENCH impl=rabbit-r1-t1-p16 rows=1536 cols=576 n=1 cold=1024 us=51.76
+Q8BENCH impl=rabbit-r1-t1-p32 rows=1536 cols=576 n=1 cold=1024 us=46.51
+Q8BENCH impl=rabbit-r1-t1-p64 rows=1536 cols=576 n=1 cold=1024 us=44.89
+Q8BENCH impl=rabbit-r2-t1-p16 rows=1536 cols=576 n=1 cold=1024 us=64.44
+Q8BENCH impl=rabbit-r1-t2-p16 rows=1536 cols=576 n=1 cold=1024 us=52.48
+Q8BENCH impl=rabbit-r1-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=52.25
+Q8BENCH impl=rabbit-r1-t8-p16 rows=1536 cols=576 n=1 cold=1024 us=98.89
+Q8BENCH impl=rabbit-r2-t2-p16 rows=1536 cols=576 n=1 cold=1024 us=65.65
+Q8BENCH impl=rabbit-r2-t4-p8 rows=1536 cols=576 n=1 cold=1024 us=70.05
+Q8BENCH impl=rabbit-r2-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=83.79
+Q8BENCH impl=rabbit-r2-t4-p32 rows=1536 cols=576 n=1 cold=1024 us=68.46
+Q8BENCH impl=rabbit-r2-t8-p16 rows=1536 cols=576 n=1 cold=1024 us=82.94
+Q8BENCH impl=rabbit-r4-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=77.73
+Q8BENCH impl=rabbit-r4-t1-p0 rows=576 cols=576 n=16 us=192.65
+Q8BENCH impl=rabbit-r1-t1-p0 rows=576 cols=576 n=16 us=238.12
+Q8BENCH impl=rabbit-r1-t1-p16 rows=576 cols=576 n=16 us=244.10
+Q8BENCH impl=rabbit-r1-t1-p32 rows=576 cols=576 n=16 us=244.33
+Q8BENCH impl=rabbit-r1-t1-p64 rows=576 cols=576 n=16 us=244.15
+Q8BENCH impl=rabbit-r2-t1-p16 rows=576 cols=576 n=16 us=202.32
+Q8BENCH impl=rabbit-r1-t2-p16 rows=576 cols=576 n=16 us=206.09
+Q8BENCH impl=rabbit-r1-t4-p16 rows=576 cols=576 n=16 us=182.28
+Q8BENCH impl=rabbit-r1-t8-p16 rows=576 cols=576 n=16 us=193.62
+Q8BENCH impl=rabbit-r2-t2-p16 rows=576 cols=576 n=16 us=175.47
+Q8BENCH impl=rabbit-r2-t4-p8 rows=576 cols=576 n=16 us=170.13
+Q8BENCH impl=rabbit-r2-t4-p16 rows=576 cols=576 n=16 us=169.72
+Q8BENCH impl=rabbit-r2-t4-p32 rows=576 cols=576 n=16 us=170.43
+Q8BENCH impl=rabbit-r2-t8-p16 rows=576 cols=576 n=16 us=197.60
+Q8BENCH impl=rabbit-r4-t4-p16 rows=576 cols=576 n=16 us=176.10
+Q8BENCH impl=rabbit-r4-t1-p0 rows=1536 cols=576 n=16 us=515.24
+Q8BENCH impl=rabbit-r1-t1-p0 rows=1536 cols=576 n=16 us=635.52
+Q8BENCH impl=rabbit-r1-t1-p16 rows=1536 cols=576 n=16 us=650.90
+Q8BENCH impl=rabbit-r1-t1-p32 rows=1536 cols=576 n=16 us=651.50
+Q8BENCH impl=rabbit-r1-t1-p64 rows=1536 cols=576 n=16 us=652.88
+Q8BENCH impl=rabbit-r2-t1-p16 rows=1536 cols=576 n=16 us=540.19
+Q8BENCH impl=rabbit-r1-t2-p16 rows=1536 cols=576 n=16 us=550.32
+Q8BENCH impl=rabbit-r1-t4-p16 rows=1536 cols=576 n=16 us=486.60
+Q8BENCH impl=rabbit-r1-t8-p16 rows=1536 cols=576 n=16 us=517.63
+Q8BENCH impl=rabbit-r2-t2-p16 rows=1536 cols=576 n=16 us=467.61
+Q8BENCH impl=rabbit-r2-t4-p8 rows=1536 cols=576 n=16 us=453.86
+Q8BENCH impl=rabbit-r2-t4-p16 rows=1536 cols=576 n=16 us=453.29
+Q8BENCH impl=rabbit-r2-t4-p32 rows=1536 cols=576 n=16 us=454.09
+Q8BENCH impl=rabbit-r2-t8-p16 rows=1536 cols=576 n=16 us=527.08
+Q8BENCH impl=rabbit-r4-t4-p16 rows=1536 cols=576 n=16 us=471.44
+Q8BENCH impl=rabbit-r4-t1-p0 rows=576 cols=1536 n=16 us=497.15
+Q8BENCH impl=rabbit-r1-t1-p0 rows=576 cols=1536 n=16 us=594.34
+Q8BENCH impl=rabbit-r1-t1-p16 rows=576 cols=1536 n=16 us=601.82
+Q8BENCH impl=rabbit-r1-t1-p32 rows=576 cols=1536 n=16 us=601.66
+Q8BENCH impl=rabbit-r1-t1-p64 rows=576 cols=1536 n=16 us=604.17
+Q8BENCH impl=rabbit-r2-t1-p16 rows=576 cols=1536 n=16 us=510.64
+Q8BENCH impl=rabbit-r1-t2-p16 rows=576 cols=1536 n=16 us=524.79
+Q8BENCH impl=rabbit-r1-t4-p16 rows=576 cols=1536 n=16 us=469.85
+Q8BENCH impl=rabbit-r1-t8-p16 rows=576 cols=1536 n=16 us=498.95
+Q8BENCH impl=rabbit-r2-t2-p16 rows=576 cols=1536 n=16 us=451.67
+Q8BENCH impl=rabbit-r2-t4-p8 rows=576 cols=1536 n=16 us=445.04
+Q8BENCH impl=rabbit-r2-t4-p16 rows=576 cols=1536 n=16 us=444.94
+Q8BENCH impl=rabbit-r2-t4-p32 rows=576 cols=1536 n=16 us=445.95
+Q8BENCH impl=rabbit-r2-t8-p16 rows=576 cols=1536 n=16 us=520.46
+Q8BENCH impl=rabbit-r4-t4-p16 rows=576 cols=1536 n=16 us=462.53
+Q8BENCH impl=rabbit rows=576 cols=576 n=1 us=15.85 quantize_us=0.17
+Q8BENCH impl=rabbit rows=576 cols=576 n=16 us=171.98 quantize_us=2.43
+Q8BENCH impl=rabbit rows=192 cols=576 n=1 us=5.40 quantize_us=0.17
+Q8BENCH impl=rabbit rows=192 cols=576 n=16 us=58.91 quantize_us=2.43
+Q8BENCH impl=rabbit rows=1536 cols=576 n=1 us=42.25 quantize_us=0.17
+Q8BENCH impl=rabbit rows=1536 cols=576 n=16 us=455.86 quantize_us=2.43
+Q8BENCH impl=rabbit rows=576 cols=1536 n=1 us=38.71 quantize_us=0.39
+Q8BENCH impl=rabbit rows=576 cols=1536 n=16 us=451.79 quantize_us=6.08
+Q8BENCH impl=rabbit rows=49152 cols=576 n=1 us=1486.81 quantize_us=0.17
+Q8BENCH impl=rabbit rows=49152 cols=576 n=16 us=14564.45 quantize_us=2.44
+Q8BENCH impl=ggml rows=1536 cols=576 n=1 cold=1024 us=61.46
+Q8BENCH impl=ggml rows=576 cols=576 n=1 us=16.83
+Q8BENCH impl=ggml rows=576 cols=576 n=16 us=162.26
+Q8BENCH impl=ggml rows=192 cols=576 n=1 us=6.25
+Q8BENCH impl=ggml rows=192 cols=576 n=16 us=58.47
+Q8BENCH impl=ggml rows=1536 cols=576 n=1 us=43.74
+Q8BENCH impl=ggml rows=1536 cols=576 n=16 us=423.17
+Q8BENCH impl=ggml rows=576 cols=1536 n=1 us=39.98
+Q8BENCH impl=ggml rows=576 cols=1536 n=16 us=415.22
+Q8BENCH impl=ggml rows=49152 cols=576 n=1 us=1947.07
+Q8BENCH impl=ggml rows=49152 cols=576 n=16 us=15224.94
+Q8BENCH impl=rabbit-r4-t1-p0 rows=1536 cols=576 n=1 cold=1024 us=93.41
+Q8BENCH impl=rabbit-r1-t1-p0 rows=1536 cols=576 n=1 cold=1024 us=59.04
+Q8BENCH impl=rabbit-r1-t1-p16 rows=1536 cols=576 n=1 cold=1024 us=51.74
+Q8BENCH impl=rabbit-r1-t1-p32 rows=1536 cols=576 n=1 cold=1024 us=46.53
+Q8BENCH impl=rabbit-r1-t1-p64 rows=1536 cols=576 n=1 cold=1024 us=45.11
+Q8BENCH impl=rabbit-r2-t1-p16 rows=1536 cols=576 n=1 cold=1024 us=63.32
+Q8BENCH impl=rabbit-r1-t2-p16 rows=1536 cols=576 n=1 cold=1024 us=52.50
+Q8BENCH impl=rabbit-r1-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=52.28
+Q8BENCH impl=rabbit-r1-t8-p16 rows=1536 cols=576 n=1 cold=1024 us=99.42
+Q8BENCH impl=rabbit-r2-t2-p16 rows=1536 cols=576 n=1 cold=1024 us=65.61
+Q8BENCH impl=rabbit-r2-t4-p8 rows=1536 cols=576 n=1 cold=1024 us=69.63
+Q8BENCH impl=rabbit-r2-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=83.78
+Q8BENCH impl=rabbit-r2-t4-p32 rows=1536 cols=576 n=1 cold=1024 us=68.53
+Q8BENCH impl=rabbit-r2-t8-p16 rows=1536 cols=576 n=1 cold=1024 us=82.96
+Q8BENCH impl=rabbit-r4-t4-p16 rows=1536 cols=576 n=1 cold=1024 us=77.33
+Q8BENCH impl=rabbit-r4-t1-p0 rows=576 cols=576 n=16 us=192.23
+Q8BENCH impl=rabbit-r1-t1-p0 rows=576 cols=576 n=16 us=237.91
+Q8BENCH impl=rabbit-r1-t1-p16 rows=576 cols=576 n=16 us=244.15
+Q8BENCH impl=rabbit-r1-t1-p32 rows=576 cols=576 n=16 us=244.22
+Q8BENCH impl=rabbit-r1-t1-p64 rows=576 cols=576 n=16 us=244.30
+Q8BENCH impl=rabbit-r2-t1-p16 rows=576 cols=576 n=16 us=202.39
+Q8BENCH impl=rabbit-r1-t2-p16 rows=576 cols=576 n=16 us=206.53
+Q8BENCH impl=rabbit-r1-t4-p16 rows=576 cols=576 n=16 us=183.20
+Q8BENCH impl=rabbit-r1-t8-p16 rows=576 cols=576 n=16 us=194.44
+Q8BENCH impl=rabbit-r2-t2-p16 rows=576 cols=576 n=16 us=175.39
+Q8BENCH impl=rabbit-r2-t4-p8 rows=576 cols=576 n=16 us=169.53
+Q8BENCH impl=rabbit-r2-t4-p16 rows=576 cols=576 n=16 us=169.80
+Q8BENCH impl=rabbit-r2-t4-p32 rows=576 cols=576 n=16 us=169.24
+Q8BENCH impl=rabbit-r2-t8-p16 rows=576 cols=576 n=16 us=197.18
+Q8BENCH impl=rabbit-r4-t4-p16 rows=576 cols=576 n=16 us=176.90
+Q8BENCH impl=rabbit-r4-t1-p0 rows=1536 cols=576 n=16 us=514.55
+Q8BENCH impl=rabbit-r1-t1-p0 rows=1536 cols=576 n=16 us=636.69
+Q8BENCH impl=rabbit-r1-t1-p16 rows=1536 cols=576 n=16 us=652.08
+Q8BENCH impl=rabbit-r1-t1-p32 rows=1536 cols=576 n=16 us=652.54
+Q8BENCH impl=rabbit-r1-t1-p64 rows=1536 cols=576 n=16 us=654.73
+Q8BENCH impl=rabbit-r2-t1-p16 rows=1536 cols=576 n=16 us=541.50
+Q8BENCH impl=rabbit-r1-t2-p16 rows=1536 cols=576 n=16 us=553.06
+Q8BENCH impl=rabbit-r1-t4-p16 rows=1536 cols=576 n=16 us=489.62
+Q8BENCH impl=rabbit-r1-t8-p16 rows=1536 cols=576 n=16 us=519.44
+Q8BENCH impl=rabbit-r2-t2-p16 rows=1536 cols=576 n=16 us=469.99
+Q8BENCH impl=rabbit-r2-t4-p8 rows=1536 cols=576 n=16 us=454.10
+Q8BENCH impl=rabbit-r2-t4-p16 rows=1536 cols=576 n=16 us=453.56
+Q8BENCH impl=rabbit-r2-t4-p32 rows=1536 cols=576 n=16 us=453.47
+Q8BENCH impl=rabbit-r2-t8-p16 rows=1536 cols=576 n=16 us=527.13
+Q8BENCH impl=rabbit-r4-t4-p16 rows=1536 cols=576 n=16 us=473.07
+Q8BENCH impl=rabbit-r4-t1-p0 rows=576 cols=1536 n=16 us=497.71
+Q8BENCH impl=rabbit-r1-t1-p0 rows=576 cols=1536 n=16 us=596.26
+Q8BENCH impl=rabbit-r1-t1-p16 rows=576 cols=1536 n=16 us=603.81
+Q8BENCH impl=rabbit-r1-t1-p32 rows=576 cols=1536 n=16 us=603.62
+Q8BENCH impl=rabbit-r1-t1-p64 rows=576 cols=1536 n=16 us=605.00
+Q8BENCH impl=rabbit-r2-t1-p16 rows=576 cols=1536 n=16 us=510.16
+Q8BENCH impl=rabbit-r1-t2-p16 rows=576 cols=1536 n=16 us=526.20
+Q8BENCH impl=rabbit-r1-t4-p16 rows=576 cols=1536 n=16 us=471.27
+Q8BENCH impl=rabbit-r1-t8-p16 rows=576 cols=1536 n=16 us=499.17
+Q8BENCH impl=rabbit-r2-t2-p16 rows=576 cols=1536 n=16 us=452.62
+Q8BENCH impl=rabbit-r2-t4-p8 rows=576 cols=1536 n=16 us=446.16
+Q8BENCH impl=rabbit-r2-t4-p16 rows=576 cols=1536 n=16 us=445.88
+Q8BENCH impl=rabbit-r2-t4-p32 rows=576 cols=1536 n=16 us=446.10
+Q8BENCH impl=rabbit-r2-t8-p16 rows=576 cols=1536 n=16 us=519.70
+Q8BENCH impl=rabbit-r4-t4-p16 rows=576 cols=1536 n=16 us=464.33
+Q8BENCH impl=rabbit rows=576 cols=576 n=1 us=15.89 quantize_us=0.17
+Q8BENCH impl=rabbit rows=576 cols=576 n=16 us=172.22 quantize_us=2.45
+Q8BENCH impl=rabbit rows=192 cols=576 n=1 us=5.42 quantize_us=0.17
+Q8BENCH impl=rabbit rows=192 cols=576 n=16 us=58.88 quantize_us=2.45
+Q8BENCH impl=rabbit rows=1536 cols=576 n=1 us=42.37 quantize_us=0.17
+Q8BENCH impl=rabbit rows=1536 cols=576 n=16 us=455.45 quantize_us=2.43
+Q8BENCH impl=rabbit rows=576 cols=1536 n=1 us=38.77 quantize_us=0.39
+Q8BENCH impl=rabbit rows=576 cols=1536 n=16 us=452.25 quantize_us=6.09
+Q8BENCH impl=rabbit rows=49152 cols=576 n=1 us=1484.92 quantize_us=0.17
+Q8BENCH impl=rabbit rows=49152 cols=576 n=16 us=14551.38 quantize_us=2.43
+Q8BENCH impl=ggml rows=1536 cols=576 n=1 cold=1024 us=61.55
+Q8BENCH impl=ggml rows=576 cols=576 n=1 us=16.87
+Q8BENCH impl=ggml rows=576 cols=576 n=16 us=162.47
+Q8BENCH impl=ggml rows=192 cols=576 n=1 us=6.29
+Q8BENCH impl=ggml rows=192 cols=576 n=16 us=58.50
+Q8BENCH impl=ggml rows=1536 cols=576 n=1 us=43.90
+Q8BENCH impl=ggml rows=1536 cols=576 n=16 us=424.03
+Q8BENCH impl=ggml rows=576 cols=1536 n=1 us=40.16
+Q8BENCH impl=ggml rows=576 cols=1536 n=16 us=415.37
+Q8BENCH impl=ggml rows=49152 cols=576 n=1 us=1941.61
+Q8BENCH impl=ggml rows=49152 cols=576 n=16 us=15175.33
