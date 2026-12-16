@@ -30,20 +30,25 @@ use crate::error::{Error, Result};
 use crate::matvec::Path;
 use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
 
-/// Tokens from which the AVX2 kernel takes four rows and four tokens at a time.
+/// Tokens from which the AVX2 kernel takes several rows and tokens at a time.
 ///
-/// Fewer tokens read the weights from memory, and four rows at a time read them
-/// three times slower than one row at a time, which the hardware prefetcher
-/// follows (issue 72). With four tokens or more each weight block serves several
-/// products, the time is that of the arithmetic, and a block of four rows by
-/// four tokens is as fast as ggml. The bits are the same either way.
+/// Fewer tokens read the weights from memory, and several rows at a time read
+/// them slower than one row at a time, which the hardware prefetcher follows
+/// (issue 72). With four tokens or more each weight block serves several
+/// products and the time is that of the arithmetic. The bits are the same
+/// either way.
 #[cfg(target_arch = "x86_64")]
 const BATCH_TOKENS: usize = 4;
 
-/// Blocks ahead that the AVX2 kernel asks the cache for, none when zero. Not
-/// shown to matter in the measurements of issue 72: two runs disagreed.
+/// Blocks ahead that the AVX2 kernel asks the cache for when it reads one row at
+/// a time. On the Ryzen 5 PRO 3600 (Zen 2) 32 blocks read 1 GB of weights 10%
+/// faster than 16, and 16 faster than none; a Xeon showed no such order.
 #[cfg(target_arch = "x86_64")]
-const PREFETCH_BLOCKS: usize = 16;
+const PREFETCH_ONE_ROW: usize = 32;
+
+/// The same for the batch kernel, whose weights are mostly in the cache.
+#[cfg(target_arch = "x86_64")]
+const PREFETCH_BATCH: usize = 16;
 
 /// An activation vector in blocks of 32 signed bytes with one scale each.
 #[derive(Clone, Debug)]
@@ -165,9 +170,12 @@ pub fn matmul_with(
         // every length the kernel reads and writes.
         unsafe {
             if acts.len() >= BATCH_TOKENS {
-                x86::matmul::<4, 4, PREFETCH_BLOCKS>(weights, rows, columns, acts, out)
+                // Two rows by four tokens: with 16 vector registers, four rows
+                // by four tokens spill on Zen 2, and two rows were 4% to 9%
+                // faster there; a Xeon with 32 registers preferred four rows.
+                x86::matmul::<2, 4, PREFETCH_BATCH>(weights, rows, columns, acts, out)
             } else {
-                x86::matmul::<1, 1, PREFETCH_BLOCKS>(weights, rows, columns, acts, out)
+                x86::matmul::<1, 1, PREFETCH_ONE_ROW>(weights, rows, columns, acts, out)
             }
         };
         return Ok(());
@@ -209,12 +217,15 @@ pub fn matmul_variant(
             (1, 1, 0),
             (1, 1, 16),
             (1, 1, 32),
+            (1, 1, 64),
             (2, 1, 16),
             (1, 2, 16),
             (1, 4, 16),
             (1, 8, 16),
             (2, 2, 16),
+            (2, 4, 8),
             (2, 4, 16),
+            (2, 4, 32),
             (2, 8, 16),
             (4, 4, 16),
         );
@@ -640,7 +651,10 @@ mod tests {
             (1, 2, 16),
             (1, 4, 16),
             (1, 8, 16),
+            (1, 1, 64),
+            (2, 4, 8),
             (2, 4, 16),
+            (2, 4, 32),
             (4, 4, 16),
         ] {
             let mut out = vec![0.0f32; rows * tokens];
