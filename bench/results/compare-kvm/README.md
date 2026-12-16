@@ -1,10 +1,73 @@
 # Rabbit and llama.cpp on the same weights, under KVM
 
-Three sessions on the same model, each in its own folder: the first (issue 32)
+Six sessions on the same model, each in its own folder: the first (issue 32)
 compared two different programs; the second (issues 57, 58 and part of 33) runs
 **the same llama.cpp binary on both kernels**, and `rabbit-infer` with two
 threads; the third (issue 59) measures integer activations and batches in
-`rabbit-infer`, alone and together, and repeats the rows of the second.
+`rabbit-infer`, alone and together, and repeats the rows of the second; the
+last three (issue 72), on a third server of the same type, measure the changes
+that followed a profile, back to back on one machine.
+
+## Sessions of 2026-12-16: after the profile (issue 72)
+
+| | |
+|---|---|
+| machine | a third server of the same type (EM-A215R-HDD, Ryzen 5 PRO 3600, 16 GB, Ubuntu 24.04, Linux 6.8.0-146, QEMU 8.2.2), KVM, same guest shape; the three sessions ran on it one after the other |
+| governor | not reported by the host; the disk resynchronisation frozen by hand |
+| `20261216T110357Z/` | commit `e3f9719`: the kernel reads the weights one row at a time with prefetch 16 below four tokens and four rows by four tokens from four tokens on, AVX2 activation quantizer and attention |
+| `20261216T113045Z/` | commit `2e24cb4`: shapes chosen on this Ryzen, one row with prefetch 32 below four tokens and two rows by four tokens from four tokens on |
+| `20261216T121712Z/` | commit `76a0094`: the same code, plus rows with the whole prompt in one batch |
+
+All 175 boots count (55, 55 and 65), all with 64 tokens and all the same ones;
+every `rabbit-i8*` row is checked against llama.cpp. Rabbit calibrated 3593 MHz
+and Linux 3593.248 MHz. Each folder also has `kernels/q8bench.md`: the product of
+`Q8_0` of `rabbit-infer` against the one of ggml on this processor, one thread,
+with the shapes of the kernel that were tried and a cold sweep of 1 GB.
+
+Medians of five, one thread unless it says otherwise (last session):
+
+| config | tokens written / s | prompt tokens read / s | first token, ms |
+|---|---|---|---|
+| `rabbit-infer`, `f32` activations | 51.28 | 57.15 | 1130 |
+| integer activations | 121.47 | 156.29 | 476 |
+| integer, prompt in batches of 16 | 120.89 | 223.19 | 364 |
+| integer, the whole prompt in one batch | 121.13 | 208.34 | 383 |
+| integer, batches of 16, 2 threads | 179.57 | 365.13 | 261 |
+| llama.cpp on Rabbit | 96.19 | 278.56 | 271 |
+| llama.cpp on Rabbit, 2 threads | 148.85 | 511.06 | 176 |
+| llama.cpp on Linux | 93.61 | 277.88 | 265 |
+| llama.cpp on Linux, 2 threads | 145.88 | 504.99 | 185 |
+
+### What it says
+
+* **Writing: `rabbit-infer` is faster than llama.cpp on the same kernel.**
+  1.26x with one thread (121 against 96 tokens per second) and 1.21x with two.
+  This is **one small model** (135M parameters), where the fixed cost per token
+  of llama.cpp weighs more than on a large one; it is not claimed for others.
+* **Reading the prompt: still behind.** 0.80x with batches of 16 and 0.71x with
+  two threads; the first token takes 1.34 and 1.48 times as long. The target of
+  step 1 (within 10%) is reached when writing and **not** when reading.
+* **The whole prompt in one batch was slower** than batches of 16 (208 against
+  223 tokens per second). The idea that the remaining gap is reading the weights
+  several times is refuted. Where the rest goes was not profiled on this
+  processor.
+* **What the changes gave**, same server, same day: the first session here
+  against the second (shapes chosen on the Ryzen) 1.09x writing and 1.04x
+  reading the prompt, with the control rows (`f32`, llama.cpp) within 1%. The
+  third session repeats the second within 1%.
+* **The kernel, again:** the same llama.cpp binary writes 1.01x as fast on Rabbit
+  as on Linux. For reading the prompt with two threads the Linux row read 423 to
+  425 tokens per second in four of the last five sessions and 505 in this one,
+  and 525 in the session of 2026-12-14; Rabbit read 504 to 514 every time. So the
+  advantage seen before is a swing of the Linux row between two values, not a
+  steady difference. It is not claimed and its cause was not looked for.
+* **On this processor** (kernel benchmarks, one thread): one row at a time with
+  prefetch 32 reads 1 GB of weights at 0.73x to 0.76x the time of ggml, four rows
+  at a time at 1.5x; for 16 tokens two rows by four tokens is within 4% to 8% of
+  ggml. A Xeon runner preferred other shapes, so the choice depends on the
+  processor.
+* One model, one prompt, one processor model, two virtual processors on two
+  physical cores.
 
 ## Session of 2026-12-15, second: integer activations and batches
 

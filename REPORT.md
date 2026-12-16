@@ -840,6 +840,47 @@ the cause was not looked for and the figure is not claimed.
 Limits: one model, one prompt, one processor model, two servers of the same
 type, two virtual processors. The remaining gap is issue 72.
 
+## Results: after the profile, on one Ryzen server
+
+Issue 72 started with a profile (`bench/profile`, natively on a shared x86
+runner, so the programs are compared with each other and no figure is a speed).
+Hot, the `Q8_0` product of `rabbit-infer` tied the one of ggml; streaming 1 GB of
+distinct matrices, as a forward pass does, it was 1.9x to 3.7x slower: the block
+of four rows broke the sequential reading of the weights. The fix is one row at a
+time for one to three tokens, with several rows by four tokens from four tokens
+on, an AVX2 activation quantizer and AVX2 scores and weighted values in the
+attention, all with the bits of a scalar order that is checked in the guest. The
+shapes were then chosen on the Ryzen itself, where they differ from the Xeon.
+
+Three sessions on one third server, one after the other, 175 boots, all with the
+same 64 tokens (the data is in `bench/results/compare-kvm/20261216T*`). Medians
+of five, one thread, SmolLM2-135M `Q8_0`:
+
+| | tokens written / s | prompt tokens read / s | first token |
+|---|---|---|---|
+| `rabbit-infer`, `f32` activations | 51.28 | 57.15 | 1130 ms |
+| integer activations, batches of 16 | **120.89** | 223.19 | 364 ms |
+| llama.cpp on Rabbit | 96.19 | **278.56** | 271 ms |
+| llama.cpp on Linux | 93.61 | 277.88 | 265 ms |
+
+| experiment | verdict |
+|---|---|
+| writing, same program on both kernels | tie: Rabbit 1.01x |
+| writing, `rabbit-infer` against llama.cpp, same kernel | **win** for `rabbit-infer`: 1.26x with one thread, 1.21x with two, on a model of 135M parameters |
+| reading the prompt, `rabbit-infer` against llama.cpp, same kernel | **loss**: 0.80x with one thread, 0.71x with two |
+| the whole prompt in one batch against batches of 16 | loss: 0.93x as fast, so reading the weights several times is not the gap |
+| shapes chosen on the Ryzen against the ones from the Xeon | win: 1.09x writing, 1.04x reading the prompt, control rows within 1% |
+
+The earlier note that reading the prompt with two threads was faster on Rabbit is
+withdrawn: the Linux row of that measurement read 423 to 425 tokens per second in
+four of five sessions and 505 in the last, Rabbit 504 to 514 every time, so it is
+a swing of the Linux row.
+
+Limits: one model, small enough for the fixed cost per token of llama.cpp to
+weigh more than it would on a large one; one prompt; one processor model; two
+virtual processors on two physical cores. The remaining gap, reading the prompt,
+is issue 72.
+
 ## A correction: the clock of Rabbit read slow
 
 Under KVM, Rabbit calibrated its time stamp counter at 3525 to 3560 MHz on the

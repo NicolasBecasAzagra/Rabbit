@@ -20,7 +20,7 @@ export const roadmapSteps: RoadmapStep[] = [
       { text: 'Done: llama.cpp itself runs on Rabbit', issues: [57] },
       { text: 'Done: our own program uses every processor', issues: [58] },
       { text: 'Done: integer kernels and a batched prompt', issues: [59] },
-      { text: 'Close the rest of the gap to llama.cpp, profiling first', issues: [72] },
+      { text: 'Close the rest of the gap to llama.cpp: writing is ahead, reading a prompt is behind', issues: [72] },
       { text: 'Measure where the kernel helps and where it does not', issues: [33] },
     ],
   },
