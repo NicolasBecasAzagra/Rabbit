@@ -69,6 +69,10 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
         rows.append((f"rabbit-t{threads}", "rabbit", f'{{"threads": {threads}}}'))
     rows.append(("rabbit-i8", "rabbit", '{"int8": true}'))
     rows.append(("rabbit-i8-b16", "rabbit", f'{{"int8": true, "batch": {BATCH}}}'))
+    # The same row with the clock of every phase on: its serial log keeps the
+    # `INFER profile` lines. Against the row above it shows what the clocks cost.
+    rows.append(("rabbit-i8-b16-profile", "rabbit",
+                 f'{{"int8": true, "batch": {BATCH}, "profile": true}}'))
     if threads > 1:
         rows.append((f"rabbit-i8-b16-t{threads}", "rabbit",
                      f'{{"int8": true, "batch": {BATCH}, "threads": {threads}}}'))

@@ -12,6 +12,7 @@ result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 | `rabbit-tN` | Rabbit | `rabbit-infer` | one per processor | maps and locks the weights |
 | `rabbit-i8` | Rabbit | `rabbit-infer`, integer activations | 1 | as `rabbit` |
 | `rabbit-i8-b16` | Rabbit | `rabbit-infer`, integer activations, prompt in batches of 16 | 1 | as `rabbit` |
+| `rabbit-i8-b16-profile` | Rabbit | `rabbit-i8-b16` with the clock of every phase on; its serial log keeps the `INFER profile` lines | 1 | as `rabbit` |
 | `rabbit-i8-b16-tN` | Rabbit | `rabbit-infer`, the same | one per processor | as `rabbit` |
 | `rabbit-i8-b64`, `rabbit-i8-b64-tN` | Rabbit | `rabbit-infer`, the whole prompt in one batch (64), as llama.cpp reads it | 1, one per processor | as `rabbit` |
 | `llama-t1-mlock` | mainline | llama.cpp | 1 | `mmap+mlock` |
