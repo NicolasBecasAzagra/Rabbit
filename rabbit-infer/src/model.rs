@@ -467,13 +467,12 @@ impl<'a> Tensor<'a> {
         let (row_bytes, block_bytes) = quantized_layout(self.dtype(), columns)?;
         let blocks = columns / quantized_block_elements(self.dtype());
         let offsets = scale_offsets(self.dtype());
-        let mut half = [0u8; 2];
         for row in 0..self.shape()[0] {
             for block in 0..blocks {
                 for scale in offsets {
                     let offset = self.file_offset + row * row_bytes + block * block_bytes + scale;
-                    self.mapping.copy_bytes(offset, &mut half)?;
-                    if !quant::scale_is_finite(u16::from_le_bytes(half)) {
+                    // `bind` checked that the tensor lies inside the file.
+                    if !quant::scale_is_finite(self.mapping.u16_at(offset)) {
                         return Err(Error::new(format!(
                             "model: tensor {} has a non-finite scale in row {row} block {block}",
                             self.name
@@ -975,6 +974,7 @@ impl<'a> Model<'a> {
                     kv_dim,
                     dims.ffn,
                     dims.vocab,
+                    dims.head_dim,
                     self.profile,
                 )?)
             } else {
