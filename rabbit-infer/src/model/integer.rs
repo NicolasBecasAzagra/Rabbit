@@ -17,7 +17,7 @@ use super::{
     Pool, Result, Session, Tensor,
 };
 use crate::attn;
-use crate::math::{rms_norm, rope, silu, softmax};
+use crate::math::{rms_norm, rope_angles, rope_with, silu, softmax};
 use crate::matvec;
 use crate::q8int::{self, Activation};
 
@@ -89,6 +89,10 @@ pub(super) struct Scratch {
     projected: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
+    /// Sine and cosine of the rotary angles of each token of the batch, as
+    /// `[token][frequency]`, for every layer of one pass.
+    rope_sin: Vec<f32>,
+    rope_cos: Vec<f32>,
     /// `None` unless the model asked for a profile.
     clock: Option<Clock>,
 }
@@ -130,6 +134,7 @@ impl Scratch {
         Some(report)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         batch: usize,
         hidden: usize,
@@ -137,6 +142,7 @@ impl Scratch {
         kv_dim: usize,
         ffn: usize,
         vocab: usize,
+        head_dim: usize,
         profile: bool,
     ) -> Result<Self> {
         let slots = |columns: usize| -> Result<Vec<Activation>> {
@@ -158,6 +164,8 @@ impl Scratch {
             projected: vec![0.0; batch * hidden],
             gate: vec![0.0; batch * ffn],
             up: vec![0.0; batch * ffn],
+            rope_sin: vec![0.0; batch * (head_dim / 2)],
+            rope_cos: vec![0.0; batch * (head_dim / 2)],
             clock: profile.then(|| Clock {
                 nanos: [0; PHASE_NAMES.len()],
                 transposed: 0,
@@ -304,6 +312,25 @@ impl Session<'_> {
             model.embed.read_row(*token as usize, x)?;
         }
         lap(&mut s.clock, Phase::Embed);
+
+        // The angles depend on the position only: one table serves the heads
+        // of every layer.
+        let half = dims.head_dim / 2;
+        if dims.head_dim == 0 || dims.head_dim % 2 != 0 {
+            return Err(Error::new(
+                "math: RoPE needs an even, non-zero head dimension",
+            ));
+        }
+        for token in 0..count {
+            rope_angles(
+                first + token,
+                dims.rope_theta,
+                dims.head_dim,
+                &mut s.rope_sin[token * half..(token + 1) * half],
+                &mut s.rope_cos[token * half..(token + 1) * half],
+            );
+        }
+        lap(&mut s.clock, Phase::RopeCache);
 
         for (index, layer) in model.layers.iter().enumerate() {
             self.attention_block(s, layer, index, first, count, cache_stride, &mut clock)?;
@@ -484,11 +511,14 @@ impl Session<'_> {
             if let Some(weight) = &layer.k_norm {
                 norm_heads(weight, k, dims, &mut self.norm_weight, &mut self.norm)?;
             }
+            let half = dims.head_dim / 2;
+            let sin = &s.rope_sin[token * half..(token + 1) * half];
+            let cos = &s.rope_cos[token * half..(token + 1) * half];
             for head in q.chunks_exact_mut(dims.head_dim) {
-                rope(head, position, dims.rope_theta, dims.rope_interleaved)?;
+                rope_with(head, sin, cos, dims.rope_interleaved);
             }
             for head in k.chunks_exact_mut(dims.head_dim) {
-                rope(head, position, dims.rope_theta, dims.rope_interleaved)?;
+                rope_with(head, sin, cos, dims.rope_interleaved);
             }
             let base = layer_base + position * kv_dim;
             self.keys[base..base + kv_dim].copy_from_slice(k);
