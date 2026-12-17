@@ -16,7 +16,11 @@
 //! prints `VM FILE SKIP no-initramfs`. With a file of at least 6 MiB at
 //! `/large` it checks that a mapping of it with large pages keeps its content
 //! when pages of it are cut out and when it is mapped again, and prints
-//! `VM LARGE OK`; without one it prints `VM LARGE SKIP no-file`.
+//! `VM LARGE OK`; without one it prints `VM LARGE SKIP no-file`. In a boot with
+//! an initramfs it also checks that `read` into a read only file mapping fails
+//! with `EFAULT` and leaves the file as it was, and prints `VM READONLY OK`; a
+//! check that fails prints `VM READONLY FAIL` and the reason and exits 1, and a
+//! boot without an initramfs prints `VM READONLY SKIP no-initramfs`.
 //!
 //! Then it checks the private system call that installs
 //! a capability policy: garbage is refused, a valid policy is accepted once,
@@ -48,6 +52,7 @@ use rabbit_policy::{Capabilities, Capability, Endpoint, Policy, Protocol, MAX_EN
 
 /// The private system call of Rabbit that installs the policy.
 const SYS_RABBIT_POLICY: i64 = 500;
+const SYS_READ: i64 = 0;
 const SYS_OPENAT: i64 = 257;
 const SYS_SYNC: i64 = 162;
 const SYS_SOCKET: i64 = 41;
@@ -70,6 +75,8 @@ const THREAD_STACK: usize = 16 * PAGE;
 /// `EPERM`, negated as the kernel returns it.
 const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
+/// `EFAULT`, negated as the kernel returns it.
+const EFAULT: i64 = -14;
 /// `EACCES`, negated as the kernel returns it.
 const EACCES: i64 = -13;
 /// `EROFS`, negated as the kernel returns it.
@@ -389,6 +396,50 @@ fn large_file_mapping() -> Option<bool> {
         .read_to_end(&mut again)
         .ok()?;
     (again == bytes).then_some(true)
+}
+
+/// `read` into a page of a read only file mapping fails with `EFAULT` and does
+/// not write to the page, so the file keeps its bytes. It needs a file, so a boot
+/// with no initramfs does not run it and gets `Ok(false)`.
+fn readonly_mapping() -> Result<bool, &'static str> {
+    let mut file = match std::fs::File::open("/init") {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("open"),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| "read")?;
+    let expected = bytes.get(..PAGE).ok_or("short")?;
+    (expected.iter().any(|byte| *byte != 0))
+        .then_some(())
+        .ok_or("zeros")?;
+    let descriptor = file.as_raw_fd() as usize;
+    // SAFETY: the call takes no pointer.
+    let base = unsafe { syscall(SYS_MMAP, [0, PAGE, PROT_READ, MAP_PRIVATE, descriptor, 0]) };
+    let base = usize::try_from(base).map_err(|_| "map")?;
+    // Read once, so that the page is present and `read` does not fault it in.
+    (0..PAGE)
+        .all(|index| byte(base + index) == expected[index])
+        .then_some(())
+        .ok_or("shows")?;
+
+    // A second descriptor, at the start of the same file.
+    let source = std::fs::File::open("/init").map_err(|_| "reopen")?;
+    // SAFETY: the call writes at most `PAGE` bytes at `base`, which is mapped
+    // for that long; the kernel must refuse to write to it, as it is read only.
+    let result = unsafe { syscall(SYS_READ, [source.as_raw_fd() as usize, base, PAGE, 0, 0, 0]) };
+    let shown = (0..PAGE).all(|index| byte(base + index) == expected[index]);
+    (memory(SYS_MUNMAP, base, PAGE, 0) == 0)
+        .then_some(())
+        .ok_or("unmap")?;
+    (result == EFAULT).then_some(()).ok_or("read-not-efault")?;
+    shown.then_some(()).ok_or("mapping-changed")?;
+
+    let mut again = Vec::new();
+    std::fs::File::open("/init")
+        .and_then(|mut file| file.read_to_end(&mut again))
+        .map_err(|_| "reread")?;
+    (again == bytes).then_some(true).ok_or("file-changed")
 }
 
 /// Install the policy encoded in `bytes`.
@@ -984,6 +1035,15 @@ fn main() {
         Some(false) => println!("VM LARGE SKIP no-file"),
         None => {
             println!("VM FAIL large");
+            std::process::exit(1);
+        }
+    }
+
+    match readonly_mapping() {
+        Ok(true) => println!("VM READONLY OK"),
+        Ok(false) => println!("VM READONLY SKIP no-initramfs"),
+        Err(reason) => {
+            println!("VM READONLY FAIL {reason}");
             std::process::exit(1);
         }
     }
