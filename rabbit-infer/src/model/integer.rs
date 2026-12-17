@@ -17,9 +17,10 @@ use super::{
     Pool, Result, Session, Tensor,
 };
 use crate::attn;
-use crate::math::{rms_norm, rope_angles, rope_with, silu, softmax};
+use crate::math::{rms_norm, rope_angles, rope_with, softmax};
 use crate::matvec;
 use crate::q8int::{self, Activation};
+use crate::vexp;
 
 /// Most tokens of a batch.
 pub(super) const MAX_BATCH: usize = 256;
@@ -372,9 +373,9 @@ impl Session<'_> {
                 )
             })?;
             lap(&mut s.clock, Phase::ProductsGateUp);
-            for (gate, up) in s.gate[..count * ffn].iter_mut().zip(&s.up) {
-                *gate = silu(*gate) * up;
-            }
+            // The activation of `llama.cpp` for its AVX2 build, the bits of
+            // `ggml_vec_swiglu_f32`, on the scalar model or the vector kernel.
+            vexp::silu_mul(&mut s.gate[..count * ffn], &s.up[..count * ffn]);
             lap(&mut s.clock, Phase::Silu);
             quantize_all(&mut s.act_ffn, &s.gate[..count * ffn], ffn)?;
             lap(&mut s.clock, Phase::Quantize);

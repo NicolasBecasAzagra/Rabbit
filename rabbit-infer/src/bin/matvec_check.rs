@@ -10,6 +10,7 @@
 //! MATVEC q8 path=<name> shapes=<n> bit_exact=<true|false>
 //! MATVEC q8int path=<name> shapes=<n> bit_exact=<true|false>
 //! MATVEC attn shapes=<n> bit_exact=<true|false>
+//! MATVEC silu shapes=<n> bit_exact=<true|false>
 //! MATVEC q4 path=<name> shapes=<n> bit_exact=<true|false>
 //! ```
 //!
@@ -304,6 +305,35 @@ fn check_attention() -> (usize, bool) {
             weighted_scalar(&weights, &keys, start, stride, &mut sum_slow);
             shapes += 1;
             exact &= bits(&fast) == bits(&slow) && bits(&sum_fast) == bits(&sum_slow);
+        }
+    }
+    (shapes, exact)
+}
+
+/// The SiLU of the feed forward block: the AVX2 kernel against the scalar model
+/// of `ggml_v_expf`, over every region of the routine. The number of lengths
+/// checked and whether the bits were equal.
+fn check_silu() -> (usize, bool) {
+    use rabbit_infer::vexp::{silu_mul, silu_mul_model};
+    let mut stream = Stream(0x00c0_ffee_f00d_0006);
+    let mut shapes = 0;
+    let mut exact = true;
+    for length in [1usize, 7, 8, 9, 64, 1536, 6147] {
+        for scale in [0.5f32, 4.0, 60.0, 130.0] {
+            let gate: Vec<f32> = input(&mut stream, length, true)
+                .iter()
+                .map(|value| value * scale)
+                .collect();
+            let up = input(&mut stream, length, false);
+            let mut fast = gate.clone();
+            let mut slow = gate;
+            silu_mul(&mut fast, &up);
+            silu_mul_model(&mut slow, &up);
+            shapes += 1;
+            exact &= fast
+                .iter()
+                .zip(&slow)
+                .all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
         }
     }
     (shapes, exact)
@@ -787,6 +817,9 @@ fn main() {
     }
     let (shapes, exact) = check_attention();
     println!("MATVEC attn shapes={shapes} bit_exact={exact}");
+    all &= exact;
+    let (shapes, exact) = check_silu();
+    println!("MATVEC silu shapes={shapes} bit_exact={exact}");
     all &= exact;
     #[cfg(target_os = "linux")]
     {

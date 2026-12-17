@@ -120,6 +120,7 @@ pub mod safetensors;
 pub mod sha256;
 pub mod synthetic;
 pub mod tensor_verify;
+pub mod vexp;
 pub mod vocab;
 
 #[cfg(target_os = "linux")]
