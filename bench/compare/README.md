@@ -12,6 +12,9 @@ result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 | `rabbit-tN` | Rabbit | `rabbit-infer` | one per processor | maps and locks the weights |
 | `rabbit-i8` | Rabbit | `rabbit-infer`, integer activations | 1 | as `rabbit` |
 | `rabbit-i8-b16` | Rabbit | `rabbit-infer`, integer activations, prompt in batches of 16 | 1 | as `rabbit` |
+| `rabbit-i8-b16-nopin` | Rabbit | `rabbit-i8-b16` with no pin of the weights: the first token pays for the page faults (a cold start, issue 33) | 1 | maps, does not lock |
+| `rabbit-i8-b16-4k` | Rabbit | `rabbit-i8-b16` with the weights on 4 KiB pages, no large pages (issue 33) | 1 | as `rabbit` |
+| `rabbit-i8-b16-k42`, `-k43`, `-k41` | Rabbit | `rabbit-i8-b16` with the Q8_0 kernel of four rows with the scales converted together, by two, three and one token (issue 72); the default is two rows by four | 1 | as `rabbit` |
 | `rabbit-i8-b16-profile` | Rabbit | `rabbit-i8-b16` with the clock of every phase on; its serial log keeps the `INFER profile` lines | 1 | as `rabbit` |
 | `rabbit-i8-b16-tN` | Rabbit | `rabbit-infer`, the same | one per processor | as `rabbit` |
 | `rabbit-i8-b64`, `rabbit-i8-b64-tN` | Rabbit | `rabbit-infer`, the whole prompt in one batch (64), as llama.cpp reads it | 1, one per processor | as `rabbit` |
@@ -137,3 +140,23 @@ reports zeros.
 
 The workflow `bench-compare.yml` runs both sides under TCG with the synthetic
 model and the kernel of the runner. Its numbers are not a speed.
+
+## The session for step 1 (issues 33 and 72)
+
+One session on a Ryzen server answers what is left of step 1. Every Rabbit row
+writes the tokens of llama.cpp; a row that does not is not counted. What to read in
+`table.md`, `runs.csv` and the serial logs:
+
+| question | where |
+|---|---|
+| Reading the prompt against llama.cpp on the same kernel, and writing | `prefill_tps` and `decode_tps` of `rabbit-i8-b16` against `rabbit-llama-t1-mlock` |
+| Which shape of the Q8_0 kernel is the fastest from end to end | `prefill_tps` of `rabbit-i8-b16`, `-k42`, `-k43` and `-k41`; and `kernels/q8bench.md`, which tries the shapes hot and cold on the product alone |
+| Where the rest of the prompt time goes | the `INFER profile` lines of `rabbit-i8-b16-profile` (`bench/profile/tables.py`) |
+| First token from a cold start | `first_ms` of `rabbit-i8-b16-nopin` against `rabbit-i8-b16`, and `file_faults` |
+| Large pages | `prefill_tps`, `decode_tps` and `file_faults` of `rabbit-i8-b16-4k` against `rabbit-i8-b16`; `file_large_pages` and `file_in_place` say how many were large and mapped in place |
+| Weights without a copy | `copy_bytes` of every Rabbit row: zero means every weight was read in place |
+| Jitter of the decoding thread | `decode_p50_ms`, `decode_p99_ms` and `decode_max_ms` |
+
+Idle power needs a physical machine and is not measured here. The default of the
+kernel is changed only from this table, and the figures are quoted with the host
+they come from.
