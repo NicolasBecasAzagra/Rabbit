@@ -55,23 +55,27 @@ const PREFETCH_BATCH: usize = 16;
 /// The shape the AVX2 kernel takes for four tokens or more: 0 is two rows by
 /// four tokens (the default until 2026-12-17), 1 to 3 are four rows by two, three
 /// and one token with the scales of the four rows converted together, and 4 and 5
-/// are three rows by two and by four tokens. Every shape has the bits of
+/// are three rows by two and by four tokens, and 6 and 7 are the four-row kernel
+/// by two and three tokens over a panel of the four rows made once. Every shape has
+/// the bits of
 /// [`matmul_scalar`], so the choice is a matter of speed on a processor.
 ///
-/// The default is 1, four rows by two tokens: on the Ryzen 5 PRO 3600, with the
-/// whole prompt in one batch, it read the prompt 5.4% faster than the shape 0 and
-/// was the fastest of the six in a sweep of three batches (16, 32 and 64) by four
-/// shapes (`bench/results/compare-kvm/`, sweep of 2026-12-17).
-pub const DEFAULT_BATCH_SHAPE: usize = 1;
+/// The default is 6, the panel of four rows by two tokens: the rows of a group
+/// are packed once (bytes, magnitudes and one broadcast scale per row) so the
+/// inner loop does one multiply per product, and the result is written in token
+/// order. On the Ryzen 5 PRO 3600, with the whole prompt in one batch, it read
+/// the prompt 3.5% faster than llama.cpp on the same kernel, where the shape 1 was
+/// 5% slower (`bench/results/compare-kvm/`, sessions of 2026-12-17).
+pub const DEFAULT_BATCH_SHAPE: usize = 6;
 
 static BATCH_SHAPE: AtomicUsize = AtomicUsize::new(DEFAULT_BATCH_SHAPE);
 
 /// Choose the shape of the batch kernel, see [`BATCH_SHAPE`]. Refuses a code
 /// that is not one of them.
 pub fn set_batch_shape(code: usize) -> Result<()> {
-    if code > 5 {
+    if code > 7 {
         return Err(Error::new(format!(
-            "q8int: kernel shape {code} is not one of 0 to 5"
+            "q8int: kernel shape {code} is not one of 0 to 7"
         )));
     }
     BATCH_SHAPE.store(code, Ordering::Relaxed);
@@ -79,10 +83,41 @@ pub fn set_batch_shape(code: usize) -> Result<()> {
 }
 
 /// An activation vector in blocks of 32 signed bytes with one scale each.
-#[derive(Clone, Debug)]
+///
+/// The bytes start on a 64 byte boundary, so that the 32 byte load of a block
+/// never straddles two cache lines (the loads of the weights, whose blocks are
+/// 34 bytes long, cannot be aligned).
 pub struct Activation {
     quants: Vec<i8>,
+    /// Where the bytes start in `quants`, a multiple of the alignment.
+    start: usize,
+    columns: usize,
     scales: Vec<f32>,
+}
+
+/// The alignment of the bytes of an activation.
+const ACTIVATION_ALIGN: usize = 64;
+
+impl core::fmt::Debug for Activation {
+    /// The bytes and the scales, not where in the allocation the bytes start: two
+    /// activations with the same content print the same.
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Activation")
+            .field("quants", &self.bytes())
+            .field("scales", &self.scales)
+            .finish()
+    }
+}
+
+impl Clone for Activation {
+    fn clone(&self) -> Self {
+        // A copy of the vector would have another alignment: copy the bytes.
+        let mut copy = Self::alloc(self.columns);
+        copy.bytes_mut().copy_from_slice(self.bytes());
+        copy.scales.copy_from_slice(&self.scales);
+        copy
+    }
 }
 
 impl Activation {
@@ -93,26 +128,44 @@ impl Activation {
                 "q8int: {columns} columns is not a multiple of the {BLOCK} weight block"
             )));
         }
-        Ok(Self {
-            quants: vec![0; columns],
+        Ok(Self::alloc(columns))
+    }
+
+    fn alloc(columns: usize) -> Self {
+        let quants = vec![0i8; columns + ACTIVATION_ALIGN];
+        let start = quants.as_ptr().align_offset(ACTIVATION_ALIGN);
+        Self {
+            quants,
+            start,
+            columns,
             scales: vec![0.0; columns / BLOCK],
-        })
+        }
+    }
+
+    /// The quantized bytes.
+    fn bytes(&self) -> &[i8] {
+        &self.quants[self.start..self.start + self.columns]
+    }
+
+    fn bytes_mut(&mut self) -> &mut [i8] {
+        &mut self.quants[self.start..self.start + self.columns]
     }
 
     /// The number of values.
     pub fn columns(&self) -> usize {
-        self.quants.len()
+        self.columns
     }
 
     /// Quantize `input`, which has [`Self::columns`] values.
     pub fn quantize(&mut self, input: &[f32]) -> Result<()> {
-        if input.len() != self.quants.len() {
+        if input.len() != self.columns {
             return Err(Error::new("q8int: the activation length disagrees"));
         }
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
+            let (start, end) = (self.start, self.start + self.columns);
             // SAFETY: `avx2` was just detected and the lengths were checked.
-            unsafe { x86::quantize(input, &mut self.quants, &mut self.scales) };
+            unsafe { x86::quantize(input, &mut self.quants[start..end], &mut self.scales) };
             return Ok(());
         }
         self.quantize_scalar(input)
@@ -120,14 +173,20 @@ impl Activation {
 
     /// [`Self::quantize`] one value at a time, which defines the result.
     pub fn quantize_scalar(&mut self, input: &[f32]) -> Result<()> {
-        if input.len() != self.quants.len() {
+        if input.len() != self.columns {
             return Err(Error::new("q8int: the activation length disagrees"));
         }
+        let (start, end) = (self.start, self.start + self.columns);
         for ((block, quants), scale) in input
             .as_chunks::<BLOCK>()
             .0
             .iter()
-            .zip(self.quants.as_chunks_mut::<BLOCK>().0.iter_mut())
+            .zip(
+                self.quants[start..end]
+                    .as_chunks_mut::<BLOCK>()
+                    .0
+                    .iter_mut(),
+            )
             .zip(self.scales.iter_mut())
         {
             let largest = block
@@ -207,6 +266,8 @@ pub fn matmul_with(
                     3 => x86::matmul_scaled::<1, PREFETCH_BATCH>(weights, rows, columns, acts, out),
                     4 => x86::matmul::<3, 2, PREFETCH_BATCH>(weights, rows, columns, acts, out),
                     5 => x86::matmul::<3, 4, PREFETCH_BATCH>(weights, rows, columns, acts, out),
+                    6 => x86::matmul_panel::<2, PREFETCH_BATCH>(weights, rows, columns, acts, out),
+                    7 => x86::matmul_panel::<3, PREFETCH_BATCH>(weights, rows, columns, acts, out),
                     _ => x86::matmul::<2, 4, PREFETCH_BATCH>(weights, rows, columns, acts, out),
                 }
             } else {
@@ -299,6 +360,51 @@ pub fn matmul(
     matmul_with(crate::matvec::active(), weights, rows, columns, acts, out)
 }
 
+/// The product with the results in the order the next layer reads them:
+/// `out[token * rows + row]` is the dot product of the row with the activation of
+/// the token (the [`matmul`] result transposed). Every value has the bits of
+/// [`matmul_scalar`]. With the panel kernel (shape 6) the results are written
+/// there directly; any other kernel makes the plain result and puts it in order.
+pub fn matmul_transposed(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    acts: &[Activation],
+    out: &mut [f32],
+) -> Result<()> {
+    validate(weights, rows, columns, acts, out)?;
+    #[cfg(target_arch = "x86_64")]
+    if acts.len() >= BATCH_TOKENS
+        && BATCH_SHAPE.load(Ordering::Relaxed) == 6
+        && crate::matvec::select(crate::matvec::active()) == Path::Avx2
+        && std::is_x86_feature_detected!("f16c")
+    {
+        // SAFETY: `select` only returns this path when the processor reports
+        // `avx2` and `fma`, `f16c` was just checked, `validate` checked the
+        // lengths, and `out` holds `rows * tokens` values, which is every index
+        // of the strides.
+        unsafe {
+            x86::matmul_panel_strided::<2, PREFETCH_BATCH>(
+                weights,
+                rows,
+                columns,
+                acts,
+                out,
+                (1, rows),
+            );
+        }
+        return Ok(());
+    }
+    let mut plain = vec![0.0f32; rows * acts.len()];
+    matmul(weights, rows, columns, acts, &mut plain)?;
+    for row in 0..rows {
+        for token in 0..acts.len() {
+            out[token * rows + row] = plain[row * acts.len() + token];
+        }
+    }
+    Ok(())
+}
+
 /// The scalar kernel, which defines the order of the operations.
 pub fn matmul_scalar(
     weights: &[u8],
@@ -329,7 +435,7 @@ fn matmul_scalar_unchecked(
                     half_to_f32(u16::from_le_bytes([weights[offset], weights[offset + 1]]));
                 let scale = weight_scale * act.scales[block];
                 let bytes = &weights[offset + SCALE_BYTES..offset + Q8_BLOCK_BYTES];
-                let other = &act.quants[block * BLOCK..(block + 1) * BLOCK];
+                let other = &act.bytes()[block * BLOCK..(block + 1) * BLOCK];
                 for (j, slot) in lane.iter_mut().enumerate() {
                     let group: i32 = (4 * j..4 * j + 4)
                         .map(|k| i32::from(bytes[k] as i8) * i32::from(other[k]))
@@ -345,6 +451,10 @@ fn matmul_scalar_unchecked(
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::{f32_to_half, half_to_f32, Activation, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
+    use core::arch::x86_64::{
+        __m128, _mm256_broadcast_ss, _mm256_broadcastss_ps, _mm256_storeu_ps, _mm_hadd_ps,
+        _mm_shuffle_ps, _mm_storeu_ps,
+    };
     use core::arch::x86_64::{
         __m256, __m256i, _mm256_andnot_ps, _mm256_castps128_ps256, _mm256_castps256_ps128,
         _mm256_cvtepi32_ps, _mm256_cvtps_epi32, _mm256_extractf128_ps, _mm256_fmadd_ps,
@@ -419,6 +529,23 @@ mod x86 {
         }
     }
 
+    /// The sums of four accumulators, in the order of `reduce8` for each (lanes
+    /// `l0..l7`: `((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))`), as one
+    /// vector: element `r` is the sum of `lane[r]`.
+    #[inline(always)]
+    unsafe fn hsum4(lane: &[__m256; 4]) -> __m128 {
+        // SAFETY: only register operations; the caller has `avx2`.
+        unsafe {
+            let fold = |lane: __m256| {
+                let sum = _mm_add_ps(_mm256_extractf128_ps(lane, 1), _mm256_castps256_ps128(lane));
+                _mm_add_ps(sum, _mm_movehl_ps(sum, sum))
+            };
+            let low = _mm_hadd_ps(fold(lane[0]), fold(lane[1]));
+            let high = _mm_hadd_ps(fold(lane[2]), fold(lane[3]));
+            _mm_shuffle_ps::<0b10_00_10_00>(low, high)
+        }
+    }
+
     /// The scale at the start of the block at `block`, which is a binary16.
     #[inline(always)]
     unsafe fn weight_scale(block: *const u8) -> f32 {
@@ -453,15 +580,19 @@ mod x86 {
         unsafe {
             let ones = _mm256_set1_epi16(1);
             let mut lane = [[_mm256_setzero_ps(); TOKENS]; ROWS];
+            // The bytes and the scales of the tokens, found once and not by
+            // indexing the slices on every block.
+            let act_bytes: [*const i8; TOKENS] =
+                core::array::from_fn(|token| acts[first_token + token].bytes().as_ptr());
+            let act_scales: [*const f32; TOKENS] =
+                core::array::from_fn(|token| acts[first_token + token].scales.as_ptr());
             for block in 0..blocks {
                 let mut other = [_mm256_setzero_si256(); TOKENS];
                 let mut other_scale = [0.0f32; TOKENS];
                 for token in 0..TOKENS {
-                    let act = &acts[first_token + token];
-                    other[token] = _mm256_loadu_si256(
-                        act.quants.as_ptr().add(block * BLOCK) as *const __m256i
-                    );
-                    other_scale[token] = act.scales[block];
+                    other[token] =
+                        _mm256_loadu_si256(act_bytes[token].add(block * BLOCK) as *const __m256i);
+                    other_scale[token] = *act_scales[token].add(block);
                 }
                 for (index, lane) in lane.iter_mut().enumerate() {
                     let start = weights
@@ -520,6 +651,10 @@ mod x86 {
         unsafe {
             let ones = _mm256_set1_epi16(1);
             let mut lane = [[_mm256_setzero_ps(); 4]; TOKENS];
+            let act_bytes: [*const i8; TOKENS] =
+                core::array::from_fn(|token| acts[first_token + token].bytes().as_ptr());
+            let act_scales: [*const f32; TOKENS] =
+                core::array::from_fn(|token| acts[first_token + token].scales.as_ptr());
             let base = weights.as_ptr().add(first * blocks * Q8_BLOCK_BYTES);
             let row_bytes = blocks * Q8_BLOCK_BYTES;
             for block in 0..blocks {
@@ -554,12 +689,12 @@ mod x86 {
                     _mm256_sign_epi8(bytes[3], bytes[3]),
                 ];
                 for token in 0..TOKENS {
-                    let act = &acts[first_token + token];
-                    let other = _mm256_loadu_si256(
-                        act.quants.as_ptr().add(block * BLOCK) as *const __m256i
-                    );
-                    let product =
-                        _mm256_castps128_ps256(_mm_mul_ps(scales, _mm_set1_ps(act.scales[block])));
+                    let other =
+                        _mm256_loadu_si256(act_bytes[token].add(block * BLOCK) as *const __m256i);
+                    let product = _mm256_castps128_ps256(_mm_mul_ps(
+                        scales,
+                        _mm_set1_ps(*act_scales[token].add(block)),
+                    ));
                     let product = _mm256_permute2f128_ps::<0>(product, product);
                     let both = [
                         _mm256_shuffle_ps::<0x00>(product, product),
@@ -578,6 +713,323 @@ mod x86 {
             for (token, lanes) in lane.iter().enumerate() {
                 for (row, lane) in lanes.iter().enumerate() {
                     out[(first + row) * stride + first_token + token] = hsum(*lane);
+                }
+            }
+        }
+    }
+
+    /// Bytes of one block of a panel of four rows: the 32 bytes of each row, their
+    /// magnitudes (`sign(a, a)`) and the scale of each row as `f32` in all eight
+    /// lanes of a vector, on 32 byte boundaries.
+    const PANEL_BLOCK: usize = 384;
+
+    /// Most blocks of a row that a panel holds, so that it stays in the L1 cache
+    /// (48 blocks of 384 bytes are 18 KiB).
+    pub(super) const PANEL_MAX_BLOCKS: usize = 48;
+
+    /// Put the four rows from `first` in the panel: what [`tile_scaled`] works out
+    /// again for every tile (the scales of the four rows converted together and
+    /// the magnitude of each row) is done once for all the tokens, and the bytes
+    /// of the weights, whose blocks of 34 bytes straddle cache lines, are read
+    /// from aligned memory by every tile after it.
+    ///
+    /// # Safety
+    ///
+    /// As [`tile_scaled`]; `panel` is 32 byte aligned with room for the blocks of
+    /// `chunk` ([`PANEL_BLOCK`] bytes each), which lie inside the rows.
+    #[inline(always)]
+    unsafe fn pack_panel<const PREFETCH: usize>(
+        weights: &[u8],
+        first: usize,
+        blocks: usize,
+        chunk: core::ops::Range<usize>,
+        panel: *mut u8,
+    ) {
+        // SAFETY: see above.
+        unsafe {
+            let row_bytes = blocks * Q8_BLOCK_BYTES;
+            let base = weights.as_ptr().add(first * row_bytes);
+            for (slot, block) in chunk.enumerate() {
+                let at = block * Q8_BLOCK_BYTES;
+                let p = [
+                    base.add(at),
+                    base.add(row_bytes + at),
+                    base.add(2 * row_bytes + at),
+                    base.add(3 * row_bytes + at),
+                ];
+                if PREFETCH > 0 {
+                    for row in p {
+                        _mm_prefetch::<_MM_HINT_T0>(
+                            row.wrapping_add(PREFETCH * Q8_BLOCK_BYTES) as *const i8
+                        );
+                    }
+                }
+                let half = |row: *const u8| u64::from(u16::from_le_bytes([*row, *row.add(1)]));
+                let delta =
+                    (half(p[3]) << 48) | (half(p[2]) << 32) | (half(p[1]) << 16) | half(p[0]);
+                let at = panel.add(slot * PANEL_BLOCK);
+                let scales = _mm_cvtph_ps(_mm_set_epi64x(0, delta as i64));
+                _mm256_storeu_ps(at.add(256) as *mut f32, _mm256_broadcastss_ps(scales));
+                _mm256_storeu_ps(
+                    at.add(288) as *mut f32,
+                    _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(scales, scales)),
+                );
+                _mm256_storeu_ps(
+                    at.add(320) as *mut f32,
+                    _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(scales, scales)),
+                );
+                _mm256_storeu_ps(
+                    at.add(352) as *mut f32,
+                    _mm256_broadcastss_ps(_mm_shuffle_ps::<0xff>(scales, scales)),
+                );
+                for (row, p) in p.into_iter().enumerate() {
+                    let bytes = _mm256_loadu_si256(p.add(SCALE_BYTES) as *const __m256i);
+                    _mm256_storeu_si256(at.add(32 * row) as *mut __m256i, bytes);
+                    _mm256_storeu_si256(
+                        at.add(128 + 32 * row) as *mut __m256i,
+                        _mm256_sign_epi8(bytes, bytes),
+                    );
+                }
+            }
+        }
+    }
+
+    /// [`tile_scaled`] over a panel made by [`pack_panel`]: the same arithmetic
+    /// with the same bits.
+    ///
+    /// # Safety
+    ///
+    /// As [`tile_scaled`].
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tile_panel<const TOKENS: usize>(
+        panel: *const u8,
+        chunk: core::ops::Range<usize>,
+        total_blocks: usize,
+        first: usize,
+        acts: &[Activation],
+        first_token: usize,
+        carried: &mut [f32],
+        out: &mut [f32],
+        strides: (usize, usize),
+    ) {
+        // SAFETY: see above.
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            let mut lane = [[_mm256_setzero_ps(); 4]; TOKENS];
+            // The lanes of a row that is longer than a panel go on from where the
+            // chunk before left them, in the same order of blocks as the scalar
+            // kernel.
+            let carry = |token: usize, row: usize| (first_token + token) * 32 + row * 8;
+            if chunk.start != 0 {
+                for (token, lanes) in lane.iter_mut().enumerate() {
+                    for (row, lane) in lanes.iter_mut().enumerate() {
+                        *lane = _mm256_loadu_ps(carried.as_ptr().add(carry(token, row)));
+                    }
+                }
+            }
+            let act_bytes: [*const i8; TOKENS] =
+                core::array::from_fn(|token| acts[first_token + token].bytes().as_ptr());
+            let act_scales: [*const f32; TOKENS] =
+                core::array::from_fn(|token| acts[first_token + token].scales.as_ptr());
+            for (slot, block) in chunk.clone().enumerate() {
+                let at = panel.add(slot * PANEL_BLOCK);
+                let scales = [
+                    _mm256_loadu_ps(at.add(256) as *const f32),
+                    _mm256_loadu_ps(at.add(288) as *const f32),
+                    _mm256_loadu_ps(at.add(320) as *const f32),
+                    _mm256_loadu_ps(at.add(352) as *const f32),
+                ];
+                let bytes = [
+                    _mm256_loadu_si256(at as *const __m256i),
+                    _mm256_loadu_si256(at.add(32) as *const __m256i),
+                    _mm256_loadu_si256(at.add(64) as *const __m256i),
+                    _mm256_loadu_si256(at.add(96) as *const __m256i),
+                ];
+                let magnitude = [
+                    _mm256_loadu_si256(at.add(128) as *const __m256i),
+                    _mm256_loadu_si256(at.add(160) as *const __m256i),
+                    _mm256_loadu_si256(at.add(192) as *const __m256i),
+                    _mm256_loadu_si256(at.add(224) as *const __m256i),
+                ];
+                for token in 0..TOKENS {
+                    let other =
+                        _mm256_loadu_si256(act_bytes[token].add(block * BLOCK) as *const __m256i);
+                    let other_scale = _mm256_broadcast_ss(&*act_scales[token].add(block));
+                    for row in 0..4 {
+                        let signed = _mm256_sign_epi8(other, bytes[row]);
+                        let pairs = _mm256_maddubs_epi16(magnitude[row], signed);
+                        let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, pairs));
+                        // The scale of the product is the `f32` product of the
+                        // two scales, as in the scalar order.
+                        let both = _mm256_mul_ps(scales[row], other_scale);
+                        lane[token][row] = _mm256_fmadd_ps(both, sums, lane[token][row]);
+                    }
+                }
+            }
+            if chunk.end != total_blocks {
+                for (token, lanes) in lane.iter().enumerate() {
+                    for (row, lane) in lanes.iter().enumerate() {
+                        _mm256_storeu_ps(carried.as_mut_ptr().add(carry(token, row)), *lane);
+                    }
+                }
+                return;
+            }
+            for (token, lanes) in lane.iter().enumerate() {
+                let sums = hsum4(lanes);
+                let at = (first_token + token) * strides.1;
+                if strides.0 == 1 {
+                    // The four rows are next to each other: one store.
+                    _mm_storeu_ps(out[at + first..at + first + 4].as_mut_ptr(), sums);
+                } else {
+                    let mut four = [0.0f32; 4];
+                    _mm_storeu_ps(four.as_mut_ptr(), sums);
+                    for (row, sum) in four.into_iter().enumerate() {
+                        out[(first + row) * strides.0 + at] = sum;
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`matmul_scaled`] with the panel of each group of four rows made once and
+    /// read by every tile of tokens. A row longer than [`PANEL_MAX_BLOCKS`] blocks
+    /// is done in chunks of that many, the lanes of each tile carried from one
+    /// chunk to the next, so the bits are those of the scalar order for any length.
+    ///
+    /// # Safety
+    ///
+    /// As [`matmul`].
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn matmul_panel<const TOKENS: usize, const PREFETCH: usize>(
+        weights: &[u8],
+        rows_count: usize,
+        columns: usize,
+        acts: &[Activation],
+        out: &mut [f32],
+    ) {
+        // SAFETY: the caller's promise.
+        unsafe {
+            matmul_panel_strided::<TOKENS, PREFETCH>(
+                weights,
+                rows_count,
+                columns,
+                acts,
+                out,
+                (acts.len(), 1),
+            );
+        }
+    }
+
+    /// [`matmul_panel`] with the place of every result chosen by the caller: the
+    /// product of row `r` and token `t` goes to `out[r * strides.0 + t * strides.1]`.
+    /// `(tokens, 1)` is `[row][token]` and `(1, rows)` is `[token][row]`, which is
+    /// the order the next layer reads and saves the pass that put it there.
+    ///
+    /// # Safety
+    ///
+    /// As [`matmul_panel`], and `out` holds every index the strides give.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn matmul_panel_strided<const TOKENS: usize, const PREFETCH: usize>(
+        weights: &[u8],
+        rows_count: usize,
+        columns: usize,
+        acts: &[Activation],
+        out: &mut [f32],
+        strides: (usize, usize),
+    ) {
+        let blocks = columns / BLOCK;
+        let tokens = acts.len();
+        let mut storage = vec![0u8; PANEL_MAX_BLOCKS.min(blocks) * PANEL_BLOCK + 64];
+        let panel = storage.as_mut_ptr();
+        // SAFETY: the offset stays inside the allocation, which has 64 spare bytes.
+        let panel = unsafe { panel.add(panel.align_offset(64)) };
+        // The lanes of every tile between chunks, only for rows of several chunks.
+        let mut carried = vec![
+            0.0f32;
+            if blocks > PANEL_MAX_BLOCKS {
+                tokens * 32
+            } else {
+                0
+            }
+        ];
+        let mut first = 0;
+        // SAFETY: the tiles stay inside the rows and the tokens.
+        unsafe {
+            while first + 4 <= rows_count {
+                let mut start = 0;
+                while start < blocks {
+                    let chunk = start..(start + PANEL_MAX_BLOCKS).min(blocks);
+                    pack_panel::<PREFETCH>(weights, first, blocks, chunk.clone(), panel);
+                    let mut token = 0;
+                    // An odd count of tokens ends with a tile of three and not with
+                    // a tile of two and one of a single token, which does half the
+                    // products for the same loads (a prompt of 59 tokens).
+                    let end = if TOKENS == 2 && tokens % 2 == 1 && tokens >= 3 {
+                        tokens - 3
+                    } else {
+                        tokens
+                    };
+                    while token + TOKENS <= end {
+                        tile_panel::<TOKENS>(
+                            panel,
+                            chunk.clone(),
+                            blocks,
+                            first,
+                            acts,
+                            token,
+                            &mut carried,
+                            out,
+                            strides,
+                        );
+                        token += TOKENS;
+                    }
+                    if end != tokens && TOKENS == 2 {
+                        tile_panel::<3>(
+                            panel,
+                            chunk.clone(),
+                            blocks,
+                            first,
+                            acts,
+                            token,
+                            &mut carried,
+                            out,
+                            strides,
+                        );
+                        token += 3;
+                    }
+                    while token < tokens {
+                        tile_panel::<1>(
+                            panel,
+                            chunk.clone(),
+                            blocks,
+                            first,
+                            acts,
+                            token,
+                            &mut carried,
+                            out,
+                            strides,
+                        );
+                        token += 1;
+                    }
+                    start = chunk.end;
+                }
+                first += 4;
+            }
+            if first < rows_count {
+                // Fewer than four rows are left: one at a time into a plain
+                // buffer, and from there to where the strides say.
+                let left = rows_count - first;
+                let mut rest = vec![0.0f32; left * tokens];
+                let tail = &weights[first * blocks * Q8_BLOCK_BYTES..];
+                for row in 0..left {
+                    rows::<1, TOKENS, PREFETCH>(tail, row, blocks, acts, &mut rest);
+                }
+                for row in 0..left {
+                    for token in 0..tokens {
+                        out[(first + row) * strides.0 + token * strides.1] =
+                            rest[row * tokens + token];
+                    }
                 }
             }
         }
@@ -740,11 +1192,11 @@ mod tests {
         values[3] = 0.35; // 3.5 goes to 4
         values[4] = -0.25;
         act.quantize(&values).unwrap();
-        assert_eq!(&act.quants[..5], &[127, -127, 2, 4, -2]);
+        assert_eq!(&act.bytes()[..5], &[127, -127, 2, 4, -2]);
         assert_eq!(act.scales[0], half_to_f32(f32_to_half(12.7 / 127.0)));
         // A block of zeros has the scale zero and zero bytes.
         act.quantize(&[0.0; 32]).unwrap();
-        assert!(act.quants.iter().all(|&q| q == 0));
+        assert!(act.bytes().iter().all(|&q| q == 0));
         assert_eq!(act.scales[0], 0.0);
     }
 
@@ -776,7 +1228,11 @@ mod tests {
                 let mut slow = Activation::new(columns).unwrap();
                 fast.quantize(&values).unwrap();
                 slow.quantize_scalar(&values).unwrap();
-                assert_eq!(fast.quants, slow.quants, "columns={columns} round={round}");
+                assert_eq!(
+                    fast.bytes(),
+                    slow.bytes(),
+                    "columns={columns} round={round}"
+                );
                 let bits = |scales: &[f32]| scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&fast.scales), bits(&slow.scales));
             }
@@ -849,6 +1305,61 @@ mod tests {
             let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&out), bits(&expected), "shape={shape:?}");
         }
+    }
+
+    #[test]
+    fn every_batch_shape_by_code_has_the_bits_of_the_scalar_one() {
+        // The shape is global, but every one of them has the same bits, so the
+        // tests that run beside this one cannot tell.
+        for (rows, columns, tokens) in [
+            (37usize, 256usize, 5usize),
+            (8, 64 * 32, 4),
+            (9, 70 * 32, 6),
+        ] {
+            let weights = matrix(rows, columns);
+            let acts = activations(tokens, columns);
+            let mut expected = vec![0.0f32; rows * tokens];
+            matmul_scalar(&weights, rows, columns, &acts, &mut expected).unwrap();
+            for code in 0..=7 {
+                set_batch_shape(code).unwrap();
+                let mut out = vec![0.0f32; rows * tokens];
+                matmul(&weights, rows, columns, &acts, &mut out).unwrap();
+                let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&out), bits(&expected), "code {code}, {rows} rows");
+            }
+        }
+        set_batch_shape(DEFAULT_BATCH_SHAPE).unwrap();
+        assert!(set_batch_shape(8).is_err());
+    }
+
+    #[test]
+    fn the_transposed_product_is_the_plain_one_in_token_order() {
+        for (rows, columns, tokens) in [
+            (37usize, 256usize, 5usize),
+            (9, 70 * 32, 6),
+            (8, 32, 4),
+            (5, 64, 1),
+        ] {
+            let weights = matrix(rows, columns);
+            let acts = activations(tokens, columns);
+            let mut plain = vec![0.0f32; rows * tokens];
+            matmul_scalar(&weights, rows, columns, &acts, &mut plain).unwrap();
+            for code in [DEFAULT_BATCH_SHAPE, 6] {
+                set_batch_shape(code).unwrap();
+                let mut out = vec![f32::NAN; rows * tokens];
+                matmul_transposed(&weights, rows, columns, &acts, &mut out).unwrap();
+                for row in 0..rows {
+                    for token in 0..tokens {
+                        assert_eq!(
+                            out[token * rows + row].to_bits(),
+                            plain[row * tokens + token].to_bits(),
+                            "code {code}, {rows} rows, {tokens} tokens"
+                        );
+                    }
+                }
+            }
+        }
+        set_batch_shape(DEFAULT_BATCH_SHAPE).unwrap();
     }
 
     #[test]

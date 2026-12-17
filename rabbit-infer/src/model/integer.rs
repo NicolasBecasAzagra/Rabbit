@@ -209,6 +209,16 @@ fn project_tokens(
         return Ok(macs);
     }
     let acts = &acts[..count];
+    if pool.is_none() {
+        if let Some((weights, rows_in_mapping)) = matrix.contiguous_quantized() {
+            if rows_in_mapping == rows {
+                // One thread and every row in the mapping: the kernel writes the
+                // products in token order and no pass has to put them there.
+                q8int::matmul_transposed(weights, rows, columns, acts, out)?;
+                return Ok(matvec::macs(rows, columns) * count as u64);
+            }
+        }
+    }
     let tmp = &mut tmp[..rows * count];
     let mut mapped = 0;
     if let Some((weights, rows_in_mapping)) = matrix.contiguous_quantized() {
