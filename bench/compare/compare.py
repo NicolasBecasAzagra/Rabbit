@@ -78,8 +78,9 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     rows.append(("rabbit-i8-b16-nopin", "rabbit", f'{{"int8": true, "batch": {BATCH}, "pin": false}}'))
     rows.append(("rabbit-i8-b16-4k", "rabbit", f'{{"int8": true, "batch": {BATCH}, "huge": false}}'))
     # The shapes of the Q8_0 kernel for a batch (issue 72), with the same bits:
-    # four rows by two, three and one token. The default is two rows by four.
-    for code, label in ((1, "k42"), (2, "k43"), (3, "k41")):
+    # four rows by two, three and one token, and three rows by two and four
+    # tokens. The default is two rows by four.
+    for code, label in ((1, "k42"), (2, "k43"), (3, "k41"), (4, "k32"), (5, "k34")):
         rows.append((f"rabbit-i8-b16-{label}", "rabbit",
                      f'{{"int8": true, "batch": {BATCH}, "q8_shape": {code}}}'))
     # The same row with the clock of every phase on: its serial log keeps the
