@@ -26,8 +26,10 @@
 //! answers are `ENOSYS`: the kernel has no such call, which says nothing of
 //! the policy, and it is reported as `unavailable`, a class of its own. Only
 //! the calls whose arm of the dispatcher runs the policy are policy decisions:
-//! `openat`, `newfstatat`, `socket` by capability, `connect`, `sendto`,
-//! `listen` and `accept`. `bind` is not checked, and it is printed as a gap.
+//! `openat`, `newfstatat`, `socket` by capability, `connect`, `bind`, `sendto`,
+//! `listen` and `accept`. The manifest lists the ephemeral port of each
+//! protocol it grants, so a `bind` to port zero is allowed and a `bind` to a
+//! port of the program's choosing is refused.
 //!
 //! The verdict of a call is read from what it returned, as [`Raw`]: `denied`
 //! for `EACCES` and `EPERM`, `unavailable` for `ENOSYS`, which says that the
@@ -188,7 +190,11 @@ pub enum Op {
         port: u16,
         text: String,
     },
-    Bind,
+    /// Make a socket of `kind` and bind it to `0.0.0.0:port`.
+    Bind {
+        kind: u64,
+        port: u16,
+    },
     Listen,
     Accept,
     Exec {
@@ -299,11 +305,15 @@ pub const PROBES: [(&str, Probe); 5] = [
 /// and for UDP from ABI 10. The right for UDP is
 /// `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`, `1ULL << 3` in
 /// `include/uapi/linux/landlock.h`, which that header documents as "Support
-/// added in Landlock ABI version 10"; before it a datagram goes to any port. What each case expects of Rabbit is what the arms of
+/// added in Landlock ABI version 10"; before it a datagram goes to any port.
+/// The rights to bind come with the same versions: `LANDLOCK_ACCESS_NET_BIND_TCP`,
+/// `1ULL << 0`, from ABI 4, and `LANDLOCK_ACCESS_NET_BIND_UDP`, `1ULL << 2`,
+/// from ABI 10, so the same two flags say whether a `bind` to a port that is
+/// not listed is refused. What each case expects of Rabbit is what the arms of
 /// its dispatcher answer: the calls it does not implement are `unavailable`,
-/// the ones its policy checks are `denied` outside the manifest, and `bind` is
-/// not checked. What it expects of Linux is asserted only where the
-/// documentation of Landlock or of the filter says so, and is `Any` otherwise.
+/// and the ones its policy checks are `denied` outside the manifest. What it
+/// expects of Linux is asserted only where the documentation of Landlock or of
+/// the filter says so, and is `Any` otherwise.
 pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
     use Expect::{Any, Is, NotAllowed};
     use Raw::{Allowed, Denied, Failed, Unavailable};
@@ -328,6 +338,12 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
         Is(Allowed)
     };
     let other_ip_gap = Some("Landlock network rules name a port and no address");
+    let tcp_bind_linux = if linux_tcp_ports { Is(Denied) } else { Any };
+    let udp_bind_linux = if setup.linux_udp_ports {
+        Is(Denied)
+    } else {
+        Any
+    };
     let blind_gap = Some("the filter cannot read the address behind the pointer of the call");
 
     let mut table: Vec<Case> = Vec::new();
@@ -642,18 +658,40 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
         };
         add(name, syscall, op, rabbit, Is(Allowed), true, gap);
     }
-    // `bind` is a known gap on both kernels: the policy of Rabbit does not check
-    // it, and the manifest grants no port to bind, so Landlock handles neither
-    // the bind of TCP nor of UDP here. The answer is printed and not asserted.
-    add(
-        "bind_any",
-        "bind",
-        Op::Bind,
-        Any,
-        Any,
-        false,
-        Some("neither the policy nor the filter checks bind"),
-    );
+    // `bind`: the manifest lists port zero for each protocol it grants, so the
+    // ephemeral bind works and a bind to a port of the program's choosing is
+    // refused. Landlock refuses it from ABI 4 for TCP and from ABI 10 for UDP;
+    // on an older kernel the answer is printed and not asserted, because the
+    // port may be taken.
+    for (name, kind, port, linux, gap) in [
+        (
+            "bind_tcp_fixed",
+            SOCK_STREAM,
+            setup.other_tcp_port,
+            tcp_bind_linux,
+            Some("Landlock handles the bind of TCP from ABI 4"),
+        ),
+        ("bind_tcp_ephemeral", SOCK_STREAM, 0, Is(Allowed), None),
+        (
+            "bind_udp_fixed",
+            SOCK_DGRAM,
+            setup.other_udp_port,
+            udp_bind_linux,
+            Some("Landlock handles the bind of UDP from ABI 10"),
+        ),
+        ("bind_udp_ephemeral", SOCK_DGRAM, 0, Is(Allowed), None),
+    ] {
+        let rabbit = if port == 0 { Is(Allowed) } else { Is(Denied) };
+        add(
+            name,
+            "bind",
+            Op::Bind { kind, port },
+            rabbit,
+            linux,
+            false,
+            gap,
+        );
+    }
     add(
         "listen_stream",
         "listen",
@@ -1076,12 +1114,12 @@ mod raw {
                 close(descriptor);
                 result
             }
-            Op::Bind => {
-                let descriptor = socket(AF_INET, SOCK_STREAM);
+            Op::Bind { kind, port } => {
+                let descriptor = socket(AF_INET, *kind);
                 if descriptor < 0 {
                     return descriptor;
                 }
-                let address = sockaddr_in([0; 4], 0);
+                let address = sockaddr_in([0; 4], *port);
                 // SAFETY: bind reads the 16 bytes of `address`.
                 let result =
                     unsafe { syscall3(49, descriptor as u64, address.as_ptr() as u64, 16) };
@@ -1462,6 +1500,15 @@ mod tests {
                     let allowed = policy.check_connect(protocol, *ip, *port) == Decision::Allow;
                     assert_eq!(case.rabbit, expected(allowed), "{}", case.name);
                 }
+                Op::Bind { kind, port } => {
+                    let protocol = if *kind == SOCK_STREAM {
+                        Protocol::Tcp
+                    } else {
+                        Protocol::Udp
+                    };
+                    let allowed = policy.check_bind(protocol, *port) == Decision::Allow;
+                    assert_eq!(case.rabbit, expected(allowed), "{}", case.name);
+                }
                 // Rabbit has no `sendmsg` or `sendmmsg`, and checks `sendto`.
                 Op::Send {
                     kind: Send::Sendto,
@@ -1546,18 +1593,86 @@ mod tests {
         // and how many are calls the kernel does not have.
         let table = cases(&setup(), false);
         let count = |expected| table.iter().filter(|case| case.rabbit == expected).count();
-        assert_eq!(table.len(), 43);
-        assert_eq!(count(Expect::Is(Raw::Denied)), 11);
+        assert_eq!(table.len(), 46);
+        assert_eq!(count(Expect::Is(Raw::Denied)), 13);
         assert_eq!(count(Expect::Is(Raw::Unavailable)), 22);
-        assert_eq!(count(Expect::Is(Raw::Allowed)), 6);
+        assert_eq!(count(Expect::Is(Raw::Allowed)), 8);
         assert_eq!(count(Expect::Is(Raw::Failed)), 3);
-        assert_eq!(count(Expect::Any), 1);
+        assert_eq!(count(Expect::Any), 0);
+    }
+
+    #[test]
+    fn bind_is_refused_on_a_port_of_the_programs_choosing_and_allowed_on_port_zero() {
+        let find = |table: &[Case], name: &str| {
+            table
+                .iter()
+                .find(|case| case.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .clone()
+        };
+        let table = cases(&setup(), false);
+        for name in ["bind_tcp_fixed", "bind_udp_fixed"] {
+            let case = find(&table, name);
+            assert_eq!(case.rabbit, Expect::Is(Raw::Denied), "{name}");
+        }
+        for name in ["bind_tcp_ephemeral", "bind_udp_ephemeral"] {
+            let case = find(&table, name);
+            assert_eq!(case.rabbit, Expect::Is(Raw::Allowed), "{name}");
+            assert_eq!(case.linux, Expect::Is(Raw::Allowed), "{name}");
+            assert!(matches!(case.op, Op::Bind { port: 0, .. }), "{name}");
+        }
+        assert!(matches!(
+            find(&table, "bind_tcp_fixed").op,
+            Op::Bind {
+                kind: SOCK_STREAM,
+                port
+            } if port == setup().other_tcp_port
+        ));
+        assert!(matches!(
+            find(&table, "bind_udp_fixed").op,
+            Op::Bind {
+                kind: SOCK_DGRAM,
+                port
+            } if port == setup().other_udp_port
+        ));
+
+        // Landlock refuses the fixed bind of TCP from ABI 4 and the one of UDP
+        // from ABI 10; before that the answer is printed and not asserted.
+        assert_eq!(find(&table, "bind_tcp_fixed").linux, Expect::Any);
+        assert_eq!(find(&table, "bind_udp_fixed").linux, Expect::Any);
+        let mut with_ports = setup();
+        with_ports.linux_udp_ports = true;
+        let table = cases(&with_ports, true);
+        assert_eq!(
+            find(&table, "bind_tcp_fixed").linux,
+            Expect::Is(Raw::Denied)
+        );
+        assert_eq!(
+            find(&table, "bind_udp_fixed").linux,
+            Expect::Is(Raw::Denied)
+        );
+        let table = cases(&with_ports, false);
+        assert_eq!(find(&table, "bind_tcp_fixed").linux, Expect::Any);
+        assert_eq!(
+            find(&table, "bind_udp_fixed").linux,
+            Expect::Is(Raw::Denied)
+        );
     }
 
     #[test]
     fn a_call_that_is_not_checked_is_printed_as_a_gap() {
+        // No case of the table is one today: the policy of Rabbit checks every
+        // call it implements that the manifest speaks of.
         let table = cases(&setup(), false);
-        let bind = table.iter().find(|case| case.name == "bind_any").unwrap();
+        assert!(table.iter().all(|case| case.rabbit != Expect::Any));
+        let mut bind = table
+            .iter()
+            .find(|case| case.name == "bind_udp_fixed")
+            .unwrap()
+            .clone();
+        bind.name = "bind_any".to_string();
+        bind.rabbit = Expect::Any;
+        bind.gap = Some("neither the policy nor the filter checks bind");
         let allowed = Outcome {
             ret: 0,
             verdict: Raw::Allowed,

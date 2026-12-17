@@ -74,7 +74,8 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
   `NetUdp`, `http_get` needs `NetTcp`, and `compute` and `done` need none. The
   policy grants the union of the capabilities of the declared tools, a read
   root (`/agent`), no write root, and the endpoints of the task: the address
-  with the datagram port, and the address with the HTTP port.
+  with the datagram port, and the address with the HTTP port. Each network
+  capability it grants also lists the bind to port zero of its protocol.
 - **One install per boot.** The agent encodes the policy and installs it with
   the private system call 500, after the last open of its startup. The kernel
   decodes and validates it and keeps it. A second install answers `EPERM`,
@@ -92,6 +93,10 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
     `NetUdp`.
   - `connect`, and `sendto` with an explicit address on a datagram socket: the
     protocol, the address and the port must be one of the listed endpoints.
+  - `bind`: the protocol and the port must be listed. The manifest lists port
+    zero, the ephemeral port the kernel chooses, for each protocol it grants, so
+    a socket can get a local port and a bind to a port the program picks is
+    refused.
   - `listen` and `accept`: refused, because the policy has no inbound
     capability.
 - **Unknown system calls** already return `-ENOSYS`; the policy does not change
@@ -102,8 +107,8 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
 
 What is not enforced:
 
-- `bind`, `recvfrom` and every other call that names a path or an address are
-  not checked: a program can still receive datagrams on a socket it may create.
+- `recvfrom` and every other call that names a path or an address are not
+  checked: a program can still receive datagrams on a socket it may create.
 - Descriptors opened before the install stay usable afterwards: reads on files,
   and writes and `sendto` on sockets that were opened earlier, are not asked.
 - The helpers that read user memory have no fault fixup, so a sibling thread
@@ -128,13 +133,13 @@ system calls, and most of what a compromised program could try, such as
 `creat`, `unlink`, `rename`, `mkdir`, `symlink`, `chdir`, `stat`, `execve`,
 `fork`, `sendmsg`, `memfd_create` and `io_uring_setup`, fails because the kernel
 has no such call, whatever the policy says. The table of raw calls of the agent
-(`--compromised`) has 43 cases. On Rabbit 11 of them are refused by the policy
+(`--compromised`) has 46 cases. On Rabbit 13 of them are refused by the policy
 (the secret and the writes outside the manifest, `newfstatat` by path, the
-other address and the other ports, `listen` and `accept`), 22 are calls the
+other address and the other ports, a `bind` to a port that is not zero,
+`listen` and `accept`), 22 are calls the
 kernel does not have and are reported as `unavailable`, 3 fail with another
 error (two socket families Rabbit lacks and a `clone` that is not a thread), and
-7 are allowed, `bind` among them, which the kernel does not check and the table
-prints as a gap. Only the first group says anything about enforcement. The
+8 are allowed, among them the `bind` to port zero of each protocol. Only the first group says anything about enforcement. The
 second group will turn into refusals or into working calls the day the kernel
 implements them, and each of those calls then needs its own check.
 
