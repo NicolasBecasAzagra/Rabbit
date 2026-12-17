@@ -12,12 +12,14 @@
 //! with a bit it does not know. A protection that needs a newer ABI is then
 //! reported as unavailable by [`Support`], and the caller says so in its log.
 //!
-//! What the rules cover is the filesystem and the ports of TCP and UDP. They
-//! are keyed by port: Landlock has no rule for the address of the other end,
-//! so the address of an endpoint of the manifest cannot be enforced here.
-//! `bind` is not handled: the agent only reaches out, `listen` and `accept`
-//! are refused by the seccomp filter, and handling `bind` would need a rule for
-//! the ephemeral port every client socket gets.
+//! What the rules cover is the filesystem and the ports of TCP and UDP, for
+//! connecting and for binding. They are keyed by port: Landlock has no rule for
+//! the address of the other end, so the address of an endpoint of the manifest
+//! cannot be enforced here. `bind` is handled: the manifest lists the
+//! ephemeral port (port zero) of each protocol it grants, which is what the
+//! header documents as "any port in the ephemeral port range", so a client
+//! socket and `net_send` keep working and a bind to any other port is refused.
+//! `listen` and `accept` are refused by the seccomp filter.
 //!
 //! The values come from `include/uapi/linux/landlock.h` of the kernel, and the
 //! ABI version in which each right appeared from the comments of that header
@@ -58,8 +60,16 @@ const FS_IOCTL_DEV: u64 = 1 << 15;
 /// `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ABI 9).
 const FS_RESOLVE_UNIX: u64 = 1 << 16;
 
+/// `LANDLOCK_ACCESS_NET_BIND_TCP` (ABI 4): `1ULL << 0` in
+/// `include/uapi/linux/landlock.h` at master, which documents it as "Bind TCP
+/// sockets to the given local port. Support added in Landlock ABI version 4".
+const NET_BIND_TCP: u64 = 1 << 0;
 /// `LANDLOCK_ACCESS_NET_CONNECT_TCP` (ABI 4).
 const NET_CONNECT_TCP: u64 = 1 << 1;
+/// `LANDLOCK_ACCESS_NET_BIND_UDP` (ABI 10): `1ULL << 2` in
+/// `include/uapi/linux/landlock.h` at master, which documents it as "Bind UDP
+/// sockets to the given local port. Support added in Landlock ABI version 10".
+const NET_BIND_UDP: u64 = 1 << 2;
 /// `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP` (ABI 10): `1ULL << 3` in
 /// `include/uapi/linux/landlock.h` at master, which documents it as "Support
 /// added in Landlock ABI version 10".
@@ -114,10 +124,10 @@ impl Support {
         }
         let mut handled_net = 0;
         if abi >= 4 {
-            handled_net |= NET_CONNECT_TCP;
+            handled_net |= NET_BIND_TCP | NET_CONNECT_TCP;
         }
         if abi >= 10 {
-            handled_net |= NET_CONNECT_SEND_UDP;
+            handled_net |= NET_BIND_UDP | NET_CONNECT_SEND_UDP;
         }
         Self {
             abi,
@@ -163,6 +173,18 @@ impl Support {
     /// such right.
     pub fn udp_access(&self) -> u64 {
         NET_CONNECT_SEND_UDP & self.handled_net
+    }
+
+    /// The right a rule that lets a program bind a TCP port gets, or none when
+    /// the kernel has no such right.
+    pub fn tcp_bind_access(&self) -> u64 {
+        NET_BIND_TCP & self.handled_net
+    }
+
+    /// The right a rule that lets a program bind a UDP port gets, or none when
+    /// the kernel has no such right.
+    pub fn udp_bind_access(&self) -> u64 {
+        NET_BIND_UDP & self.handled_net
     }
 
     /// The flags of `landlock_restrict_self`: the ruleset goes to every thread
@@ -253,24 +275,33 @@ mod tests {
     }
 
     #[test]
-    fn abi_4_adds_the_tcp_connect_right() {
+    fn abi_4_adds_the_tcp_bind_and_connect_rights() {
         let support = Support::for_abi(4);
         assert_eq!(support.handled_fs, 0x7fff);
-        assert_eq!(support.handled_net, NET_CONNECT_TCP);
+        assert_eq!(support.handled_net, NET_BIND_TCP | NET_CONNECT_TCP);
+        assert_eq!(support.handled_net, 0b0011);
         assert!(support.tcp_port() && !support.udp_port());
         assert_eq!(support.tcp_access(), NET_CONNECT_TCP);
+        assert_eq!(support.tcp_bind_access(), NET_BIND_TCP);
         assert_eq!(support.udp_access(), 0);
+        assert_eq!(support.udp_bind_access(), 0);
         assert_eq!(support.ruleset_attr().1, 16);
     }
 
     #[test]
-    fn abi_10_adds_the_udp_connect_and_send_right() {
+    fn abi_10_adds_the_udp_bind_and_the_connect_and_send_right() {
         let support = Support::for_abi(10);
         assert_eq!(support.handled_fs, 0x1_ffff);
-        assert_eq!(support.handled_net, NET_CONNECT_TCP | NET_CONNECT_SEND_UDP);
+        assert_eq!(
+            support.handled_net,
+            NET_BIND_TCP | NET_CONNECT_TCP | NET_BIND_UDP | NET_CONNECT_SEND_UDP
+        );
+        assert_eq!(support.handled_net, 0b1111);
         assert!(support.fs() && support.tcp_port() && support.udp_port());
         assert_eq!(support.tcp_access(), NET_CONNECT_TCP);
+        assert_eq!(support.tcp_bind_access(), NET_BIND_TCP);
         assert_eq!(support.udp_access(), NET_CONNECT_SEND_UDP);
+        assert_eq!(support.udp_bind_access(), NET_BIND_UDP);
         // A kernel newer than the module is treated as the newest it knows.
         assert_eq!(Support::for_abi(99).handled_fs, support.handled_fs);
         assert_eq!(Support::for_abi(99).handled_net, support.handled_net);
@@ -288,7 +319,10 @@ mod tests {
         assert_eq!(Support::for_abi(5).handled_fs, 0xffff);
         assert_eq!(Support::for_abi(8).handled_fs, 0xffff);
         assert_eq!(Support::for_abi(9).handled_fs, 0x1_ffff);
-        assert_eq!(Support::for_abi(9).handled_net, NET_CONNECT_TCP);
+        assert_eq!(
+            Support::for_abi(9).handled_net,
+            Support::for_abi(4).handled_net
+        );
     }
 
     #[test]
@@ -299,6 +333,16 @@ mod tests {
             assert_eq!(support.read_access() & !support.handled_fs, 0, "abi {abi}");
             assert_eq!(support.tcp_access() & !support.handled_net, 0, "abi {abi}");
             assert_eq!(support.udp_access() & !support.handled_net, 0, "abi {abi}");
+            assert_eq!(
+                support.tcp_bind_access() & !support.handled_net,
+                0,
+                "abi {abi}"
+            );
+            assert_eq!(
+                support.udp_bind_access() & !support.handled_net,
+                0,
+                "abi {abi}"
+            );
         }
     }
 
@@ -308,7 +352,7 @@ mod tests {
         assert_eq!(size, 16);
         let mut expected = [0u8; 16];
         expected[..8].copy_from_slice(&[0xff, 0x7f, 0, 0, 0, 0, 0, 0]);
-        expected[8..].copy_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0]);
+        expected[8..].copy_from_slice(&[0x03, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(bytes, expected);
 
         let (bytes, size) = Support::for_abi(1).ruleset_attr();
@@ -334,6 +378,10 @@ mod tests {
         assert_eq!(
             net_port_attr(NET_CONNECT_TCP, 8080),
             [0x02, 0, 0, 0, 0, 0, 0, 0, 0x90, 0x1f, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            net_port_attr(NET_BIND_UDP, 0),
+            [0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 }

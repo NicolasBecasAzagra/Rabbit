@@ -15,10 +15,19 @@
 //! address. Every step that the kernel refuses is reported and is not fatal:
 //! the agent runs with whatever protection the kernel could give it.
 //!
-//! UDP ports are restricted only from Landlock ABI 10: the right is
-//! `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`, `1ULL << 3` in
+//! UDP ports are restricted only from Landlock ABI 10: the rights are
+//! `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`, `1ULL << 3`, and
+//! `LANDLOCK_ACCESS_NET_BIND_UDP`, `1ULL << 2`, in
 //! `include/uapi/linux/landlock.h`, documented there as "Support added in
 //! Landlock ABI version 10". On an older kernel the report says `udp-port=off`.
+//!
+//! The ports a program may bind are restricted together with the ports it may
+//! connect to: the TCP right of `bind` came with ABI 4 like the one of
+//! `connect`, and the UDP right of `bind` with ABI 10 like the one of the
+//! datagrams. `tcp-port=on` and `udp-port=on` therefore say that both are in
+//! force, and the report has no field of its own for `bind`. The manifest lists
+//! the ephemeral port of each protocol it grants, and a bind to any other port
+//! is refused.
 //!
 //! The values come from the public headers of the kernel: the calls from
 //! `arch/x86/entry/syscalls/syscall_64.tbl`, `PR_SET_NO_NEW_PRIVS` from
@@ -51,9 +60,11 @@ pub struct Report {
     pub landlock_abi: u32,
     /// Whether the files are restricted to the roots of the manifest.
     pub fs: bool,
-    /// Whether TCP connections are restricted to the ports of the manifest.
+    /// Whether TCP connections are restricted to the ports of the manifest,
+    /// and TCP binds to the ports it lists for `bind`.
     pub tcp_port: bool,
-    /// Whether UDP datagrams are restricted to the ports of the manifest.
+    /// Whether UDP datagrams are restricted to the ports of the manifest, and
+    /// UDP binds to the ports it lists for `bind`.
     pub udp_port: bool,
     /// Whether the Landlock ruleset covers every thread, not only the caller.
     pub landlock_all_threads: bool,
@@ -286,6 +297,20 @@ mod raw {
             let attribute = net_port_attr(access, endpoint.port);
             add_rule(&ruleset, LANDLOCK_RULE_NET_PORT, &attribute).map_err(|errno| Failure {
                 step: "add_rule_port",
+                errno,
+            })?;
+        }
+        for bind in policy.binds() {
+            let (capability, access) = match bind.protocol {
+                Protocol::Tcp => (Capability::NetTcp, support.tcp_bind_access()),
+                Protocol::Udp => (Capability::NetUdp, support.udp_bind_access()),
+            };
+            if access == 0 || !granted.contains(capability) {
+                continue;
+            }
+            let attribute = net_port_attr(access, bind.port);
+            add_rule(&ruleset, LANDLOCK_RULE_NET_PORT, &attribute).map_err(|errno| Failure {
+                step: "add_rule_bind",
                 errno,
             })?;
         }
@@ -551,7 +576,8 @@ mod tests {
     }
 
     /// The part of the test that runs restricted: the manifest grants reads
-    /// under `in` and datagrams, and no streams.
+    /// under `in` and datagrams, and no streams, and it lists the ephemeral
+    /// bind of datagrams.
     ///
     /// A protection that the kernel reports and that is not in force is a
     /// failure of the test. Only a kernel that has no Landlock, or no seccomp,
@@ -582,6 +608,7 @@ mod tests {
                 port: 9999,
             })
             .unwrap();
+        policy.add_bind(Protocol::Udp, 0).unwrap();
 
         let report = super::apply(&policy);
         let line = report.line();
@@ -650,6 +677,12 @@ mod tests {
             assert!(
                 listed.as_ref().err().and_then(std::io::Error::raw_os_error) != Some(EACCES),
                 "a datagram to a listed port: {listed:?}"
+            );
+            let bound = UdpSocket::bind(("127.0.0.1", 9));
+            assert_eq!(
+                bound.err().and_then(|error| error.raw_os_error()),
+                Some(EACCES),
+                "a bind to a port that is not listed"
             );
             println!("CHILD udp port checked");
         } else if report.fs {
