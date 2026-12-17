@@ -866,8 +866,8 @@ of five, one thread, SmolLM2-135M `Q8_0`:
 | experiment | verdict |
 |---|---|
 | writing, same program on both kernels | tie: Rabbit 1.01x |
-| writing, `rabbit-infer` against llama.cpp, same kernel | **win** for `rabbit-infer`: 1.26x with one thread, 1.21x with two, on a model of 135M parameters |
-| reading the prompt, `rabbit-infer` against llama.cpp, same kernel | **loss**: 0.80x with one thread, 0.71x with two |
+| writing, `rabbit-infer` against llama.cpp, same kernel | **win** for `rabbit-infer`: 1.32x with one thread, 1.28x with two, on a model of 135M parameters (after the changes that followed the profile; 1.26x and 1.21x before them) |
+| reading the prompt, `rabbit-infer` against llama.cpp, same kernel | **loss**: 0.86x with one thread, 0.80x with two (0.80x and 0.71x before the same changes) |
 | the whole prompt in one batch against batches of 16 | loss: 0.93x as fast, so reading the weights several times is not the gap |
 | shapes chosen on the Ryzen against the ones from the Xeon | win: 1.09x writing, 1.04x reading the prompt, control rows within 1% |
 
