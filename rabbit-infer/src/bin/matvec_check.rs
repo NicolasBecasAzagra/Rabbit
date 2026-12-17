@@ -244,7 +244,7 @@ fn check_q8int(path: Path) -> (usize, bool) {
     let mut shapes = 0;
     let mut exact = select(path) == path;
     for rows in [1usize, 3, ROW_TILE, ROW_TILE + 1, 37] {
-        for blocks in [1usize, 2, 18, 48] {
+        for blocks in [1usize, 2, 18, 48, 49, 100] {
             for tokens in [1usize, 2, 4] {
                 let columns = blocks * BLOCK;
                 let weights = matrix(&mut stream, rows * blocks, true);
@@ -282,7 +282,7 @@ fn check_q8int(path: Path) -> (usize, bool) {
                 if path == Path::Avx2 {
                     // The shape the runtime picks by config reaches the same
                     // kernels through `matmul_with`.
-                    for code in 0..=5 {
+                    for code in 0..=7 {
                         let mut other = vec![0.0f32; rows * tokens];
                         shapes += 1;
                         exact &= set_batch_shape(code).is_ok()

@@ -72,7 +72,7 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     if threads > 1:
         rows.append((f"rabbit-t{threads}", "rabbit", f'{{"threads": {threads}}}'))
     # The rows name their fields in full: the defaults of the runtime (batch 64 and
-    # the kernel shape 1) are what `rabbit-i8-b64` measures.
+    # the kernel shape 6) are what `rabbit-i8-b64` measures.
     rows.append(("rabbit-i8", "rabbit", '{"int8": true, "batch": 1}'))
     rows.append(("rabbit-i8-b16", "rabbit",
                  f'{{"int8": true, "batch": {BATCH}, "q8_shape": 0}}'))
@@ -85,8 +85,9 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
                  f'{{"int8": true, "batch": {WHOLE_PROMPT}, "huge": false}}'))
     # The shapes of the Q8_0 kernel for a batch (issue 72), with the same bits:
     # four rows by two, three and one token, and three rows by two and four
-    # tokens. The default is two rows by four.
-    for code, label in ((1, "k42"), (2, "k43"), (3, "k41"), (4, "k32"), (5, "k34")):
+    # tokens, and the two panel shapes (6 and 7). The default is the panel of four
+    # rows by two tokens.
+    for code, label in ((1, "k42"), (2, "k43"), (3, "k41"), (4, "k32"), (5, "k34"), (6, "p42"), (7, "p43")):
         rows.append((f"rabbit-i8-b16-{label}", "rabbit",
                      f'{{"int8": true, "batch": {BATCH}, "q8_shape": {code}}}'))
     # The same row with the clock of every phase on: its serial log keeps the
