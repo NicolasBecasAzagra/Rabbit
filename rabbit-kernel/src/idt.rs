@@ -261,6 +261,7 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
         if vector == 14 {
             crate::kprintln!("PAGEFAULT ADDR=0x{:016x}", cpu::read_cr2());
         }
+        crate::user::report_denials();
         crate::console::console().flush();
         crate::debug_exit::exit(crate::debug_exit::EXIT_USER_FAILED);
     }
@@ -313,6 +314,7 @@ fn fatal_page_fault(frame: &InterruptFrame, address: u64, outcome: PageFaultOutc
             outcome.describe(),
             frame.rip
         );
+        crate::user::report_denials();
         crate::console::console().flush();
         crate::debug_exit::exit(crate::debug_exit::EXIT_USER_FAILED);
     }
@@ -325,6 +327,7 @@ fn fatal_page_fault(frame: &InterruptFrame, address: u64, outcome: PageFaultOutc
             outcome.describe(),
             frame.rip
         );
+        crate::user::report_denials();
         crate::console::console().flush();
         crate::debug_exit::exit(crate::debug_exit::EXIT_USER_FAILED);
     }

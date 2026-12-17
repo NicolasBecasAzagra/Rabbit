@@ -33,6 +33,8 @@
 //! `EACCES` and did not refuse the second. A guest with no network card cannot
 //! run the checks that need a socket, so it prints `POLICY ENFORCE SKIP no-nic`
 //! instead, and a check that fails prints `POLICY ENFORCE FAIL` and exits 1.
+//! It also makes more denied calls than the log has lines for, which the kernel
+//! has to count and report as `POLICY deny total=` when the program exits.
 //!
 //! Last it starts threads and prints the processors they ran on, as
 //! `SMP USER cpus={..}`, and runs the tests of [`smp`]: how work spreads over
@@ -566,6 +568,9 @@ const ROUTE_ERRORS: [i64; 2] = [-101, -113];
 /// for the rest of the kernel to say. The second value is whether the guest
 /// has a network card: without one it cannot make a socket, and the checks of
 /// `connect` and `sendto`, which need one, are not run and are not in the list.
+/// Denied calls made in one go, more than the sixteen lines the log prints.
+const FLOOD_DENIALS: usize = 20;
+
 fn enforcement() -> (Vec<(&'static str, i64, bool)>, bool) {
     let outside = open("/etc/passwd", O_RDONLY);
     let missing = open("/data/missing", O_RDONLY);
@@ -576,6 +581,11 @@ fn enforcement() -> (Vec<(&'static str, i64, bool)>, bool) {
     let long = open(&format!("/data/{}", "a".repeat(294)), O_RDONLY);
     let datagram = socket(SOCK_DGRAM);
     let linked = datagram >= 0;
+    // More denials than the log prints lines for: the kernel has to keep their
+    // count and print the total when the program exits (issue 24).
+    let flood = (0..FLOOD_DENIALS)
+        .filter(|_| open("/etc/passwd", O_RDONLY) == EACCES)
+        .count();
     // The names hold a newline and the text of a line of the kernel: neither
     // the line of a denial nor the line of a failed open may carry it as a line
     // of its own.
@@ -605,6 +615,7 @@ fn enforcement() -> (Vec<(&'static str, i64, bool)>, bool) {
         ));
         results.push(("sendto", send, send == EACCES));
     }
+    results.push(("flood", flood as i64, flood == FLOOD_DENIALS));
     results.push(("stat", status, status == EACCES));
     results.push(("long", long, long == EACCES));
     (results, linked)
