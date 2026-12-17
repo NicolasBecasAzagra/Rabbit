@@ -238,6 +238,7 @@ fn check_q8(path: Path) -> (usize, bool) {
 fn check_q8int(path: Path) -> (usize, bool) {
     use rabbit_infer::q8int::{
         matmul_scalar, matmul_variant, matmul_with, set_batch_shape, Activation,
+        DEFAULT_BATCH_SHAPE,
     };
     let mut stream = Stream(0x00c0_ffee_f00d_0003);
     let mut shapes = 0;
@@ -281,7 +282,7 @@ fn check_q8int(path: Path) -> (usize, bool) {
                 if path == Path::Avx2 {
                     // The shape the runtime picks by config reaches the same
                     // kernels through `matmul_with`.
-                    for code in 1..=5 {
+                    for code in 0..=5 {
                         let mut other = vec![0.0f32; rows * tokens];
                         shapes += 1;
                         exact &= set_batch_shape(code).is_ok()
@@ -292,7 +293,7 @@ fn check_q8int(path: Path) -> (usize, bool) {
                                 .zip(&other)
                                 .all(|(left, right)| left.to_bits() == right.to_bits());
                     }
-                    exact &= set_batch_shape(0).is_ok();
+                    exact &= set_batch_shape(DEFAULT_BATCH_SHAPE).is_ok();
                     for shape in [(4, 1, 16), (4, 2, 16), (4, 3, 16)] {
                         let mut other = vec![0.0f32; rows * tokens];
                         shapes += 1;
