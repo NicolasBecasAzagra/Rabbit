@@ -49,9 +49,13 @@ COLUMNS = [
     "run", "config", "qemu_status", "ok", "prompt_tokens", "tokens", "agree_prefix",
     "load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb", "tsc_mhz",
     "token_ids", "load_open_ms", "load_model_ms", "load_vocab_ms", "load_total_ms",
+    "decode_p50_ms", "decode_p99_ms", "decode_max_ms", "copy_bytes", "file_faults",
+    "file_large_pages", "file_in_place",
 ]
 METRICS = ["load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb",
-           "load_open_ms", "load_model_ms", "load_vocab_ms", "load_total_ms"]
+           "load_open_ms", "load_model_ms", "load_vocab_ms", "load_total_ms",
+           "decode_p50_ms", "decode_p99_ms", "decode_max_ms", "copy_bytes", "file_faults",
+           "file_large_pages", "file_in_place"]
 
 
 # Tokens of the prompt that go through a layer together in the batch rows.
@@ -69,13 +73,17 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
         rows.append((f"rabbit-t{threads}", "rabbit", f'{{"threads": {threads}}}'))
     rows.append(("rabbit-i8", "rabbit", '{"int8": true}'))
     rows.append(("rabbit-i8-b16", "rabbit", f'{{"int8": true, "batch": {BATCH}}}'))
-    # The same row with the clock of every phase on: its serial log keeps the
-    # `INFER profile` lines. Against the row above it shows what the clocks cost.
+    # Issue 33: the same row without the pin of the weights (the first token of
+    # a cold start pays for the faults) and on 4 KiB pages (no large pages).
+    rows.append(("rabbit-i8-b16-nopin", "rabbit", f'{{"int8": true, "batch": {BATCH}, "pin": false}}'))
+    rows.append(("rabbit-i8-b16-4k", "rabbit", f'{{"int8": true, "batch": {BATCH}, "huge": false}}'))
     # The shapes of the Q8_0 kernel for a batch (issue 72), with the same bits:
     # four rows by two, three and one token. The default is two rows by four.
     for code, label in ((1, "k42"), (2, "k43"), (3, "k41")):
         rows.append((f"rabbit-i8-b16-{label}", "rabbit",
                      f'{{"int8": true, "batch": {BATCH}, "q8_shape": {code}}}'))
+    # The same row with the clock of every phase on: its serial log keeps the
+    # `INFER profile` lines. Against `rabbit-i8-b16` it shows what the clocks cost.
     rows.append(("rabbit-i8-b16-profile", "rabbit",
                  f'{{"int8": true, "batch": {BATCH}, "profile": true}}'))
     if threads > 1:
@@ -134,8 +142,21 @@ def parse_log(text: str, kernel: str) -> dict[str, str]:
     # Only rabbit-infer splits its load; the pin is not part of these.
     for field in ("open", "model", "vocab", "total"):
         row[f"load_{field}_ms"] = value(rf"^{tag} load_split .*\b{field}_ms=([0-9.]+)", text)
+    # The time of each decoded token and the bytes that were copied out of the
+    # mapping, which only rabbit-infer reports; the faults on file pages are a
+    # line of the Rabbit kernel.
+    steps = rf"^{tag} decode_steps n=\d+ min_ms=[0-9.]+ p50_ms=([0-9.]+) p99_ms=([0-9.]+) max_ms=([0-9.]+)"
+    found = re.search(steps, text, re.M)
+    row["decode_p50_ms"], row["decode_p99_ms"], row["decode_max_ms"] = found.groups() if found else ("", "", "")
+    row["copy_bytes"] = value(r"^INFER copies bytes=(\d+)", text)
+    faults = re.search(r"^\[user\] file page faults: (\d+) \((\d+) large pages\)", text, re.M)
+    row["file_faults"], row["file_large_pages"] = faults.groups() if faults else ("", "")
+    row["file_in_place"] = value(r"^\[user\] file large pages mapped in place: (\d+)", text)
     ttft = value(rf"^{tag} ttft_ms ([0-9.]+)$", text)
     pin = value(r"^INFER pinned bytes=\d+ (?:error=\S+ )?ms=([0-9.]+)", text)
+    if re.search(r"^INFER pin skipped by the config$", text, re.M):
+        # The row that skips the pin: the first token carries the faults.
+        pin = "0"
     if on_rabbit:
         row["tsc_mhz"] = value(r"\[time\] TSC (\d+) MHz", text)
     if kernel == "rabbit":
