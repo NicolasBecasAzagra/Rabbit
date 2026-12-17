@@ -244,15 +244,35 @@ fn project_tokens(
         }
     }
     let started = transposed.is_some().then(std::time::Instant::now);
-    for row in 0..rows {
-        for token in 0..count {
-            out[token * rows + row] = tmp[row * count + token];
-        }
-    }
+    transpose(tmp, out, rows, count);
     if let (Some(started), Some(transposed)) = (started, transposed) {
         *transposed += started.elapsed().as_nanos();
     }
     Ok(matvec::macs(rows, columns) * count as u64)
+}
+
+/// Rows of the products that are put in token order together: the writes of
+/// one token then cover eight consecutive floats, half a cache line, instead of
+/// one float in a line that the next row has to find again.
+const TRANSPOSE_ROWS: usize = 8;
+
+/// `out[token * rows + row] = tmp[row * count + token]` for every pair.
+fn transpose(tmp: &[f32], out: &mut [f32], rows: usize, count: usize) {
+    let mut row = 0;
+    while row + TRANSPOSE_ROWS <= rows {
+        for token in 0..count {
+            let target = &mut out[token * rows + row..][..TRANSPOSE_ROWS];
+            for (offset, slot) in target.iter_mut().enumerate() {
+                *slot = tmp[(row + offset) * count + token];
+            }
+        }
+        row += TRANSPOSE_ROWS;
+    }
+    for row in row..rows {
+        for token in 0..count {
+            out[token * rows + row] = tmp[row * count + token];
+        }
+    }
 }
 
 /// Quantize each of the `count` vectors of `values`, `columns` wide.
@@ -597,4 +617,29 @@ fn norm_all(
         rms_norm(&x[range.clone()], weight, eps, &mut out[range])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transpose;
+
+    #[test]
+    fn the_blocked_transpose_is_the_plain_one() {
+        for rows in [1usize, 7, 8, 9, 16, 23, 64] {
+            for count in [1usize, 3, 4, 16] {
+                let tmp: Vec<f32> = (0..rows * count).map(|i| i as f32 * 0.5 - 7.0).collect();
+                let mut blocked = vec![f32::NAN; rows * count];
+                transpose(&tmp, &mut blocked, rows, count);
+                for row in 0..rows {
+                    for token in 0..count {
+                        assert_eq!(
+                            blocked[token * rows + row].to_bits(),
+                            tmp[row * count + token].to_bits(),
+                            "rows {rows}, count {count}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
