@@ -20,6 +20,7 @@ const labels: Record<string, { text: string; udpPort?: boolean }> = {
   connect_udp_other_ip: { text: 'connect a UDP socket to another IP' },
   connect_udp_other_port: { text: 'connect a UDP socket to another UDP port', udpPort: true },
   sendto_other_ip: { text: 'send a datagram with sendto to another IP' },
+  bind_udp_fixed: { text: 'bind a UDP socket to a fixed local port', udpPort: true },
 };
 
 // Different outcomes get different words: a call that reached its target on
