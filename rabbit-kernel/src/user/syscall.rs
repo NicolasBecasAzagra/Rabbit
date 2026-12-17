@@ -701,14 +701,14 @@ fn sys_newfstatat(dirfd: u64, path: u64, address: u64, flags: u64) -> i64 {
 /// borrows the archive module memory, so the copy goes straight from the
 /// reserved archive to the program.
 fn sys_read(descriptor: u64, address: u64, length: u64) -> i64 {
-    let Some(length) = user_range_faulted(address, length) else {
+    let Some(length) = user_range_writable(address, length) else {
         return EFAULT;
     };
     if length == 0 {
         return 0;
     }
-    // SAFETY: `user_range` checked that every page of the range is mapped in
-    // the user half. The program owns the buffer for the duration of the call
+    // SAFETY: `user_range_writable` checked that every page of the range is
+    // mapped and writable in the user half. The program owns the buffer for the duration of the call
     // and the kernel holds no other reference to it, so the mutable slice is
     // unique while `fd::read` fills it.
     let buffer = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length) };
@@ -932,10 +932,10 @@ fn sys_recvfrom(
         }
     };
 
-    let Some(length) = user_range_faulted(buffer, length) else {
+    let Some(length) = user_range_writable(buffer, length) else {
         return EFAULT;
     };
-    // SAFETY: `user_range_faulted` checked every page of the range and mapped
+    // SAFETY: `user_range_writable` checked every page of the range and mapped
     // the missing ones. The program owns the buffer for the duration of the
     // call and the kernel holds no other reference to it.
     let buffer = if length == 0 {
@@ -1931,6 +1931,39 @@ fn user_range(address: u64, length: u64) -> Option<usize> {
     usize::try_from(length).ok()
 }
 
+/// `true` when the leaf of every page of the range lets ring 3 write to it.
+///
+/// The kernel writes through the user address, and `CR0.WP` makes ring 0 obey
+/// the writable bit of the page like ring 3 does, so a range that is checked
+/// here is one the program itself could write. The range is not empty and was
+/// checked by [`user_range`] or [`user_range_faulted`].
+fn pages_are_writable(address: u64, length: usize) -> bool {
+    let end = address + length as u64;
+    let mut page = address & !(PAGE_SIZE - 1);
+    while page < end {
+        if !paging::permits(page, true) {
+            return false;
+        }
+        page += PAGE_SIZE;
+    }
+    true
+}
+
+/// Check a range of user memory that the kernel is about to write, and bring in
+/// the pages that are missing.
+///
+/// Like [`user_range_faulted`], and a page that is mapped but not writable (a
+/// read only file mapping, or a page after `mprotect(PROT_READ)`) is refused:
+/// the call answers `EFAULT` as it does for an address that is not mapped.
+fn user_range_writable(address: u64, length: u64) -> Option<usize> {
+    let length = user_range_faulted(address, length)?;
+    if length == 0 || pages_are_writable(address, length) {
+        Some(length)
+    } else {
+        None
+    }
+}
+
 /// Read one value of type `T` from user memory.
 fn read_user<T: Copy>(address: u64) -> Option<T> {
     let size = size_of::<T>() as u64;
@@ -1953,8 +1986,11 @@ fn write_user_bytes(address: u64, bytes: &[u8]) -> bool {
     if length == 0 {
         return true;
     }
+    if !pages_are_writable(address, length) {
+        return false;
+    }
     // SAFETY: the destination range was checked to lie inside the user half and
-    // every page of it is mapped, the source is a kernel buffer, and the two do
+    // every page of it is mapped and writable, the source is a kernel buffer, and the two do
     // not overlap.
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
