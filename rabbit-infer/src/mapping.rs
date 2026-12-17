@@ -42,8 +42,35 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
+
+/// Whether a mapping asks for large pages. On unless the config says `huge: false`.
+static HUGE_PAGES: AtomicBool = AtomicBool::new(true);
+
+/// Bytes and calls of the copies out of a mapping (`read_bytes`, `copy_bytes`):
+/// what the runtime reads through a buffer instead of in place.
+static COPIED_BYTES: AtomicU64 = AtomicU64::new(0);
+static COPY_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Choose, for the mappings made from now on, whether they ask for large pages.
+pub fn set_huge_pages(on: bool) {
+    HUGE_PAGES.store(on, Ordering::Relaxed);
+}
+
+/// Bytes and calls of every copy made out of a mapping so far.
+pub fn copy_stats() -> (u64, u64) {
+    (
+        COPIED_BYTES.load(Ordering::Relaxed),
+        COPY_CALLS.load(Ordering::Relaxed),
+    )
+}
+
+fn count_copy(bytes: usize) {
+    COPIED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    COPY_CALLS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Page size of the target.
 const PAGE_SIZE: usize = 4096;
@@ -218,7 +245,8 @@ impl Mapping {
             // The advice is a hint, not a requirement: a kernel that does not
             // implement file large pages reports a failure and the mapping
             // stays correct at 4 KiB.
-            (base, request_huge_pages(base, mapped_len))
+            let huge = HUGE_PAGES.load(Ordering::Relaxed) && request_huge_pages(base, mapped_len);
+            (base, huge)
         };
 
         let mut tail = Vec::new();
@@ -350,6 +378,7 @@ impl Mapping {
             return Err(Error::new("mapping: byte range past the end of the file"));
         }
         let mapped_end = end.min(self.mapped_len);
+        count_copy(length);
         let mut out = Vec::with_capacity(length);
         if offset < mapped_end {
             out.extend_from_slice(&self.prefix()[offset..mapped_end]);
@@ -374,6 +403,7 @@ impl Mapping {
         if end > self.file_len {
             return Err(Error::new("mapping: byte range past the end of the file"));
         }
+        count_copy(out.len());
         self.copy_from_file(offset, out);
         Ok(())
     }
