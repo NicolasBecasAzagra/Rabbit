@@ -122,6 +122,22 @@ fn with_installed<R>(check: impl FnOnce(&Policy) -> R) -> Option<R> {
     installed.as_ref().map(check)
 }
 
+/// Print the count of the denials of the boot, printed or not, when there were
+/// any.
+///
+/// The log prints at most [`MAX_DENIAL_LINES`] lines, so a program could spend
+/// that budget on cheap denials and probe in silence. The total is printed when
+/// the program ends, with how many of the denials had no line of their own.
+pub fn report_denials() {
+    let total = DENIALS.load(Ordering::Relaxed);
+    if total > 0 {
+        crate::kprintln!(
+            "POLICY deny total={total} suppressed={}",
+            total.saturating_sub(MAX_DENIAL_LINES)
+        );
+    }
+}
+
 /// Print one denial line, within the limit, and return the error to answer.
 fn deny(line: fmt::Arguments<'_>) -> i64 {
     let seen = DENIALS.fetch_add(1, Ordering::Relaxed);

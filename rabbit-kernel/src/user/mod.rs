@@ -159,6 +159,11 @@ pub(crate) fn init_cpu() {
     syscall::init_cpu();
 }
 
+/// Print the total of the denials of the boot, when there were any.
+pub(crate) fn report_denials() {
+    policy::report_denials();
+}
+
 /// `true` when the calling processor is set up for system calls.
 pub(crate) fn syscall_msrs_programmed() -> bool {
     syscall::msrs_programmed()
@@ -182,6 +187,7 @@ pub fn run(program: &Program) -> u64 {
     let status = unsafe { syscall::enter(program.image.entry(), program.stack) };
 
     cpu::enable_interrupts();
+    policy::report_denials();
     crate::kprintln!(
         "[user] threads running at return: {}",
         crate::thread::live_user_threads()
