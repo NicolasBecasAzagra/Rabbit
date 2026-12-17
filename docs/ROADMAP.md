@@ -15,7 +15,7 @@ data, and a loss is published like a win. There are no dates.
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
 | llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
-| our runtime against llama.cpp on Linux | **writes faster, reads a prompt slower**: 1.26x when writing and 0.80x when reading the prompt, against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x before) ([data](../bench/results/compare-kvm/README.md)); one small model |
+| our runtime against llama.cpp on Linux | **writes faster, reads a prompt slower**: 1.32x when writing and 0.86x when reading the prompt, against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x at the start); load 49 ms against 56 ms ([data](../bench/results/compare-kvm/README.md)); one small model |
 | processors | the threads of a program run on every processor the kernel starts; two threads make our runtime 1.5x to 1.6x faster (KVM, one model) |
 | physical machine, accelerator | none |
 
@@ -40,8 +40,17 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | done | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
 | done | Use every processor in our runtime: two threads write 1.60x as fast as one | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
 | done | Integer kernels and a batched prompt in our runtime: reading the prompt 2.85x, writing 1.13x, each change measured alone | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
-| next | Close the rest of the gap, which is reading the prompt (0.80x); writing is done (1.26x). A batch of the whole prompt was not the answer | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
-| open | Measure where the kernel helps and where it does not: writing and reading done, the rest to do | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
+| waits for a server | Close the rest of the gap, which is reading the prompt (0.86x); writing is done (1.32x). Done: the load halved and the rotary table (0.81x to 0.86x). Left: the Q8 products, 83% of the prompt; silu and the transpose, 6% | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
+| waits for a server | Measure where the kernel helps and where it does not: writing and reading done; to do: weights without a copy, large pages, jitter, first token from a cold boot (idle power needs hardware) | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
+
+**Step 1 is not closed.** What is left of it is measured on a rented server, so
+it waits for one. The next session of that server is planned as one session for
+#72 and #33 (and the Landlock ABI 10 rows of #23, which need a kernel with that
+ABI): the counters and the cold-boot row of #33 and the changes of #72 are
+prepared and tested in QEMU first, so the paid time goes to measuring. The 10%
+target is a proposal that the owner has not confirmed: it is met when writing
+(one small model) and not when reading, so step 1 closes only when the owner
+confirms it as it is, or changes it, after that session.
 
 What the work showed. Running llama.cpp unchanged on Rabbit was the shortest way
 to know where the speed is: the same program writes at the same speed on both
@@ -54,6 +63,11 @@ to write the tokens of llama.cpp.
 
 ### 2. An agent you can trust
 
+Started early, with the owner's agreement, because it needs no server while step
+1 waits for one; it stops after #21 until step 1 is clear. This bends the rule
+below that work of a later step waits, and it is written here so that it is not
+lost. Done: #66, #24; #21 in review.
+
 This is what sets Rabbit apart. Sandboxes for agents already isolate them in
 microVMs such as Firecracker or behind gVisor; Rabbit is not a replacement for
 those. It enforces, inside the machine, rules derived from the tools the agent
@@ -61,7 +75,7 @@ declares.
 
 | order | work | issue |
 |---|---|---|
-| 1 | Close the gaps of the tool policy | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21) to [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25) |
+| 1 | Close the gaps of the tool policy: #66 (the kernel writing into read only memory) and #24 (the denial count) done, #21 (bind) in review, #22, #23 and #25 open | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21) to [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25), [#66](https://github.com/NicolasBecasAzagra/Rabbit/issues/66) |
 | 2 | A writable file system, `write_file` and `list_dir` | [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) |
 | 3 | HTTPS. To decide first: in the kernel, as the issue says, or in the program | [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19) |
 | 4 | The Model Context Protocol, at its [current revision](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), which has no sessions | [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18) |
