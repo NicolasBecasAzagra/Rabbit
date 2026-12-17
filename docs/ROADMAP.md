@@ -15,7 +15,7 @@ data, and a loss is published like a win. There are no dates.
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
 | llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
-| our runtime against llama.cpp on Linux | **writes faster, reads a prompt slower**: 1.32x when writing and 0.86x when reading the prompt, against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x at the start); load 49 ms against 56 ms ([data](../bench/results/compare-kvm/README.md)); one small model |
+| our runtime against llama.cpp on Linux | **writes faster, reads a prompt slower**: 1.36x when writing and 0.89x when reading the prompt (0.91x with the kernel shape that is becoming the default), against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x at the start); load 50 ms against 58 ms ([data](../bench/results/compare-kvm/README.md)); one small model |
 | processors | the threads of a program run on every processor the kernel starts; two threads make our runtime 1.5x to 1.6x faster (KVM, one model) |
 | physical machine, accelerator | none |
 
@@ -23,7 +23,7 @@ data, and a loss is published like a win. There are no dates.
 
 | step | the question it answers | proof that closes it |
 |---|---|---|
-| **1. Fast on the CPU** (now) | Can it be as fast as what people use? | the same file on the same host, within 10% of llama.cpp reading and writing (a proposed target) |
+| **1. Fast on the CPU** (now) | Can it be faster than what people use? | the same file on the same host, 5% to 10% faster than llama.cpp reading and writing (the target of the owner, confirmed 2026-12-17) |
 | 2. An agent you can trust | Can it do real work without getting out of its rules? | a task with files and HTTPS finished, and a published set of attacks, all refused |
 | 3. A real computer | Does it run on hardware? | a named machine boots from USB and the agent finishes a task on it |
 | 4. An accelerator | Can it use the hardware that does most of the work? | one computation on the device matches the CPU, then a model runs on it |
@@ -43,14 +43,15 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | waits for a server | Close the rest of the gap, which is reading the prompt (0.86x); writing is done (1.32x). Done: the load halved and the rotary table (0.81x to 0.86x). Left: the Q8 products, 83% of the prompt; silu and the transpose, 6% | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
 | waits for a server | Measure where the kernel helps and where it does not: writing and reading done; to do: weights without a copy, large pages, jitter, first token from a cold boot (idle power needs hardware) | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
 
-**Step 1 is not closed.** What is left of it is measured on a rented server, so
-it waits for one. The next session of that server is planned as one session for
-#72 and #33 (and the Landlock ABI 10 rows of #23, which need a kernel with that
-ABI): the counters and the cold-boot row of #33 and the changes of #72 are
-prepared and tested in QEMU first, so the paid time goes to measuring. The 10%
-target is a proposal that the owner has not confirmed: it is met when writing
-(one small model) and not when reading, so step 1 closes only when the owner
-confirms it as it is, or changes it, after that session.
+**Step 1 is not closed.** The target is that Rabbit is **5% to 10% faster** than
+llama.cpp, reading a prompt and writing, on the same file and the same host (the
+owner confirmed it on 2026-12-17; it replaces the earlier proposal of "within 10%",
+which was met that day: reading 0.91x). Today, on the Ryzen server, one thread and
+one small model: **writing 1.36x, reading 0.89x with the default kernel and 0.91x
+with the shape that is becoming the default**. Writing is there; reading has to gain
+about 15 points. It is measured on a rented server, so each step of it is a session
+there; what is not measured is prepared and tested in QEMU first. The 24-hour server
+of 2026-12-17 is for that: sweep, choose, measure again.
 
 What the work showed. Running llama.cpp unchanged on Rabbit was the shortest way
 to know where the speed is: the same program writes at the same speed on both
