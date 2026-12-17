@@ -12,15 +12,15 @@ export const goal = 'A computer you own that runs AI agents fast, and whose kern
 export const roadmapSteps: RoadmapStep[] = [
   {
     title: 'Fast on the CPU',
-    question: 'Can it be as fast as what people use?',
-    proof: 'The same file on the same server, within 10% of llama.cpp. A proposed target.',
+    question: 'Can it be faster than what people use?',
+    proof: 'The same file on the same server, 5% to 10% faster than llama.cpp reading and writing.',
     work: [
       { text: 'Done: a boot check that reported a thread as lost', issues: [55] },
       { text: 'Done: one program can use every processor', issues: [56] },
       { text: 'Done: llama.cpp itself runs on Rabbit', issues: [57] },
       { text: 'Done: our own program uses every processor', issues: [58] },
       { text: 'Done: integer kernels and a batched prompt', issues: [59] },
-      { text: 'Close the rest of the gap to llama.cpp: writing is ahead, reading a prompt is behind', issues: [72] },
+      { text: 'Get ahead of llama.cpp: writing is 1.36x, reading a prompt is 0.91x and has to pass 1.05x', issues: [72] },
       { text: 'Measure where the kernel helps and where it does not', issues: [33] },
     ],
   },
