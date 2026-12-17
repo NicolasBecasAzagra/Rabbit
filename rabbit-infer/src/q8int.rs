@@ -54,16 +54,17 @@ const PREFETCH_BATCH: usize = 16;
 
 /// The shape the AVX2 kernel takes for four tokens or more: 0 is two rows by
 /// four tokens, 1 to 3 are four rows by two, three and one token with the scales
-/// of the four rows converted together. Every shape has the bits of
+/// of the four rows converted together, and 4 and 5 are three rows by two and by
+/// four tokens. Every shape has the bits of
 /// [`matmul_scalar`], so the choice is a matter of speed on a processor.
 static BATCH_SHAPE: AtomicUsize = AtomicUsize::new(0);
 
 /// Choose the shape of the batch kernel, see [`BATCH_SHAPE`]. Refuses a code
 /// that is not one of them.
 pub fn set_batch_shape(code: usize) -> Result<()> {
-    if code > 3 {
+    if code > 5 {
         return Err(Error::new(format!(
-            "q8int: kernel shape {code} is not one of 0 to 3"
+            "q8int: kernel shape {code} is not one of 0 to 5"
         )));
     }
     BATCH_SHAPE.store(code, Ordering::Relaxed);
@@ -197,6 +198,8 @@ pub fn matmul_with(
                     1 => x86::matmul_scaled::<2, PREFETCH_BATCH>(weights, rows, columns, acts, out),
                     2 => x86::matmul_scaled::<3, PREFETCH_BATCH>(weights, rows, columns, acts, out),
                     3 => x86::matmul_scaled::<1, PREFETCH_BATCH>(weights, rows, columns, acts, out),
+                    4 => x86::matmul::<3, 2, PREFETCH_BATCH>(weights, rows, columns, acts, out),
+                    5 => x86::matmul::<3, 4, PREFETCH_BATCH>(weights, rows, columns, acts, out),
                     _ => x86::matmul::<2, 4, PREFETCH_BATCH>(weights, rows, columns, acts, out),
                 }
             } else {
@@ -268,6 +271,8 @@ pub fn matmul_variant(
             (2, 4, 32),
             (2, 8, 16),
             (4, 4, 16),
+            (3, 2, 16),
+            (3, 4, 16),
         );
         return Err(Error::new("q8int: no such kernel shape"));
     }
@@ -826,6 +831,8 @@ mod tests {
             (2, 4, 16),
             (2, 4, 32),
             (4, 4, 16),
+            (3, 2, 16),
+            (3, 4, 16),
             (4, 1, 16),
             (4, 2, 16),
             (4, 3, 16),

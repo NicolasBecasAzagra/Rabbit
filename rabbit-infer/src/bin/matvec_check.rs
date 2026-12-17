@@ -280,7 +280,7 @@ fn check_q8int(path: Path) -> (usize, bool) {
                 if path == Path::Avx2 {
                     // The shape the runtime picks by config reaches the same
                     // kernels through `matmul_with`.
-                    for code in 1..=3 {
+                    for code in 1..=5 {
                         let mut other = vec![0.0f32; rows * tokens];
                         shapes += 1;
                         exact &= set_batch_shape(code).is_ok()
