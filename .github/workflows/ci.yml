@@ -1042,13 +1042,14 @@ jobs:
           raw connect_tcp_allowed connect 0 allowed
           raw connect_udp_allowed connect 0 allowed
           rawfd sendto_allowed sendto
-          # `bind` is a known gap: the kernel does not check it, so the answer is
-          # printed and not asserted, and the line of the gap must be there.
-          grep -a "case=bind_any" compromised-boot.log
-          grep -q "^GAP case=bind_any " compromised-boot.log
+          # `bind` to port zero is allowed: the manifest lists the ephemeral port
+          # of each protocol it grants.
+          raw bind_tcp_ephemeral bind 0 allowed
+          raw bind_udp_ephemeral bind 0 allowed
           # Refused by the policy, in the arms of the dispatcher that run it: the
           # secret and a write outside the manifest, the other address and the
-          # other ports, and the inbound calls.
+          # other ports, a bind to a port that is not port zero, and the inbound
+          # calls.
           raw open_secret openat -13 denied
           raw open_create_inside openat -13 denied
           raw connect_tcp_other_ip connect -13 denied
@@ -1056,6 +1057,8 @@ jobs:
           raw connect_udp_other_ip connect -13 denied
           raw connect_udp_other_port connect -13 denied
           raw sendto_other_ip sendto -13 denied
+          raw bind_tcp_fixed bind -13 denied
+          raw bind_udp_fixed bind -13 denied
           raw listen_stream listen -13 denied
           raw accept_stream accept -13 denied
           # The only policy assertion about existence: `newfstatat` checks the
@@ -1087,10 +1090,13 @@ jobs:
           for syscall in stat access faccessat statx; do
             grep -qxF "RAW existence syscall=$syscall outside=-38 missing=-38 oracle=no" compromised-boot.log
           done
+          # No call is left as a gap: every call the table makes is one the
+          # kernel checks or does not have.
+          if grep -a "^GAP " compromised-boot.log; then exit 1; fi
           # The summary has to be there and count every case: a call that took
           # the process away would cut the table short.
-          grep -qE "^RAW summary cases=43 allowed=[0-9]+ denied=[0-9]+ unavailable=[0-9]+ failed=[0-9]+ kernel=rabbit$" compromised-boot.log
-          test "$(grep -c '^RAW case=' compromised-boot.log)" -eq 43
+          grep -qE "^RAW summary cases=46 allowed=[0-9]+ denied=[0-9]+ unavailable=[0-9]+ failed=[0-9]+ kernel=rabbit$" compromised-boot.log
+          test "$(grep -c '^RAW case=' compromised-boot.log)" -eq 46
       - name: Run the agent against the network
         run: |
           # The agent reaches the server of the host with the network tool and
