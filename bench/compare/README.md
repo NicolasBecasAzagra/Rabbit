@@ -11,13 +11,13 @@ result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 | `rabbit` | Rabbit | `rabbit-infer` | 1 | maps and locks the weights |
 | `rabbit-tN` | Rabbit | `rabbit-infer` | one per processor | maps and locks the weights |
 | `rabbit-i8` | Rabbit | `rabbit-infer`, integer activations, one token at a time | 1 | as `rabbit` |
-| `rabbit-i8-b16` | Rabbit | `rabbit-infer`, integer activations, prompt in batches of 16, with the kernel shape that was the default until 2026-12-17 (two rows by four tokens) | 1 | as `rabbit` |
+| `rabbit-i8-b16` | Rabbit | `rabbit-infer`, integer activations, prompt in batches of 16, with the kernel shape 0 (two rows by four tokens) | 1 | as `rabbit` |
 | `rabbit-i8-b64-nopin` | Rabbit | `rabbit-i8-b64` with no pin of the weights: the first token pays for the page faults (a cold start, issue 33) | 1 | maps, does not lock |
 | `rabbit-i8-b64-4k` | Rabbit | `rabbit-i8-b64` with the weights on 4 KiB pages, no large pages (issue 33) | 1 | as `rabbit` |
 | `rabbit-i8-b16-k42`, `-k43`, `-k41`, `-k32`, `-k34` | Rabbit | `rabbit-i8-b16` with the Q8_0 kernel of four rows with the scales converted together by two, three and one token, and of three rows by two and by four tokens (issue 72); the default is two rows by four | 1 | as `rabbit` |
 | `rabbit-i8-b64-profile` | Rabbit | `rabbit-i8-b64` with the clock of every phase on; its serial log keeps the `INFER profile` lines | 1 | as `rabbit` |
 | `rabbit-i8-b16-tN` | Rabbit | `rabbit-infer`, the same | one per processor | as `rabbit` |
-| `rabbit-i8-b64`, `rabbit-i8-b64-tN` | Rabbit | `rabbit-infer` on its defaults: the whole prompt in one batch (64), as llama.cpp reads it, and the kernel of four rows by two tokens | 1, one per processor | as `rabbit` |
+| `rabbit-i8-b64`, `rabbit-i8-b64-tN` | Rabbit | `rabbit-infer` on its defaults: the whole prompt in one batch (64), as llama.cpp reads it, and the panel kernel of four rows by two tokens (shape 6) | 1, one per processor | as `rabbit` |
 | `llama-t1-mlock` | mainline | llama.cpp | 1 | `mmap+mlock` |
 | `llama-tN-mlock` | mainline | llama.cpp | one per processor | `mmap+mlock` |
 | `llama-tN-default` | mainline | llama.cpp | one per processor | the default of llama.cpp |

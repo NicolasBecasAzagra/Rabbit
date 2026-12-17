@@ -15,7 +15,7 @@ data, and a loss is published like a win. There are no dates.
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
 | llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
-| our runtime against llama.cpp on Linux | **writes faster, reads a prompt slower**: 1.36x when writing and 0.89x when reading the prompt (0.91x with the kernel shape that is becoming the default), against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x at the start); load 50 ms against 58 ms ([data](../bench/results/compare-kvm/README.md)); one small model |
+| our runtime against llama.cpp on Linux | **writes and reads faster, reading not yet by 5%**: 1.37x when writing and 1.035x when reading the prompt, against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x at the start); load 50 ms against 58 ms ([data](../bench/results/compare-kvm/README.md)); one small model |
 | processors | the threads of a program run on every processor the kernel starts; two threads make our runtime 1.5x to 1.6x faster (KVM, one model) |
 | physical machine, accelerator | none |
 
@@ -47,9 +47,9 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 llama.cpp, reading a prompt and writing, on the same file and the same host (the
 owner confirmed it on 2026-12-17; it replaces the earlier proposal of "within 10%",
 which was met that day: reading 0.91x). Today, on the Ryzen server, one thread and
-one small model: **writing 1.36x, reading 0.89x with the default kernel and 0.91x
-with the shape that is becoming the default**. Writing is there; reading has to gain
-about 15 points. It is measured on a rented server, so each step of it is a session
+one small model: **writing 1.37x, reading 1.035x** (7 boots, 301.2 against 291.0
+tokens per second, with the panel kernel that is now the default). Writing is there;
+reading has to gain about 1.5 points more to reach 1.05x. It is measured on a rented server, so each step of it is a session
 there; what is not measured is prepared and tested in QEMU first. The 24-hour server
 of 2026-12-17 is for that: sweep, choose, measure again.
 
