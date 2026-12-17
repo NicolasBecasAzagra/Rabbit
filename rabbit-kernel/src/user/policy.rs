@@ -12,11 +12,12 @@
 //! kernel did before the policy existed. Once it is installed the rule is deny
 //! by default, and these calls answer `EACCES` unless the policy lists the
 //! request: `openat` (and `open`), `newfstatat` by path, `socket`, `connect`,
-//! `sendto` with an address on a datagram socket, `listen` and `accept`.
+//! `bind`, `sendto` with an address on a datagram socket, `listen` and
+//! `accept`.
 //!
-//! Nothing else is checked. `bind`, `recvfrom`, and the data calls on
-//! descriptors that were opened before the install (`read`, `write`, `sendto`
-//! without an address) are not asked, and neither is any other system call.
+//! Nothing else is checked. `recvfrom`, and the data calls on descriptors that
+//! were opened before the install (`read`, `write`, `sendto` without an
+//! address) are not asked, and neither is any other system call.
 //!
 //! Each denial prints one line, with a limit, and the text that comes from the
 //! program is sanitized first so a program cannot forge a line of the log.
@@ -208,6 +209,21 @@ pub fn check_connect(socket_type: SocketType, address: [u8; 4], port: u16) -> Re
             "connect reason={reason:?} proto={} addr={}",
             protocol_name(protocol),
             Address(address, port)
+        ))),
+    }
+}
+
+/// Ask whether the program may bind `port` with a socket of `socket_type`.
+///
+/// Port zero asks for an ephemeral port chosen by the kernel, and a policy has
+/// to list it as such.
+pub fn check_bind(socket_type: SocketType, port: u16) -> Result<(), i64> {
+    let protocol = protocol_of(socket_type);
+    match with_installed(|policy| policy.check_bind(protocol, port)) {
+        None | Some(Verdict::Allow) => Ok(()),
+        Some(Verdict::Deny(reason)) => Err(deny(format_args!(
+            "bind reason={reason:?} proto={} port={port}",
+            protocol_name(protocol)
         ))),
     }
 }

@@ -810,6 +810,13 @@ fn sys_bind(descriptor: u64, address: u64, length: u64) -> i64 {
         Ok(endpoint) => endpoint,
         Err(error) => return error,
     };
+    let kind = match net::socket_type(index) {
+        Ok(kind) => kind,
+        Err(error) => return socket_errno(error),
+    };
+    if let Err(error) = policy::check_bind(kind, port) {
+        return error;
+    }
     match net::socket_bind(index, address, port) {
         Ok(()) => 0,
         Err(error) => socket_errno(error),
