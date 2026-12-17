@@ -104,6 +104,32 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     return rows
 
 
+def select_rows(configs: list[tuple[str, str, str]], only: str,
+                extra: list[str]) -> list[tuple[str, str, str]]:
+    """The rows to run: the list, with the `NAME=JSON` rows of `extra` added
+    (Rabbit rows whose JSON is what they add to their config.json), and then only
+    the names of the comma list `only` when there is one. A name that no row has
+    is an error, so a typo does not turn into a shorter run."""
+    rows = list(configs)
+    for item in extra:
+        name, separator, fields = item.partition("=")
+        if not name or not separator:
+            raise SystemExit(f"compare: --extra wants NAME=JSON, not {item!r}")
+        try:
+            json.loads(fields)
+        except ValueError as error:
+            raise SystemExit(f"compare: --extra {name}: {error}")
+        rows.append((name, "rabbit", fields))
+    wanted = [name for name in only.split(",") if name]
+    if wanted:
+        known = {name for name, _, _ in rows}
+        unknown = [name for name in wanted if name not in known]
+        if unknown:
+            raise SystemExit(f"compare: no such row: {', '.join(unknown)}")
+        rows = [row for row in rows if row[0] in wanted]
+    return rows
+
+
 def rabbit_config(prompt: list[int], tokens: int, extra: str) -> str:
     """The config.json of a Rabbit row, with the fields its arguments add."""
     config = {"prompt_ids": prompt, "new_tokens": tokens}
@@ -293,12 +319,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--tokens", type=int, default=64)
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument("--only", default="",
+                        help="comma list of the rows to run (the agreement needs llama-t1-mlock)")
+    parser.add_argument("--extra", action="append", default=[], metavar="NAME=JSON",
+                        help="one more Rabbit row, whose JSON is added to its config.json")
     args = parser.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
     prompt = read_prompt(args.prompts)
     model = args.model_dir / "model.gguf"
-    configs = configurations(args.smp)
+    configs = select_rows(configurations(args.smp), args.only, args.extra)
     rabbit_cpios = {
         name: args.out / f"{name}.cpio" for name, kernel, _ in configs if kernel == "rabbit"
     }

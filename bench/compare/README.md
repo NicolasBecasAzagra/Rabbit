@@ -141,6 +141,13 @@ reports zeros.
 The workflow `bench-compare.yml` runs both sides under TCG with the synthetic
 model and the kernel of the runner. Its numbers are not a speed.
 
+## Choosing the rows of a run
+
+`compare.py --only NAME,NAME` runs just those rows (it needs `llama-t1-mlock` for the
+token agreement) and `--extra NAME=JSON` adds a Rabbit row whose JSON is what it adds
+to its `config.json`, so a sweep over the batch, the thread count or the kernel shape
+needs no change of the code and no rebuild. A name that no row has stops the run.
+
 ## The session for step 1 (issues 33 and 72)
 
 One session on a Ryzen server answers what is left of step 1. Every Rabbit row

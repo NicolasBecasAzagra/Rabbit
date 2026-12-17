@@ -5,7 +5,7 @@
 import unittest
 
 from compare import (
-    agreement, configurations, parse_log, rabbit_config, summarize, table,
+    agreement, configurations, parse_log, rabbit_config, select_rows, summarize, table,
 )
 
 RABBIT = """[    0.000000] [time] TSC 3593 MHz\r
@@ -86,6 +86,26 @@ class ParseTest(unittest.TestCase):
         row = parse_log("INFER ERR no model\n", "rabbit")
         self.assertEqual(row["ok"], "False")
         self.assertNotIn("first_ms", row)
+
+
+class SelectTest(unittest.TestCase):
+    def test_extra_rows_are_added_and_only_keeps_the_names_asked_for(self):
+        rows = configurations(1)
+        extra = ['sweep-b32={"int8": true, "batch": 32}']
+        picked = select_rows(rows, "llama-t1-mlock,sweep-b32,rabbit-i8", extra)
+        # The rows keep the order of the list and the extra ones come last.
+        self.assertEqual([name for name, _, _ in picked],
+                         ["rabbit-i8", "llama-t1-mlock", "sweep-b32"])
+        self.assertEqual(picked[-1], ("sweep-b32", "rabbit", '{"int8": true, "batch": 32}'))
+        self.assertEqual(select_rows(rows, "", []), rows)
+
+    def test_a_typo_or_a_bad_json_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            select_rows(configurations(1), "rabbit-i8-b61", [])
+        with self.assertRaises(SystemExit):
+            select_rows(configurations(1), "", ["x={not json"])
+        with self.assertRaises(SystemExit):
+            select_rows(configurations(1), "", ["no-equals-sign"])
 
 
 class TableTest(unittest.TestCase):
