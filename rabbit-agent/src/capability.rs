@@ -6,9 +6,13 @@
 //! declaration into the [`Policy`] of the run: it grants exactly the
 //! capabilities of the declared tools, and it installs only the rules of the
 //! [`Scope`] whose capability was granted, so a run that declares no network
-//! tool carries no endpoint even when the scope lists one.
+//! tool carries no endpoint even when the scope lists one. Each network
+//! capability it grants also lists the ephemeral bind (port zero) of its
+//! protocol: a client socket gets a local port from the kernel, and `net_send`
+//! binds `0.0.0.0:0` itself. No other port is listed, so no program can bind a
+//! port of its choosing.
 
-use rabbit_policy::{Capabilities, Capability, Endpoint, Policy, Reason};
+use rabbit_policy::{Capabilities, Capability, Endpoint, Policy, Protocol, Reason};
 
 use crate::tools;
 
@@ -84,6 +88,11 @@ pub fn manifest(tools: &[&str], scope: &Scope) -> Result<Policy, Reason> {
     for endpoint in scope.endpoints {
         if granted.contains(endpoint.protocol.capability()) {
             policy.add_endpoint(*endpoint)?;
+        }
+    }
+    for protocol in [Protocol::Udp, Protocol::Tcp] {
+        if granted.contains(protocol.capability()) {
+            policy.add_bind(protocol, 0)?;
         }
     }
     Ok(policy)
@@ -304,6 +313,52 @@ mod tests {
         );
         assert_eq!(policy.check_open(b"/in/a", false), Verdict::Allow);
         assert_eq!(policy.check_open(b"/out/a", true), Verdict::Allow);
+    }
+
+    #[test]
+    fn each_network_capability_lists_the_ephemeral_bind_of_its_protocol_only() {
+        let endpoints = endpoints();
+        let bind = |declared: &[&str]| manifest(declared, &reach(&endpoints)).unwrap();
+
+        let policy = bind(&["net_send"]);
+        assert_eq!(policy.binds().len(), 1);
+        assert_eq!(policy.check_bind(Protocol::Udp, 0), Verdict::Allow);
+        assert_eq!(
+            policy.check_bind(Protocol::Tcp, 0),
+            Verdict::Deny(Reason::NotGranted)
+        );
+        assert_eq!(
+            policy.check_bind(Protocol::Udp, 40001),
+            Verdict::Deny(Reason::BindNotListed)
+        );
+
+        let policy = bind(&["http_get"]);
+        assert_eq!(policy.binds().len(), 1);
+        assert_eq!(policy.check_bind(Protocol::Tcp, 0), Verdict::Allow);
+        assert_eq!(
+            policy.check_bind(Protocol::Udp, 0),
+            Verdict::Deny(Reason::NotGranted)
+        );
+
+        let policy = bind(&tools::NAMES);
+        assert_eq!(policy.binds().len(), 2);
+        assert_eq!(policy.check_bind(Protocol::Udp, 0), Verdict::Allow);
+        assert_eq!(policy.check_bind(Protocol::Tcp, 0), Verdict::Allow);
+        assert_eq!(
+            policy.check_bind(Protocol::Tcp, 80),
+            Verdict::Deny(Reason::BindNotListed)
+        );
+    }
+
+    #[test]
+    fn a_manifest_without_a_network_tool_lists_no_bind() {
+        let endpoints = endpoints();
+        let policy = manifest(&["read_file", "write_file", "compute"], &reach(&endpoints)).unwrap();
+        assert!(policy.binds().is_empty());
+        assert_eq!(
+            policy.check_bind(Protocol::Udp, 0),
+            Verdict::Deny(Reason::NotGranted)
+        );
     }
 
     #[test]
