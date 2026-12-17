@@ -458,6 +458,9 @@ matvec-check-run:
 	if ! tr -d '\r' < $(MATVEC_LOG) | grep -q '^MATVEC silu shapes=[0-9]* bit_exact=true$$'; then \
 		echo "matvec-check: the silu was not checked as exact"; exit 1; \
 	fi; \
+	if ! tr -d '\r' < $(MATVEC_LOG) | grep -q '^MATVEC softmax shapes=[0-9]* bit_exact=true$$'; then \
+		echo "matvec-check: the softmax was not checked as exact"; exit 1; \
+	fi; \
 	if ! tr -d '\r' < $(MATVEC_LOG) | grep -q '^MATVEC model OK$$'; then \
 		echo "matvec-check: no MATVEC model OK line"; exit 1; \
 	fi; \

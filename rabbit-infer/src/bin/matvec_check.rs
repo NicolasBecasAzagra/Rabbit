@@ -11,6 +11,7 @@
 //! MATVEC q8int path=<name> shapes=<n> bit_exact=<true|false>
 //! MATVEC attn shapes=<n> bit_exact=<true|false>
 //! MATVEC silu shapes=<n> bit_exact=<true|false>
+//! MATVEC softmax shapes=<n> bit_exact=<true|false>
 //! MATVEC q4 path=<name> shapes=<n> bit_exact=<true|false>
 //! ```
 //!
@@ -367,6 +368,33 @@ fn check_silu() -> (usize, bool) {
                 .iter()
                 .zip(&slow)
                 .all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+        }
+    }
+    (shapes, exact)
+}
+
+/// The softmax of the attention: the AVX2 kernel against the scalar model of
+/// `ggml_vec_soft_max_f32`. The number of lengths checked and whether the bits
+/// were equal.
+fn check_softmax() -> (usize, bool) {
+    use rabbit_infer::vexp::{softmax, softmax_model};
+    let mut stream = Stream(0x00c0_ffee_f00d_0007);
+    let mut shapes = 0;
+    let mut exact = true;
+    for length in [1usize, 5, 8, 9, 16, 59, 64, 123, 1000] {
+        for scale in [0.1f32, 1.0, 9.0, 60.0] {
+            let source: Vec<f32> = input(&mut stream, length, false)
+                .iter()
+                .map(|value| value * scale)
+                .collect();
+            let mut fast = source.clone();
+            let mut slow = source;
+            shapes += 1;
+            exact &= softmax(&mut fast).is_ok() == softmax_model(&mut slow).is_ok()
+                && fast
+                    .iter()
+                    .zip(&slow)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
         }
     }
     (shapes, exact)
@@ -853,6 +881,9 @@ fn main() {
     all &= exact;
     let (shapes, exact) = check_silu();
     println!("MATVEC silu shapes={shapes} bit_exact={exact}");
+    all &= exact;
+    let (shapes, exact) = check_softmax();
+    println!("MATVEC softmax shapes={shapes} bit_exact={exact}");
     all &= exact;
     #[cfg(target_os = "linux")]
     {

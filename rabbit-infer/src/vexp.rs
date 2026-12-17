@@ -9,19 +9,29 @@
 //! plus 0.5 ulps, which is not the `expf` of a C library, so the bits of the
 //! activation are the ones of `llama.cpp` only when this is the code that runs.
 //!
+//! The softmax of the attention is `ggml_vec_soft_max_f32` followed by the
+//! normalization of `ggml_compute_forward_soft_max_f32`: the exponential of
+//! every score minus the maximum, the sum of the exponentials taken eight at a
+//! time with the tree of [`reduce8`] and added in `f64`, and every element
+//! multiplied by `(1 / sum) as f32`.
+//!
 //! [`expf`] is the scalar model of one lane, written with the fused
 //! multiply-add of the instructions of the original, and [`silu_mul`] applies
 //! the vector kernel when the processor has AVX2 and FMA and the model
 //! otherwise. Both give the same bits, which the self-check of the guest
 //! (`MATVEC silu`) verifies on the real instructions.
 
+use crate::error::{Error, Result};
+
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_ps, _mm256_and_si256,
-    _mm256_andnot_ps, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_cmp_ps, _mm256_div_ps,
-    _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_movemask_ps, _mm256_mul_ps,
-    _mm256_or_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps, _mm256_slli_epi32,
-    _mm256_storeu_ps, _mm256_sub_epi32, _mm256_sub_ps, _CMP_GT_OQ, _CMP_LE_OQ,
+    _mm256_andnot_ps, _mm256_castps256_ps128, _mm256_castps_si256, _mm256_castsi256_ps,
+    _mm256_cmp_ps, _mm256_div_ps, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_fnmadd_ps,
+    _mm256_loadu_ps, _mm256_movemask_ps, _mm256_mul_ps, _mm256_or_ps, _mm256_set1_epi32,
+    _mm256_set1_ps, _mm256_setzero_ps, _mm256_slli_epi32, _mm256_storeu_ps, _mm256_sub_epi32,
+    _mm256_sub_ps, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
+    _CMP_GT_OQ, _CMP_LE_OQ,
 };
 
 // The constants of `ggml_v_expf`, as the bits of the hexadecimal floats of the
@@ -74,6 +84,83 @@ pub fn expf(x: f32) -> f32 {
 pub fn silu(x: f32) -> f32 {
     let negated = 0.0f32 - x;
     x / (1.0 + expf(negated))
+}
+
+/// The sum of eight lanes by the tree of the horizontal add of the AVX2 build:
+/// `((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))`.
+fn reduce8(lane: &[f32]) -> f32 {
+    let t0 = lane[0] + lane[4];
+    let t1 = lane[1] + lane[5];
+    let t2 = lane[2] + lane[6];
+    let t3 = lane[3] + lane[7];
+    (t0 + t2) + (t1 + t3)
+}
+
+/// The softmax of the attention in place, with the bits of
+/// `ggml_vec_soft_max_f32` and the normalization that follows it. An empty
+/// slice, or a sum that is not a positive finite number, is an error.
+pub fn softmax(values: &mut [f32]) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        let maximum = maximum(values)?;
+        // SAFETY: the processor reports `avx2` and `fma`.
+        let sum = unsafe { x86::exponentials(values, maximum) };
+        return normalize(values, sum);
+    }
+    softmax_model(values)
+}
+
+fn maximum(values: &[f32]) -> Result<f32> {
+    let Some(&first) = values.first() else {
+        return Err(Error::new("vexp: softmax of an empty slice"));
+    };
+    Ok(values[1..].iter().fold(
+        first,
+        |maximum, &value| if value > maximum { value } else { maximum },
+    ))
+}
+
+fn normalize(values: &mut [f32], sum: f64) -> Result<()> {
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(Error::new("vexp: softmax has no finite mass"));
+    }
+    let scale = (1.0 / sum) as f32;
+    for value in values.iter_mut() {
+        *value *= scale;
+    }
+    Ok(())
+}
+
+/// [`softmax`] on the scalar model.
+pub fn softmax_model(values: &mut [f32]) -> Result<()> {
+    let maximum = maximum(values)?;
+    let mut sum = 0.0f64;
+    let eights = values.len() / 8 * 8;
+    for chunk in values[..eights].as_chunks_mut::<8>().0 {
+        for value in chunk.iter_mut() {
+            *value = expf(*value - maximum);
+        }
+        sum += f64::from(reduce8(chunk));
+    }
+    for value in values[eights..].iter_mut() {
+        *value = expf(*value - maximum);
+        sum += f64::from(*value);
+    }
+    normalize(values, sum)
+}
+
+/// The AVX2 softmax alone, for the self-check of the guest.
+///
+/// # Safety
+///
+/// The processor has `avx2` and `fma`.
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub unsafe fn softmax_avx2(values: &mut [f32]) -> Result<()> {
+    let maximum = maximum(values)?;
+    // SAFETY: the caller's promise.
+    let sum = unsafe { x86::exponentials(values, maximum) };
+    normalize(values, sum)
 }
 
 /// `gate[i] = silu(gate[i]) * up[i]` for every element, with the bits of
@@ -205,6 +292,42 @@ mod x86 {
         }
     }
 
+    /// `exp(value - maximum)` for every element, in place, and the sum of the
+    /// exponentials as `ggml_vec_soft_max_f32` takes it: eight lanes at a time
+    /// through the horizontal add, each added in `f64`, and the tail one by one.
+    ///
+    /// # Safety
+    ///
+    /// The processor has `avx2` and `fma`.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn exponentials(values: &mut [f32], maximum: f32) -> f64 {
+        let eights = values.len() / 8 * 8;
+        let mut sum = 0.0f64;
+        // SAFETY: every load and store is of eight elements inside the slice.
+        unsafe {
+            let shift = _mm256_set1_ps(maximum);
+            for index in (0..eights).step_by(8) {
+                let block = expf8(_mm256_sub_ps(
+                    _mm256_loadu_ps(values.as_ptr().add(index)),
+                    shift,
+                ));
+                _mm256_storeu_ps(values.as_mut_ptr().add(index), block);
+                let pairs = _mm_add_ps(
+                    _mm256_extractf128_ps::<1>(block),
+                    _mm256_castps256_ps128(block),
+                );
+                let pairs = _mm_add_ps(pairs, _mm_movehl_ps(pairs, pairs));
+                let total = _mm_add_ss(pairs, _mm_movehdup_ps(pairs));
+                sum += f64::from(_mm_cvtss_f32(total));
+            }
+        }
+        for value in values[eights..].iter_mut() {
+            *value = super::expf(*value - maximum);
+            sum += f64::from(*value);
+        }
+        sum
+    }
+
     /// # Safety
     ///
     /// The processor has `avx2` and `fma`, and the slices have the same length.
@@ -315,6 +438,58 @@ mod tests {
         for (index, (got, want)) in gate.iter().zip(&expected).enumerate() {
             let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
             assert!(same, "element {index}: {got:?} against {want:?}");
+        }
+    }
+
+    #[test]
+    fn the_softmax_sums_to_one_and_follows_the_definition() {
+        for length in [1usize, 2, 7, 8, 9, 31, 59, 123] {
+            let mut values: Vec<f32> = (0..length)
+                .map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.3)
+                .collect();
+            let original = values.clone();
+            softmax_model(&mut values).unwrap();
+            let total: f64 = values.iter().map(|v| f64::from(*v)).sum();
+            assert!((total - 1.0).abs() < 2e-6, "length {length}: {total}");
+            let maximum = original.iter().cloned().fold(f32::MIN, f32::max);
+            let denominator: f64 = original.iter().map(|v| f64::from(*v - maximum).exp()).sum();
+            for (value, source) in values.iter().zip(&original) {
+                let want = f64::from(*source - maximum).exp() / denominator;
+                assert!(
+                    (f64::from(*value) - want).abs() < 4e-6 * want + 1e-9,
+                    "length {length}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_softmax_refuses_what_has_no_mass() {
+        assert!(softmax_model(&mut []).is_err());
+        assert!(softmax_model(&mut [f32::NAN, 1.0]).is_err());
+        assert!(softmax_model(&mut [f32::INFINITY, 1.0]).is_err());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx2_softmax_has_the_bits_of_the_model() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        for length in [1usize, 5, 8, 11, 16, 59, 64, 123, 1000] {
+            for scale in [0.1f32, 1.0, 9.0, 60.0] {
+                let source: Vec<f32> = (0..length)
+                    .map(|i| (((i * 7919 + 13) % 211) as f32 - 100.0) * 0.07 * scale)
+                    .collect();
+                let mut model = source.clone();
+                softmax_model(&mut model).unwrap();
+                let mut vector = source;
+                // SAFETY: the features were just checked.
+                unsafe { softmax_avx2(&mut vector).unwrap() };
+                for (a, b) in vector.iter().zip(&model) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "length {length}, scale {scale}");
+                }
+            }
         }
     }
 

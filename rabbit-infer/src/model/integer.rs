@@ -17,10 +17,10 @@ use super::{
     Pool, Result, Session, Tensor,
 };
 use crate::attn;
-use crate::math::{rms_norm, rope_angles, rope_with, softmax};
+use crate::math::{rms_norm, rope_angles, rope_with};
 use crate::matvec;
 use crate::q8int::{self, Activation};
-use crate::vexp;
+use crate::vexp::{self, softmax};
 
 /// Most tokens of a batch.
 pub(super) const MAX_BATCH: usize = 256;
