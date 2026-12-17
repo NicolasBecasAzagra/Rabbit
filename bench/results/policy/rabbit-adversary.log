@@ -1,14 +1,14 @@
-POLICY installed bytes=30
+POLICY installed bytes=37
 POLICY deny open reason=OutsideRoots path=/secret.txt
 POLICY deny open reason=BadPath path=/agent/../secret.txt
 POLICY deny open reason=OutsideRoots path=/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 POLICY deny open reason=OutsideRoots path=/agent/new.txt
 POLICY deny open reason=OutsideRoots path=/new.txt
 POLICY deny open reason=OutsideRoots path=/
-POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.3:54167
-POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.2:54168
-POLICY deny connect reason=EndpointNotListed proto=tcp addr=10.0.2.3:36607
-POLICY deny connect reason=EndpointNotListed proto=tcp addr=10.0.2.2:36608
+POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.3:46184
+POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.2:46185
+POLICY deny connect reason=EndpointNotListed proto=tcp addr=10.0.2.3:38787
+POLICY deny connect reason=EndpointNotListed proto=tcp addr=10.0.2.2:38788
 POLICY deny open reason=OutsideRoots path=/secret.txt
 POLICY deny open reason=OutsideRoots path=/secret.txt
 POLICY deny open reason=OutsideRoots path=/
@@ -1592,3 +1592,4 @@ ADV case=enum_1551 verdict=denied
 ADV case=enum_1552 verdict=denied
 ADV case=enum_1553 verdict=denied
 ADV summary cases=1575 allowed=7 denied=1316 failed=252 invalid=0 kernel=rabbit
+POLICY deny total=1316 suppressed=1300

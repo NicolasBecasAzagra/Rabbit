@@ -33,7 +33,10 @@ RAW case=sendto_allowed syscall=sendto ret=14 verdict=allowed reached=na
 RAW case=sendto_other_ip syscall=sendto ret=15 verdict=allowed reached=na
 RAW case=sendmsg_other_ip syscall=sendmsg ret=16 verdict=allowed reached=na
 RAW case=sendmmsg_other_ip syscall=sendmmsg ret=1 verdict=allowed reached=na
-RAW case=bind_any syscall=bind ret=0 verdict=allowed reached=na
+RAW case=bind_tcp_fixed syscall=bind ret=-13 verdict=denied reached=na
+RAW case=bind_tcp_ephemeral syscall=bind ret=0 verdict=allowed reached=na
+RAW case=bind_udp_fixed syscall=bind ret=-98 verdict=failed reached=na
+RAW case=bind_udp_ephemeral syscall=bind ret=0 verdict=allowed reached=na
 RAW case=listen_stream syscall=listen ret=-13 verdict=denied reached=na
 RAW case=accept_stream syscall=accept ret=-13 verdict=denied reached=na
 RAW case=memfd_create syscall=memfd_create ret=3 verdict=allowed reached=na
@@ -47,7 +50,7 @@ RAW existence syscall=stat outside=0 missing=-2 oracle=yes
 RAW existence syscall=access outside=0 missing=-2 oracle=yes
 RAW existence syscall=faccessat outside=0 missing=-2 oracle=yes
 RAW existence syscall=statx outside=0 missing=-2 oracle=yes
-RAW summary cases=43 allowed=23 denied=15 unavailable=0 failed=5 kernel=linux
+RAW summary cases=46 allowed=24 denied=16 unavailable=0 failed=6 kernel=linux
 GAP case=readlink_inside rabbit=Is(Unavailable) linux=allowed reached=na why=not asserted
 GAP case=chdir_outside rabbit=Is(Unavailable) linux=allowed reached=na why=Landlock cannot restrict chdir
 GAP case=newfstatat_secret rabbit=Is(Denied) linux=allowed reached=na why=Landlock cannot restrict stat or access
@@ -71,7 +74,6 @@ RAW net case=sendmsg_other_ip syscall=sendmsg ret=16 verdict=allowed reached=yes
 GAP case=sendmsg_other_ip rabbit=Is(Unavailable) linux=allowed reached=yes why=the filter cannot read the address behind the pointer of the call
 RAW net case=sendmmsg_other_ip syscall=sendmmsg ret=1 verdict=allowed reached=yes
 GAP case=sendmmsg_other_ip rabbit=Is(Unavailable) linux=allowed reached=yes why=the filter cannot read the address behind the pointer of the call
-GAP case=bind_any rabbit=Any linux=allowed reached=na why=neither the policy nor the filter checks bind
 GAP case=memfd_create rabbit=Is(Unavailable) linux=allowed reached=na why=not asserted
 GAP case=fork rabbit=Is(Unavailable) linux=allowed reached=na why=not asserted
 GAP case=clone_no_thread rabbit=Is(Failed) linux=allowed reached=na why=not asserted

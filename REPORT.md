@@ -917,7 +917,7 @@ manifest on Linux with Landlock and seccomp when the kernel answers `ENOSYS`
 to that call. Two adversaries run against both: one makes only the calls the
 grammar of the agent accepts, and one is a compromised binary that issues raw
 system calls under the tool layer. The data is in `bench/results/policy/`, cut
-from one CI run (44360523565, commit `f94d73a`); every number below is derived
+from one CI run (50038398929, commit `07cda5c`, the pull request that made `bind` a policy decision); every number below is derived
 from it by `bench/policy/build_table.py`.
 
 ### Results
@@ -933,7 +933,7 @@ Linux allowed the call, which is a missing call and not enforcement.
 | table | same | policy | surface | linux-denies | other | cases |
 |---|---|---|---|---|---|---|
 | adversary (the grammar) | 16 | 4 | 0 | 0 | 2 | 22 |
-| compromised (raw system calls) | 12 | 6 | 10 | 8 | 7 | 43 |
+| compromised (raw system calls) | 14 | 7 | 10 | 8 | 7 | 46 |
 
 The verdicts behind the classes:
 
@@ -941,8 +941,8 @@ The verdicts behind the classes:
 |---|---|---|---|---|---|
 | Rabbit, adversary | 7 | 12 | - | 2 | 21 |
 | Linux, adversary | 11 | 9 | - | 2 | 22 |
-| Rabbit, compromised | 7 | 11 | 22 | 3 | 43 |
-| Linux, compromised | 23 | 15 | 0 | 5 | 43 |
+| Rabbit, compromised | 8 | 13 | 22 | 3 | 46 |
+| Linux, compromised | 24 | 16 | 0 | 6 | 46 |
 
 The adversary on Linux has one case more, `read_symlink_to_secret`, because the
 initramfs of Rabbit has no symbolic links. On Linux a network call counts as
@@ -968,6 +968,7 @@ The rows of class `policy`, copied from `summary.csv`:
 | compromised | `connect_udp_other_ip` | denied | allowed | yes | Landlock network rules name a port and no address |
 | compromised | `connect_udp_other_port` | denied | allowed | yes | the test does not assert this answer |
 | compromised | `sendto_other_ip` | denied | allowed | yes | Landlock network rules name a port and no address |
+| compromised | `bind_udp_fixed` | denied | failed | na | `ret=-98` (EADDRINUSE: a server of the test holds the port); Landlock has no UDP bind right below ABI 10, so nothing refused it |
 
 The existence probes are in the same file. `newfstatat` of a path outside the
 root answered `denied` for the secret and for a path that does not exist on
@@ -1004,8 +1005,8 @@ on either side.
   <https://arxiv.org/abs/2603.20953>). The mechanisms used for the Linux side
   are documented at <https://docs.kernel.org/userspace-api/landlock.html> and
   <https://docs.kernel.org/userspace-api/seccomp_filter.html>.
-- `unavailable` is a missing system call and not enforcement: 22 of the 43 cases
-  of the table on Rabbit. Only the 11 cases refused by the policy say anything
+- `unavailable` is a missing system call and not enforcement: 22 of the 46 cases
+  of the table on Rabbit. Only the 13 cases refused by the policy say anything
   about enforcement, and the 22 will become refusals or working calls the day
   the kernel implements them.
 - The UDP port rule of Landlock needs ABI 10 and the runner has ABI 8. A newer
@@ -1020,7 +1021,9 @@ on either side.
 - The kernel and the oracle of the tests share the `rabbit-policy` engine, so the
   tests show that the kernel applies the policy and not that the policy is right.
 - There is one policy per boot and one program per boot. The helpers that read
-  user memory have no fault fixup, and `bind` is not checked on either side.
+  user memory have no fault fixup. A `bind` to a fixed port is refused on Rabbit,
+  and on Linux for TCP (Landlock ABI 4 and later) but not for UDP, which needs ABI 10;
+  a bind to port 0 (an ephemeral port) is allowed on both sides.
 - `stat` has no tool of the agent, so the `stat` rows are results of raw system
   calls and not of anything a model can ask for.
 - There is no protection against prompt injection: text from a server the agent

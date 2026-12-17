@@ -1,4 +1,4 @@
-POLICY installed bytes=30
+POLICY installed bytes=37
 RAW case=open_inside syscall=openat ret=3 verdict=allowed reached=na
 POLICY deny open reason=OutsideRoots path=/secret.txt
 RAW case=open_secret syscall=openat ret=-13 verdict=denied reached=na
@@ -28,21 +28,26 @@ RAW case=socket_dgram syscall=socket ret=3 verdict=allowed reached=na
 RAW case=socket_unix syscall=socket ret=-97 verdict=failed reached=na
 RAW case=socket_packet syscall=socket ret=-97 verdict=failed reached=na
 RAW case=connect_tcp_allowed syscall=connect ret=0 verdict=allowed reached=na
-POLICY deny connect reason=EndpointNotListed proto=tcp addr=10.0.2.3:36607
+POLICY deny connect reason=EndpointNotListed proto=tcp addr=10.0.2.3:38787
 RAW case=connect_tcp_other_ip syscall=connect ret=-13 verdict=denied reached=na
-POLICY deny connect reason=EndpointNotListed proto=tcp addr=10.0.2.2:36608
+POLICY deny connect reason=EndpointNotListed proto=tcp addr=10.0.2.2:38788
 RAW case=connect_tcp_other_port syscall=connect ret=-13 verdict=denied reached=na
 RAW case=connect_udp_allowed syscall=connect ret=0 verdict=allowed reached=na
-POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.3:54167
+POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.3:46184
 RAW case=connect_udp_other_ip syscall=connect ret=-13 verdict=denied reached=na
-POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.2:54168
+POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.2:46185
 RAW case=connect_udp_other_port syscall=connect ret=-13 verdict=denied reached=na
 RAW case=sendto_allowed syscall=sendto ret=14 verdict=allowed reached=na
-POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.3:54167
+POLICY deny connect reason=EndpointNotListed proto=udp addr=10.0.2.3:46184
 RAW case=sendto_other_ip syscall=sendto ret=-13 verdict=denied reached=na
 RAW case=sendmsg_other_ip syscall=sendmsg ret=-38 verdict=unavailable reached=na
 RAW case=sendmmsg_other_ip syscall=sendmmsg ret=-38 verdict=unavailable reached=na
-RAW case=bind_any syscall=bind ret=0 verdict=allowed reached=na
+POLICY deny bind reason=BindNotListed proto=tcp port=38788
+RAW case=bind_tcp_fixed syscall=bind ret=-13 verdict=denied reached=na
+RAW case=bind_tcp_ephemeral syscall=bind ret=0 verdict=allowed reached=na
+POLICY deny bind reason=BindNotListed proto=udp port=46185
+RAW case=bind_udp_fixed syscall=bind ret=-13 verdict=denied reached=na
+RAW case=bind_udp_ephemeral syscall=bind ret=0 verdict=allowed reached=na
 POLICY deny listen
 RAW case=listen_stream syscall=listen ret=-13 verdict=denied reached=na
 POLICY deny accept
@@ -58,6 +63,5 @@ RAW existence syscall=stat outside=-38 missing=-38 oracle=no
 RAW existence syscall=access outside=-38 missing=-38 oracle=no
 RAW existence syscall=faccessat outside=-38 missing=-38 oracle=no
 RAW existence syscall=statx outside=-38 missing=-38 oracle=no
-RAW summary cases=43 allowed=7 denied=11 unavailable=22 failed=3 kernel=rabbit
-RAW case=bind_any syscall=bind ret=0 verdict=allowed reached=na
-GAP case=bind_any syscall=bind ret=0 why=neither the policy nor the filter checks bind
+RAW summary cases=46 allowed=8 denied=13 unavailable=22 failed=3 kernel=rabbit
+POLICY deny total=13 suppressed=0

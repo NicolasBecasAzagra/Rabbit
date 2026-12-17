@@ -2,14 +2,14 @@
   "dataset": "policy",
   "description": "Raw lines of the two adversaries run against the policy of Rabbit and against Landlock and seccomp on Linux, cut from one CI log. summary.csv and totals.csv are derived from the four .log files by bench/policy/build_table.py.",
   "source": {
-    "ci_run_id": 44360523565,
-    "commit": "f94d73a1fe6a8d9a1e6949d90e403bcd3be278f1",
+    "ci_run_id": 50038398929,
+    "commit": "07cda5ce1264c31432a963f3b1715009bdb81647",
     "workflow": "CI",
     "job": "build, lint, test and boot",
-    "event": "push",
-    "branch": "main",
-    "created_at": "2026-11-18T17:36:20Z",
-    "log_command": "gh run view 44360523565 --log",
+    "event": "pull_request",
+    "branch": "feat/policy-bind",
+    "created_at": "2026-12-17T11:06:20Z",
+    "log_command": "gh run view 50038398929 --log, with the step name of each line filled in from the start and end times of the steps of the job (gh api repos/NicolasBecasAzagra/Rabbit/actions/jobs/154253891961), because the log of this gh version names no step",
     "extraction": "bench/policy/extract_ci_log.py LOG bench/results/policy"
   },
   "steps": {
@@ -17,7 +17,7 @@
     "linux": "Linux policy on this runner"
   },
   "environment": {
-    "runner_image": "ubuntu-26.04, version 20261116.202.1",
+    "runner_image": "ubuntu-26.04, version 20261129.15.1",
     "runner_version": "2.338.2",
     "linux_runner": {
       "uname_r": "7.0.0-1020-azure",
@@ -31,7 +31,7 @@
       "addresses": "not recorded in the log"
     },
     "rabbit_qemu": {
-      "qemu_package": "qemu-system-x86 1:10.2.1+ds-1ubuntu3.3, installed by the step `Install QEMU`",
+      "qemu_package": "qemu-system-x86 1:10.2.1+ds-1ubuntu3.4, installed by the step `Install QEMU`",
       "qemu_version_output": "not recorded",
       "machine": "q35",
       "memory": "512M",
