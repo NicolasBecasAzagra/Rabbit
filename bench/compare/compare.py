@@ -71,12 +71,18 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     rows = [("rabbit", "rabbit", "")]
     if threads > 1:
         rows.append((f"rabbit-t{threads}", "rabbit", f'{{"threads": {threads}}}'))
-    rows.append(("rabbit-i8", "rabbit", '{"int8": true}'))
-    rows.append(("rabbit-i8-b16", "rabbit", f'{{"int8": true, "batch": {BATCH}}}'))
+    # The rows name their fields in full: the defaults of the runtime (batch 64 and
+    # the kernel shape 1) are what `rabbit-i8-b64` measures.
+    rows.append(("rabbit-i8", "rabbit", '{"int8": true, "batch": 1}'))
+    rows.append(("rabbit-i8-b16", "rabbit",
+                 f'{{"int8": true, "batch": {BATCH}, "q8_shape": 0}}'))
     # Issue 33: the same row without the pin of the weights (the first token of
     # a cold start pays for the faults) and on 4 KiB pages (no large pages).
-    rows.append(("rabbit-i8-b16-nopin", "rabbit", f'{{"int8": true, "batch": {BATCH}, "pin": false}}'))
-    rows.append(("rabbit-i8-b16-4k", "rabbit", f'{{"int8": true, "batch": {BATCH}, "huge": false}}'))
+    # They run on the defaults of the runtime (the whole prompt in one batch).
+    rows.append(("rabbit-i8-b64-nopin", "rabbit",
+                 f'{{"int8": true, "batch": {WHOLE_PROMPT}, "pin": false}}'))
+    rows.append(("rabbit-i8-b64-4k", "rabbit",
+                 f'{{"int8": true, "batch": {WHOLE_PROMPT}, "huge": false}}'))
     # The shapes of the Q8_0 kernel for a batch (issue 72), with the same bits:
     # four rows by two, three and one token, and three rows by two and four
     # tokens. The default is two rows by four.
@@ -84,9 +90,9 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
         rows.append((f"rabbit-i8-b16-{label}", "rabbit",
                      f'{{"int8": true, "batch": {BATCH}, "q8_shape": {code}}}'))
     # The same row with the clock of every phase on: its serial log keeps the
-    # `INFER profile` lines. Against `rabbit-i8-b16` it shows what the clocks cost.
-    rows.append(("rabbit-i8-b16-profile", "rabbit",
-                 f'{{"int8": true, "batch": {BATCH}, "profile": true}}'))
+    # `INFER profile` lines. Against `rabbit-i8-b64` it shows what the clocks cost.
+    rows.append(("rabbit-i8-b64-profile", "rabbit",
+                 f'{{"int8": true, "batch": {WHOLE_PROMPT}, "profile": true}}'))
     if threads > 1:
         rows.append((f"rabbit-i8-b16-t{threads}", "rabbit",
                      f'{{"int8": true, "batch": {BATCH}, "threads": {threads}}}'))

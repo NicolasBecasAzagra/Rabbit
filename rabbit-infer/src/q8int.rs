@@ -53,11 +53,18 @@ const PREFETCH_ONE_ROW: usize = 32;
 const PREFETCH_BATCH: usize = 16;
 
 /// The shape the AVX2 kernel takes for four tokens or more: 0 is two rows by
-/// four tokens, 1 to 3 are four rows by two, three and one token with the scales
-/// of the four rows converted together, and 4 and 5 are three rows by two and by
-/// four tokens. Every shape has the bits of
+/// four tokens (the default until 2026-12-17), 1 to 3 are four rows by two, three
+/// and one token with the scales of the four rows converted together, and 4 and 5
+/// are three rows by two and by four tokens. Every shape has the bits of
 /// [`matmul_scalar`], so the choice is a matter of speed on a processor.
-static BATCH_SHAPE: AtomicUsize = AtomicUsize::new(0);
+///
+/// The default is 1, four rows by two tokens: on the Ryzen 5 PRO 3600, with the
+/// whole prompt in one batch, it read the prompt 5.4% faster than the shape 0 and
+/// was the fastest of the six in a sweep of three batches (16, 32 and 64) by four
+/// shapes (`bench/results/compare-kvm/`, sweep of 2026-12-17).
+pub const DEFAULT_BATCH_SHAPE: usize = 1;
+
+static BATCH_SHAPE: AtomicUsize = AtomicUsize::new(DEFAULT_BATCH_SHAPE);
 
 /// Choose the shape of the batch kernel, see [`BATCH_SHAPE`]. Refuses a code
 /// that is not one of them.
