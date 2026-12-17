@@ -67,9 +67,10 @@ ap_pm32:
     orl $(1 << 8), %eax
     wrmsr
 
-    /* Paging on: the CPU is now in compatibility mode. */
+    /* Paging and write protect on, as on the boot processor: the CPU is now in
+     * compatibility mode. */
     movl %cr0, %eax
-    orl $0x80000001, %eax
+    orl $0x80010001, %eax         /* PG, WP and PE */
     movl %eax, %cr0
     ljmpl $0x18, $AP_TRAMPOLINE_PHYS + (ap_lm64 - ap_trampoline_start)
 

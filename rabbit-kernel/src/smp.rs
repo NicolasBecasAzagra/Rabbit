@@ -525,6 +525,11 @@ pub extern "C" fn ap_main(index: u64) -> ! {
         cpu::halt_loop();
     }
     crate::user::init_cpu();
+    if !cpu::write_protect_on() {
+        crate::kprintln!("SMP cpu {}: CR0.WP is clear", index);
+        cpu::halt_loop();
+    }
+    crate::kprintln!("SMP cpu {} CR0.WP set", index);
     crate::kprintln!("SMP cpu {} up APIC {}", index, lapic::id());
     sched::ap_start(index)
 }

@@ -134,6 +134,17 @@ mod imp {
         (u64::from(high) << 32) | u64::from(low)
     }
 
+    /// `true` when CR0.WP is set, so ring 0 is held to the writable bit of a page.
+    pub fn write_protect_on() -> bool {
+        let value: u64;
+        // SAFETY: `mov` from CR0 only reads a control register into a general
+        // purpose register and has no memory side effects.
+        unsafe {
+            asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+        }
+        value & (1 << 16) != 0
+    }
+
     /// Read CR3, the physical address of the top level page table.
     pub fn read_cr3() -> u64 {
         let value: u64;
@@ -281,6 +292,11 @@ mod imp {
     /// Host stub: does nothing.
     pub fn invalidate_page(_address: u64) {}
 
+    /// Host stub: reports the protection a real processor is booted with.
+    pub fn write_protect_on() -> bool {
+        true
+    }
+
     pub fn hlt() {}
 
     /// Host stub: does nothing.
@@ -299,5 +315,5 @@ mod imp {
 
 pub use imp::{
     cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, flush_tlb, halt_loop, hlt,
-    invalidate_page, read_cr2, read_cr3, read_msr, read_tsc, write_msr, Cpuid,
+    invalidate_page, read_cr2, read_cr3, read_msr, read_tsc, write_msr, write_protect_on, Cpuid,
 };

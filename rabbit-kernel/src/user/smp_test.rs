@@ -437,8 +437,9 @@ fn protect_test() -> bool {
 fn protected_writer(_name: &'static str) {
     let address = TARGET.load(Ordering::Acquire);
     tlb::enter_user();
-    // The kernel runs with `CR0.WP` clear and would write a read only page. It
-    // is set for the thread, so the write is held to the protection.
+    // `CR0.WP` is set on every processor at boot (issue 66); setting it here
+    // too keeps the test meaningful if that ever changes. The write is held to
+    // the protection.
     let cr0 = read_cr0();
     write_cr0(cr0 | CR0_WRITE_PROTECT);
     SEEN[0].store(read(address), Ordering::Release);
