@@ -38,6 +38,34 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(row["tsc_mhz"], "3593")
         self.assertEqual(row["tokens"], "3")
 
+    def test_the_issue_33_lines_are_columns(self):
+        log = RABBIT.replace(
+            "INFER OK\n",
+            "INFER decode_steps n=63 min_ms=7.100 p50_ms=7.700 p99_ms=9.900 max_ms=12.500\n"
+            "INFER copies bytes=4096 calls=3\n"
+            "[user] file page faults: 70 (69 large pages)\n"
+            "[user] file large pages mapped in place: 69\n"
+            "INFER OK\n")
+        row = parse_log(log, "rabbit")
+        self.assertEqual((row["decode_p50_ms"], row["decode_p99_ms"], row["decode_max_ms"]),
+                         ("7.700", "9.900", "12.500"))
+        self.assertEqual(row["copy_bytes"], "4096")
+        self.assertEqual((row["file_faults"], row["file_large_pages"], row["file_in_place"]),
+                         ("70", "69", "69"))
+        # The log of llama.cpp has none of them.
+        self.assertEqual(parse_log(LLAMA, "mainline")["copy_bytes"], "")
+
+    def test_a_row_that_skips_the_pin_still_counts_and_pays_the_faults(self):
+        cold = RABBIT.replace(
+            "INFER pinned bytes=100 ms=20.000 large_blocks=1\n",
+            "INFER pin skipped by the config\n")
+        row = parse_log(cold, "rabbit")
+        self.assertEqual(row["ok"], "True")
+        # No pin to move to the load: the first token is the whole 70 ms.
+        self.assertEqual(row["load_ms"], "40.000")
+        self.assertEqual(row["first_ms"], "110.000")
+        self.assertEqual(row["prefill_tps"], "142.857")
+
     def test_a_run_without_the_pin_does_not_count(self):
         failed = RABBIT.replace("bytes=100 ms", "bytes=0 error=-12 ms")
         self.assertEqual(parse_log(failed, "rabbit")["ok"], "False")
@@ -77,13 +105,15 @@ class TableTest(unittest.TestCase):
 
     def test_rows_and_agreement(self):
         self.assertEqual([name for name, _, _ in configurations(1)],
-                         ["rabbit", "rabbit-i8", "rabbit-i8-b16", "rabbit-i8-b16-k42",
-                          "rabbit-i8-b16-k43", "rabbit-i8-b16-k41", "rabbit-i8-b16-profile",
-                          "rabbit-i8-b64", "llama-t1-mlock", "llama-t1-default", "rabbit-llama-t1-mlock",
+                         ["rabbit", "rabbit-i8", "rabbit-i8-b16", "rabbit-i8-b16-nopin",
+                          "rabbit-i8-b16-4k", "rabbit-i8-b16-k42", "rabbit-i8-b16-k43",
+                          "rabbit-i8-b16-k41", "rabbit-i8-b16-profile", "rabbit-i8-b64",
+                          "llama-t1-mlock", "llama-t1-default", "rabbit-llama-t1-mlock",
                           "rabbit-llama-t1-default"])
         self.assertEqual([name for name, _, _ in configurations(4)],
                          ["rabbit", "rabbit-t4", "rabbit-i8", "rabbit-i8-b16",
-                          "rabbit-i8-b16-k42", "rabbit-i8-b16-k43", "rabbit-i8-b16-k41",
+                          "rabbit-i8-b16-nopin", "rabbit-i8-b16-4k", "rabbit-i8-b16-k42",
+                          "rabbit-i8-b16-k43", "rabbit-i8-b16-k41",
                           "rabbit-i8-b16-profile", "rabbit-i8-b16-t4", "rabbit-i8-b64", "rabbit-i8-b64-t4",
                           "llama-t1-mlock", "llama-t4-mlock",
                           "llama-t4-default", "rabbit-llama-t1-mlock",
@@ -91,6 +121,11 @@ class TableTest(unittest.TestCase):
         self.assertEqual(rabbit_config([1], 2, ""), '{"prompt_ids": [1], "new_tokens": 2}')
         self.assertIn('"threads": 4', rabbit_config([1], 2, '{"threads": 4}'))
         self.assertIn('"int8": true', rabbit_config([1], 2, '{"int8": true}'))
+        for name, kernel, extra in configurations(1):
+            if name in ("rabbit-i8-b16-nopin", "rabbit-i8-b16-4k"):
+                self.assertEqual(kernel, "rabbit")
+                self.assertIn('"pin": false' if name.endswith("nopin") else '"huge": false',
+                              rabbit_config([1], 2, extra))
         self.assertEqual(agreement("1 2 3", "1 2 4"), 2)
 
 
