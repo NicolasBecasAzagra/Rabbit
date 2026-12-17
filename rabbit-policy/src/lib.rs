@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The capability policy of a program: which files it may open and which
-//! servers it may connect to.
+//! The capability policy of a program: which files it may open, which servers
+//! it may connect to and which ports it may bind.
 //!
 //! A [`Policy`] is plain data with a fixed capacity, so it needs no allocator
 //! and the same code decides in user space and in the kernel. The decision is
-//! a pure function of the policy and the request: [`Policy::check_open`] and
-//! [`Policy::check_connect`] touch no hardware and no file system, which is
+//! a pure function of the policy and the request: [`Policy::check_open`],
+//! [`Policy::check_connect`] and [`Policy::check_bind`] touch no hardware and no file system, which is
 //! what lets the host unit tests below cover the enforcement logic.
 //!
 //! The rule is deny by default. An empty policy refuses everything, a request
@@ -37,25 +37,33 @@ pub const MAX_ROOTS: usize = 4;
 /// Endpoints a policy lists.
 pub const MAX_ENDPOINTS: usize = 4;
 
+/// Binds a policy lists.
+pub const MAX_BINDS: usize = 4;
+
 /// Magic bytes at the start of an encoded policy.
 const MAGIC: [u8; 4] = *b"RBPL";
 
 /// Version of the wire format.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// Bytes of one encoded endpoint: protocol, address and port.
 const ENDPOINT_WIRE_LEN: usize = 1 + 4 + 2;
+
+/// Bytes of one encoded bind: protocol and port.
+const BIND_WIRE_LEN: usize = 1 + 2;
 
 /// Size of the largest encoded policy, so a caller can size its buffer.
 ///
 /// The header is the magic, the version and the capability byte. Each of the
 /// two root lists is a count and then a length byte and the bytes of every
-/// root, and the endpoint list is a count and then the endpoints.
+/// root, and the endpoint and bind lists are a count and then the entries.
 pub const MAX_ENCODED_LEN: usize = MAGIC.len()
     + 2
     + 2 * (1 + MAX_ROOTS * (1 + MAX_ROOT_LEN))
     + 1
-    + MAX_ENDPOINTS * ENDPOINT_WIRE_LEN;
+    + MAX_ENDPOINTS * ENDPOINT_WIRE_LEN
+    + 1
+    + MAX_BINDS * BIND_WIRE_LEN;
 
 /// Why a request or a policy was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +76,8 @@ pub enum Reason {
     BadPath,
     /// No endpoint of the policy matches the protocol, address and port.
     EndpointNotListed,
+    /// No bind of the policy matches the protocol and port.
+    BindNotListed,
     /// The bytes or the values are not what the format allows.
     Malformed,
     /// A fixed capacity was exceeded: a list, or the buffer of an encoding.
@@ -281,6 +291,22 @@ impl Endpoint {
     };
 }
 
+/// A port a program may bind: the whole pair has to match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bind {
+    /// Transport of the socket.
+    pub protocol: Protocol,
+    /// Port to bind; zero lets the kernel choose an ephemeral port.
+    pub port: u16,
+}
+
+impl Bind {
+    const EMPTY: Self = Self {
+        protocol: Protocol::Udp,
+        port: 0,
+    };
+}
+
 /// A list of roots with a fixed capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Roots {
@@ -327,6 +353,8 @@ pub struct Policy {
     write: Roots,
     endpoints: [Endpoint; MAX_ENDPOINTS],
     endpoint_count: u8,
+    binds: [Bind; MAX_BINDS],
+    bind_count: u8,
 }
 
 impl Policy {
@@ -338,6 +366,8 @@ impl Policy {
             write: Roots::EMPTY,
             endpoints: [Endpoint::EMPTY; MAX_ENDPOINTS],
             endpoint_count: 0,
+            binds: [Bind::EMPTY; MAX_BINDS],
+            bind_count: 0,
         }
     }
 
@@ -370,6 +400,22 @@ impl Policy {
         Ok(())
     }
 
+    /// Allow binding `port` over `protocol`; port zero allows the ephemeral
+    /// port the kernel chooses. A bind already listed is not added twice.
+    pub fn add_bind(&mut self, protocol: Protocol, port: u16) -> Result<(), Reason> {
+        let bind = Bind { protocol, port };
+        if self.binds().contains(&bind) {
+            return Ok(());
+        }
+        let slot = self
+            .binds
+            .get_mut(usize::from(self.bind_count))
+            .ok_or(Reason::Capacity)?;
+        *slot = bind;
+        self.bind_count += 1;
+        Ok(())
+    }
+
     /// The read roots, in the order they were added.
     pub fn read_roots(&self) -> &[PathRule] {
         self.read.as_slice()
@@ -383,6 +429,11 @@ impl Policy {
     /// The endpoints, in the order they were added.
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints[..usize::from(self.endpoint_count)]
+    }
+
+    /// The binds, in the order they were added.
+    pub fn binds(&self) -> &[Bind] {
+        &self.binds[..usize::from(self.bind_count)]
     }
 
     /// Decide whether the program may open `path`, for writing when `write`.
@@ -444,13 +495,30 @@ impl Policy {
         }
     }
 
+    /// Decide whether the program may bind `port` over `protocol`.
+    ///
+    /// The protocol needs its capability and the bind has to be listed
+    /// exactly: the same protocol and port. Port zero, which asks for an
+    /// ephemeral port, matches only a bind listed with port zero.
+    pub fn check_bind(&self, protocol: Protocol, port: u16) -> Verdict {
+        if !self.granted.contains(protocol.capability()) {
+            return Verdict::Deny(Reason::NotGranted);
+        }
+        if self.binds().contains(&Bind { protocol, port }) {
+            Verdict::Allow
+        } else {
+            Verdict::Deny(Reason::BindNotListed)
+        }
+    }
+
     /// Write the policy into `out` and return the bytes used.
     ///
     /// The layout is the magic, the version, the capability byte, then the
-    /// read roots, the write roots and the endpoints, each list as a count
-    /// followed by its entries; a root is a length byte and its bytes and an
-    /// endpoint is the protocol, the four bytes of the address and the port
-    /// in big endian. [`MAX_ENCODED_LEN`] bytes always suffice.
+    /// read roots, the write roots, the endpoints and the binds, each list as
+    /// a count followed by its entries; a root is a length byte and its bytes,
+    /// an endpoint is the protocol, the four bytes of the address and the port
+    /// in big endian, and a bind is the protocol and the port in big endian.
+    /// [`MAX_ENCODED_LEN`] bytes always suffice.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Reason> {
         let mut writer = Writer { out, len: 0 };
         writer.put(&MAGIC)?;
@@ -467,6 +535,11 @@ impl Policy {
             writer.put(&[endpoint.protocol.wire()])?;
             writer.put(&endpoint.ip)?;
             writer.put(&endpoint.port.to_be_bytes())?;
+        }
+        writer.put(&[self.bind_count])?;
+        for bind in self.binds() {
+            writer.put(&[bind.protocol.wire()])?;
+            writer.put(&bind.port.to_be_bytes())?;
         }
         Ok(writer.len)
     }
@@ -507,6 +580,16 @@ impl Policy {
             let port =
                 u16::from_be_bytes(reader.take(2)?.try_into().map_err(|_| Reason::Malformed)?);
             policy.add_endpoint(Endpoint { protocol, ip, port })?;
+        }
+        let count = usize::from(reader.byte()?);
+        if count > MAX_BINDS {
+            return Err(Reason::Malformed);
+        }
+        for _ in 0..count {
+            let protocol = Protocol::from_wire(reader.byte()?).ok_or(Reason::Malformed)?;
+            let port =
+                u16::from_be_bytes(reader.take(2)?.try_into().map_err(|_| Reason::Malformed)?);
+            policy.add_bind(protocol, port)?;
         }
         if !reader.bytes.is_empty() {
             return Err(Reason::Malformed);
@@ -951,6 +1034,8 @@ mod tests {
                 port: 0x1234,
             })
             .unwrap();
+        policy.add_bind(Protocol::Udp, 0).unwrap();
+        policy.add_bind(Protocol::Tcp, 0x1234).unwrap();
         policy
     }
 
@@ -988,6 +1073,9 @@ mod tests {
                     port,
                 })
                 .unwrap();
+        }
+        for port in 0..MAX_BINDS as u16 {
+            policy.add_bind(Protocol::Udp, port).unwrap();
         }
         assert_eq!(encoded(&policy).len(), MAX_ENCODED_LEN);
         assert_eq!(Policy::decode(&encoded(&policy)), Ok(policy));
@@ -1038,7 +1126,7 @@ mod tests {
     #[test]
     fn decode_refuses_lengths_over_the_capacity() {
         let empty = encoded(&Policy::new(Capabilities::EMPTY));
-        assert_eq!(empty.len(), 6 + 3);
+        assert_eq!(empty.len(), 6 + 4);
 
         for index in [6, 7, 8] {
             let mut wrong = empty.clone();
@@ -1088,15 +1176,119 @@ mod tests {
     }
 
     #[test]
+    fn decode_refuses_a_bad_bind() {
+        let header = encoded(&Policy::new(Capabilities::EMPTY))[..6].to_vec();
+
+        let mut wrong = header.clone();
+        wrong.extend_from_slice(&[0, 0, 0, 1, 2, 0, 80]);
+        assert_eq!(Policy::decode(&wrong), Err(Reason::Malformed));
+
+        let mut wrong = header.clone();
+        wrong.extend_from_slice(&[0, 0, 0, MAX_BINDS as u8 + 1]);
+        for _ in 0..=MAX_BINDS {
+            wrong.extend_from_slice(&[0, 0, 0]);
+        }
+        assert_eq!(Policy::decode(&wrong), Err(Reason::Malformed));
+
+        let mut wrong = header.clone();
+        wrong.extend_from_slice(&[0, 0, 0, 1, 0, 0]);
+        assert_eq!(Policy::decode(&wrong), Err(Reason::Malformed));
+
+        let mut right = header;
+        right.extend_from_slice(&[0, 0, 0, 1, 1, 0, 0]);
+        let policy = Policy::decode(&right).unwrap();
+        assert_eq!(
+            policy.binds(),
+            [Bind {
+                protocol: Protocol::Tcp,
+                port: 0
+            }]
+        );
+    }
+
+    fn bind_policy() -> Policy {
+        let mut granted = Capabilities::EMPTY;
+        granted.insert(Capability::NetUdp);
+        granted.insert(Capability::NetTcp);
+        let mut policy = Policy::new(granted);
+        policy.add_bind(Protocol::Udp, 5353).unwrap();
+        policy.add_bind(Protocol::Tcp, 0).unwrap();
+        policy
+    }
+
+    #[test]
+    fn a_bind_matches_exactly() {
+        let policy = bind_policy();
+        assert_eq!(policy.check_bind(Protocol::Udp, 5353), Verdict::Allow);
+        assert_eq!(
+            policy.check_bind(Protocol::Udp, 5354),
+            Verdict::Deny(Reason::BindNotListed)
+        );
+        assert_eq!(
+            policy.check_bind(Protocol::Tcp, 5353),
+            Verdict::Deny(Reason::BindNotListed)
+        );
+    }
+
+    #[test]
+    fn an_ephemeral_bind_only_matches_port_zero() {
+        let policy = bind_policy();
+        assert_eq!(policy.check_bind(Protocol::Tcp, 0), Verdict::Allow);
+        assert_eq!(
+            policy.check_bind(Protocol::Tcp, 80),
+            Verdict::Deny(Reason::BindNotListed)
+        );
+        assert_eq!(
+            policy.check_bind(Protocol::Udp, 0),
+            Verdict::Deny(Reason::BindNotListed)
+        );
+    }
+
+    #[test]
+    fn a_listed_bind_needs_its_protocol_capability() {
+        let mut granted = Capabilities::EMPTY;
+        granted.insert(Capability::NetUdp);
+        let mut policy = Policy::new(granted);
+        policy.add_bind(Protocol::Udp, 0).unwrap();
+        policy.add_bind(Protocol::Tcp, 0).unwrap();
+        assert_eq!(policy.check_bind(Protocol::Udp, 0), Verdict::Allow);
+        assert_eq!(
+            policy.check_bind(Protocol::Tcp, 0),
+            Verdict::Deny(Reason::NotGranted)
+        );
+        assert_eq!(
+            Policy::new(Capabilities::EMPTY).check_bind(Protocol::Udp, 0),
+            Verdict::Deny(Reason::NotGranted)
+        );
+    }
+
+    #[test]
+    fn the_binds_are_a_list_with_a_capacity() {
+        let mut policy = Policy::new(Capabilities::EMPTY);
+        for port in 1..=MAX_BINDS as u16 {
+            policy.add_bind(Protocol::Udp, port).unwrap();
+        }
+        let full = policy;
+        assert_eq!(policy.add_bind(Protocol::Udp, 99), Err(Reason::Capacity));
+        assert_eq!(policy, full);
+        assert_eq!(policy.add_bind(Protocol::Udp, 1), Ok(()));
+        assert_eq!(policy, full);
+        assert_eq!(policy.binds().len(), MAX_BINDS);
+    }
+
+    #[test]
     fn the_wire_format_is_these_exact_bytes() {
-        const GOLDEN: [u8; 25] = [
+        const GOLDEN: [u8; 32] = [
             b'R', b'B', b'P', b'L',   // magic
-            1,      // version
+            2,      // version
             0b1011, // FsRead, FsWrite, NetTcp
             1, 3, b'/', b'i', b'n', // one read root
             1, 4, b'/', b'o', b'u', b't', // one write root
             1,    // one endpoint
             1, 10, 0, 2, 2, 0x1f, 0x90, // TCP 10.0.2.2:8080, port in big endian
+            2,    // two binds
+            0, 0, 0, // UDP, any ephemeral port
+            1, 0x1f, 0x90, // TCP 8080, port in big endian
         ];
         let mut granted = Capabilities::EMPTY;
         granted.insert(Capability::FsRead);
@@ -1112,15 +1304,18 @@ mod tests {
                 port: 8080,
             })
             .unwrap();
+        expected.add_bind(Protocol::Udp, 0).unwrap();
+        expected.add_bind(Protocol::Tcp, 8080).unwrap();
         assert_eq!(encoded(&expected), GOLDEN);
         assert_eq!(Policy::decode(&GOLDEN), Ok(expected));
     }
 
     #[test]
     fn the_port_is_big_endian_on_the_wire() {
-        const GOLDEN: [u8; 16] = [
-            b'R', b'B', b'P', b'L', 1, 0b1000, 0, 0, // no roots
+        const GOLDEN: [u8; 17] = [
+            b'R', b'B', b'P', b'L', 2, 0b1000, 0, 0, // no roots
             1, 1, 10, 0, 2, 2, 0x12, 0x34, // TCP 10.0.2.2:0x1234
+            0,    // no binds
         ];
         let policy = Policy::decode(&GOLDEN).unwrap();
         assert_eq!(
