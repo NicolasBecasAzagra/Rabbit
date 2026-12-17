@@ -729,6 +729,10 @@ jobs:
             test "$status" -eq 33
             tr -d '\r' < smp-user.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > smp-user-boot.log
             grep -qxF "SMP OK cpus=4" smp-user-boot.log
+            grep -qxF "[cpu] CR0.WP set" smp-user-boot.log
+            for cpu in 1 2 3; do
+              grep -qxF "SMP cpu $cpu CR0.WP set" smp-user-boot.log
+            done
             for cpu in 1 2 3; do
               grep -qxF "SMP syscall msrs cpu=$cpu OK" smp-user-boot.log
             done

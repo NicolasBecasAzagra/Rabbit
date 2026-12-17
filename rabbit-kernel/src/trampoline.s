@@ -123,11 +123,15 @@ _start32:
     orl $(1 << 8), %eax
     wrmsr
 
-    /* Load CR3, then enable paging and protection. */
+    /*
+     * Load CR3, then enable paging, protection and write protect. CR0.WP holds
+     * ring 0 to the writable bit of a page, so the kernel cannot write into a
+     * read only page of a program through its address (issue 66).
+     */
     movl $(boot_pml4 - KERNEL_LOAD_OFFSET), %eax
     movl %eax, %cr3
     movl %cr0, %eax
-    orl $0x80000001, %eax
+    orl $0x80010001, %eax         /* PG, WP and PE */
     movl %eax, %cr0
 
     movl $(boot_gdtr - KERNEL_LOAD_OFFSET), %eax

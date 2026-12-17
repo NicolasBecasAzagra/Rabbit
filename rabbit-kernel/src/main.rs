@@ -421,6 +421,13 @@ unsafe extern "C" fn _start(
         vector.xcr0
     );
 
+    // The trampoline sets CR0.WP; the system calls rely on it (issue 66).
+    if !rabbit_arch::cpu::write_protect_on() {
+        kprintln!("Rabbit: KERNEL BUG: CR0.WP is clear on the boot processor");
+        rabbit_arch::cpu::halt_loop();
+    }
+    kprintln!("[cpu] CR0.WP set");
+
     sched::init();
 
     // Discover the processors and start them before the workloads exist. The
