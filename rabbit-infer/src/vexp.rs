@@ -97,8 +97,11 @@ fn reduce8(lane: &[f32]) -> f32 {
 }
 
 /// The softmax of the attention in place, with the bits of
-/// `ggml_vec_soft_max_f32` and the normalization that follows it. An empty
-/// slice, or a sum that is not a positive finite number, is an error.
+/// `ggml_vec_soft_max_f32` and the normalization that follows it, except for the
+/// elements after the last whole eight: `llama.cpp` takes them one at a time with
+/// the `expf` of the C library, and here they are one more block of eight lanes
+/// (so they have the exponential of the routine, which is the one of the rest).
+/// An empty slice, or a sum that is not a positive finite number, is an error.
 pub fn softmax(values: &mut [f32]) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
@@ -142,9 +145,19 @@ pub fn softmax_model(values: &mut [f32]) -> Result<()> {
         }
         sum += f64::from(reduce8(chunk));
     }
-    for value in values[eights..].iter_mut() {
-        *value = expf(*value - maximum);
-        sum += f64::from(*value);
+    let tail = values.len() - eights;
+    if tail != 0 {
+        // The elements that do not fill eight lanes are one more block, padded
+        // with `-inf`, whose exponential is zero and adds nothing to the sum.
+        let mut block = [f32::NEG_INFINITY; 8];
+        for (slot, value) in block.iter_mut().zip(&values[eights..]) {
+            *slot = *value - maximum;
+        }
+        for slot in block.iter_mut() {
+            *slot = expf(*slot);
+        }
+        values[eights..].copy_from_slice(&block[..tail]);
+        sum += f64::from(reduce8(&block));
     }
     normalize(values, sum)
 }
@@ -321,9 +334,20 @@ mod x86 {
                 sum += f64::from(_mm_cvtss_f32(total));
             }
         }
-        for value in values[eights..].iter_mut() {
-            *value = super::expf(*value - maximum);
-            sum += f64::from(*value);
+        let tail = values.len() - eights;
+        if tail != 0 {
+            // The last block, padded with `-inf` (see `softmax_model`).
+            let mut block = [f32::NEG_INFINITY; 8];
+            for (slot, value) in block.iter_mut().zip(&values[eights..]) {
+                *slot = *value - maximum;
+            }
+            // SAFETY: `block` holds eight floats.
+            unsafe {
+                let exponentials = expf8(_mm256_loadu_ps(block.as_ptr()));
+                _mm256_storeu_ps(block.as_mut_ptr(), exponentials);
+            }
+            values[eights..].copy_from_slice(&block[..tail]);
+            sum += f64::from(super::reduce8(&block));
         }
         sum
     }
