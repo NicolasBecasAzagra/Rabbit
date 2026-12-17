@@ -249,6 +249,14 @@ fn load_gguf_config(file: &ModelFile, path: &str) -> Result<Config> {
 /// than a missing file stops the run. The GGUF file is not looked at when the
 /// `safetensors` file exists.
 fn open_model(paths: &Paths) -> Result<(ModelFile, Config)> {
+    // The advice for large pages is given when the weights are mapped, and a GGUF
+    // file is mapped before its config is read, so the setting is looked at first.
+    if let Some(bytes) = read_optional(&paths.config)? {
+        if crate::config::Config::huge_pages_setting(&bytes) == Some(false) {
+            crate::mapping::set_huge_pages(false);
+            println!("INFER huge pages off, by the config");
+        }
+    }
     let safetensors = open_readonly_optional(&paths.model)?.is_some();
     let gguf = !safetensors && open_readonly_optional(&paths.gguf)?.is_some();
     let (file, mut config) = match choose_model(safetensors, gguf).map_err(Error::new)? {
@@ -624,9 +632,15 @@ fn generate_with_prompt(
         "INFER load_split open_ms={open_ms:.3} model_ms={model_ms:.3} vocab_ms={vocab_ms:.3} total_ms={total_ms:.3}"
     );
     let start = Instant::now();
-    let pinned = file.pin();
-    let pin_seconds = start.elapsed().as_secs_f64();
-    print_pin(pinned, pin_seconds, file.large_blocks());
+    if config.pin == Some(false) {
+        // The first token of a cold start: nothing faults the weights in before
+        // the first forward pass, so it pays for the pages it touches.
+        println!("INFER pin skipped by the config");
+    } else {
+        let pinned = file.pin();
+        let pin_seconds = start.elapsed().as_secs_f64();
+        print_pin(pinned, pin_seconds, file.large_blocks());
+    }
     generate_session(prompt, count, grammar, config, &vocab, &model, start)
 }
 
@@ -636,6 +650,18 @@ fn generate_with_prompt(
 /// [`generate_with`] passes the instant before the pin, so the first token
 /// includes it; a server passes the instant after its pin, because the pin
 /// belongs to the open.
+/// The smallest, the median, the 99th percentile and the largest of the times
+/// of the decoded tokens, by nearest rank, or `None` for no token. The times
+/// are sorted in place.
+fn step_summary(times: &mut [f64]) -> Option<(f64, f64, f64, f64)> {
+    if times.is_empty() {
+        return None;
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    let rank = |percent: usize| times[(percent * times.len()).div_ceil(100).max(1) - 1];
+    Some((times[0], rank(50), rank(99), times[times.len() - 1]))
+}
+
 /// Print the profile of the integer forward pass since the last call, one line
 /// per part, when it was asked for with `"profile": true`.
 fn print_profile(stage: &str, session: &mut crate::model::Session<'_>) {
@@ -692,7 +718,9 @@ fn generate_session(
     }
     let first_token = start.elapsed();
 
+    let mut step_ms: Vec<f64> = Vec::with_capacity(count);
     while tokens.len() < count && !eos_reached && !grammar_stopped {
+        let step_start = Instant::now();
         let token = *tokens
             .last()
             .ok_or_else(|| Error::new("runtime: the token list is empty"))?;
@@ -721,9 +749,18 @@ fn generate_session(
         };
         eos_reached = config.is_eos(next);
         tokens.push(next);
+        step_ms.push(step_start.elapsed().as_secs_f64() * 1000.0);
     }
     let total = start.elapsed();
     print_profile("decode", &mut session);
+    if let Some((minimum, median, p99, maximum)) = step_summary(&mut step_ms) {
+        println!(
+            "INFER decode_steps n={} min_ms={minimum:.3} p50_ms={median:.3} p99_ms={p99:.3} max_ms={maximum:.3}",
+            step_ms.len()
+        );
+    }
+    let (copied_bytes, copy_calls) = crate::mapping::copy_stats();
+    println!("INFER copies bytes={copied_bytes} calls={copy_calls}");
 
     let stop_reason = if grammar_stopped {
         "grammar"
@@ -909,8 +946,18 @@ pub fn run(requested: Option<usize>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate, kernel_label, kernel_lines, limit_line, path_request};
+    use super::{generate, kernel_label, kernel_lines, limit_line, path_request, step_summary};
     use crate::matvec::{self, Path};
+
+    #[test]
+    fn the_steps_are_summarised_by_nearest_rank() {
+        assert_eq!(step_summary(&mut []), None);
+        assert_eq!(step_summary(&mut [4.0]), Some((4.0, 4.0, 4.0, 4.0)));
+        let mut times: Vec<f64> = (1..=100).rev().map(f64::from).collect();
+        assert_eq!(step_summary(&mut times), Some((1.0, 50.0, 99.0, 100.0)));
+        let mut few = [9.0, 1.0, 5.0];
+        assert_eq!(step_summary(&mut few), Some((1.0, 5.0, 9.0, 9.0)));
+    }
 
     #[test]
     fn refuses_a_zero_token_run_without_touching_the_files() {

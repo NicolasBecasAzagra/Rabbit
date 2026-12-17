@@ -245,6 +245,13 @@ pub struct Config {
     /// token with the scales converted together. Every shape has the same bits;
     /// it is for the measurement that picks one.
     pub q8_shape: Option<usize>,
+    /// `false` skips the pin of the weights, so the first token pays for the
+    /// faults of the pages it touches: the first token of a cold start. On when
+    /// the file says nothing.
+    pub pin: Option<bool>,
+    /// `false` leaves the weights on 4 KiB pages, with no `MADV_HUGEPAGE`
+    /// advice on the mapping. On when the file says nothing.
+    pub huge: Option<bool>,
     generation_eos: Vec<u32>,
     sources: [Source; 13],
 }
@@ -272,6 +279,8 @@ impl Default for Config {
             batch: None,
             profile: None,
             q8_shape: None,
+            pin: None,
+            huge: None,
             generation_eos: Vec::new(),
             sources: [Source::Default; 13],
         }
@@ -385,6 +394,8 @@ impl Config {
                 "batch" => config.batch = parse_optional_usize(&mut scanner)?,
                 "profile" => config.profile = parse_optional_bool(&mut scanner)?,
                 "q8_shape" => config.q8_shape = parse_optional_usize(&mut scanner)?,
+                "pin" => config.pin = parse_optional_bool(&mut scanner)?,
+                "huge" => config.huge = parse_optional_bool(&mut scanner)?,
                 _ => scanner.skip_value()?,
             }
             scanner.skip_whitespace();
@@ -489,8 +500,18 @@ impl Config {
             config.batch = file.batch;
             config.profile = file.profile;
             config.q8_shape = file.q8_shape;
+            config.pin = file.pin;
+            config.huge = file.huge;
         }
         Ok(config)
+    }
+
+    /// What a `config.json` says about large pages, before the weights are
+    /// mapped: the advice has to be given when the mapping is made, which for a
+    /// GGUF file is before the config is read. `None` when the file says nothing
+    /// or cannot be read; the real parse reports its errors later.
+    pub fn huge_pages_setting(bytes: &[u8]) -> Option<bool> {
+        Self::scan(bytes).ok().and_then(|(file, _)| file.huge)
     }
 
     /// Take the end of sequence ids of a `generation_config.json`, one id or
@@ -1279,6 +1300,23 @@ mod tests {
         assert_eq!(merged.threads, Some(2));
         assert_eq!((merged.int8, merged.batch), (Some(true), Some(8)));
         assert_eq!(gguf_metadata().new_tokens, None);
+    }
+
+    #[test]
+    fn a_run_can_skip_the_pin_and_leave_the_weights_on_small_pages() {
+        let merged = gguf_metadata()
+            .with_run_fields(Some(br#"{"pin":false,"huge":false}"#))
+            .unwrap();
+        assert_eq!((merged.pin, merged.huge), (Some(false), Some(false)));
+        assert_eq!((gguf_metadata().pin, gguf_metadata().huge), (None, None));
+        // The setting that has to be known before the weights are mapped.
+        assert_eq!(
+            Config::huge_pages_setting(br#"{"huge":false}"#),
+            Some(false)
+        );
+        assert_eq!(Config::huge_pages_setting(br#"{"huge":true}"#), Some(true));
+        assert_eq!(Config::huge_pages_setting(br#"{"int8":true}"#), None);
+        assert_eq!(Config::huge_pages_setting(b"not json"), None);
     }
 
     #[test]
