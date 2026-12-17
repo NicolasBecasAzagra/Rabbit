@@ -121,6 +121,57 @@ pub fn rope_angles(
 ///
 /// The head dimension is even and `sin` and `cos` hold half of it.
 pub fn rope_with(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if !interleaved
+        && (vector.len() / 2).is_multiple_of(8)
+        && sin.len() >= vector.len() / 2
+        && cos.len() >= vector.len() / 2
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: the processor reports `avx2`, the two halves of the vector are
+        // a whole number of eight lanes and the tables hold one value for each
+        // pair.
+        unsafe { rope_avx2(vector, sin, cos) };
+        return;
+    }
+    rope_with_scalar(vector, sin, cos, interleaved);
+}
+
+/// The rotation of eight pairs at a time, with the separate multiplies, the
+/// subtraction and the addition of the scalar loop, so the bits are the same.
+///
+/// # Safety
+///
+/// The processor has `avx2`, the length of `vector` is a multiple of sixteen and
+/// `sin` and `cos` hold half of it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rope_avx2(vector: &mut [f32], sin: &[f32], cos: &[f32]) {
+    use core::arch::x86_64::{
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    };
+    let half = vector.len() / 2;
+    // SAFETY: every load and store is of eight elements inside the slices.
+    unsafe {
+        for index in (0..half).step_by(8) {
+            let a = _mm256_loadu_ps(vector.as_ptr().add(index));
+            let b = _mm256_loadu_ps(vector.as_ptr().add(index + half));
+            let s = _mm256_loadu_ps(sin.as_ptr().add(index));
+            let c = _mm256_loadu_ps(cos.as_ptr().add(index));
+            _mm256_storeu_ps(
+                vector.as_mut_ptr().add(index),
+                _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s)),
+            );
+            _mm256_storeu_ps(
+                vector.as_mut_ptr().add(index + half),
+                _mm256_add_ps(_mm256_mul_ps(a, s), _mm256_mul_ps(b, c)),
+            );
+        }
+    }
+}
+
+/// [`rope_with`] one pair at a time, which defines the result.
+pub fn rope_with_scalar(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool) {
     let half = vector.len() / 2;
     for index in 0..half {
         let (first, second) = if interleaved {
@@ -137,7 +188,28 @@ pub fn rope_with(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool
 
 #[cfg(test)]
 mod tests {
-    use super::{argmax, rms_norm, rope, rope_angles, rope_with, silu, softmax};
+    use super::{argmax, rms_norm, rope, rope_angles, rope_with, rope_with_scalar, silu, softmax};
+
+    #[test]
+    fn the_rotation_by_eights_has_the_bits_of_the_scalar_one() {
+        for dimension in [16usize, 64, 128] {
+            for position in [0usize, 3, 58, 4096] {
+                let source: Vec<f32> = (0..dimension)
+                    .map(|i| (i as f32 * 0.37).cos() * 3.0)
+                    .collect();
+                let half = dimension / 2;
+                let (mut sin, mut cos) = (vec![0.0; half], vec![0.0; half]);
+                rope_angles(position, 10_000.0, dimension, &mut sin, &mut cos);
+                let mut fast = source.clone();
+                let mut slow = source;
+                rope_with(&mut fast, &sin, &cos, false);
+                rope_with_scalar(&mut slow, &sin, &cos, false);
+                for (a, b) in fast.iter().zip(&slow) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "dimension {dimension}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn rope_with_the_tables_gives_the_bits_of_rope() {
