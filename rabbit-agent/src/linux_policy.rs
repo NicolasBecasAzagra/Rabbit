@@ -648,6 +648,9 @@ mod tests {
             assert_eq!(
                 listener.err().and_then(|error| error.raw_os_error()),
                 Some(EACCES),
+                // The policy lists no TCP bind, so Landlock (ABI 4 and later) may
+                // refuse the bind before the seccomp filter sees `listen`: either
+                // way a program cannot listen.
                 "a listening socket"
             );
             let datagram = UdpSocket::bind(("127.0.0.1", 0));
@@ -678,7 +681,8 @@ mod tests {
                 listed.as_ref().err().and_then(std::io::Error::raw_os_error) != Some(EACCES),
                 "a datagram to a listed port: {listed:?}"
             );
-            let bound = UdpSocket::bind(("127.0.0.1", 9));
+            // An unprivileged port, so that only the ruleset can refuse it.
+            let bound = UdpSocket::bind(("127.0.0.1", 40001));
             assert_eq!(
                 bound.err().and_then(|error| error.raw_os_error()),
                 Some(EACCES),

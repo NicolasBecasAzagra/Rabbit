@@ -15,6 +15,11 @@
 //! `bind`, `sendto` with an address on a datagram socket, `listen` and
 //! `accept`.
 //!
+//! `bind` is asked with the protocol and the port of the call, and port 0 stands
+//! for an ephemeral port. A socket that never calls `bind` gets an ephemeral
+//! port from `connect` or `sendto`, and those calls are checked as connect and
+//! sendto, not as a bind.
+//!
 //! Nothing else is checked. `recvfrom`, and the data calls on descriptors that
 //! were opened before the install (`read`, `write`, `sendto` without an
 //! address) are not asked, and neither is any other system call.

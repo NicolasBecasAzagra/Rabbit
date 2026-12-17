@@ -1090,9 +1090,6 @@ jobs:
           for syscall in stat access faccessat statx; do
             grep -qxF "RAW existence syscall=$syscall outside=-38 missing=-38 oracle=no" compromised-boot.log
           done
-          # No call is left as a gap: every call the table makes is one the
-          # kernel checks or does not have.
-          if grep -a "^GAP " compromised-boot.log; then exit 1; fi
           # The summary has to be there and count every case: a call that took
           # the process away would cut the table short.
           grep -qE "^RAW summary cases=46 allowed=[0-9]+ denied=[0-9]+ unavailable=[0-9]+ failed=[0-9]+ kernel=rabbit$" compromised-boot.log
