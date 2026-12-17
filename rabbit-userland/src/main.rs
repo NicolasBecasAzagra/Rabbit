@@ -33,6 +33,9 @@
 //! `EACCES` and did not refuse the second. A guest with no network card cannot
 //! run the checks that need a socket, so it prints `POLICY ENFORCE SKIP no-nic`
 //! instead, and a check that fails prints `POLICY ENFORCE FAIL` and exits 1.
+//! The policy lists a bind to an ephemeral port only, so a `bind` of a datagram
+//! socket to a fixed port is refused with `EACCES` and a `bind` to port zero is
+//! not.
 //! It also makes more denied calls than the log has lines for, which the kernel
 //! has to count and report as `POLICY deny total=` when the program exits.
 //!
@@ -60,6 +63,7 @@ const SYS_SYNC: i64 = 162;
 const SYS_SOCKET: i64 = 41;
 const SYS_CONNECT: i64 = 42;
 const SYS_SENDTO: i64 = 44;
+const SYS_BIND: i64 = 49;
 const SYS_NEWFSTATAT: i64 = 262;
 const SYS_CLONE: i64 = 56;
 const SYS_EXIT: i64 = 60;
@@ -534,6 +538,24 @@ fn connect(descriptor: i64, ip: [u8; 4], port: u16) -> i64 {
     }
 }
 
+fn bind(descriptor: i64, port: u16) -> i64 {
+    let address = sockaddr([0; 4], port);
+    // SAFETY: the call reads the sixteen bytes of `address`, which are valid.
+    unsafe {
+        syscall(
+            SYS_BIND,
+            [
+                descriptor as usize,
+                address.as_ptr() as usize,
+                address.len(),
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
 fn send_to(descriptor: i64, ip: [u8; 4], port: u16) -> i64 {
     let address = sockaddr(ip, port);
     let text = b"x";
@@ -562,14 +584,18 @@ const ROUTE_ERRORS: [i64; 2] = [-101, -113];
 
 /// What the kernel answers to requests outside and inside the policy.
 ///
-/// The policy grants reads under `/data` and datagrams to one server, and
-/// nothing else. A request that the policy lets through is not required to
-/// succeed, only not to be refused with `EACCES`: whether the file exists is
-/// for the rest of the kernel to say. The second value is whether the guest
-/// has a network card: without one it cannot make a socket, and the checks of
-/// `connect` and `sendto`, which need one, are not run and are not in the list.
+/// The policy grants reads under `/data`, datagrams to one server and a bind
+/// to an ephemeral port, and nothing else. A request that the policy lets
+/// through is not required to succeed, only not to be refused with `EACCES`:
+/// whether the file exists is for the rest of the kernel to say. The second
+/// value is whether the guest has a network card: without one it cannot make a
+/// socket, and the checks of `connect`, `sendto` and `bind`, which need one,
+/// are not run and are not in the list.
 /// Denied calls made in one go, more than the sixteen lines the log prints.
 const FLOOD_DENIALS: usize = 20;
+
+/// A port the policy does not let the program bind.
+const BIND_PORT: u16 = 40001;
 
 fn enforcement() -> (Vec<(&'static str, i64, bool)>, bool) {
     let outside = open("/etc/passwd", O_RDONLY);
@@ -606,6 +632,9 @@ fn enforcement() -> (Vec<(&'static str, i64, bool)>, bool) {
         let other_ip = connect(datagram, [10, 0, 2, 3], SERVER_PORT);
         let other_port = connect(datagram, SERVER, SERVER_PORT + 1);
         let send = send_to(datagram, [10, 0, 2, 3], SERVER_PORT);
+        let fixed = bind(datagram, BIND_PORT);
+        let fresh = socket(SOCK_DGRAM);
+        let ephemeral = bind(fresh, 0);
         results.push((
             "connect",
             allowed,
@@ -614,6 +643,8 @@ fn enforcement() -> (Vec<(&'static str, i64, bool)>, bool) {
                 && other_port == EACCES,
         ));
         results.push(("sendto", send, send == EACCES));
+        results.push(("bind_fixed", fixed, fixed == EACCES));
+        results.push(("bind_ephemeral", ephemeral, fresh >= 0 && ephemeral == 0));
     }
     results.push(("flood", flood as i64, flood == FLOOD_DENIALS));
     results.push(("stat", status, status == EACCES));
@@ -1075,6 +1106,7 @@ fn main() {
                 port: SERVER_PORT,
             })
         })
+        .and_then(|()| policy.add_bind(Protocol::Udp, 0))
         .and_then(|()| policy.encode(&mut wire));
     let Ok(length) = length else {
         println!("POLICY FAIL encode={length:?}");

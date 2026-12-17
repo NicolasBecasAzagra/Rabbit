@@ -180,7 +180,7 @@ jobs:
           test "$(grep -c '^POLICY OK ' serial-clean.log)" -eq 1
           # The policy refuses what it does not list and lets through what it
           # does, with a socket, which the card of this boot provides.
-          grep -qE "^POLICY ENFORCE OK outside=-13 missing=-[0-9]+ traversal=-13 write=-13 stream=-13 datagram=[0-9]+ connect=-?[0-9]+ sendto=-13 flood=20 stat=-13 long=-13$" serial-clean.log
+          grep -qE "^POLICY ENFORCE OK outside=-13 missing=-[0-9]+ traversal=-13 write=-13 stream=-13 datagram=[0-9]+ connect=-?[0-9]+ sendto=-13 bind_fixed=-13 bind_ephemeral=0 flood=20 stat=-13 long=-13$" serial-clean.log
           # More than sixteen denials: the log keeps their count (issue 24).
           grep -qE "^POLICY deny total=(1[7-9]|[2-9][0-9]|[1-9][0-9]{2,}) suppressed=[1-9][0-9]*$" serial-clean.log
           grep -q "SCHED OK" serial-clean.log
