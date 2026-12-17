@@ -235,7 +235,9 @@ fn check_q8(path: Path) -> (usize, bool) {
 /// Run every shape of the integer product on `path` against the scalar order of
 /// `q8int`, with one to four tokens, the awkward weights and the awkward inputs.
 fn check_q8int(path: Path) -> (usize, bool) {
-    use rabbit_infer::q8int::{matmul_scalar, matmul_variant, matmul_with, Activation};
+    use rabbit_infer::q8int::{
+        matmul_scalar, matmul_variant, matmul_with, set_batch_shape, Activation,
+    };
     let mut stream = Stream(0x00c0_ffee_f00d_0003);
     let mut shapes = 0;
     let mut exact = select(path) == path;
@@ -276,6 +278,20 @@ fn check_q8int(path: Path) -> (usize, bool) {
                 // The shapes of the same kernel that the benchmark tries, with
                 // four rows and the scales converted together.
                 if path == Path::Avx2 {
+                    // The shape the runtime picks by config reaches the same
+                    // kernels through `matmul_with`.
+                    for code in 1..=3 {
+                        let mut other = vec![0.0f32; rows * tokens];
+                        shapes += 1;
+                        exact &= set_batch_shape(code).is_ok()
+                            && matmul_with(path, &weights, rows, columns, &acts, &mut other)
+                                .is_ok()
+                            && expected
+                                .iter()
+                                .zip(&other)
+                                .all(|(left, right)| left.to_bits() == right.to_bits());
+                    }
+                    exact &= set_batch_shape(0).is_ok();
                     for shape in [(4, 1, 16), (4, 2, 16), (4, 3, 16)] {
                         let mut other = vec![0.0f32; rows * tokens];
                         shapes += 1;

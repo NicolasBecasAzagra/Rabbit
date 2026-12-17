@@ -240,6 +240,11 @@ pub struct Config {
     pub batch: Option<usize>,
     /// Print the time of each part of the integer forward pass.
     pub profile: Option<bool>,
+    /// The shape of the Q8_0 kernel for four tokens or more: 0 is two rows by
+    /// four tokens (the default), 1 to 3 are four rows by two, three and one
+    /// token with the scales converted together. Every shape has the same bits;
+    /// it is for the measurement that picks one.
+    pub q8_shape: Option<usize>,
     generation_eos: Vec<u32>,
     sources: [Source; 13],
 }
@@ -266,6 +271,7 @@ impl Default for Config {
             int8: None,
             batch: None,
             profile: None,
+            q8_shape: None,
             generation_eos: Vec::new(),
             sources: [Source::Default; 13],
         }
@@ -378,6 +384,7 @@ impl Config {
                 "int8" => config.int8 = parse_optional_bool(&mut scanner)?,
                 "batch" => config.batch = parse_optional_usize(&mut scanner)?,
                 "profile" => config.profile = parse_optional_bool(&mut scanner)?,
+                "q8_shape" => config.q8_shape = parse_optional_usize(&mut scanner)?,
                 _ => scanner.skip_value()?,
             }
             scanner.skip_whitespace();
@@ -481,6 +488,7 @@ impl Config {
             config.int8 = file.int8;
             config.batch = file.batch;
             config.profile = file.profile;
+            config.q8_shape = file.q8_shape;
         }
         Ok(config)
     }
