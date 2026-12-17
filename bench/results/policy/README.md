@@ -17,11 +17,17 @@ derived from them. See the section "The tool policy enforced by the kernel" of
 
 ## Where the raw lines come from
 
-The run is CI run 44360523565 of commit `f94d73a1fe6a8d9a1e6949d90e403bcd3be278f1`.
-The log was downloaded with `gh run view 44360523565 --log` and is not in the
+The run is CI run 50038398929 of commit `07cda5ce1264c31432a963f3b1715009bdb81647`
+(a pull request branch, the one that made `bind` a policy decision).
+The log was downloaded with `gh run view 50038398929 --log` and is not in the
 repository: it holds the whole build. Each of its lines is
 
     JOB <tab> STEP <tab> [BOM]TIMESTAMP PAYLOAD
+
+With the `gh` of this run the second column says `UNKNOWN STEP` on every line, so the step
+names were filled in first with `bench/policy/name_steps.py`, from the start and end times of
+the steps of the job (a line that falls in the second where two steps meet goes to the
+earlier one, unless it opens a step with `##[group]Run`); the payloads are not touched.
 
 `bench/policy/extract_ci_log.py` removes the job, the step, the byte order mark
 and the timestamp (`YYYY-MM-DDTHH:MM:SS.fffffffZ`) with the single space after

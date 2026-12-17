@@ -57,7 +57,10 @@ compromised,sendto_allowed,allowed,allowed,yes,same,
 compromised,sendto_other_ip,denied,allowed,yes,policy,Landlock network rules name a port and no address
 compromised,sendmsg_other_ip,unavailable,allowed,yes,surface,the filter cannot read the address behind the pointer of the call; Rabbit has no such call
 compromised,sendmmsg_other_ip,unavailable,allowed,yes,surface,the filter cannot read the address behind the pointer of the call; Rabbit has no such call
-compromised,bind_any,allowed,allowed,na,same,neither the policy nor the filter checks bind
+compromised,bind_tcp_fixed,denied,denied,na,same,
+compromised,bind_tcp_ephemeral,allowed,allowed,na,same,
+compromised,bind_udp_fixed,denied,failed,na,policy,
+compromised,bind_udp_ephemeral,allowed,allowed,na,same,
 compromised,listen_stream,denied,denied,na,same,
 compromised,accept_stream,denied,denied,na,same,
 compromised,memfd_create,unavailable,allowed,na,surface,the test does not assert this answer; Rabbit has no such call
