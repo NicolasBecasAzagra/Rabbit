@@ -64,7 +64,7 @@ const COLD_COPIES: usize = 1024;
 
 /// The shapes of the kernel that are tried: rows together, tokens together,
 /// blocks prefetched ahead.
-const VARIANTS: [(usize, usize, usize); 15] = [
+const VARIANTS: [(usize, usize, usize); 18] = [
     (4, 1, 0),
     (1, 1, 0),
     (1, 1, 16),
@@ -80,6 +80,11 @@ const VARIANTS: [(usize, usize, usize); 15] = [
     (2, 4, 32),
     (2, 8, 16),
     (4, 4, 16),
+    // Four rows with the scales of the four converted together, as the gemm4xN
+    // of llamafile_sgemm does.
+    (4, 1, 16),
+    (4, 2, 16),
+    (4, 3, 16),
 ];
 
 fn name(shape: (usize, usize, usize)) -> String {

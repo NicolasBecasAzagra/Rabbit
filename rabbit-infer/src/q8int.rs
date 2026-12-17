@@ -208,6 +208,21 @@ pub fn matmul_variant(
                         unsafe { x86::matmul::<$r, $t, $p>(weights, rows, columns, acts, out) };
                         return Ok(());
                     })*
+                    // Four rows with the scales of the four converted together
+                    // (not one of the shapes above, which have four rows by
+                    // four tokens or one token).
+                    (4, 1, 16) | (4, 2, 16) | (4, 3, 16) => {
+                        let tokens = shape.1;
+                        // SAFETY: as in `matmul_with`.
+                        unsafe {
+                            match tokens {
+                                1 => x86::matmul_scaled::<1, 16>(weights, rows, columns, acts, out),
+                                2 => x86::matmul_scaled::<2, 16>(weights, rows, columns, acts, out),
+                                _ => x86::matmul_scaled::<3, 16>(weights, rows, columns, acts, out),
+                            }
+                        };
+                        return Ok(());
+                    }
                     _ => {}
                 }
             };
@@ -294,14 +309,16 @@ fn matmul_scalar_unchecked(
 mod x86 {
     use super::{f32_to_half, half_to_f32, Activation, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
     use core::arch::x86_64::{
-        __m256, __m256i, _mm256_andnot_ps, _mm256_castps256_ps128, _mm256_cvtepi32_ps,
-        _mm256_cvtps_epi32, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
-        _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_ps, _mm256_mul_ps,
-        _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permutevar8x32_epi32, _mm256_round_ps,
-        _mm256_set1_epi16, _mm256_set1_ps, _mm256_setr_epi32, _mm256_setzero_ps,
-        _mm256_setzero_si256, _mm256_sign_epi8, _mm256_storeu_si256, _mm_add_ps, _mm_add_ss,
+        __m256, __m256i, _mm256_andnot_ps, _mm256_castps128_ps256, _mm256_castps256_ps128,
+        _mm256_cvtepi32_ps, _mm256_cvtps_epi32, _mm256_extractf128_ps, _mm256_fmadd_ps,
+        _mm256_loadu_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+        _mm256_max_ps, _mm256_mul_ps, _mm256_packs_epi16, _mm256_packs_epi32,
+        _mm256_permute2f128_ps, _mm256_permutevar8x32_epi32, _mm256_round_ps, _mm256_set1_epi16,
+        _mm256_set1_ps, _mm256_setr_epi32, _mm256_setzero_ps, _mm256_setzero_si256,
+        _mm256_shuffle_ps, _mm256_sign_epi8, _mm256_storeu_si256, _mm_add_ps, _mm_add_ss,
         _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtss_f32, _mm_max_ps, _mm_max_ss, _mm_movehdup_ps,
-        _mm_movehl_ps, _mm_prefetch, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, _MM_HINT_T0,
+        _mm_movehl_ps, _mm_mul_ps, _mm_prefetch, _mm_set1_ps, _mm_set_epi64x, _MM_FROUND_NO_EXC,
+        _MM_FROUND_TO_NEAREST_INT, _MM_HINT_T0,
     };
 
     /// The quantizer of the AVX2 build of `llama.cpp`, for the blocks of `input`:
@@ -436,6 +453,134 @@ mod x86 {
                 for (token, lane) in lane.iter().enumerate() {
                     out[(first + index) * stride + first_token + token] = hsum(*lane);
                 }
+            }
+        }
+    }
+
+    /// Four rows times `TOKENS` tokens, with the scales of the four rows
+    /// converted together and multiplied by the scale of the token in one
+    /// vector, as the `gemm4xN` of `llamafile_sgemm` does. A scale product is
+    /// the same `f32` product of the same two numbers as in [`tile`], so the
+    /// bits do not change; what changes is how many instructions the scales
+    /// take for each product.
+    ///
+    /// # Safety
+    ///
+    /// As [`tile`], with four rows from `first`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tile_scaled<const TOKENS: usize, const PREFETCH: usize>(
+        weights: &[u8],
+        first: usize,
+        blocks: usize,
+        acts: &[Activation],
+        first_token: usize,
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        // SAFETY: see above; every load is inside a block of the matrix or of
+        // an activation.
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            let mut lane = [[_mm256_setzero_ps(); 4]; TOKENS];
+            let base = weights.as_ptr().add(first * blocks * Q8_BLOCK_BYTES);
+            let row_bytes = blocks * Q8_BLOCK_BYTES;
+            for block in 0..blocks {
+                let at = block * Q8_BLOCK_BYTES;
+                let p = [
+                    base.add(at),
+                    base.add(row_bytes + at),
+                    base.add(2 * row_bytes + at),
+                    base.add(3 * row_bytes + at),
+                ];
+                if PREFETCH > 0 {
+                    for row in p {
+                        _mm_prefetch::<_MM_HINT_T0>(
+                            row.wrapping_add(PREFETCH * Q8_BLOCK_BYTES) as *const i8
+                        );
+                    }
+                }
+                let half = |row: *const u8| u64::from(u16::from_le_bytes([*row, *row.add(1)]));
+                let delta =
+                    (half(p[3]) << 48) | (half(p[2]) << 32) | (half(p[1]) << 16) | half(p[0]);
+                let scales = _mm_cvtph_ps(_mm_set_epi64x(0, delta as i64));
+                let bytes = [
+                    _mm256_loadu_si256(p[0].add(SCALE_BYTES) as *const __m256i),
+                    _mm256_loadu_si256(p[1].add(SCALE_BYTES) as *const __m256i),
+                    _mm256_loadu_si256(p[2].add(SCALE_BYTES) as *const __m256i),
+                    _mm256_loadu_si256(p[3].add(SCALE_BYTES) as *const __m256i),
+                ];
+                let magnitude = [
+                    _mm256_sign_epi8(bytes[0], bytes[0]),
+                    _mm256_sign_epi8(bytes[1], bytes[1]),
+                    _mm256_sign_epi8(bytes[2], bytes[2]),
+                    _mm256_sign_epi8(bytes[3], bytes[3]),
+                ];
+                for token in 0..TOKENS {
+                    let act = &acts[first_token + token];
+                    let other = _mm256_loadu_si256(
+                        act.quants.as_ptr().add(block * BLOCK) as *const __m256i
+                    );
+                    let product =
+                        _mm256_castps128_ps256(_mm_mul_ps(scales, _mm_set1_ps(act.scales[block])));
+                    let product = _mm256_permute2f128_ps::<0>(product, product);
+                    let both = [
+                        _mm256_shuffle_ps::<0x00>(product, product),
+                        _mm256_shuffle_ps::<0x55>(product, product),
+                        _mm256_shuffle_ps::<0xaa>(product, product),
+                        _mm256_shuffle_ps::<0xff>(product, product),
+                    ];
+                    for row in 0..4 {
+                        let signed = _mm256_sign_epi8(other, bytes[row]);
+                        let pairs = _mm256_maddubs_epi16(magnitude[row], signed);
+                        let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, pairs));
+                        lane[token][row] = _mm256_fmadd_ps(both[row], sums, lane[token][row]);
+                    }
+                }
+            }
+            for (token, lanes) in lane.iter().enumerate() {
+                for (row, lane) in lanes.iter().enumerate() {
+                    out[(first + row) * stride + first_token + token] = hsum(*lane);
+                }
+            }
+        }
+    }
+
+    /// [`matmul`] with [`tile_scaled`] for the groups of four rows.
+    ///
+    /// # Safety
+    ///
+    /// As [`matmul`].
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn matmul_scaled<const TOKENS: usize, const PREFETCH: usize>(
+        weights: &[u8],
+        rows_count: usize,
+        columns: usize,
+        acts: &[Activation],
+        out: &mut [f32],
+    ) {
+        let blocks = columns / BLOCK;
+        let stride = acts.len();
+        let mut first = 0;
+        // SAFETY: the tiles stay inside the rows and the tokens.
+        unsafe {
+            while first + 4 <= rows_count {
+                let mut token = 0;
+                while token + TOKENS <= acts.len() {
+                    tile_scaled::<TOKENS, PREFETCH>(
+                        weights, first, blocks, acts, token, out, stride,
+                    );
+                    token += TOKENS;
+                }
+                while token < acts.len() {
+                    tile_scaled::<1, PREFETCH>(weights, first, blocks, acts, token, out, stride);
+                    token += 1;
+                }
+                first += 4;
+            }
+            while first < rows_count {
+                rows::<1, TOKENS, PREFETCH>(weights, first, blocks, acts, out);
+                first += 1;
             }
         }
     }
@@ -656,6 +801,9 @@ mod tests {
             (2, 4, 16),
             (2, 4, 32),
             (4, 4, 16),
+            (4, 1, 16),
+            (4, 2, 16),
+            (4, 3, 16),
         ] {
             let mut out = vec![0.0f32; rows * tokens];
             matmul_variant(&weights, rows, columns, &acts, &mut out, shape).unwrap();
