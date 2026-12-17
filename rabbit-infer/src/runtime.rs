@@ -299,6 +299,10 @@ fn load_model<'a>(
         model.set_integer(true);
         model.set_batch(batch);
         model.set_profile(config.profile == Some(true));
+        if let Some(shape) = config.q8_shape {
+            crate::q8int::set_batch_shape(shape)?;
+            println!("INFER q8_shape={shape}");
+        }
     }
     let dims = model.dims();
     let vocab_start = Instant::now();

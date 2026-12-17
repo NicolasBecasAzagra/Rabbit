@@ -71,6 +71,11 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     rows.append(("rabbit-i8-b16", "rabbit", f'{{"int8": true, "batch": {BATCH}}}'))
     # The same row with the clock of every phase on: its serial log keeps the
     # `INFER profile` lines. Against the row above it shows what the clocks cost.
+    # The shapes of the Q8_0 kernel for a batch (issue 72), with the same bits:
+    # four rows by two, three and one token. The default is two rows by four.
+    for code, label in ((1, "k42"), (2, "k43"), (3, "k41")):
+        rows.append((f"rabbit-i8-b16-{label}", "rabbit",
+                     f'{{"int8": true, "batch": {BATCH}, "q8_shape": {code}}}'))
     rows.append(("rabbit-i8-b16-profile", "rabbit",
                  f'{{"int8": true, "batch": {BATCH}, "profile": true}}'))
     if threads > 1:

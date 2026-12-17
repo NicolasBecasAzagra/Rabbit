@@ -26,6 +26,8 @@
 //! to the even one. The generic version of `ggml-quants.c` takes `1 / scale`
 //! instead, which is not the arithmetic of the build the comparison uses.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::error::{Error, Result};
 use crate::matvec::Path;
 use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
@@ -49,6 +51,24 @@ const PREFETCH_ONE_ROW: usize = 32;
 /// The same for the batch kernel, whose weights are mostly in the cache.
 #[cfg(target_arch = "x86_64")]
 const PREFETCH_BATCH: usize = 16;
+
+/// The shape the AVX2 kernel takes for four tokens or more: 0 is two rows by
+/// four tokens, 1 to 3 are four rows by two, three and one token with the scales
+/// of the four rows converted together. Every shape has the bits of
+/// [`matmul_scalar`], so the choice is a matter of speed on a processor.
+static BATCH_SHAPE: AtomicUsize = AtomicUsize::new(0);
+
+/// Choose the shape of the batch kernel, see [`BATCH_SHAPE`]. Refuses a code
+/// that is not one of them.
+pub fn set_batch_shape(code: usize) -> Result<()> {
+    if code > 3 {
+        return Err(Error::new(format!(
+            "q8int: kernel shape {code} is not one of 0 to 3"
+        )));
+    }
+    BATCH_SHAPE.store(code, Ordering::Relaxed);
+    Ok(())
+}
 
 /// An activation vector in blocks of 32 signed bytes with one scale each.
 #[derive(Clone, Debug)]
@@ -173,7 +193,12 @@ pub fn matmul_with(
                 // Two rows by four tokens: with 16 vector registers, four rows
                 // by four tokens spill on Zen 2, and two rows were 4% to 9%
                 // faster there; a Xeon with 32 registers preferred four rows.
-                x86::matmul::<2, 4, PREFETCH_BATCH>(weights, rows, columns, acts, out)
+                match BATCH_SHAPE.load(Ordering::Relaxed) {
+                    1 => x86::matmul_scaled::<2, PREFETCH_BATCH>(weights, rows, columns, acts, out),
+                    2 => x86::matmul_scaled::<3, PREFETCH_BATCH>(weights, rows, columns, acts, out),
+                    3 => x86::matmul_scaled::<1, PREFETCH_BATCH>(weights, rows, columns, acts, out),
+                    _ => x86::matmul::<2, 4, PREFETCH_BATCH>(weights, rows, columns, acts, out),
+                }
             } else {
                 x86::matmul::<1, 1, PREFETCH_ONE_ROW>(weights, rows, columns, acts, out)
             }
