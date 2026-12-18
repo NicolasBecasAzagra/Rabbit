@@ -270,9 +270,87 @@ pub fn expf(x: f32) -> f32 {
     (y * s) as f32
 }
 
+/// [`expf`] of every element of `values`, in place: four at a time with AVX2 when
+/// the processor has it, which is the same arithmetic in `f64` and gives the same
+/// bits (the arguments with `|x| >= 88` or NaN take [`expf`]).
+pub fn expf_in_place(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor reports `avx2`.
+        unsafe { x86::expf_in_place(values) };
+        return;
+    }
+    for value in values {
+        *value = expf(*value);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{expf, EXP_C0, EXP_C1, EXP_C2, EXP_INVLN2N, EXP_SHIFT, EXP_TAB};
+    use core::arch::x86_64::{
+        _mm256_add_epi64, _mm256_add_pd, _mm256_and_si256, _mm256_castpd_si256,
+        _mm256_castsi256_pd, _mm256_cvtpd_ps, _mm256_cvtps_pd, _mm256_i64gather_epi64,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_slli_epi64, _mm256_sub_pd,
+        _mm_loadu_ps, _mm_storeu_ps,
+    };
+
+    /// # Safety
+    ///
+    /// The processor reports `avx2`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn expf_in_place(values: &mut [f32]) {
+        let (fours, rest) = values.as_chunks_mut::<4>();
+        // SAFETY: every load and store is of the four elements of a chunk, and the
+        // table has 32 entries, which the index is masked to.
+        unsafe {
+            let invln2n = _mm256_set1_pd(EXP_INVLN2N);
+            let shift = _mm256_set1_pd(EXP_SHIFT);
+            let (c0, c1, c2) = (
+                _mm256_set1_pd(EXP_C0),
+                _mm256_set1_pd(EXP_C1),
+                _mm256_set1_pd(EXP_C2),
+            );
+            let one = _mm256_set1_pd(1.0);
+            let mask = _mm256_set1_epi64x(31);
+            for four in fours {
+                // Out of the range of the polynomial or not a number: one at a time.
+                if four
+                    .iter()
+                    .any(|x| (x.to_bits() >> 20) & 0x7ff >= (88.0f32.to_bits() >> 20))
+                {
+                    for value in four.iter_mut() {
+                        *value = expf(*value);
+                    }
+                    continue;
+                }
+                let xd = _mm256_cvtps_pd(_mm_loadu_ps(four.as_ptr()));
+                let z = _mm256_mul_pd(invln2n, xd);
+                let rounded = _mm256_add_pd(z, shift);
+                let ki = _mm256_castpd_si256(rounded);
+                let kd = _mm256_sub_pd(rounded, shift);
+                let r = _mm256_sub_pd(z, kd);
+                let entry = _mm256_i64gather_epi64::<8>(
+                    EXP_TAB.as_ptr() as *const i64,
+                    _mm256_and_si256(ki, mask),
+                );
+                let s = _mm256_castsi256_pd(_mm256_add_epi64(entry, _mm256_slli_epi64::<47>(ki)));
+                let w = _mm256_add_pd(_mm256_mul_pd(c0, r), c1);
+                let r2 = _mm256_mul_pd(r, r);
+                let y = _mm256_add_pd(_mm256_mul_pd(c2, r), one);
+                let y = _mm256_add_pd(_mm256_mul_pd(w, r2), y);
+                _mm_storeu_ps(four.as_mut_ptr(), _mm256_cvtpd_ps(_mm256_mul_pd(y, s)));
+            }
+        }
+        for value in rest {
+            *value = expf(*value);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{cosf, expf, sinf};
+    use super::{cosf, expf, expf_in_place, sinf};
 
     #[test]
     fn the_sine_and_the_cosine_have_the_bits_of_glibc() {
@@ -308,6 +386,30 @@ mod tests {
             count += 1;
         }
         assert!(count > 2000, "{count}");
+    }
+
+    #[test]
+    fn the_exponential_four_at_a_time_has_the_bits_of_the_one_at_a_time() {
+        let vectors = include_str!("glibc_exp_vectors.txt");
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        for line in vectors.lines() {
+            let mut words = line.split_whitespace();
+            let mut next = || u32::from_str_radix(words.next().unwrap(), 16).unwrap();
+            inputs.push(f32::from_bits(next()));
+            outputs.push(next());
+        }
+        for length in [1usize, 3, 4, 5, 8, 2000, inputs.len()] {
+            let mut values = inputs[..length].to_vec();
+            expf_in_place(&mut values);
+            for (index, value) in values.iter().enumerate() {
+                assert_eq!(
+                    value.to_bits(),
+                    outputs[index],
+                    "length {length}, element {index}"
+                );
+            }
+        }
     }
 
     /// The same over every vector that glibc gave when the port was made

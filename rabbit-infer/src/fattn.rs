@@ -28,6 +28,8 @@
 //! to be a multiple of 32.
 
 use crate::glibc::expf;
+#[cfg(target_arch = "x86_64")]
+use crate::glibc::expf_in_place;
 use crate::quant::{f32_to_half, half_to_f32};
 
 /// Whether this kernel has the bits of `llama.cpp` for a head of `head_dim`.
@@ -37,6 +39,17 @@ pub fn supports(head_dim: usize) -> bool {
 
 /// The values rounded to binary16 (ties to even) and back to `f32`, in place.
 pub fn round_f16(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("f16c") && std::is_x86_feature_detected!("avx") {
+        // SAFETY: the processor reports `f16c` and `avx`.
+        unsafe { x86::round_f16(values) };
+        return;
+    }
+    round_f16_scalar(values);
+}
+
+/// [`round_f16`] one value at a time, which defines the result.
+pub fn round_f16_scalar(values: &mut [f32]) {
     for value in values {
         *value = half_to_f32(f32_to_half(*value));
     }
@@ -154,12 +167,34 @@ pub fn row_scalar(
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::expf;
+    use super::expf_in_place;
     use core::arch::x86_64::{
-        __m256, _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps,
-        _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
-        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
+        __m256, _mm256_add_ps, _mm256_castps256_ps128, _mm256_cvtph_ps, _mm256_cvtps_ph,
+        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_fmadd_ss,
+        _mm_movehdup_ps, _mm_movehl_ps, _mm_set_ss, _MM_FROUND_TO_NEAREST_INT,
     };
+
+    /// The values rounded to binary16 and back, eight at a time, with the
+    /// conversions of the processor (round to nearest even), as `llama.cpp` does
+    /// when it writes the cache.
+    ///
+    /// # Safety
+    ///
+    /// The processor reports `avx` and `f16c`.
+    #[target_feature(enable = "avx,f16c")]
+    pub(super) unsafe fn round_f16(values: &mut [f32]) {
+        let (eights, rest) = values.as_chunks_mut::<8>();
+        // SAFETY: every load and store is of the eight elements of a chunk.
+        unsafe {
+            for chunk in eights {
+                let half =
+                    _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(chunk.as_ptr()));
+                _mm256_storeu_ps(chunk.as_mut_ptr(), _mm256_cvtph_ps(half));
+            }
+        }
+        super::round_f16_scalar(rest);
+    }
 
     /// The dot product of `ggml_vec_dot_f16`.
     ///
@@ -189,6 +224,44 @@ mod x86 {
         }
     }
 
+    /// The dot products of two keys with the same query, each with the order of
+    /// [`dot`]: the two chains are independent, so the processor overlaps them.
+    ///
+    /// # Safety
+    ///
+    /// As [`dot`], for both keys.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot2(x0: *const f32, x1: *const f32, y: *const f32, n: usize) -> (f32, f32) {
+        // SAFETY: the loads stay inside the `n` elements of each vector.
+        unsafe {
+            let mut a: [__m256; 4] = [_mm256_setzero_ps(); 4];
+            let mut b: [__m256; 4] = [_mm256_setzero_ps(); 4];
+            let mut i = 0;
+            while i < n {
+                for j in 0..4 {
+                    let q = _mm256_loadu_ps(y.add(i + 8 * j));
+                    a[j] = _mm256_fmadd_ps(_mm256_loadu_ps(x0.add(i + 8 * j)), q, a[j]);
+                    b[j] = _mm256_fmadd_ps(_mm256_loadu_ps(x1.add(i + 8 * j)), q, b[j]);
+                }
+                i += 32;
+            }
+            (reduce(&a), reduce(&b))
+        }
+    }
+
+    /// The sum of the four accumulators of a dot product, in the order of
+    /// `ggml_vec_dot_f16_f32`.
+    #[target_feature(enable = "avx2,fma")]
+    fn reduce(acc: &[__m256; 4]) -> f32 {
+        let both = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+        let halves = _mm_add_ps(_mm256_castps256_ps128(both), _mm256_extractf128_ps(both, 1));
+        let pairs = _mm_add_ps(halves, _mm_movehl_ps(halves, halves));
+        _mm_cvtss_f32(_mm_add_ss(pairs, _mm_movehdup_ps(pairs)))
+    }
+
+    /// Positions whose scores are worked out before the softmax runs over them.
+    const BLOCK: usize = 64;
+
     /// # Safety
     ///
     /// As [`super::row`]: `avx2` and `fma`, and every length checked.
@@ -208,35 +281,75 @@ mod x86 {
         out.fill(0.0);
         let mut maximum = f32::NEG_INFINITY;
         let mut sum = 0.0f32;
+        let mut scores = [0.0f32; BLOCK];
+        let mut first = 0;
         // SAFETY: the offsets stay inside the cache, which the caller checked.
         unsafe {
-            for position in 0..positions {
-                let key = keys.as_ptr().add(position * stride + start);
-                let score = dot(query.as_ptr(), key, query.len()) * scale + 0.0;
-                let before = maximum;
-                let mut ms = 1.0f32;
-                let mut vs = 1.0f32;
-                if score > maximum {
-                    maximum = score;
-                    ms = expf(before - maximum);
-                    let factor = _mm256_set1_ps(ms);
+            while first < positions {
+                let count = (positions - first).min(BLOCK);
+                // The scores do not depend on each other, only the softmax
+                // that follows does: two dot products at a time.
+                let key = |position: usize| keys.as_ptr().add((first + position) * stride + start);
+                let mut at = 0;
+                while at + 2 <= count {
+                    let (a, b) = dot2(key(at), key(at + 1), query.as_ptr(), query.len());
+                    scores[at] = a * scale + 0.0;
+                    scores[at + 1] = b * scale + 0.0;
+                    at += 2;
+                }
+                if at < count {
+                    scores[at] = dot(query.as_ptr(), key(at), query.len()) * scale + 0.0;
+                }
+                // The argument of the exponential of each position is known once
+                // the running maximum is: `M_old - M` where a score is a new
+                // maximum (which scales what was added), `score - M` where not.
+                // So the exponentials are worked out together, four at a time.
+                let mut arguments = [0.0f32; BLOCK];
+                let mut raised = [false; BLOCK];
+                let mut running = maximum;
+                for offset in 0..count {
+                    let score = scores[offset];
+                    if score > running {
+                        arguments[offset] = running - score;
+                        raised[offset] = true;
+                        running = score;
+                    } else {
+                        arguments[offset] = score - running;
+                    }
+                }
+                maximum = running;
+                expf_in_place(&mut arguments[..count]);
+                for offset in 0..count {
+                    let (ms, vs) = if raised[offset] {
+                        let factor = _mm256_set1_ps(arguments[offset]);
+                        for at in (0..width).step_by(8) {
+                            let p = out.as_mut_ptr().add(at);
+                            _mm256_storeu_ps(p, _mm256_mul_ps(factor, _mm256_loadu_ps(p)));
+                        }
+                        (arguments[offset], 1.0f32)
+                    } else {
+                        (1.0f32, arguments[offset])
+                    };
+                    let weight = _mm256_set1_ps(vs);
+                    let value = values.as_ptr().add((first + offset) * stride + start);
                     for at in (0..width).step_by(8) {
                         let p = out.as_mut_ptr().add(at);
-                        _mm256_storeu_ps(p, _mm256_mul_ps(factor, _mm256_loadu_ps(p)));
+                        _mm256_storeu_ps(
+                            p,
+                            _mm256_fmadd_ps(
+                                _mm256_loadu_ps(value.add(at)),
+                                weight,
+                                _mm256_loadu_ps(p),
+                            ),
+                        );
                     }
-                } else {
-                    vs = expf(score - maximum);
+                    sum = _mm_cvtss_f32(_mm_fmadd_ss(
+                        _mm_set_ss(sum),
+                        _mm_set_ss(ms),
+                        _mm_set_ss(vs),
+                    ));
                 }
-                let weight = _mm256_set1_ps(vs);
-                let value = values.as_ptr().add(position * stride + start);
-                for at in (0..width).step_by(8) {
-                    let p = out.as_mut_ptr().add(at);
-                    _mm256_storeu_ps(
-                        p,
-                        _mm256_fmadd_ps(_mm256_loadu_ps(value.add(at)), weight, _mm256_loadu_ps(p)),
-                    );
-                }
-                sum = sum.mul_add(ms, vs);
+                first += count;
             }
             let inverse = if sum == 0.0 { 0.0 } else { 1.0 / sum };
             let factor = _mm256_set1_ps(inverse);
@@ -277,6 +390,29 @@ mod tests {
         let again = values;
         round_f16(&mut values);
         assert_eq!(values, again);
+    }
+
+    #[test]
+    fn the_rounding_of_the_processor_is_the_scalar_one() {
+        let mut stream = 0x2545_f491u32;
+        let mut values: Vec<f32> = (0..20_000)
+            .map(|index| {
+                stream = stream.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                match index % 5 {
+                    0 => f32::from_bits(stream),
+                    1 => (stream >> 8) as f32 / 16_777_216.0 - 0.5,
+                    2 => (stream >> 8) as f32 * 1.0e-9,
+                    3 => (stream >> 8) as f32 * 1.0e3,
+                    _ => f32::from_bits(stream & 0x387f_ffff),
+                }
+            })
+            .filter(|value| value.is_finite())
+            .collect();
+        let mut slow = values.clone();
+        round_f16(&mut values);
+        round_f16_scalar(&mut slow);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&values), bits(&slow));
     }
 
     #[test]
