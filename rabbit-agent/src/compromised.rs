@@ -2050,6 +2050,8 @@ mod tests {
         let mut setup = linux_setup(directory, [port(1), port(2), port(3), port(4)], false);
         let policy = setup.manifest().unwrap();
 
+        // The socket that is open before the rules, for the case of issue 25.
+        open_early_socket(setup.other_ip, setup.other_udp_port);
         let applied = crate::linux_policy::apply(&policy);
         let line = applied.line();
         println!("CHILD {line}");
