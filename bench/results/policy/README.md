@@ -75,3 +75,23 @@ python3 -m unittest discover -s bench/policy                      # the tests of
 The script stops with a message when a log is missing, when a log that is not
 declared incomplete in `summary.json` has no summary line, or when the cases do
 not add up to the summary.
+
+## The Ubuntu host: Linux 6.8, Landlock ABI 4
+
+`ubuntu-6.8-abi4/` holds the raw lines of the three Linux tests of the agent run natively on
+the rented Ryzen server (Ubuntu, kernel `6.8.0-146-generic`, LSM list in `kernel.txt`), on
+2026-12-19: `linux-manifest.log` (the manifest enforced in a child), `linux-adversary.log`
+(1600 lines, the cases the grammar lets through) and `linux-compromised.log` (47 raw calls).
+The child reports `landlock=abi4 fs=on tcp-port=on udp-port=off seccomp=on`, so on this host:
+
+* the UDP port rows (`net_send_other_port`, `connect_udp_other_port`) are measured
+  **allowed**, and the report prints them as gaps: Landlock enforces UDP ports from ABI 10;
+* the rows about the destination address are measured allowed too (Landlock names a port
+  and no address), as in the table of the CI runner (ABI 8);
+* `sendto_socket_opened_before_the_install` (issue 25) is measured **allowed** (`ret=39`):
+  a socket opened before the rules keeps working under Landlock and the filter, and Rabbit
+  refuses it.
+
+**Not measured:** a kernel with Landlock ABI 10, where the two UDP port rows should be
+denied. The host has 6.8; the kernel needs to be newer (mainline 7.3.9 exists) and booting
+it needs a machine or a guest that the owner agrees to. Issue 23 stays open for that run.
