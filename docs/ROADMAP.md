@@ -15,7 +15,7 @@ data, and a loss is published like a win. There are no dates.
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
 | llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
-| our runtime against llama.cpp on Linux | **writes 1.35x to 1.40x and reads 1.02x to 1.11x as fast** (SmolLM2 135M, 360M and 1.7B, in that order for reading), against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x at the start); load 50 ms against 58 ms ([data](../bench/results/compare-kvm/README.md)); one small model |
+| our runtime against llama.cpp on Linux | **writes 1.33x to 1.39x and reads 1.02x to 1.06x as fast, with the same logits bit for bit** (SmolLM2 135M, 360M, 1.7B and Qwen3-0.6B), against llama.cpp on the same kernel, one thread (0.54x and 0.20x at the start); load 53 ms against 75 ms on the 135M ([data](../bench/results/compare-kvm/models-20261218/README.md)); one processor |
 | processors | the threads of a program run on every processor the kernel starts; two threads make our runtime 1.5x to 1.6x faster (KVM, one model) |
 | physical machine, accelerator | none |
 
@@ -43,28 +43,37 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | waits for a server | Close the rest of the gap, which is reading the prompt (0.86x); writing is done (1.32x). Done: the load halved and the rotary table (0.81x to 0.86x). Left: the Q8 products, 83% of the prompt; silu and the transpose, 6% | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
 | waits for a server | Measure where the kernel helps and where it does not: writing and reading done; to do: weights without a copy, large pages, jitter, first token from a cold boot (idle power needs hardware) | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
 
-**The target of step 1 is met on the smaller models and not on the biggest.** The target is that Rabbit is **5% to 10% faster** than
+**The target of step 1 is half met.** The target is that Rabbit is **5% to 10% faster** than
 llama.cpp, reading a prompt and writing, on the same file and the same host (the
 owner confirmed it on 2026-12-17; it replaces the earlier proposal of "within 10%",
-which was met that day: reading 0.91x). On the Ryzen server, one thread, three sizes
-of SmolLM2 ([data](../bench/results/compare-kvm/models-20261218/README.md)):
+which was met that day: reading 0.91x). On the Ryzen server, one thread, in one
+session with llama.cpp beside Rabbit
+([data](../bench/results/compare-kvm/models-20261218/README.md)):
 
-| model | reading | writing |
-|---|---|---|
-| 135M | 1.106x (320.7 against 289.9 tokens per second, 7 boots) | 1.37x |
-| 360M | 1.051x (5 boots, at the edge of the noise) | 1.40x |
-| 1.7B | 1.021x, and its tokens differ from llama.cpp's at a near tie | 1.35x |
+| model | reading | writing | the tokens |
+|---|---|---|---|
+| SmolLM2-135M | 1.051x | 1.357x | the same bits as llama.cpp |
+| SmolLM2-360M | 1.062x | 1.388x | the same bits |
+| Qwen3-0.6B | 1.042x | 1.327x | the same bits |
+| SmolLM2-1.7B | 1.021x | 1.335x | the same bits |
 
-The kernels have the bits of the scalar model; the rest of the forward pass does
-not, so a near tie of the logits can flip on a big model. Writing is past the
-floor on all three; reading is past it on the two smaller ones. Why it shrinks:
-on the 1.7B 99% of the prompt is the Q8_0 products, which run at about 37 GMAC/s in
-both programs, the speed of the integer multiplies of Zen 2, so the margin that is
-left is what llama.cpp loses to its per-call overhead on a small model. What is left
-of the step is the 1.7B reading, the list of #33 and more hosts. What moved reading from 1.035x to 1.11x was found with an
-ablation and a disassembly, not with a guess: the inner loop of the panel kernel
-spilled its eight accumulators to the stack, and reading the panel where it is
-used (not holding twelve vectors across the tokens) keeps them in registers.
+Writing is past the floor on the four; reading is past it on two. The best session
+of the work gave 1.108x on the 135M and the same binary measured hours later gave
+1.05x, so what is published is the ratio of one session and the range, not the best.
+Why reading is close to llama.cpp: on the 1.7B 99% of the prompt is the Q8_0 products,
+which run at about 37 GMAC/s in both programs, the speed of the integer multiplies of
+Zen 2, and the margin left is what llama.cpp loses to its overhead per call on a small
+model.
+
+What changed since the first closing of this paragraph is **the exactness**: the norm,
+the angles and the rotation of RoPE, the sine, the cosine and the exponential of
+glibc, and the attention of llama.cpp (a cache of binary16 and the row of its flash
+attention) are now the same bits, found one tensor at a time with a hash of every
+tensor of the first layers in both programs, so the logits are identical (not close)
+and a near tie cannot break the other way. It holds for a batch of fewer than 64 rows
+and fewer than 512 positions; beyond that llama.cpp runs tiled kernels that Rabbit
+does not emulate yet. What is left of the step: reading on the Qwen3-0.6B and the
+1.7B (a point and three), the tiled kernels, the list of #33, and more processors.
 
 What the work showed. Running llama.cpp unchanged on Rabbit was the shortest way
 to know where the speed is: the same program writes at the same speed on both

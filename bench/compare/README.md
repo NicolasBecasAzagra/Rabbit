@@ -167,3 +167,22 @@ writes the tokens of llama.cpp; a row that does not is not counted. What to read
 Idle power needs a physical machine and is not measured here. The default of the
 kernel is changed only from this table, and the figures are quoted with the host
 they come from.
+
+## Other models, and measuring on a Zen 2 host
+
+`--model-dir` takes any folder with `model.gguf` and `vocab.json` (and
+`tokenizer_config.json` for a Qwen3, which `compare.py` puts in the initramfs of
+Rabbit when it is there), and `--prompts` the token ids of the prompt: the ids of
+the SmolLM2 tokenizer do not mean the same in Qwen3, so a Qwen3 needs its own file.
+`--memory 8192M` for a model above 1 GB: mainline unpacks the initramfs and holds
+the model twice. An initramfs of more than 2 GiB does not boot in QEMU, which is the
+limit of the models of this bench (the Q8_0 of Qwen3-1.7B is 2.17 GB).
+
+The results of `bench/results/compare-kvm/models-20261218/` show what to take care of:
+
+* compare only the rows of one session: the same binary read 1.108x at the start of
+  a day and 1.05x some hours later, with llama.cpp at the same speed;
+* put the governor on `performance` before a session;
+* run the tools of the bench on cores that are not the second thread of the cores of the
+  guest (on a Ryzen 5 PRO 3600 cpu `n` and `n + 6` share a core: 2 and 8, 3 and 9);
+* after a reboot or a reload of `kvm`, `chmod 666 /dev/kvm`.

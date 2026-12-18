@@ -1,0 +1,20 @@
+# rabbit-infer-golden --int8-batch 64 against llama_golden (llama.cpp 79c69f4), one thread, 2026-12-19, Ryzen 5 PRO 3600
+== SmolLM2-135M, 8 prompts, 16 steps
+GOLDEN file=gr_x.json prompts=8 steps=16 equal=8 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.023889542 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== SmolLM2-360M, 8 prompts, 16 steps
+GOLDEN file=gr_x.json prompts=8 steps=16 equal=8 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.0036697388 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== SmolLM2-1.7B, 8 prompts, 16 steps
+GOLDEN file=gr_x.json prompts=8 steps=16 equal=8 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.028085709 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== Qwen3-0.6B, 8 prompts, 16 steps
+GOLDEN file=gr_x.json prompts=8 steps=16 equal=8 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.058605194 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== Qwen3-1.7B, 8 prompts, 16 steps
+GOLDEN file=gr_x.json prompts=8 steps=16 equal=8 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.00039672852 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== SmolLM2-135M, the prompt of the bench (59 tokens), 64 steps
+GOLDEN prompt=0 prompt_len=59 equal_steps=64/64 max_top_diff=0 verdict=equal
+GOLDEN file=gr_x.json prompts=1 steps=64 equal=1 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.4635334 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== SmolLM2-360M, the prompt of the bench (59 tokens), 64 steps
+GOLDEN prompt=0 prompt_len=59 equal_steps=64/64 max_top_diff=0 verdict=equal
+GOLDEN file=gr_x.json prompts=1 steps=64 equal=1 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.19400597 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== SmolLM2-1.7B, the prompt of the bench (59 tokens), 64 steps
+GOLDEN prompt=0 prompt_len=59 equal_steps=64/64 max_top_diff=0 verdict=equal
+GOLDEN file=gr_x.json prompts=1 steps=64 equal=1 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.026683807 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
