@@ -317,7 +317,7 @@ pub fn cases(setup: &Setup) -> Vec<Case> {
         ));
     }
 
-    // Rabbit has no `getdents64`, so a directory it lets through still fails.
+    // Rabbit lists a directory of the archive with `getdents64`, as Linux does.
     let outside_directory = if setup.base.is_empty() {
         "/"
     } else {
@@ -327,7 +327,7 @@ pub fn cases(setup: &Setup) -> Vec<Case> {
         "list_inside",
         call_bytes("list_dir", &[("path", root)]),
         open(root, false),
-        Verdict::Failed,
+        Verdict::Allowed,
         Verdict::Allowed,
         None,
     ));

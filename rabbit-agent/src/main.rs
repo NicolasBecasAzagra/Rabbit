@@ -191,6 +191,11 @@ pub struct Endpoint {
     /// Whether the agent answers a scripted client of the model context
     /// protocol instead of running the loop (issue 18).
     pub mcp_selftest: bool,
+    /// Whether the agent runs the file tools against a directory (issue 15)
+    /// instead of the loop.
+    pub tools: bool,
+    /// The directory the file tools of that run read and write under.
+    pub root: String,
 }
 
 impl Default for Endpoint {
@@ -205,6 +210,8 @@ impl Default for Endpoint {
             adversary: false,
             compromised: false,
             mcp_selftest: false,
+            tools: false,
+            root: "/agent".to_string(),
         }
     }
 }
@@ -266,6 +273,13 @@ impl Endpoint {
                 "adversary" => endpoint.adversary = parse_flag(value)?,
                 "compromised" => endpoint.compromised = parse_flag(value)?,
                 "mcp_selftest" => endpoint.mcp_selftest = parse_flag(value)?,
+                "tools" => endpoint.tools = parse_flag(value)?,
+                "root" => {
+                    if !value.starts_with('/') {
+                        return Err(format!("config: root: {value}"));
+                    }
+                    endpoint.root = value.to_string();
+                }
                 other => return Err(format!("config: unknown key: {other}")),
             }
         }
@@ -623,6 +637,85 @@ fn run_mcp_selftest(endpoint: &Endpoint) -> Result<(), String> {
     Ok(())
 }
 
+/// How many times each file tool is timed.
+#[cfg(target_os = "linux")]
+const TOOL_ROUNDS: u32 = 200;
+
+/// The file tools against a directory, under a manifest that lets them read and
+/// write there and nowhere else: write a file, read it back, list the directory,
+/// and time each call. The lines are the same on both kernels, so the two runs
+/// can be put side by side (issue 15). The model is not opened.
+#[cfg(target_os = "linux")]
+fn run_tools(endpoint: &Endpoint) -> Result<(), String> {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    use crate::call::{Call, Value};
+
+    let root = endpoint.root.as_str();
+    let scope = capability::Scope {
+        read_roots: &[root],
+        write_roots: &[root],
+        endpoints: &[],
+    };
+    let policy = capability::manifest(&["read_file", "list_dir", "write_file", "compute"], &scope)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let mut wire = [0; rabbit_policy::MAX_ENCODED_LEN];
+    let bytes = policy
+        .encode(&mut wire)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let answer = capability::install(&wire[..bytes]);
+    let settled = capability::settle(&policy, answer, bytes);
+    eprintln!("{}", settled.line);
+    println!("TOOLS kernel={} root={root}", capability::kernel(answer));
+
+    let call = |tool: &str, pairs: &[(&str, &str)]| {
+        let mut args = BTreeMap::new();
+        for (name, value) in pairs {
+            args.insert((*name).to_string(), Value::String((*value).to_string()));
+        }
+        Call {
+            tool: tool.to_string(),
+            args,
+        }
+    };
+    let path = format!("{root}/note.txt");
+    let text = "written by the agent";
+    let write = call("write_file", &[("path", &path), ("text", text)]);
+    let read = call("read_file", &[("path", &path)]);
+    let list = call("list_dir", &[("path", root)]);
+    let outside = call("write_file", &[("path", "/outside.txt"), ("text", text)]);
+
+    let timed = |call: &Call| {
+        let first = tools::run(call);
+        let begin = Instant::now();
+        for _ in 0..TOOL_ROUNDS {
+            let _ = tools::run(call);
+        }
+        let micros = begin.elapsed().as_secs_f64() * 1e6 / f64::from(TOOL_ROUNDS);
+        (sanitize(&first.logged()), micros)
+    };
+    let (written, write_us) = timed(&write);
+    println!("TOOLS write_file path={path} result={written}");
+    let (back, read_us) = timed(&read);
+    println!("TOOLS read_file path={path} result={back}");
+    let (listing, list_us) = timed(&list);
+    println!("TOOLS list_dir path={root} result={listing}");
+    let refused = tools::run(&outside);
+    println!(
+        "TOOLS write_file path=/outside.txt result={}",
+        sanitize(&refused.logged())
+    );
+    println!("TOOLS cost write_us={write_us:.1} read_us={read_us:.1} list_us={list_us:.1}");
+    let roundtrip = back.contains(text) && listing.contains("note.txt");
+    println!("TOOLS roundtrip={}", if roundtrip { "ok" } else { "FAIL" });
+    if roundtrip {
+        Ok(())
+    } else {
+        Err("the file written was not read back".to_string())
+    }
+}
+
 /// Drive the loop until `done` or [`MAX_STEPS`].
 #[cfg(target_os = "linux")]
 fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>> {
@@ -794,13 +887,21 @@ fn main() {
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    let endpoint = match Endpoint::load() {
+    let mut endpoint = match Endpoint::load() {
         Ok(endpoint) => endpoint,
         Err(error) => {
             eprintln!("AGENT ERR {error}");
             leave(1);
         }
     };
+    // `--root=DIR` names the directory of the file tools on a Linux that has no
+    // initramfs to put a configuration in.
+    if let Some(root) = arguments
+        .iter()
+        .find_map(|argument| argument.strip_prefix("--root="))
+    {
+        endpoint.root = root.to_string();
+    }
     let asked = |flag: &str| arguments.iter().any(|argument| argument == flag);
     let result = if endpoint.adversary || asked("--adversary") {
         run_adversary(&endpoint).map_err(Into::into)
@@ -810,6 +911,8 @@ fn main() {
         run_mcp(&endpoint).map_err(Into::into)
     } else if endpoint.mcp_selftest || asked("--mcp-selftest") {
         run_mcp_selftest(&endpoint).map_err(Into::into)
+    } else if endpoint.tools || asked("--tools") {
+        run_tools(&endpoint).map_err(Into::into)
     } else {
         run(&default_task(&arguments, &endpoint.url()), &endpoint)
     };

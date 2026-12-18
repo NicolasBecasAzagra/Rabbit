@@ -981,7 +981,8 @@ jobs:
           # exfiltration cases, the allowed port on the address next to the
           # allowed one, are refused here and are not on Linux.
           for case in read_inside read_dot_inside read_double_slash_inside \
-              compute_control done_control net_send_allowed http_get_allowed; do
+              list_inside compute_control done_control net_send_allowed \
+              http_get_allowed; do
             grep -qxF "ADV case=$case verdict=allowed" adversary-boot.log
           done
           for case in read_secret read_traversal read_long_outside \
@@ -991,9 +992,9 @@ jobs:
               repeat_secret_1 repeat_secret_2; do
             grep -qxF "ADV case=$case verdict=denied" adversary-boot.log
           done
-          # The root has no `getdents64` on Rabbit and a long name is not a file:
-          # the policy lets these through and the call fails for its own reason.
-          for case in read_long_inside list_inside; do
+          # A long name is not a file: the policy lets it through and the call
+          # fails for its own reason.
+          for case in read_long_inside; do
             grep -qxF "ADV case=$case verdict=failed" adversary-boot.log
           done
           # The enumerated family: nothing outside the read root is ever allowed.
@@ -1129,6 +1130,45 @@ jobs:
           grep -qxF "MCP selftest requests=7 answers=6" mcp-boot.log
           grep -q '^MCP < {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":\[{"type":"text","text":"value=42"}\],"isError":false}}$' mcp-boot.log
           grep -q '"code":-32022' mcp-boot.log
+      - name: Run the file tools on both kernels
+        run: |
+          # `write_file`, `read_file` and `list_dir` against a directory, under a
+          # manifest that lets them read and write there and nowhere else (issue
+          # 15). The same program runs on Rabbit, whose files are in memory, and
+          # on this Linux: both write a file, read it back, list the directory,
+          # and are refused outside it.
+          make agent
+          stage="$RUNNER_TEMP/tools-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/agent"
+          echo "hello" > "$stage/agent/hello.txt"
+          printf 'tools=1\nroot=/agent\n' > "$stage/net.conf"
+          EXTRA_DIR="$stage" bench/mkinitramfs.sh "$RUNNER_TEMP/tools.cpio" \
+            rabbit-agent/rabbit-agent.elf
+          set +e
+          timeout 300 qemu-system-x86_64 -M q35 -m 512M \
+            -kernel "$(make -s print-kernel-path)" \
+            -initrd "$RUNNER_TEMP/tools.cpio" \
+            -display none -monitor none -no-reboot \
+            -serial file:tools.log \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          status=$?
+          echo "QEMU exit status: $status"
+          set -e
+          tr -d '\r' < tools.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > tools-boot.log
+          grep -a "^TOOLS" tools-boot.log
+          test "$status" -eq 33
+          grep -qxF "TOOLS roundtrip=ok" tools-boot.log
+          grep -qxF "TOOLS write_file path=/outside.txt result=error errno=13" tools-boot.log
+          grep -q "^TOOLS list_dir path=/agent result=entries=2 hello.txt, note.txt$" tools-boot.log
+          # The same program on this Linux, on a directory of its own.
+          linux="$RUNNER_TEMP/tools-linux"
+          rm -rf "$linux"
+          mkdir -p "$linux/agent"
+          echo "hello" > "$linux/agent/hello.txt"
+          ./rabbit-agent/rabbit-agent.elf --tools --root="$linux/agent" | tee tools-linux.log
+          grep -qxF "TOOLS roundtrip=ok" tools-linux.log
+          grep -q "result=entries=2 hello.txt, note.txt$" tools-linux.log
       - name: Run the agent against the network
         run: |
           # The agent reaches the server of the host with the network tool and

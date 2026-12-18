@@ -71,3 +71,12 @@ pub const ETIMEDOUT: i64 = -110;
 pub const ECONNREFUSED: i64 = -111;
 /// No route to host.
 pub const EHOSTUNREACH: i64 = -113;
+
+/// The path names a file where a directory is needed.
+pub const ENOTDIR: i64 = -20;
+/// The file would be larger than the store allows.
+pub const EFBIG: i64 = -27;
+/// The store has no room left.
+pub const ENOSPC: i64 = -28;
+/// The name is longer than the store keeps.
+pub const ENAMETOOLONG: i64 = -36;
