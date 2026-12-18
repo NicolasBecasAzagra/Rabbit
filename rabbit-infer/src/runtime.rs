@@ -282,10 +282,12 @@ fn open_model(paths: &Paths) -> Result<(ModelFile, Config)> {
 }
 
 /// Tokens of the prompt that go through a layer together when the config turns the
-/// integer activations on and says nothing of the batch: the whole prompt of the
-/// comparison (59 tokens) fits, so the weights are read once. On the Ryzen it read
-/// the prompt 6.8% faster than batches of 16 with the same kernel.
-const DEFAULT_INT_BATCH: usize = 64;
+/// integer activations on and says nothing of the batch. The weights are read once
+/// per batch, so a longer batch reads them fewer times: on the Ryzen a prompt of 512
+/// tokens was read 1.8% (Qwen3-0.6B), 1.8% (SmolLM2-135M) and 2.2% (1.7B) faster
+/// with 128 than with 64 tokens, and a prompt of 59 tokens does not change. 256 was
+/// better on the small models and worse on the 1.7B. The bits do not depend on it.
+const DEFAULT_INT_BATCH: usize = 128;
 
 /// Load the vocabulary and the model over an open file, then log what was
 /// loaded.
