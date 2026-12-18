@@ -20,7 +20,7 @@ export const roadmapSteps: RoadmapStep[] = [
       { text: 'Done: llama.cpp itself runs on Rabbit', issues: [57] },
       { text: 'Done: our own program uses every processor', issues: [58] },
       { text: 'Done: integer kernels and a batched prompt', issues: [59] },
-      { text: 'Get ahead of llama.cpp: writing is 1.29x to 1.51x and reading a prompt 1.02x to 1.06x (59 and 512 tokens) on four models, with the same logits bit for bit; the 5% floor in reading is passed on two of the four', issues: [72] },
+      { text: 'Get ahead of llama.cpp: writing is 1.29x to 1.52x and reading a prompt 1.02x to 1.09x on four models, with the same logits bit for bit; the 5% floor in reading is passed on all four with a prompt of 512 tokens and on two with one of 59', issues: [72] },
       { text: 'Measure where the kernel helps and where it does not', issues: [33] },
     ],
   },

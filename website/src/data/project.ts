@@ -336,7 +336,7 @@ export const milestones: Milestone[] = [
   {
     id: 'v0.11',
     name: 'The fair comparison',
-    delivers: 'The same weights, machine and prompts on Rabbit and on llama.cpp over Linux, with the losses published. Measured on KVM hosts: the same llama.cpp binary runs within 1% of the same speed on both kernels; our own runtime writes 1.29x to 1.51x as fast as llama.cpp and reads a prompt (59 and 512 tokens) 1.02x to 1.06x as fast on four models (SmolLM2 135M, 360M and 1.7B, Qwen3-0.6B), giving the same logits bit for bit.',
+    delivers: 'The same weights, machine and prompts on Rabbit and on llama.cpp over Linux, with the losses published. Measured on KVM hosts: the same llama.cpp binary runs within 1% of the same speed on both kernels; our own runtime writes 1.29x to 1.52x as fast as llama.cpp and reads a prompt 1.02x to 1.09x as fast (1.05x to 1.09x at 512 tokens) on four models (SmolLM2 135M, 360M and 1.7B, Qwen3-0.6B), giving the same logits bit for bit.',
     state: 'done',
     exit: 'Prefill and decode tokens per second, time to the first token and memory, with the spread of the runs and the acceleration mode of each row.',
     verification: 'Raw logs, a CSV and the script that derives each table. If no experiment beats the spread, the report says the operating system is not where the speed is.',

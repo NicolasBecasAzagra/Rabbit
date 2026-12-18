@@ -1,0 +1,66 @@
+# rabbit-infer-golden --int8-batch 128 against llama_golden (llama.cpp 79c69f4, n_ubatch 512), one thread, 11 prompts of 63 to 1100 tokens, 16 steps, Ryzen 5 PRO 3600
+== SmolLM2-135M
+GOLDEN prompt=0 prompt_len=63 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=1 prompt_len=64 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=2 prompt_len=65 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=3 prompt_len=100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=4 prompt_len=300 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=5 prompt_len=512 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=6 prompt_len=513 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=7 prompt_len=575 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=8 prompt_len=576 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=9 prompt_len=640 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=10 prompt_len=1100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN file=grf_model.json prompts=11 steps=16 equal=11 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.011213303 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== SmolLM2-360M
+GOLDEN prompt=0 prompt_len=63 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=1 prompt_len=64 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=2 prompt_len=65 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=3 prompt_len=100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=4 prompt_len=300 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=5 prompt_len=512 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=6 prompt_len=513 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=7 prompt_len=575 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=8 prompt_len=576 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=9 prompt_len=640 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=10 prompt_len=1100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN file=grf_m360.json prompts=11 steps=16 equal=11 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.008155823 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== Qwen3-0.6B
+GOLDEN prompt=0 prompt_len=63 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=1 prompt_len=64 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=2 prompt_len=65 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=3 prompt_len=100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=4 prompt_len=300 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=5 prompt_len=512 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=6 prompt_len=513 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=7 prompt_len=575 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=8 prompt_len=576 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=9 prompt_len=640 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=10 prompt_len=1100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN file=grf_q06.json prompts=11 steps=16 equal=11 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.056009293 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== SmolLM2-1.7B
+GOLDEN prompt=0 prompt_len=63 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=1 prompt_len=64 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=2 prompt_len=65 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=3 prompt_len=100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=4 prompt_len=300 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=5 prompt_len=512 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=6 prompt_len=513 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=7 prompt_len=575 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=8 prompt_len=576 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=9 prompt_len=640 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=10 prompt_len=1100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN file=grf_m17.json prompts=11 steps=16 equal=11 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.02876854 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain
+== Qwen3-1.7B
+GOLDEN prompt=0 prompt_len=63 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=1 prompt_len=64 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=2 prompt_len=65 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=3 prompt_len=100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=4 prompt_len=300 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=5 prompt_len=512 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=6 prompt_len=513 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=7 prompt_len=575 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=8 prompt_len=576 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=9 prompt_len=640 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN prompt=10 prompt_len=1100 equal_steps=16/16 max_top_diff=0 verdict=equal
+GOLDEN file=grf_q3.json prompts=11 steps=16 equal=11 near_tie=0 fail=0 max_top_logit_diff=0 smallest_golden_margin=0.00422287 noise_rel=0 noise_cap=0.085 weights=quantized mode=plain

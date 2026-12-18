@@ -83,31 +83,42 @@ reading. With a prompt of 512 tokens (`p512.txt`, the standard length of
 `llama-bench -p 512`) the same Rabbit **was slower than llama.cpp on the 135M: 265.8
 against 285.3 tok/s, 0.93x** (`prompt-512/before-tiled-135/`), because 22% of the time
 went to the attention (`profile-before-tiled-135/`: 430 of 1960 ms), one row at a time,
-where llama.cpp runs matrix products. The tiled kernel (bit for bit) and three details
-of its implementation (the keys of the tile transposed with 8 by 8 blocks of registers,
-the values of the tile packed, because the rows of the cache of the Qwen3 are 4096
-bytes apart and fall in the same sets of the L1, which made the values of a head 8
-times slower) gave this, in one session, three boots per row:
+where llama.cpp runs matrix products. The tiled kernel (bit for bit) and three details of its implementation (the keys of
+the tile transposed with 8 by 8 blocks of registers, the values of the tile packed,
+because the rows of the cache of the Qwen3 are 4096 bytes apart and fall in the same
+sets of the L1, which made the values of a head 8 times slower, and the rows left over
+from the blocks of six in one block) gave the first rows below. Then the batch: Rabbit
+read the weights once per 64 tokens, eight times for the prompt, and llama.cpp once
+per 512; with 128 the prompt costs four passes and the default of the runtime is now
+128 (`batch-size/` has 64, 128 and 256 on three models: 256 is better on the small
+ones and worse on the 1.7B; the bits do not depend on it). All in one session each,
+three boots per row, the row `rabbit-i8-default` (the runtime with nothing but
+`int8` in its config):
 
-| model | reading, Rabbit / llama.cpp on Linux | / llama.cpp on Rabbit | writing, Rabbit / llama.cpp on Linux | tokens |
-|---|---|---|---|---|
-| SmolLM2-135M | 301.6 / 285.1 tok/s = **1.058x** | 1.072x | 101.6 / 72.2 = **1.409x** | 64 of 64 equal |
-| SmolLM2-360M | 110.1 / 103.7 = **1.062x** | 1.069x | 43.1 / 29.0 = **1.487x** | 64 of 64 equal |
-| Qwen3-0.6B | 75.6 / 72.8 = **1.038x** | 1.051x | 25.6 / 19.9 = **1.286x** | 64 of 64 equal |
-| SmolLM2-1.7B | 22.5 / 21.95 = **1.026x** | 1.021x | 10.4 / 6.9 = **1.507x** | 64 of 64 equal |
+| model | reading, Rabbit / llama.cpp on Linux | / llama.cpp on Rabbit | with batch 64 | writing, Rabbit / llama.cpp on Linux | tokens |
+|---|---|---|---|---|---|
+| SmolLM2-135M | 308.4 / 282.8 tok/s = **1.091x** | 1.100x | 1.058x | 101.8 / 73.2 = **1.390x** | 64 of 64 equal |
+| SmolLM2-360M | 111.3 / 103.5 = **1.075x** | 1.084x | 1.062x | 43.5 / 28.5 = **1.524x** | 64 of 64 equal |
+| Qwen3-0.6B | 78.1 / 72.8 = **1.073x** | 1.087x | 1.038x | 25.7 / 19.9 = **1.293x** | 64 of 64 equal |
+| SmolLM2-1.7B | 23.1 / 22.0 = **1.051x** | 1.047x | 1.026x | 10.4 / 6.9 = **1.495x** | 64 of 64 equal |
 
-And the prompt of 59 tokens with the final build, five boots per row (it does not
-use the tiled kernel, so it is a check that nothing got slower): 135M 302.2 / 289.7 =
-**1.043x** and Qwen3-0.6B 77.7 / 74.6 = **1.042x** (`prompt-512/59-*`). The ratios
-are of one session each: the 135M is eight thousandths under the 1.051x of
-`final-performance-governor/` and the Qwen3-0.6B is the same, which is the size of
-the difference between sessions that this folder documents.
+(One boot of llama.cpp on the 360M did not print its tokens to the log, `tokens` 0 in
+`runs.csv`; its speeds were measured and are counted.) The step of 5% is met on the
+four at 512 tokens, by 5.1% on the 1.7B, which is at the speed of the integer
+multiplies of Zen 2.
 
-Reading is past 5% on the 135M and the 360M at 512 tokens, and between 2.6% and 3.8%
-on the Qwen3-0.6B and the 1.7B. The 1.7B is at the speed of the integer multiplies of
-Zen 2 and the Qwen3-0.6B was 1.004x before the two details above.
+The prompt of 59 tokens with the final build, five boots per row (it fits one batch,
+so the batch does not change it): 135M 302.5 / 288.6 = **1.048x** and Qwen3-0.6B
+76.5 / 74.6 = **1.025x** (`prompt-512/59-batch128-*`; with batch 64 the same session
+gave 1.043x and 1.042x). The Qwen3-0.6B moved 1.7 points between two sessions and the
+135M five thousandths, which is the size of the differences between sessions that
+this folder documents: **reading a short prompt is 1.02x to 1.06x, and the 5% is not
+firm there**. What makes the short prompt harder is that the weights are read once
+and the time is the products (86% on the Qwen3-0.6B), at the speed that llama.cpp
+shares; at 512 tokens what separates the two is the tiled attention and how many
+times the weights stream.
 
-`exactness-long-prompts.txt`: eleven prompts of 63, 64, 65, 100, 300, 512, 513, 575,
+`exactness-long-prompts.txt` (batch 64) and `exactness-long-prompts-batch128.txt` (the default of the runtime): eleven prompts of 63, 64, 65, 100, 300, 512, 513, 575,
 576, 640 and 1100 tokens (`prompts_tiled.txt`, the ids of `p512.txt` followed by ids
 of a generator), 16 steps each, five models: every one is `equal` with
 `max_top_logit_diff=0`. Before the tiled kernel the same comparison on the 135M gave
@@ -148,7 +159,7 @@ took another token at the second step.
 | `attention-ablation/` | `abx_v11` approximate attention, `abx_base` exact, `abx_r` without rounding the cache, `abx_a` without the attention row (output not valid) |
 | `exactness.txt` | the golden comparison against llama.cpp, per model (prompts of fewer than 64 tokens) |
 | `exactness-long-prompts.txt`, `prompts_tiled.txt` | the same with 11 prompts of 63 to 1100 tokens on five models, and the prompts |
-| `prompt-512/` | the reading of a prompt of 512 tokens: `before-tiled-135/` (0.93x), `profile-before-tiled-135/`, and the final `512-*` (and `59-*`) of the table |
+| `prompt-512/` | the reading of a prompt of 512 tokens: `before-tiled-135/` (0.93x), `profile-before-tiled-135/`, `512-batch64-*` (the tiled attention, batch 64), `batch-size/` (64, 128 and 256), and the final `512-batch128-*` and `59-batch128-*` of the table |
 | `sources-*/` | the hashes of the source files and of the GGUF of each model |
 | `before-exact-attention/` | the sessions before the attention was exact: the 360M and 1.7B first measured, the isolation of the tokens of the 1.7B and its profile |
 

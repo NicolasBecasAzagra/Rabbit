@@ -15,7 +15,7 @@ data, and a loss is published like a win. There are no dates.
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
 | llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
-| our runtime against llama.cpp on Linux | **writes 1.29x to 1.51x and reads 1.02x to 1.06x as fast (prompts of 59 and 512 tokens), with the same logits bit for bit** (SmolLM2 135M, 360M, 1.7B and Qwen3-0.6B), against llama.cpp on the same kernel, one thread (0.54x and 0.20x at the start); load 53 ms against 75 ms on the 135M ([data](../bench/results/compare-kvm/models-20261218/README.md)); one processor |
+| our runtime against llama.cpp on Linux | **writes 1.29x to 1.52x and reads 1.02x to 1.09x as fast (1.05x to 1.09x with a prompt of 512 tokens, 1.02x to 1.06x with one of 59), with the same logits bit for bit** (SmolLM2 135M, 360M, 1.7B and Qwen3-0.6B), against llama.cpp on the same kernel, one thread (0.54x and 0.20x at the start); load 53 ms against 75 ms on the 135M ([data](../bench/results/compare-kvm/models-20261218/README.md)); one processor |
 | processors | the threads of a program run on every processor the kernel starts; two threads make our runtime 1.5x to 1.6x faster (KVM, one model) |
 | physical machine, accelerator | none |
 
@@ -52,12 +52,12 @@ session with llama.cpp beside Rabbit
 
 | model | reading, 59 tokens | reading, 512 tokens | writing (59 / 512) | the tokens |
 |---|---|---|---|---|
-| SmolLM2-135M | 1.051x | 1.058x | 1.357x / 1.409x | the same bits as llama.cpp |
-| SmolLM2-360M | 1.062x | 1.062x | 1.388x / 1.487x | the same bits |
-| Qwen3-0.6B | 1.042x | 1.038x | 1.327x / 1.286x | the same bits |
-| SmolLM2-1.7B | 1.021x | 1.026x | 1.335x / 1.507x | the same bits |
+| SmolLM2-135M | 1.051x | 1.091x | 1.357x / 1.390x | the same bits as llama.cpp |
+| SmolLM2-360M | 1.062x | 1.075x | 1.388x / 1.524x | the same bits |
+| Qwen3-0.6B | 1.042x | 1.073x | 1.327x / 1.293x | the same bits |
+| SmolLM2-1.7B | 1.021x | 1.051x | 1.335x / 1.495x | the same bits |
 
-Writing is past the floor on the four; reading is past it on the two smallest, and 2% to 4% on the other two. The best session
+Writing is past the floor on the four, and reading a prompt of 512 tokens too (5.1% to 9.1%); reading a prompt of 59 tokens is past it on two (one session gave 1.025x on the Qwen3-0.6B another day), so for a short prompt the 5% is not firm. The best session
 of the work gave 1.108x on the 135M and the same binary measured hours later gave
 1.05x, so what is published is the ratio of one session and the range, not the best.
 Why reading is close to llama.cpp: on the 1.7B 99% of the prompt is the Q8_0 products,
@@ -75,9 +75,10 @@ cannot break the other way: 11 prompts of 63 to 1100 tokens on five models, ever
 one with a difference of zero in the logits. **The 512-token column exists because
 the first version of this table, with 59 tokens only, hid that the same Rabbit read a
 prompt of 512 tokens 7% slower than llama.cpp** (0.93x on the 135M: the attention
-was a row at a time, 22% of the time); the tiled kernel fixed it. What is left of the
-step: reading on the Qwen3-0.6B and the 1.7B (two to four points), the list of #33,
-and more processors.
+was a row at a time, 22% of the time); the tiled kernel fixed it, and a batch of 128
+tokens (the weights stream four times for 512 tokens, not eight) lifted it to the
+figures above. What is left of the step: reading a short prompt on the Qwen3-0.6B and
+the 1.7B, the list of #33, and more processors.
 
 What the work showed. Running llama.cpp unchanged on Rabbit was the shortest way
 to know where the speed is: the same program writes at the same speed on both
