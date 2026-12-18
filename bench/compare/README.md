@@ -17,7 +17,8 @@ result is in [`bench/results/compare-kvm/`](../results/compare-kvm/README.md).
 | `rabbit-i8-b16-k42`, `-k43`, `-k41`, `-k32`, `-k34` | Rabbit | `rabbit-i8-b16` with the Q8_0 kernel of four rows with the scales converted together by two, three and one token, and of three rows by two and by four tokens (issue 72); the default is two rows by four | 1 | as `rabbit` |
 | `rabbit-i8-b64-profile` | Rabbit | `rabbit-i8-b64` with the clock of every phase on; its serial log keeps the `INFER profile` lines | 1 | as `rabbit` |
 | `rabbit-i8-b16-tN` | Rabbit | `rabbit-infer`, the same | one per processor | as `rabbit` |
-| `rabbit-i8-b64`, `rabbit-i8-b64-tN` | Rabbit | `rabbit-infer` on its defaults: the whole prompt in one batch (64), as llama.cpp reads it, and the panel kernel of four rows by two tokens (shape 6) | 1, one per processor | as `rabbit` |
+| `rabbit-i8-b64`, `rabbit-i8-b64-tN` | Rabbit | the whole prompt of 59 tokens in one batch (64), as llama.cpp reads it, and the panel kernel of four rows by two tokens (shape 6) | 1, one per processor | as `rabbit` |
+| `rabbit-i8-default` | Rabbit | `rabbit-infer` with the integer activations and nothing else in the config: the batch of the runtime (128) and the panel kernel (shape 6) | 1 | as `rabbit` |
 | `llama-t1-mlock` | mainline | llama.cpp | 1 | `mmap+mlock` |
 | `llama-tN-mlock` | mainline | llama.cpp | one per processor | `mmap+mlock` |
 | `llama-tN-default` | mainline | llama.cpp | one per processor | the default of llama.cpp |
@@ -156,7 +157,7 @@ writes the tokens of llama.cpp; a row that does not is not counted. What to read
 
 | question | where |
 |---|---|
-| Reading the prompt against llama.cpp on the same kernel, and writing | `prefill_tps` and `decode_tps` of `rabbit-i8-b64` (the defaults) against `rabbit-llama-t1-mlock` |
+| Reading the prompt against llama.cpp on the same kernel, and writing | `prefill_tps` and `decode_tps` of `rabbit-i8-default` against `rabbit-llama-t1-mlock` |
 | Which shape of the Q8_0 kernel is the fastest from end to end | `prefill_tps` of `rabbit-i8-b16`, `-k42`, `-k43`, `-k41`, `-k32` and `-k34` (all with batches of 16); and `kernels/q8bench.md`, which tries the shapes hot and cold on the product alone |
 | Where the rest of the prompt time goes | the `INFER profile` lines of `rabbit-i8-b64-profile` (`bench/profile/tables.py`) |
 | First token from a cold start | `first_ms` of `rabbit-i8-b64-nopin` against `rabbit-i8-b64`, and `file_faults` |

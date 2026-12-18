@@ -71,8 +71,8 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
     rows = [("rabbit", "rabbit", "")]
     if threads > 1:
         rows.append((f"rabbit-t{threads}", "rabbit", f'{{"threads": {threads}}}'))
-    # The rows name their fields in full: the defaults of the runtime (batch 64 and
-    # the kernel shape 6) are what `rabbit-i8-b64` measures.
+    # The rows name their fields in full: the batch 64 and the kernel
+    # shape 6 are what `rabbit-i8-b64` measures, and `rabbit-i8-default` the defaults.
     rows.append(("rabbit-i8", "rabbit", '{"int8": true, "batch": 1}'))
     rows.append(("rabbit-i8-b16", "rabbit",
                  f'{{"int8": true, "batch": {BATCH}, "q8_shape": 0}}'))
@@ -99,6 +99,10 @@ def configurations(threads: int) -> list[tuple[str, str, str]]:
                      f'{{"int8": true, "batch": {BATCH}, "threads": {threads}}}'))
     # The whole prompt in one batch, as llama.cpp reads it.
     rows.append(("rabbit-i8-b64", "rabbit", f'{{"int8": true, "batch": {WHOLE_PROMPT}}}'))
+    # What `rabbit-infer` does with the integer activations and nothing else said:
+    # the batch of the runtime (128), which reads a prompt of 512 tokens with the
+    # weights streamed four times, not eight.
+    rows.append(("rabbit-i8-default", "rabbit", '{"int8": true}'))
     if threads > 1:
         rows.append((f"rabbit-i8-b64-t{threads}", "rabbit",
                      f'{{"int8": true, "batch": {WHOLE_PROMPT}, "threads": {threads}}}'))

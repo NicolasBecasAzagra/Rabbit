@@ -498,11 +498,10 @@ mod x86 {
         }
     }
 
-    /// `simd_gemm` of ggml: the same sums, with the loops the other way round, a
-    /// strip of 16 columns (then 8) at a time and in it six rows at a time (then
-    /// one), so that the strip of `b` stays in the cache for all the rows. Every
-    /// element is its own chain of fused multiply adds, so the order of the blocks
-    /// does not change a bit.
+    /// `simd_gemm` of ggml: the same sums, a strip of 16 columns (then 8) at a time
+    /// and in it six rows at a time, then the rest in one block. Every element is
+    /// its own chain of fused multiply adds, so the shape of the blocks does not
+    /// change a bit.
     ///
     /// # Safety
     ///
@@ -536,15 +535,24 @@ mod x86 {
                     }
                     i += 6;
                 }
-                while i < m {
-                    let (c, a) = (c.add(i * ldc + j), a.add(i * lda));
-                    if wide {
-                        block::<1, 2>(c, ldc, a, lda, b.add(j), ldb, depth);
-                    } else {
-                        block::<1, 1>(c, ldc, a, lda, b.add(j), ldb, depth);
-                    }
-                    i += 1;
+                // The rows that are left (up to five) go in one block: one at a
+                // time each would be a chain of fused multiply adds that waits
+                // for its own last result.
+                let rest = m - i;
+                let (c, a, b) = (c.add(i * ldc + j), a.add(i * lda), b.add(j));
+                macro_rules! block_of {
+                    ($($rows:literal),*) => {
+                        match rest {
+                            $($rows => if wide {
+                                block::<$rows, 2>(c, ldc, a, lda, b, ldb, depth)
+                            } else {
+                                block::<$rows, 1>(c, ldc, a, lda, b, ldb, depth)
+                            },)*
+                            _ => {}
+                        }
+                    };
                 }
+                block_of!(1, 2, 3, 4, 5);
                 j += if wide { 16 } else { 8 };
             }
         }
