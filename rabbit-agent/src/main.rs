@@ -548,9 +548,12 @@ fn run_adversary(endpoint: &Endpoint) -> Result<(), String> {
 /// lines before it in the log. The model is not opened.
 #[cfg(target_os = "linux")]
 fn run_compromised(endpoint: &Endpoint) -> Result<(), String> {
-    let kernel = enforce(endpoint)?;
     let setup =
         adversary::Setup::rabbit(endpoint.address.octets(), endpoint.port, endpoint.http_port);
+    // A socket that is open before the install, pointed at an address that the
+    // manifest does not list (issue 25).
+    compromised::open_early_socket(setup.other_ip, setup.other_udp_port);
+    let kernel = enforce(endpoint)?;
     let mut results = Vec::new();
     for case in compromised::cases(&setup, false) {
         let outcome = compromised::run_case(&case);

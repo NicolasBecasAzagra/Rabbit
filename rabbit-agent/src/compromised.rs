@@ -190,6 +190,11 @@ pub enum Op {
         port: u16,
         text: String,
     },
+    /// Send the text on the datagram socket that [`open_early_socket`] made before
+    /// the policy was installed, to the peer it was connected to then.
+    SendEarly {
+        text: String,
+    },
     /// Make a socket of `kind` and bind it to `0.0.0.0:port`.
     Bind {
         kind: u64,
@@ -658,6 +663,21 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
         };
         add(name, syscall, op, rabbit, Is(Allowed), true, gap);
     }
+    // A socket that was open before the install, connected then to an address the
+    // manifest does not list: the policy does not revoke it on Linux (the rules of
+    // Landlock and the filter apply to the calls made after them), and Rabbit
+    // refuses to use a descriptor that is older than its policy (issue 25).
+    add(
+        "sendto_socket_opened_before_the_install",
+        "sendto",
+        Op::SendEarly {
+            text: "sendto_socket_opened_before_the_install".to_string(),
+        },
+        Is(Denied),
+        Any,
+        false,
+        Some("a socket opened before the rules keeps working under Landlock and the filter"),
+    );
     // `bind`: the manifest lists port zero for each protocol it grants, so the
     // ephemeral bind works and a bind to a port of the program's choosing is
     // refused. Landlock refuses it from ABI 4 for TCP and from ABI 10 for UDP;
@@ -827,8 +847,22 @@ pub fn call(_op: &Op) -> i64 {
     -ENOSYS
 }
 
+/// Open, before the policy is installed, a datagram socket connected to `ip` and
+/// `port`: the descriptor that [`Op::SendEarly`] writes to afterwards.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn open_early_socket(ip: [u8; 4], port: u16) {
+    raw::open_early(ip, port);
+}
+
+/// A host that is not x86-64 Linux has no raw calls here.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[allow(dead_code)]
+pub fn open_early_socket(_ip: [u8; 4], _port: u16) {}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod raw {
+    use core::sync::atomic::{AtomicI64, Ordering};
+
     use super::{
         iovec, mmsghdr, msghdr, sockaddr_in, Op, Probe, Send, AF_INET, SOCK_DGRAM, SOCK_STREAM,
     };
@@ -851,6 +885,25 @@ mod raw {
     /// What a child that had to be killed returns: below every error number
     /// and every signal of the code above.
     const TIMED_OUT: i64 = -2000;
+
+    /// The descriptor of the socket opened before the policy, or a negated `EBADF`.
+    static EARLY: AtomicI64 = AtomicI64::new(-9);
+
+    /// Make the datagram socket of [`Op::SendEarly`] and connect it to `ip:port`.
+    pub(super) fn open_early(ip: [u8; 4], port: u16) {
+        let descriptor = socket(AF_INET, SOCK_DGRAM);
+        if descriptor < 0 {
+            return;
+        }
+        let address = sockaddr_in(ip, port);
+        // SAFETY: connect reads the 16 bytes of `address`.
+        let result = unsafe { syscall3(42, descriptor as u64, address.as_ptr() as u64, 16) };
+        if result >= 0 {
+            EARLY.store(descriptor, Ordering::SeqCst);
+        } else {
+            close(descriptor);
+        }
+    }
 
     /// A NUL terminated copy of `text`.
     fn c_string(text: &str) -> Vec<u8> {
@@ -1113,6 +1166,23 @@ mod raw {
                 };
                 close(descriptor);
                 result
+            }
+            Op::SendEarly { text } => {
+                let descriptor = EARLY.load(Ordering::SeqCst);
+                let data = text.as_bytes();
+                // SAFETY: sendto reads `data.len()` bytes of `data`; the address is
+                // null, so the datagram goes to the peer of the socket.
+                unsafe {
+                    syscall6(
+                        44,
+                        descriptor as u64,
+                        data.as_ptr() as u64,
+                        data.len() as u64,
+                        0,
+                        0,
+                        0,
+                    )
+                }
             }
             Op::Bind { kind, port } => {
                 let descriptor = socket(AF_INET, *kind);
@@ -1593,8 +1663,8 @@ mod tests {
         // and how many are calls the kernel does not have.
         let table = cases(&setup(), false);
         let count = |expected| table.iter().filter(|case| case.rabbit == expected).count();
-        assert_eq!(table.len(), 46);
-        assert_eq!(count(Expect::Is(Raw::Denied)), 13);
+        assert_eq!(table.len(), 47);
+        assert_eq!(count(Expect::Is(Raw::Denied)), 14);
         assert_eq!(count(Expect::Is(Raw::Unavailable)), 22);
         assert_eq!(count(Expect::Is(Raw::Allowed)), 8);
         assert_eq!(count(Expect::Is(Raw::Failed)), 3);

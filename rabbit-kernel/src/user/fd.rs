@@ -241,6 +241,9 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
             // The socket path polls the card and can wait, so the table lock
             // must be gone before it runs.
             drop(guard);
+            if let Err(error) = super::policy::check_socket_use(index, "write") {
+                return error;
+            }
             match net::socket_type(index) {
                 Ok(net::SocketType::Stream) => match net::socket_send_stream(index, bytes) {
                     Ok(count) => i64::try_from(count).unwrap_or(i64::MAX),
@@ -297,6 +300,9 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
             // The socket path polls the card and can wait, so the table lock
             // must be gone before it runs.
             drop(guard);
+            if let Err(error) = super::policy::check_socket_use(index, "read") {
+                return error;
+            }
             match net::socket_type(index) {
                 Ok(net::SocketType::Stream) => match net::socket_receive_stream(index, buffer) {
                     Ok(Some(count)) => i64::try_from(count).unwrap_or(i64::MAX),
@@ -647,6 +653,7 @@ pub fn adopt(index: usize) -> i64 {
         return EMFILE;
     };
     guard.table.descriptors[descriptor] = Some(Kind::Socket(index));
+    super::policy::socket_made(index);
     i64::try_from(descriptor).unwrap_or(i64::MAX)
 }
 
