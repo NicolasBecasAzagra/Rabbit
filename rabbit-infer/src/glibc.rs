@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The single precision sine and cosine of glibc 2.28 and later.
+//! The single precision sine, cosine and exponential of glibc 2.28 and later.
 //!
 //! The angles of RoPE go through `sinf` and `cosf`, and a different last bit of
 //! one of them moves one element of a query or a key by one unit, which can move
@@ -20,8 +20,14 @@
 //! that `llama.cpp` runs with `fma` fuses some of them, which moves a double by
 //! about `1e-16` of its value and a result of `f32` only when the exact value is
 //! that close to the middle of two floats, a chance of about one in a billion.
-//! `trig_vectors.txt` holds the answers of glibc 2.39 (the `fma` build) for 1658
-//! inputs, which the tests of this file reproduce bit for bit.
+//! `glibc_trig_vectors.txt` holds the answers of glibc 2.39 (the `fma` build) for
+//! 1658 inputs, which the tests of this file reproduce bit for bit.
+//!
+//! The exponential is `expf` of `e_expf.c` and its table `e_exp2f_data.c` (32
+//! entries, a polynomial of order 3), with its own vectors in
+//! `glibc_exp_vectors.txt`. The flash attention of `llama.cpp` calls it for every
+//! score, and `vexp` has the vector `ggml_v_expf` of its softmax, which is another
+//! function.
 
 /// The constants and polynomials of one entry of `__sincosf_table`.
 struct Poly {
@@ -187,13 +193,90 @@ pub fn cosf(y: f32) -> f32 {
     poly(x * s, x * x, p, n ^ 1)
 }
 
+/// `2^(i/32)` as the bits of a double with `i << 47` taken off: `tab` of
+/// `__exp2f_data`.
+const EXP_TAB: [u64; 32] = [
+    0x3ff0000000000000,
+    0x3fefd9b0d3158574,
+    0x3fefb5586cf9890f,
+    0x3fef9301d0125b51,
+    0x3fef72b83c7d517b,
+    0x3fef54873168b9aa,
+    0x3fef387a6e756238,
+    0x3fef1e9df51fdee1,
+    0x3fef06fe0a31b715,
+    0x3feef1a7373aa9cb,
+    0x3feedea64c123422,
+    0x3feece086061892d,
+    0x3feebfdad5362a27,
+    0x3feeb42b569d4f82,
+    0x3feeab07dd485429,
+    0x3feea47eb03a5585,
+    0x3feea09e667f3bcd,
+    0x3fee9f75e8ec5f74,
+    0x3feea11473eb0187,
+    0x3feea589994cce13,
+    0x3feeace5422aa0db,
+    0x3feeb737b0cdc5e5,
+    0x3feec49182a3f090,
+    0x3feed503b23e255d,
+    0x3feee89f995ad3ad,
+    0x3feeff76f2fb5e47,
+    0x3fef199bdd85529c,
+    0x3fef3720dcef9069,
+    0x3fef5818dcfba487,
+    0x3fef7c97337b9b5f,
+    0x3fefa4afa2a490da,
+    0x3fefd0765b6e4540,
+];
+/// The polynomial, scaled as `poly_scaled`: `c0 / N^3`, `c1 / N^2` and `c2 / N`.
+const EXP_C0: f64 = f64::from_bits(0x3ebc6af84b912394);
+const EXP_C1: f64 = f64::from_bits(0x3f2ebfce50fac4f3);
+const EXP_C2: f64 = f64::from_bits(0x3f962e42ff0c52d6);
+/// `N / ln 2`, and `0x1.8p52`, the constant that rounds to an integer.
+const EXP_INVLN2N: f64 = f64::from_bits(0x40471547652b82fe);
+const EXP_SHIFT: f64 = f64::from_bits(0x4338000000000000);
+
+/// `e^x`, as glibc computes it.
+pub fn expf(x: f32) -> f32 {
+    let xd = f64::from(x);
+    let abstop = (x.to_bits() >> 20) & 0x7ff;
+    if abstop >= (88.0f32.to_bits() >> 20) {
+        // |x| >= 88 or x is NaN.
+        if x.to_bits() == f32::NEG_INFINITY.to_bits() {
+            return 0.0;
+        }
+        if abstop >= (f32::INFINITY.to_bits() >> 20) {
+            return x + x;
+        }
+        if x > f32::from_bits(0x42b17217) {
+            return f32::INFINITY;
+        }
+        if x < f32::from_bits(0xc2cff1b4) {
+            return 0.0;
+        }
+    }
+    let z = EXP_INVLN2N * xd;
+    let mut kd = z + EXP_SHIFT;
+    let ki = kd.to_bits();
+    kd -= EXP_SHIFT;
+    let r = z - kd;
+    let t = EXP_TAB[(ki % 32) as usize].wrapping_add(ki << 47);
+    let s = f64::from_bits(t);
+    let z = EXP_C0 * r + EXP_C1;
+    let r2 = r * r;
+    let y = EXP_C2 * r + 1.0;
+    let y = z * r2 + y;
+    (y * s) as f32
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{cosf, sinf};
+    use super::{cosf, expf, sinf};
 
     #[test]
     fn the_sine_and_the_cosine_have_the_bits_of_glibc() {
-        let vectors = include_str!("trig_vectors.txt");
+        let vectors = include_str!("glibc_trig_vectors.txt");
         let mut count = 0;
         for line in vectors.lines() {
             let mut words = line.split_whitespace();
@@ -209,5 +292,42 @@ mod tests {
             count += 1;
         }
         assert!(count > 1600, "{count}");
+    }
+
+    #[test]
+    fn the_exponential_has_the_bits_of_glibc() {
+        let vectors = include_str!("glibc_exp_vectors.txt");
+        let mut count = 0;
+        for line in vectors.lines() {
+            let mut words = line.split_whitespace();
+            let mut next = || u32::from_str_radix(words.next().unwrap(), 16).unwrap();
+            let (input, output) = (next(), next());
+            let x = f32::from_bits(input);
+            let got = expf(x);
+            assert_eq!(got.to_bits(), output, "expf({x:e}) = {got:e}");
+            count += 1;
+        }
+        assert!(count > 2000, "{count}");
+    }
+
+    /// The same over every vector that glibc gave when the port was made
+    /// (300015 of them): `GLIBC_EXP_VECTORS=file cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_exponential_over_the_whole_file_of_vectors() {
+        let path = std::env::var("GLIBC_EXP_VECTORS").expect("GLIBC_EXP_VECTORS names the file");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut wrong = 0;
+        let mut total = 0;
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let mut next = || u32::from_str_radix(words.next().unwrap(), 16).unwrap();
+            let (input, output) = (next(), next());
+            total += 1;
+            if expf(f32::from_bits(input)).to_bits() != output {
+                wrong += 1;
+            }
+        }
+        assert_eq!(wrong, 0, "{wrong} of {total}");
     }
 }
