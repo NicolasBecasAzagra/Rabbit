@@ -64,10 +64,55 @@ llama.cpp) and the `trace` feature of `rabbit-infer` (the same hashes in Rabbit)
    (`bench/gguf/ggml_flash_vectors.cpp`);
 4. the Q8_0 products, the SwiGLU and the softmax were already the bits of ggml.
 
-**Where it stops.** llama.cpp runs another kernel (tiles of 64 rows and 64 positions)
-for a batch of 64 or more rows, and another (split over the positions) when a
-token has 512 positions or more behind it. These are not emulated: there Rabbit is
-as close as before, not bit for bit. The prompt of the bench is under both limits.
+**The batches of 64 rows or more.** llama.cpp runs another kernel for them: tiles of
+64 rows and 64 positions, the scores and the values as matrix products with one fused
+multiply add per term (`simd_gemm`), the softmax of a tile of 64 at a time. It is
+`src/fattn_tiled.rs`, checked against five cases of ggml (`bench/gguf/ggml_flash_vectors.cpp
+tiled`; one is a decode step over 520 positions, the split over the cache, which gives
+the bits of the row kernel) and against 11 prompts of 63 to 1100 tokens on five
+models, below. Which kernel a token has depends on how many rows its batch has:
+llama.cpp reads a prompt in batches of at most 512 rows (`n_ubatch`), so the first 512
+tokens of a prompt of 575 are tiled and the last 63 are not, and Rabbit follows the
+same partition. `llama_golden.cpp` now sets `n_ubatch` to 512, the default; before it
+read the whole prompt as one batch.
+
+## A longer prompt: 512 tokens
+
+The first measurement of this folder, with a prompt of 59 tokens, flatters the
+reading. With a prompt of 512 tokens (`p512.txt`, the standard length of
+`llama-bench -p 512`) the same Rabbit **was slower than llama.cpp on the 135M: 265.8
+against 285.3 tok/s, 0.93x** (`prompt-512/before-tiled-135/`), because 22% of the time
+went to the attention (`profile-before-tiled-135/`: 430 of 1960 ms), one row at a time,
+where llama.cpp runs matrix products. The tiled kernel (bit for bit) and three details
+of its implementation (the keys of the tile transposed with 8 by 8 blocks of registers,
+the values of the tile packed, because the rows of the cache of the Qwen3 are 4096
+bytes apart and fall in the same sets of the L1, which made the values of a head 8
+times slower) gave this, in one session, three boots per row:
+
+| model | reading, Rabbit / llama.cpp on Linux | / llama.cpp on Rabbit | writing, Rabbit / llama.cpp on Linux | tokens |
+|---|---|---|---|---|
+| SmolLM2-135M | 301.6 / 285.1 tok/s = **1.058x** | 1.072x | 101.6 / 72.2 = **1.409x** | 64 of 64 equal |
+| SmolLM2-360M | 110.1 / 103.7 = **1.062x** | 1.069x | 43.1 / 29.0 = **1.487x** | 64 of 64 equal |
+| Qwen3-0.6B | 75.6 / 72.8 = **1.038x** | 1.051x | 25.6 / 19.9 = **1.286x** | 64 of 64 equal |
+| SmolLM2-1.7B | 22.5 / 21.95 = **1.026x** | 1.021x | 10.4 / 6.9 = **1.507x** | 64 of 64 equal |
+
+And the prompt of 59 tokens with the final build, five boots per row (it does not
+use the tiled kernel, so it is a check that nothing got slower): 135M 302.2 / 289.7 =
+**1.043x** and Qwen3-0.6B 77.7 / 74.6 = **1.042x** (`prompt-512/59-*`). The ratios
+are of one session each: the 135M is eight thousandths under the 1.051x of
+`final-performance-governor/` and the Qwen3-0.6B is the same, which is the size of
+the difference between sessions that this folder documents.
+
+Reading is past 5% on the 135M and the 360M at 512 tokens, and between 2.6% and 3.8%
+on the Qwen3-0.6B and the 1.7B. The 1.7B is at the speed of the integer multiplies of
+Zen 2 and the Qwen3-0.6B was 1.004x before the two details above.
+
+`exactness-long-prompts.txt`: eleven prompts of 63, 64, 65, 100, 300, 512, 513, 575,
+576, 640 and 1100 tokens (`prompts_tiled.txt`, the ids of `p512.txt` followed by ids
+of a generator), 16 steps each, five models: every one is `equal` with
+`max_top_logit_diff=0`. Before the tiled kernel the same comparison on the 135M gave
+differences of up to 0.61 in the logits from 64 tokens, and one prompt (576 tokens)
+took another token at the second step.
 
 ## What was tried and did not move the speed
 
@@ -101,7 +146,9 @@ as close as before, not bit for bit. The prompt of the bench is under both limit
 | `session-schedutil/` | the same session with the governor of saving |
 | `chunk-size/` | the chunk of 48, 64 and 80 blocks, 135M, 360M and Qwen3-0.6B |
 | `attention-ablation/` | `abx_v11` approximate attention, `abx_base` exact, `abx_r` without rounding the cache, `abx_a` without the attention row (output not valid) |
-| `exactness.txt` | the golden comparison against llama.cpp, per model |
+| `exactness.txt` | the golden comparison against llama.cpp, per model (prompts of fewer than 64 tokens) |
+| `exactness-long-prompts.txt`, `prompts_tiled.txt` | the same with 11 prompts of 63 to 1100 tokens on five models, and the prompts |
+| `prompt-512/` | the reading of a prompt of 512 tokens: `before-tiled-135/` (0.93x), `profile-before-tiled-135/`, and the final `512-*` (and `59-*`) of the table |
 | `sources-*/` | the hashes of the source files and of the GGUF of each model |
 | `before-exact-attention/` | the sessions before the attention was exact: the 360M and 1.7B first measured, the isolation of the tokens of the 1.7B and its profile |
 
