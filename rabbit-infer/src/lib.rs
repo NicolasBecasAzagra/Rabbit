@@ -100,6 +100,7 @@ pub mod error;
 pub mod gguf;
 pub mod gguf_model;
 pub mod gguf_twin;
+pub mod glibc;
 pub mod golden_compare;
 pub mod grammar;
 pub mod json;
@@ -120,7 +121,6 @@ pub mod safetensors;
 pub mod sha256;
 pub mod synthetic;
 pub mod tensor_verify;
-pub mod trig;
 pub mod vexp;
 pub mod vocab;
 

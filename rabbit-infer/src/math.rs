@@ -7,7 +7,7 @@
 //! not panic on a model whose shapes disagree with the config.
 
 use crate::error::{Error, Result};
-use crate::trig::{cosf, sinf};
+use crate::glibc::{cosf, sinf};
 
 /// RMSNorm without bias: `x * rsqrt(mean(x * x) + eps) * weight`, with the
 /// arithmetic of `ggml_compute_forward_rms_norm_f32` followed by the `MUL` of the
