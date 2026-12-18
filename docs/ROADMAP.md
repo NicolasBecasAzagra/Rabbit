@@ -15,7 +15,7 @@ data, and a loss is published like a win. There are no dates.
 | models | up to Qwen3-1.7B on the CPU |
 | agent | finishes one task; its files and addresses are limited by the kernel |
 | llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
-| our runtime against llama.cpp on Linux | **writes and reads faster, past the 5% floor of step 1**: 1.37x when writing and 1.11x when reading the prompt, against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x at the start); load 50 ms against 58 ms ([data](../bench/results/compare-kvm/README.md)); one small model |
+| our runtime against llama.cpp on Linux | **writes 1.35x to 1.40x and reads 1.02x to 1.11x as fast** (SmolLM2 135M, 360M and 1.7B, in that order for reading), against llama.cpp on the same kernel, SmolLM2-135M, one thread (0.54x and 0.20x at the start); load 50 ms against 58 ms ([data](../bench/results/compare-kvm/README.md)); one small model |
 | processors | the threads of a program run on every processor the kernel starts; two threads make our runtime 1.5x to 1.6x faster (KVM, one model) |
 | physical machine, accelerator | none |
 
@@ -43,14 +43,25 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | waits for a server | Close the rest of the gap, which is reading the prompt (0.86x); writing is done (1.32x). Done: the load halved and the rotary table (0.81x to 0.86x). Left: the Q8 products, 83% of the prompt; silu and the transpose, 6% | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
 | waits for a server | Measure where the kernel helps and where it does not: writing and reading done; to do: weights without a copy, large pages, jitter, first token from a cold boot (idle power needs hardware) | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
 
-**The target of step 1 is met on one model and one host.** The target is that Rabbit is **5% to 10% faster** than
+**The target of step 1 is met on the smaller models and not on the biggest.** The target is that Rabbit is **5% to 10% faster** than
 llama.cpp, reading a prompt and writing, on the same file and the same host (the
 owner confirmed it on 2026-12-17; it replaces the earlier proposal of "within 10%",
-which was met that day: reading 0.91x). On the Ryzen server, one thread and one
-small model: **writing 1.37x, reading 1.11x** (7 boots, 320.7 against 289.9 tokens
-per second, the same bits as the scalar model). What is left of the step is the
-list of #33 and more models and hosts, since one small model on one processor is
-what is proved. What moved reading from 1.035x to 1.11x was found with an
+which was met that day: reading 0.91x). On the Ryzen server, one thread, three sizes
+of SmolLM2 ([data](../bench/results/compare-kvm/models-20261218/README.md)):
+
+| model | reading | writing |
+|---|---|---|
+| 135M | 1.106x (320.7 against 289.9 tokens per second, 7 boots) | 1.37x |
+| 360M | 1.051x (5 boots, at the edge of the noise) | 1.40x |
+| 1.7B | 1.021x, and its tokens differ from llama.cpp's at a near tie | 1.35x |
+
+The kernels have the bits of the scalar model; the rest of the forward pass does
+not, so a near tie of the logits can flip on a big model. Writing is past the
+floor on all three; reading is past it on the two smaller ones. Why it shrinks:
+on the 1.7B 99% of the prompt is the Q8_0 products, which run at about 37 GMAC/s in
+both programs, the speed of the integer multiplies of Zen 2, so the margin that is
+left is what llama.cpp loses to its per-call overhead on a small model. What is left
+of the step is the 1.7B reading, the list of #33 and more hosts. What moved reading from 1.035x to 1.11x was found with an
 ablation and a disassembly, not with a guess: the inner loop of the panel kernel
 spilled its eight accumulators to the stack, and reading the panel where it is
 used (not holding twelve vectors across the tokens) keeps them in registers.
