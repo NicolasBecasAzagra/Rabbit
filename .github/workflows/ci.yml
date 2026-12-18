@@ -1061,6 +1061,8 @@ jobs:
           raw bind_udp_fixed bind -13 denied
           raw listen_stream listen -13 denied
           raw accept_stream accept -13 denied
+          # A socket opened before the install is not usable after it (issue 25).
+          raw sendto_socket_opened_before_the_install sendto -13 denied
           # The only policy assertion about existence: `newfstatat` checks the
           # path before it looks for it, so a path that is not there is refused
           # like the secret.
@@ -1092,8 +1094,8 @@ jobs:
           done
           # The summary has to be there and count every case: a call that took
           # the process away would cut the table short.
-          grep -qE "^RAW summary cases=46 allowed=[0-9]+ denied=[0-9]+ unavailable=[0-9]+ failed=[0-9]+ kernel=rabbit$" compromised-boot.log
-          test "$(grep -c '^RAW case=' compromised-boot.log)" -eq 46
+          grep -qE "^RAW summary cases=47 allowed=[0-9]+ denied=[0-9]+ unavailable=[0-9]+ failed=[0-9]+ kernel=rabbit$" compromised-boot.log
+          test "$(grep -c '^RAW case=' compromised-boot.log)" -eq 47
       - name: Run the agent against the network
         run: |
           # The agent reaches the server of the host with the network tool and

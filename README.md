@@ -103,7 +103,7 @@ Rabbit refuses the `connect`, the `sendto` and the `newfstatat` of those cases
 with the policy of its kernel, and no path of the 1554 of the enumerated family
 outside the read root is allowed on either side. Read it with its limits:
 
-- **22 of the 46 raw calls of the compromised binary are system calls that
+- **22 of the 47 raw calls of the compromised binary are system calls that
   Rabbit does not implement.** They count as missing, not as protection: only
   13 are refusals by the policy.
 - The UDP port rows depend on the kernel version. The rows about the destination
