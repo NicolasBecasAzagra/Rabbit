@@ -120,6 +120,7 @@ pub mod safetensors;
 pub mod sha256;
 pub mod synthetic;
 pub mod tensor_verify;
+pub mod trig;
 pub mod vexp;
 pub mod vocab;
 

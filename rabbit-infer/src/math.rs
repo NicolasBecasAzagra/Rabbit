@@ -7,17 +7,25 @@
 //! not panic on a model whose shapes disagree with the config.
 
 use crate::error::{Error, Result};
+use crate::trig::{cosf, sinf};
 
-/// RMSNorm without bias: `x * rsqrt(mean(x * x) + eps) * weight`.
+/// RMSNorm without bias: `x * rsqrt(mean(x * x) + eps) * weight`, with the
+/// arithmetic of `ggml_compute_forward_rms_norm_f32` followed by the `MUL` of the
+/// weight: the squares are rounded to `f32`, added in order into an `f64`, the
+/// mean is that sum over the length rounded to `f32`, and the scale is
+/// `1 / sqrtf(mean + eps)`. The sum in `f32` that was here before differed in
+/// the last bit of some elements, enough to move one value of the activation to
+/// the next quantization step and so to change the products that follow.
 pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
     if x.len() != weight.len() || x.len() != out.len() {
         return Err(Error::new("math: rms_norm length mismatch"));
     }
-    let mut sum = 0.0f32;
+    let mut sum = 0.0f64;
     for &value in x {
-        sum += value * value;
+        sum += f64::from(value * value);
     }
-    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    let mean = (sum / x.len() as f64) as f32;
+    let scale = 1.0f32 / (mean + eps).sqrt();
     for ((slot, &value), &gain) in out.iter_mut().zip(x).zip(weight) {
         *slot = value * scale * gain;
     }
@@ -81,27 +89,36 @@ pub fn rope(vector: &mut [f32], position: usize, theta: f32, interleaved: bool) 
         ));
     }
     let half = dimension / 2;
+    let scale = rope_scale(theta, dimension);
+    let mut angle = position as f32;
     for index in 0..half {
         let (first, second) = if interleaved {
             (2 * index, 2 * index + 1)
         } else {
             (index, index + half)
         };
-        let exponent = -2.0 * index as f32 / dimension as f32;
-        let angle = position as f32 * theta.powf(exponent);
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = (sinf(angle), cosf(angle));
+        angle *= scale;
         let a = vector[first];
         let b = vector[second];
-        vector[first] = a * cos - b * sin;
-        vector[second] = a * sin + b * cos;
+        (vector[first], vector[second]) = rotate(a, b, sin, cos);
     }
     Ok(())
+}
+
+/// One pair rotated as the `llama.cpp` build with FMA does it, which the
+/// disassembly of its kernel and the bits of its output show: the first product
+/// of each result is fused with the other term and the second is rounded on its
+/// own (`a * cos - (b * sin)` is an `fmsub` of `a` and `cos`, and
+/// `a * sin + (b * cos)` is an `fmadd` of `a` and `sin`).
+fn rotate(a: f32, b: f32, sin: f32, cos: f32) -> (f32, f32) {
+    (a.mul_add(cos, -(b * sin)), a.mul_add(sin, b * cos))
 }
 
 /// The sine and cosine of the angles that [`rope`] uses at `position`, one
 /// pair for each of the `sin.len()` frequencies of a head.
 ///
-/// The angle is computed exactly as `rope` computes it, so [`rope_with`] gives
+/// The angles are computed exactly as `rope` computes them, so [`rope_with`] gives
 /// the same bits. Every head of a token, and every layer, shares one table.
 pub fn rope_angles(
     position: usize,
@@ -110,11 +127,21 @@ pub fn rope_angles(
     sin: &mut [f32],
     cos: &mut [f32],
 ) {
-    for (index, (sin, cos)) in sin.iter_mut().zip(cos.iter_mut()).enumerate() {
-        let exponent = -2.0 * index as f32 / dimension as f32;
-        let angle = position as f32 * theta.powf(exponent);
-        (*sin, *cos) = angle.sin_cos();
+    let scale = rope_scale(theta, dimension);
+    let mut angle = position as f32;
+    for (sin, cos) in sin.iter_mut().zip(cos.iter_mut()) {
+        (*sin, *cos) = (sinf(angle), cosf(angle));
+        angle *= scale;
     }
+}
+
+/// The factor between the angles of two neighbouring frequencies, as
+/// `ggml_compute_forward_rope_f32` computes it: `powf(base, -2 / dimension)` once,
+/// and every angle is the one before it times that factor, each product rounded
+/// to `f32` (`ggml_rope_cache_init`). It is not `position * base^(-2i/d)`, which
+/// differs in the last bits of the angle and so of the sine and the cosine.
+fn rope_scale(theta: f32, dimension: usize) -> f32 {
+    theta.powf(-2.0 / dimension as f32)
 }
 
 /// Apply RoPE to one head vector with the tables of [`rope_angles`].
@@ -126,8 +153,9 @@ pub fn rope_with(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool
         && sin.len() >= vector.len() / 2
         && cos.len() >= vector.len() / 2
         && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
     {
-        // SAFETY: the processor reports `avx2`, the two halves of the vector are
+        // SAFETY: the processor reports `avx2` and `fma`, the two halves of the vector are
         // a whole number of eight lanes and the tables hold one value for each
         // pair.
         unsafe {
@@ -150,10 +178,10 @@ pub fn rope_with(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool
 /// The processor has `avx2`, the length of `vector` is a multiple of sixteen and
 /// `sin` and `cos` hold half of it.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn rope_avx2(vector: &mut [f32], sin: &[f32], cos: &[f32]) {
     use core::arch::x86_64::{
-        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_storeu_ps, _mm256_sub_ps,
+        _mm256_fmadd_ps, _mm256_fmsub_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_storeu_ps,
     };
     let half = vector.len() / 2;
     // SAFETY: every load and store is of eight elements inside the slices.
@@ -165,11 +193,11 @@ unsafe fn rope_avx2(vector: &mut [f32], sin: &[f32], cos: &[f32]) {
             let c = _mm256_loadu_ps(cos.as_ptr().add(index));
             _mm256_storeu_ps(
                 vector.as_mut_ptr().add(index),
-                _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s)),
+                _mm256_fmsub_ps(a, c, _mm256_mul_ps(b, s)),
             );
             _mm256_storeu_ps(
                 vector.as_mut_ptr().add(index + half),
-                _mm256_add_ps(_mm256_mul_ps(a, s), _mm256_mul_ps(b, c)),
+                _mm256_fmadd_ps(a, s, _mm256_mul_ps(b, c)),
             );
         }
     }
@@ -183,12 +211,12 @@ unsafe fn rope_avx2(vector: &mut [f32], sin: &[f32], cos: &[f32]) {
 ///
 /// As [`rope_avx2`].
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn rope_avx2_interleaved(vector: &mut [f32], sin: &[f32], cos: &[f32]) {
     use core::arch::x86_64::{
-        _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_loadu_ps, _mm256_mul_ps,
-        _mm256_permute2f128_ps, _mm256_permute4x64_pd, _mm256_shuffle_ps, _mm256_storeu_ps,
-        _mm256_sub_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps,
+        _mm256_castpd_ps, _mm256_castps_pd, _mm256_fmadd_ps, _mm256_fmsub_ps, _mm256_loadu_ps,
+        _mm256_mul_ps, _mm256_permute2f128_ps, _mm256_permute4x64_pd, _mm256_shuffle_ps,
+        _mm256_storeu_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps,
     };
     let half = vector.len() / 2;
     // SAFETY: every load and store is of eight elements inside the slices.
@@ -205,8 +233,8 @@ unsafe fn rope_avx2_interleaved(vector: &mut [f32], sin: &[f32], cos: &[f32]) {
             )));
             let s = _mm256_loadu_ps(sin.as_ptr().add(index));
             let c = _mm256_loadu_ps(cos.as_ptr().add(index));
-            let x = _mm256_sub_ps(_mm256_mul_ps(first, c), _mm256_mul_ps(second, s));
-            let y = _mm256_add_ps(_mm256_mul_ps(first, s), _mm256_mul_ps(second, c));
+            let x = _mm256_fmsub_ps(first, c, _mm256_mul_ps(second, s));
+            let y = _mm256_fmadd_ps(first, s, _mm256_mul_ps(second, c));
             let lo = _mm256_unpacklo_ps(x, y);
             let hi = _mm256_unpackhi_ps(x, y);
             _mm256_storeu_ps(
@@ -232,8 +260,7 @@ pub fn rope_with_scalar(vector: &mut [f32], sin: &[f32], cos: &[f32], interleave
         };
         let a = vector[first];
         let b = vector[second];
-        vector[first] = a * cos[index] - b * sin[index];
-        vector[second] = a * sin[index] + b * cos[index];
+        (vector[first], vector[second]) = rotate(a, b, sin[index], cos[index]);
     }
 }
 
