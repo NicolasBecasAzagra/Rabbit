@@ -137,6 +137,25 @@ fn normalize(values: &mut [f32], sum: f64) -> Result<()> {
 /// [`softmax`] on the scalar model.
 pub fn softmax_model(values: &mut [f32]) -> Result<()> {
     let maximum = maximum(values)?;
+    let sum = exponentials_model(values, maximum);
+    normalize(values, sum)
+}
+
+/// `exp(value - maximum)` for every element, in place, and their sum as
+/// `ggml_vec_soft_max_f32` takes it (eight lanes at a time, each block added in
+/// `f64`). It is the first half of [`softmax`], for a caller that keeps the
+/// running maximum itself, as the tiled attention does.
+pub fn exponentials(values: &mut [f32], maximum: f32) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: the processor reports `avx2` and `fma`.
+        return unsafe { x86::exponentials(values, maximum) };
+    }
+    exponentials_model(values, maximum)
+}
+
+/// [`exponentials`] one element at a time, which defines the result.
+pub fn exponentials_model(values: &mut [f32], maximum: f32) -> f64 {
     let mut sum = 0.0f64;
     let eights = values.len() / 8 * 8;
     for chunk in values[..eights].as_chunks_mut::<8>().0 {
@@ -159,7 +178,7 @@ pub fn softmax_model(values: &mut [f32]) -> Result<()> {
         values[eights..].copy_from_slice(&block[..tail]);
         sum += f64::from(reduce8(&block));
     }
-    normalize(values, sum)
+    sum
 }
 
 /// The AVX2 softmax alone, for the self-check of the guest.

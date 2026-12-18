@@ -1292,10 +1292,21 @@ impl Session<'_> {
         }
         let chunks = tokens.chunks(batch);
         let last = chunks.len().saturating_sub(1);
-        for (index, chunk) in chunks.enumerate() {
-            self.forward_batch(chunk, index == last)?;
+        // The attention of `llama.cpp` depends on how many rows its batch has.
+        if let Some(scratch) = self.int.as_mut() {
+            scratch.prompt = (self.position, tokens.len());
         }
-        Ok(())
+        let mut result = Ok(());
+        for (index, chunk) in chunks.enumerate() {
+            result = self.forward_batch(chunk, index == last);
+            if result.is_err() {
+                break;
+            }
+        }
+        if let Some(scratch) = self.int.as_mut() {
+            scratch.prompt = (0, 0);
+        }
+        result
     }
 
     /// Greedy sample: the largest logit wins, the first index wins a tie.

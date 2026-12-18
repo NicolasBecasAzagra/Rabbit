@@ -245,7 +245,12 @@ and the logits are the same. When they are not, two programs say where:
   fused rotation, the sine and the cosine, and the attention were found.
 * `ggml_flash_vectors.cpp` builds a graph of ggml with one `FLASH_ATTN_EXT` over
   binary16 keys and values and prints its inputs and outputs: the test of
-  `rabbit-infer/src/fattn.rs` reproduces them (`src/fattn_vectors.txt`).
+  `rabbit-infer/src/fattn.rs` reproduces them (`src/fattn_vectors.txt`). With the
+  argument `tiled` it prints the cases of 64 rows or more (the tiled kernel of ggml)
+  and of a decode step over 512 positions, which `src/fattn_tiled.rs` reproduces
+  (`src/fattn_tiled_vectors.txt`). `llama_golden` reads a prompt in batches of at
+  most 512 rows, the default of llama.cpp, because the kernel depends on the rows
+  of a batch.
 
 Build them as `llama_golden` is built (see above), linking `libllama` for the
 tracer and `libggml-cpu` for the vectors (with `-mavx2 -mfma -mf16c`, as the build

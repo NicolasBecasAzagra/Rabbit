@@ -18,6 +18,7 @@ use super::{
 };
 use crate::attn;
 use crate::fattn;
+use crate::fattn_tiled;
 use crate::math::{rms_norm, rope_angles, rope_with};
 use crate::matvec;
 use crate::q8int::{self, Activation};
@@ -97,6 +98,12 @@ pub(super) struct Scratch {
     rope_cos: Vec<f32>,
     /// `None` unless the model asked for a profile.
     clock: Option<Clock>,
+    /// Where the prompt being read starts and how long it is, so that each
+    /// token knows how many rows `llama.cpp` would have had in its batch (zero
+    /// length outside [`Model::prefill`]: one row).
+    pub(super) prompt: (usize, usize),
+    /// The buffers of the tiled attention.
+    tile: fattn_tiled::Work,
 }
 
 /// Charge the time since the last lap, or since the start of the pass, to
@@ -173,6 +180,8 @@ impl Scratch {
                 transposed: 0,
                 mark: std::time::Instant::now(),
             }),
+            prompt: (0, 0),
+            tile: fattn_tiled::Work::default(),
         })
     }
 }
@@ -616,7 +625,41 @@ impl Session<'_> {
         trace("Vcur", index, &s.v[..count * kv_dim], count);
         let scale = 1.0 / (dims.head_dim as f32).sqrt();
         let group = dims.group_size();
-        for token in 0..count {
+        let mut token = 0;
+        while token < count {
+            if exact_attention {
+                // `llama.cpp` reads a prompt in batches of 512 rows, and a
+                // batch of 64 rows or more takes the tiled kernel.
+                let (start, length) = s.prompt;
+                let relative = (first + token).saturating_sub(start);
+                let batch_start = relative / fattn_tiled::BATCH * fattn_tiled::BATCH;
+                let rows = length.saturating_sub(batch_start).min(fattn_tiled::BATCH);
+                if length != 0 && first + token >= start && rows >= fattn_tiled::USE_FROM {
+                    let run = (count - token).min(batch_start + fattn_tiled::BATCH - relative);
+                    for head in 0..dims.q_heads {
+                        let kv_start = (head / group) * dims.head_dim;
+                        let q_start = head * dims.head_dim;
+                        fattn_tiled::rows(
+                            &s.q[token * q_dim + q_start..],
+                            q_dim,
+                            run,
+                            first + token,
+                            &self.keys[layer_base..],
+                            &self.values[layer_base..],
+                            kv_start,
+                            kv_dim,
+                            dims.head_dim,
+                            scale,
+                            &mut s.attn[token * q_dim + q_start..],
+                            q_dim,
+                            &mut s.tile,
+                        );
+                        lap(&mut s.clock, Phase::AttentionScores);
+                    }
+                    token += run;
+                    continue;
+                }
+            }
             let positions = first + token + 1;
             let attn = &mut s.attn[token * q_dim..(token + 1) * q_dim];
             attn.fill(0.0);
@@ -636,6 +679,7 @@ impl Session<'_> {
                     );
                     lap(&mut s.clock, Phase::AttentionScores);
                 }
+                token += 1;
                 continue;
             }
             for head in 0..dims.q_heads {
@@ -662,6 +706,7 @@ impl Session<'_> {
                 );
                 lap(&mut s.clock, Phase::AttentionValues);
             }
+            token += 1;
         }
 
         trace("kqv_out", index, &s.attn[..count * q_dim], count);

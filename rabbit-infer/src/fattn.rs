@@ -22,10 +22,10 @@
 //! * at the end the output is multiplied by `1 / S`.
 //!
 //! This is the path of `llama.cpp` for a batch of fewer than 64 rows (the tile of
-//! its tiled kernel) and for the one row of a decode step with fewer than 512
-//! positions; for more rows it runs a tiled kernel that adds the scores of a
-//! tile of 64 positions at a time, whose bits these are not. The head size has
-//! to be a multiple of 32.
+//! its tiled kernel) and for the one row of a decode step, with fewer or more
+//! than 512 positions (the split over the cache has one chunk with one thread).
+//! A batch of 64 rows or more runs the tiled kernel, whose bits are those of
+//! [`crate::fattn_tiled`]. The head size has to be a multiple of 32.
 
 use crate::glibc::expf;
 #[cfg(target_arch = "x86_64")]

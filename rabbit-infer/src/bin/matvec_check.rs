@@ -14,6 +14,7 @@
 //! MATVEC softmax shapes=<n> bit_exact=<true|false>
 //! MATVEC rope shapes=<n> bit_exact=<true|false>
 //! MATVEC fattn shapes=<n> bit_exact=<true|false>
+//! MATVEC fattn_tiled shapes=<n> bit_exact=<true|false>
 //! MATVEC expf shapes=<n> bit_exact=<true|false>
 //! MATVEC q4 path=<name> shapes=<n> bit_exact=<true|false>
 //! ```
@@ -496,6 +497,60 @@ fn check_fattn() -> (usize, bool) {
                 .iter()
                 .zip(&slow)
                 .all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+    }
+    (shapes, exact)
+}
+
+/// The tiled flash attention of ggml: the AVX2 kernel against the scalar one for
+/// shapes that cross the tiles, and both against the bits of ggml itself (the
+/// vectors of `bench/gguf/ggml_flash_vectors.cpp tiled`).
+fn check_fattn_tiled() -> (usize, bool) {
+    use rabbit_infer::fattn::round_f16;
+    use rabbit_infer::fattn_tiled::{check_vectors, rows, rows_scalar, Work};
+    let mut stream = Stream(0x00c0_ffee_f00d_000a);
+    let mut shapes = 0;
+    let mut exact = true;
+    let mut work = Work::default();
+    for dk in [32usize, 64, 128] {
+        for (count, first) in [
+            (1usize, 0usize),
+            (7, 60),
+            (64, 0),
+            (70, 5),
+            (130, 200),
+            (65, 191),
+        ] {
+            let stride = dk + 16;
+            let positions = first + count;
+            let mut keys = input(&mut stream, stride * positions, false);
+            let mut values = input(&mut stream, stride * positions, false);
+            round_f16(&mut keys);
+            round_f16(&mut values);
+            let query = input(&mut stream, count * dk, false);
+            let scale = 1.0 / (dk as f32).sqrt();
+            let mut fast = vec![0.0f32; count * dk];
+            let mut slow = vec![0.0f32; count * dk];
+            rows(
+                &query, dk, count, first, &keys, &values, 8, stride, dk, scale, &mut fast, dk,
+                &mut work,
+            );
+            rows_scalar(
+                &query, dk, count, first, &keys, &values, 8, stride, dk, scale, &mut slow, dk,
+                &mut work,
+            );
+            shapes += 1;
+            exact &= fast
+                .iter()
+                .zip(&slow)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+    }
+    match check_vectors(include_str!("../fattn_tiled_vectors.txt")) {
+        Ok(cases) => shapes += cases,
+        Err(why) => {
+            println!("MATVEC fattn_tiled differs from ggml: {why}");
+            exact = false;
         }
     }
     (shapes, exact)
@@ -991,6 +1046,9 @@ fn main() {
     all &= exact;
     let (shapes, exact) = check_fattn();
     println!("MATVEC fattn shapes={shapes} bit_exact={exact}");
+    all &= exact;
+    let (shapes, exact) = check_fattn_tiled();
+    println!("MATVEC fattn_tiled shapes={shapes} bit_exact={exact}");
     all &= exact;
     let (shapes, exact) = check_expf();
     println!("MATVEC expf shapes={shapes} bit_exact={exact}");
