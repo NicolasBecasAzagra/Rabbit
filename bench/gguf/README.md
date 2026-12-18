@@ -229,3 +229,25 @@ were not compared.
   accumulation order of llama.cpp changes with the kernels it selects.
 - Not a file converted by the tools of another project, and not an architecture
   other than `llama` with plain attention.
+
+## Finding where the bits differ
+
+`rabbit-infer-golden --int8-batch 64` against `llama_golden` says whether the tokens
+and the logits are the same. When they are not, two programs say where:
+
+* `llama_trace.cpp` decodes one prompt in one batch and prints, for every tensor of
+  the blocks 0 and 1, the FNV-1a 64 hash of its bytes (`TRACE name=...`) and the
+  hash of each of its first six tokens (`ROWS name=...`). `LLAMA_TRACE_ALL=1` also
+  lists every operation of the graph.
+* `rabbit-infer` built with `--features trace` prints the same lines from its
+  integer prompt pass. The first name whose hashes differ is the first operation
+  that is not the same bits; that is how the norm, the RoPE angles and their
+  fused rotation, the sine and the cosine, and the attention were found.
+* `ggml_flash_vectors.cpp` builds a graph of ggml with one `FLASH_ATTN_EXT` over
+  binary16 keys and values and prints its inputs and outputs: the test of
+  `rabbit-infer/src/fattn.rs` reproduces them (`src/fattn_vectors.txt`).
+
+Build them as `llama_golden` is built (see above), linking `libllama` for the
+tracer and `libggml-cpu` for the vectors (with `-mavx2 -mfma -mf16c`, as the build
+of ggml). Run them on cores that are not the sibling threads of the cores of a
+measurement.
