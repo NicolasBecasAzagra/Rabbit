@@ -218,6 +218,10 @@ pub struct Config {
     pub rope_interleaved: bool,
     /// The decoder layout. A config that names none is a Llama.
     pub architecture: Architecture,
+    /// The width of a head when it is not `hidden_size / num_attention_heads`:
+    /// a Qwen3 may declare another (Qwen3-0.6B has 16 heads of 128 over 1024).
+    /// [`Config::head_dim`] is the width to use.
+    pub head_dim: Option<usize>,
     /// Prompt ids, when the model config carries them.
     ///
     /// The synthetic model writes its own prompt here, so one binary can run
@@ -271,6 +275,7 @@ impl Default for Config {
             eos_token_id: DEFAULT_EOS_TOKEN_ID,
             rope_interleaved: false,
             architecture: Architecture::Llama,
+            head_dim: None,
             prompt_ids: None,
             expected_tokens: None,
             new_tokens: None,
@@ -291,6 +296,13 @@ impl Config {
     /// The reference model defaults, for a boot without `config.json`.
     pub fn defaults() -> Self {
         Self::default()
+    }
+
+    /// The width of one attention head: the declared one, or `hidden_size`
+    /// over `num_attention_heads`.
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+            .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
     /// Parse the config object. Absent fields keep their default value.
@@ -448,9 +460,20 @@ impl Config {
         let derived = self.hidden_size / self.num_attention_heads;
         if let Some(head_dim) = declared.head_dim {
             if head_dim != derived {
-                return Err(Error::new(format!(
-                    "config: head_dim {head_dim} differs from hidden_size / num_attention_heads {derived}"
-                )));
+                // A Qwen3 carries the width of its heads in the file, and the
+                // matrices say the same; a Llama is derived and a config that
+                // says another width would run a different model.
+                if self.architecture != Architecture::Qwen3 {
+                    return Err(Error::new(format!(
+                        "config: head_dim {head_dim} differs from hidden_size / num_attention_heads {derived}"
+                    )));
+                }
+                if head_dim == 0 || head_dim % 2 != 0 {
+                    return Err(Error::new(format!(
+                        "config: head_dim {head_dim} is not a positive even number"
+                    )));
+                }
+                self.head_dim = Some(head_dim);
             }
         }
         if self.architecture == Architecture::Qwen3 {
@@ -1075,11 +1098,14 @@ mod tests {
             Config::parse(br#"{"hidden_size":576,"num_attention_heads":9,"head_dim":null}"#)
                 .is_ok()
         );
-        let message = error_of(&qwen3_with(r#""head_dim":64"#));
-        assert!(
-            message.contains("64") && message.contains("128"),
-            "{message}"
-        );
+        // A Qwen3 may declare another width than the one that is derived.
+        let config = Config::parse(&qwen3_with(r#""head_dim":64"#)).unwrap();
+        assert_eq!(config.head_dim(), 64);
+        let derived = Config::parse(&qwen3_with(r#""head_dim":128"#)).unwrap();
+        assert_eq!(derived.head_dim, None);
+        assert_eq!(derived.head_dim(), 128);
+        let message = error_of(&qwen3_with(r#""head_dim":7"#));
+        assert!(message.contains("even"), "{message}");
     }
 
     #[test]
