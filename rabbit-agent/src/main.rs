@@ -116,6 +116,8 @@ mod landlock;
 mod link;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod linux_policy;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod mcp;
 #[cfg(all(test, target_os = "linux"))]
 mod scratch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -186,6 +188,9 @@ pub struct Endpoint {
     pub adversary: bool,
     /// Whether the agent runs the compromised binary instead of the loop.
     pub compromised: bool,
+    /// Whether the agent answers a scripted client of the model context
+    /// protocol instead of running the loop (issue 18).
+    pub mcp_selftest: bool,
 }
 
 impl Default for Endpoint {
@@ -199,6 +204,7 @@ impl Default for Endpoint {
             selftest: false,
             adversary: false,
             compromised: false,
+            mcp_selftest: false,
         }
     }
 }
@@ -259,6 +265,7 @@ impl Endpoint {
                 "selftest" => endpoint.selftest = parse_flag(value)?,
                 "adversary" => endpoint.adversary = parse_flag(value)?,
                 "compromised" => endpoint.compromised = parse_flag(value)?,
+                "mcp_selftest" => endpoint.mcp_selftest = parse_flag(value)?,
                 other => return Err(format!("config: unknown key: {other}")),
             }
         }
@@ -570,6 +577,52 @@ fn run_compromised(endpoint: &Endpoint) -> Result<(), String> {
     Ok(())
 }
 
+/// Serve the model context protocol on standard input and output, under the
+/// policy of the agent, until the client closes standard input. Nothing but the
+/// messages of the protocol is written to standard output.
+#[cfg(target_os = "linux")]
+fn run_mcp(endpoint: &Endpoint) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+
+    enforce(endpoint)?;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|error| format!("mcp: stdin: {error}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = mcp::handle(&line) {
+            writeln!(stdout, "{reply}").map_err(|error| format!("mcp: stdout: {error}"))?;
+            stdout
+                .flush()
+                .map_err(|error| format!("mcp: stdout: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The requests of a client, scripted, through the same code that serves the
+/// pipes, on a kernel that has no process to put a client in: one `MCP >` line
+/// for what the client sent and one `MCP <` for the answer.
+#[cfg(target_os = "linux")]
+fn run_mcp_selftest(endpoint: &Endpoint) -> Result<(), String> {
+    enforce(endpoint)?;
+    let mut answers = 0;
+    for request in mcp::SELFTEST {
+        println!("MCP > {request}");
+        if let Some(reply) = mcp::handle(request) {
+            println!("MCP < {reply}");
+            answers += 1;
+        }
+    }
+    println!(
+        "MCP selftest requests={} answers={answers}",
+        mcp::SELFTEST.len()
+    );
+    Ok(())
+}
+
 /// Drive the loop until `done` or [`MAX_STEPS`].
 #[cfg(target_os = "linux")]
 fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>> {
@@ -753,6 +806,10 @@ fn main() {
         run_adversary(&endpoint).map_err(Into::into)
     } else if endpoint.compromised || asked("--compromised") {
         run_compromised(&endpoint).map_err(Into::into)
+    } else if asked("--mcp") {
+        run_mcp(&endpoint).map_err(Into::into)
+    } else if endpoint.mcp_selftest || asked("--mcp-selftest") {
+        run_mcp_selftest(&endpoint).map_err(Into::into)
     } else {
         run(&default_task(&arguments, &endpoint.url()), &endpoint)
     };

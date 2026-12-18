@@ -32,7 +32,7 @@ export const roadmapSteps: RoadmapStep[] = [
       { text: 'Close the gaps of the tool policy', issues: [21, 22, 23, 24, 25] },
       { text: 'Write and list files', issues: [15] },
       { text: 'HTTPS', issues: [19] },
-      { text: 'The Model Context Protocol, so existing apps can use its tools', issues: [18] },
+      { text: 'The Model Context Protocol, so existing apps can use its tools (over standard input and output: done; over HTTP: left)', issues: [18] },
     ],
   },
   {

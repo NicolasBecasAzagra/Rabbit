@@ -1096,6 +1096,39 @@ jobs:
           # the process away would cut the table short.
           grep -qE "^RAW summary cases=47 allowed=[0-9]+ denied=[0-9]+ unavailable=[0-9]+ failed=[0-9]+ kernel=rabbit$" compromised-boot.log
           test "$(grep -c '^RAW case=' compromised-boot.log)" -eq 47
+
+      - name: Speak the model context protocol with the agent
+        run: |
+          # A client that speaks the protocol lists the tools of the agent and
+          # calls one (issue 18): over pipes on this Linux, and on Rabbit through
+          # the same code, scripted, because the guest has no process to put a
+          # client in. Both revisions are spoken: the handshake of the earlier
+          # ones, and the metadata of the revision without one.
+          make agent
+          python3 bench/mcp/gate.py ./rabbit-agent/rabbit-agent.elf
+          stage="$RUNNER_TEMP/mcp-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/agent"
+          echo "hello" > "$stage/agent/hello.txt"
+          printf 'mcp_selftest=1\n' > "$stage/net.conf"
+          EXTRA_DIR="$stage" bench/mkinitramfs.sh "$RUNNER_TEMP/mcp.cpio" \
+            rabbit-agent/rabbit-agent.elf
+          set +e
+          timeout 300 qemu-system-x86_64 -M q35 -m 512M \
+            -kernel "$(make -s print-kernel-path)" \
+            -initrd "$RUNNER_TEMP/mcp.cpio" \
+            -display none -monitor none -no-reboot \
+            -serial file:mcp.log \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          status=$?
+          echo "QEMU exit status: $status"
+          set -e
+          tr -d '\r' < mcp.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > mcp-boot.log
+          grep -a "^MCP" mcp-boot.log | cut -c1-200
+          test "$status" -eq 33
+          grep -qxF "MCP selftest requests=7 answers=6" mcp-boot.log
+          grep -q '^MCP < {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":\[{"type":"text","text":"value=42"}\],"isError":false}}$' mcp-boot.log
+          grep -q '"code":-32022' mcp-boot.log
       - name: Run the agent against the network
         run: |
           # The agent reaches the server of the host with the network tool and
