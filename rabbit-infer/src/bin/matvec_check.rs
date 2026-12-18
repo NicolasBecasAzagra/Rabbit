@@ -12,6 +12,7 @@
 //! MATVEC attn shapes=<n> bit_exact=<true|false>
 //! MATVEC silu shapes=<n> bit_exact=<true|false>
 //! MATVEC softmax shapes=<n> bit_exact=<true|false>
+//! MATVEC rope shapes=<n> bit_exact=<true|false>
 //! MATVEC q4 path=<name> shapes=<n> bit_exact=<true|false>
 //! ```
 //!
@@ -396,6 +397,36 @@ fn check_softmax() -> (usize, bool) {
                     .iter()
                     .zip(&slow)
                     .all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+    }
+    (shapes, exact)
+}
+
+/// The rotation of a head: the AVX2 kernels, for neighbouring pairs and for the
+/// two halves, against the scalar loop. The number of shapes and whether the
+/// bits were equal.
+fn check_rope() -> (usize, bool) {
+    use rabbit_infer::math::{rope_angles, rope_with, rope_with_scalar};
+    let mut stream = Stream(0x00c0_ffee_f00d_0008);
+    let mut shapes = 0;
+    let mut exact = true;
+    for dimension in [16usize, 32, 64, 128] {
+        for position in [0usize, 1, 17, 580, 4000] {
+            let half = dimension / 2;
+            let (mut sin, mut cos) = (vec![0.0f32; half], vec![0.0f32; half]);
+            rope_angles(position, 10_000.0, dimension, &mut sin, &mut cos);
+            for interleaved in [false, true] {
+                let source = input(&mut stream, dimension, false);
+                let mut fast = source.clone();
+                let mut slow = source;
+                shapes += 1;
+                rope_with(&mut fast, &sin, &cos, interleaved);
+                rope_with_scalar(&mut slow, &sin, &cos, interleaved);
+                exact &= fast
+                    .iter()
+                    .zip(&slow)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+            }
         }
     }
     (shapes, exact)
@@ -885,6 +916,9 @@ fn main() {
     all &= exact;
     let (shapes, exact) = check_softmax();
     println!("MATVEC softmax shapes={shapes} bit_exact={exact}");
+    all &= exact;
+    let (shapes, exact) = check_rope();
+    println!("MATVEC rope shapes={shapes} bit_exact={exact}");
     all &= exact;
     #[cfg(target_os = "linux")]
     {

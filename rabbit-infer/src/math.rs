@@ -122,8 +122,7 @@ pub fn rope_angles(
 /// The head dimension is even and `sin` and `cos` hold half of it.
 pub fn rope_with(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool) {
     #[cfg(target_arch = "x86_64")]
-    if !interleaved
-        && (vector.len() / 2).is_multiple_of(8)
+    if (vector.len() / 2).is_multiple_of(8)
         && sin.len() >= vector.len() / 2
         && cos.len() >= vector.len() / 2
         && std::is_x86_feature_detected!("avx2")
@@ -131,7 +130,13 @@ pub fn rope_with(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool
         // SAFETY: the processor reports `avx2`, the two halves of the vector are
         // a whole number of eight lanes and the tables hold one value for each
         // pair.
-        unsafe { rope_avx2(vector, sin, cos) };
+        unsafe {
+            if interleaved {
+                rope_avx2_interleaved(vector, sin, cos);
+            } else {
+                rope_avx2(vector, sin, cos);
+            }
+        }
         return;
     }
     rope_with_scalar(vector, sin, cos, interleaved);
@@ -170,6 +175,52 @@ unsafe fn rope_avx2(vector: &mut [f32], sin: &[f32], cos: &[f32]) {
     }
 }
 
+/// [`rope_avx2`] for the pairs of neighbours (`2i`, `2i + 1`), which the GGUF
+/// `llama` models use: sixteen elements are taken apart into eight firsts and
+/// eight seconds, rotated as in [`rope_avx2`] and put together again.
+///
+/// # Safety
+///
+/// As [`rope_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rope_avx2_interleaved(vector: &mut [f32], sin: &[f32], cos: &[f32]) {
+    use core::arch::x86_64::{
+        _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_loadu_ps, _mm256_mul_ps,
+        _mm256_permute2f128_ps, _mm256_permute4x64_pd, _mm256_shuffle_ps, _mm256_storeu_ps,
+        _mm256_sub_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps,
+    };
+    let half = vector.len() / 2;
+    // SAFETY: every load and store is of eight elements inside the slices.
+    unsafe {
+        for index in (0..half).step_by(8) {
+            let low = _mm256_loadu_ps(vector.as_ptr().add(2 * index));
+            let high = _mm256_loadu_ps(vector.as_ptr().add(2 * index + 8));
+            // The even elements and the odd ones, in the order of the pairs.
+            let first = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(
+                _mm256_shuffle_ps::<0x88>(low, high),
+            )));
+            let second = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(
+                _mm256_shuffle_ps::<0xDD>(low, high),
+            )));
+            let s = _mm256_loadu_ps(sin.as_ptr().add(index));
+            let c = _mm256_loadu_ps(cos.as_ptr().add(index));
+            let x = _mm256_sub_ps(_mm256_mul_ps(first, c), _mm256_mul_ps(second, s));
+            let y = _mm256_add_ps(_mm256_mul_ps(first, s), _mm256_mul_ps(second, c));
+            let lo = _mm256_unpacklo_ps(x, y);
+            let hi = _mm256_unpackhi_ps(x, y);
+            _mm256_storeu_ps(
+                vector.as_mut_ptr().add(2 * index),
+                _mm256_permute2f128_ps::<0x20>(lo, hi),
+            );
+            _mm256_storeu_ps(
+                vector.as_mut_ptr().add(2 * index + 8),
+                _mm256_permute2f128_ps::<0x31>(lo, hi),
+            );
+        }
+    }
+}
+
 /// [`rope_with`] one pair at a time, which defines the result.
 pub fn rope_with_scalar(vector: &mut [f32], sin: &[f32], cos: &[f32], interleaved: bool) {
     let half = vector.len() / 2;
@@ -200,12 +251,20 @@ mod tests {
                 let half = dimension / 2;
                 let (mut sin, mut cos) = (vec![0.0; half], vec![0.0; half]);
                 rope_angles(position, 10_000.0, dimension, &mut sin, &mut cos);
-                let mut fast = source.clone();
-                let mut slow = source;
-                rope_with(&mut fast, &sin, &cos, false);
-                rope_with_scalar(&mut slow, &sin, &cos, false);
-                for (a, b) in fast.iter().zip(&slow) {
-                    assert_eq!(a.to_bits(), b.to_bits(), "dimension {dimension}");
+                let fast = source.clone();
+                let slow = source;
+                for interleaved in [false, true] {
+                    let mut fast = fast.clone();
+                    let mut slow = slow.clone();
+                    rope_with(&mut fast, &sin, &cos, interleaved);
+                    rope_with_scalar(&mut slow, &sin, &cos, interleaved);
+                    for (a, b) in fast.iter().zip(&slow) {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "dimension {dimension}, interleaved {interleaved}"
+                        );
+                    }
                 }
             }
         }
