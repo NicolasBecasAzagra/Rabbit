@@ -13,6 +13,7 @@
 //! MATVEC silu shapes=<n> bit_exact=<true|false>
 //! MATVEC softmax shapes=<n> bit_exact=<true|false>
 //! MATVEC rope shapes=<n> bit_exact=<true|false>
+//! MATVEC fattn shapes=<n> bit_exact=<true|false>
 //! MATVEC q4 path=<name> shapes=<n> bit_exact=<true|false>
 //! ```
 //!
@@ -427,6 +428,41 @@ fn check_rope() -> (usize, bool) {
                     .zip(&slow)
                     .all(|(a, b)| a.to_bits() == b.to_bits());
             }
+        }
+    }
+    (shapes, exact)
+}
+
+/// One row of the flash attention of ggml: the AVX2 kernel against the scalar
+/// one, for head sizes and positions that cross the vectors. The number of
+/// shapes and whether the bits were equal.
+fn check_fattn() -> (usize, bool) {
+    use rabbit_infer::fattn::{round_f16, row, row_scalar};
+    let mut stream = Stream(0x00c0_ffee_f00d_0009);
+    let mut shapes = 0;
+    let mut exact = true;
+    for (dk, dv) in [(32usize, 32usize), (64, 64), (128, 128), (64, 32)] {
+        for positions in [1usize, 2, 3, 7, 40, 123, 513] {
+            let stride = dk.max(dv) + 32;
+            let mut keys = input(&mut stream, stride * positions, false);
+            let mut values = input(&mut stream, stride * positions, false);
+            round_f16(&mut keys);
+            round_f16(&mut values);
+            let query = input(&mut stream, dk, false);
+            let scale = 1.0 / (dk as f32).sqrt();
+            let mut fast = vec![0.0f32; dv];
+            let mut slow = vec![0.0f32; dv];
+            row(
+                &query, &keys, &values, 32, stride, positions, scale, &mut fast,
+            );
+            row_scalar(
+                &query, &keys, &values, 32, stride, positions, scale, &mut slow,
+            );
+            shapes += 1;
+            exact &= fast
+                .iter()
+                .zip(&slow)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
         }
     }
     (shapes, exact)
@@ -919,6 +955,9 @@ fn main() {
     all &= exact;
     let (shapes, exact) = check_rope();
     println!("MATVEC rope shapes={shapes} bit_exact={exact}");
+    all &= exact;
+    let (shapes, exact) = check_fattn();
+    println!("MATVEC fattn shapes={shapes} bit_exact={exact}");
     all &= exact;
     #[cfg(target_os = "linux")]
     {

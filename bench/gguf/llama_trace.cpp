@@ -12,6 +12,7 @@
 // Usage: llama_trace MODEL.gguf PROMPT.txt   (PROMPT.txt: the ids on one line)
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -25,6 +26,20 @@
 namespace {
 
 bool wanted(const char * name) {
+    // LLAMA_TRACE_ALL=1: every tensor, by name and operation only (the hash of the
+    // tensors of the first blocks is printed either way).
+    if (std::getenv("LLAMA_TRACE_ALL") != nullptr) {
+        return true;
+    }
+    const size_t n = std::strlen(name);
+    if (n >= 2 && (std::strcmp(name + n - 2, "-0") == 0 || std::strcmp(name + n - 2, "-1") == 0)) {
+        return true;
+    }
+    return std::strcmp(name, "result_norm") == 0 || std::strcmp(name, "result_output") == 0 ||
+           std::strcmp(name, "inp_embd") == 0;
+}
+
+bool wanted_hash(const char * name) {
     const size_t n = std::strlen(name);
     if (n >= 2 && (std::strcmp(name + n - 2, "-0") == 0 || std::strcmp(name + n - 2, "-1") == 0)) {
         return true;
@@ -36,6 +51,12 @@ bool wanted(const char * name) {
 bool callback(struct ggml_tensor * t, bool ask, void *) {
     if (ask) {
         return wanted(t->name);
+    }
+    if (std::getenv("LLAMA_TRACE_ALL") != nullptr && !wanted_hash(t->name)) {
+        std::printf("OP name=%s op=%s type=%s ne=%lld,%lld,%lld,%lld\n", t->name, ggml_op_name(t->op),
+                    ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
+                    (long long) t->ne[3]);
+        return true;
     }
     if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) {
         std::printf("TRACE name=%s op=%s type=%s skipped\n", t->name, ggml_op_name(t->op), ggml_type_name(t->type));
