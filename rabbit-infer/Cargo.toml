@@ -20,6 +20,11 @@ matvec-check = []
 # Build the microbenchmark with one allocation per shape instead of one per
 # decoder layer, so it fits a guest whose anonymous memory budget is small.
 small = []
+# Print a hash of the tensors of the first two layers of the integer prompt pass
+# (`TRACE name=... hash=...`), the lines that `bench/gguf/llama_trace.cpp` prints
+# for llama.cpp, to find the first operation where the bits differ. Off by
+# default: the hash is over every element and costs time.
+trace = []
 
 [lib]
 name = "rabbit_infer"

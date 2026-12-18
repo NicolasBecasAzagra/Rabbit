@@ -176,6 +176,43 @@ impl Scratch {
     }
 }
 
+/// Print the hash of a tensor of the first two layers, as `llama_trace.cpp` does
+/// for the tensor of the same name in `llama.cpp`: FNV-1a 64 over the little
+/// endian bytes of the whole tensor and of each of its first six tokens.
+#[cfg(feature = "trace")]
+fn trace(name: &str, layer: usize, data: &[f32], tokens: usize) {
+    fn fnv(values: &[f32]) -> u64 {
+        let mut hash = 1469598103934665603u64;
+        for value in values {
+            for byte in value.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(1099511628211);
+            }
+        }
+        hash
+    }
+    if layer < 2 && tokens > 0 {
+        let rows: Vec<String> = data
+            .chunks(data.len() / tokens)
+            .take(6)
+            .map(|row| format!("{:016x}", fnv(row)))
+            .collect();
+        eprintln!("ROWS name={name}-{layer} {}", rows.join(" "));
+        eprintln!(
+            "TRACE name={name}-{layer} hash={:016x} v={},{},{},{}",
+            fnv(data),
+            data[0],
+            data[1],
+            data[2],
+            data[3]
+        );
+    }
+}
+
+#[cfg(not(feature = "trace"))]
+#[inline(always)]
+fn trace(_name: &str, _layer: usize, _data: &[f32], _tokens: usize) {}
+
 /// Multiply `matrix` by `count` vectors of `inputs` (token order), writing
 /// `count` vectors of `out` (token order), and return the multiply accumulates.
 ///
@@ -376,6 +413,7 @@ impl Session<'_> {
                 count,
             )?;
             lap(&mut s.clock, Phase::Norm);
+            trace("ffn_norm", index, &s.norm[..count * hidden], count);
             quantize_all(&mut s.act_hidden, &s.norm[..count * hidden], hidden)?;
             lap(&mut s.clock, Phase::Quantize);
             clock.run(|| {
@@ -403,10 +441,13 @@ impl Session<'_> {
                 )
             })?;
             lap(&mut s.clock, Phase::ProductsGateUp);
+            trace("ffn_gate", index, &s.gate[..count * ffn], count);
+            trace("ffn_up", index, &s.up[..count * ffn], count);
             // The activation of `llama.cpp` for its AVX2 build, the bits of
             // `ggml_vec_swiglu_f32`, on the scalar model or the vector kernel.
             vexp::silu_mul(&mut s.gate[..count * ffn], &s.up[..count * ffn]);
             lap(&mut s.clock, Phase::Silu);
+            trace("ffn_swiglu", index, &s.gate[..count * ffn], count);
             quantize_all(&mut s.act_ffn, &s.gate[..count * ffn], ffn)?;
             lap(&mut s.clock, Phase::Quantize);
             clock.run(|| {
@@ -422,9 +463,11 @@ impl Session<'_> {
                 )
             })?;
             lap(&mut s.clock, Phase::ProductDown);
+            trace("ffn_out", index, &s.projected[..count * hidden], count);
             for (slot, value) in s.x[..count * hidden].iter_mut().zip(&s.projected) {
                 *slot += value;
             }
+            trace("l_out", index, &s.x[..count * hidden], count);
             lap(&mut s.clock, Phase::Residual);
         }
 
@@ -490,6 +533,7 @@ impl Session<'_> {
             count,
         )?;
         lap(&mut s.clock, Phase::Norm);
+        trace("attn_norm", index, &s.norm[..count * hidden], count);
         quantize_all(&mut s.act_hidden, &s.norm[..count * hidden], hidden)?;
         lap(&mut s.clock, Phase::Quantize);
         let inputs = &s.norm[..count * hidden];
@@ -558,6 +602,9 @@ impl Session<'_> {
         }
 
         lap(&mut s.clock, Phase::RopeCache);
+        trace("Qcur", index, &s.q[..count * q_dim], count);
+        trace("Kcur", index, &s.k[..count * kv_dim], count);
+        trace("Vcur", index, &s.v[..count * kv_dim], count);
         let scale = 1.0 / (dims.head_dim as f32).sqrt();
         let group = dims.group_size();
         for token in 0..count {
@@ -590,6 +637,7 @@ impl Session<'_> {
             }
         }
 
+        trace("kqv_out", index, &s.attn[..count * q_dim], count);
         quantize_all(&mut s.act_attn, &s.attn[..count * q_dim], q_dim)?;
         lap(&mut s.clock, Phase::Quantize);
         clock.run(|| {
@@ -605,9 +653,11 @@ impl Session<'_> {
             )
         })?;
         lap(&mut s.clock, Phase::ProductO);
+        trace("attn_out", index, &s.projected[..count * hidden], count);
         for (slot, value) in s.x[..count * hidden].iter_mut().zip(&s.projected) {
             *slot += value;
         }
+        trace("ffn_inp", index, &s.x[..count * hidden], count);
         lap(&mut s.clock, Phase::Residual);
         Ok(())
     }
