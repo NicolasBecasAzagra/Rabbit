@@ -46,6 +46,7 @@ const TILE: usize = 64;
 #[derive(Default)]
 pub struct Work {
     keys: Vec<f32>,
+    packed: Vec<f32>,
     scores: Vec<f32>,
     sums: Vec<f32>,
 }
@@ -172,6 +173,7 @@ fn run(
         "fattn_tiled: a buffer is shorter than the rows and positions"
     );
     work.keys.resize(head_dim * TILE, 0.0);
+    work.packed.resize(head_dim * TILE, 0.0);
     work.scores.resize(TILE * TILE, 0.0);
     work.sums.resize(TILE * head_dim, 0.0);
     let mut block = 0;
@@ -236,7 +238,22 @@ fn tile(
         let widest = columns(height - 1);
         let padded = widest.next_multiple_of(8);
         // The keys of the tile, transposed: `keys[d * TILE + j]`.
-        for j in 0..widest {
+        let blocks = if fast { widest / 8 * 8 } else { 0 };
+        #[cfg(target_arch = "x86_64")]
+        if blocks > 0 {
+            // SAFETY: `fast` says the processor has `avx2`; the blocks are whole
+            // eights of the positions the assertion of `run` covered.
+            unsafe {
+                x86::transpose(
+                    &keys[begin * stride + start..],
+                    stride,
+                    blocks,
+                    head_dim,
+                    &mut work.keys,
+                );
+            }
+        }
+        for j in blocks..widest {
             let key = &keys[(begin + j) * stride + start..][..head_dim];
             for (d, &value) in key.iter().enumerate() {
                 work.keys[d * TILE + j] = value;
@@ -297,13 +314,19 @@ fn tile(
             sum[row] = (f64::from(sum[row]) + total) as f32;
             line[eights..].fill(0.0);
         }
+        // The values of the tile, packed: a cache whose rows are a multiple of
+        // 4 KiB apart would put the 64 of them in the same few sets of the L1.
+        for j in 0..widest {
+            let value = &values[(begin + j) * stride + start..][..head_dim];
+            work.packed[j * head_dim..(j + 1) * head_dim].copy_from_slice(value);
+        }
         matrix(
             &mut work.sums,
             head_dim,
             &work.scores,
             TILE,
-            &values[begin * stride + start..],
-            stride,
+            &work.packed,
+            head_dim,
             height,
             widest,
             head_dim,
@@ -367,7 +390,8 @@ fn matrix(
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::{
-        __m256, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps,
+        __m256, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_permute2f128_ps, _mm256_set1_ps,
+        _mm256_shuffle_ps, _mm256_storeu_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps,
     };
 
     /// `RM` rows by `8 * RN` columns of `c`, over `depth` terms.
@@ -414,38 +438,71 @@ mod x86 {
         }
     }
 
-    /// The columns `0..n` of `rows` rows, 16 columns at a time, then 8.
+    /// `out[d * 64 + j] = keys[j * stride + d]` for `j < count` (a multiple of 8) and
+    /// `d < head_dim` (a multiple of 8), by blocks of 8 by 8 held in registers.
     ///
     /// # Safety
     ///
-    /// As [`block`].
-    #[inline]
-    #[target_feature(enable = "avx2,fma")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn strip<const RM: usize>(
-        c: *mut f32,
-        ldc: usize,
-        a: *const f32,
-        lda: usize,
-        b: *const f32,
-        ldb: usize,
-        depth: usize,
-        n: usize,
+    /// `avx2`; `keys` covers `count` rows of `head_dim` at `stride`, `out` covers
+    /// `head_dim * 64` and `count <= 64`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn transpose(
+        keys: &[f32],
+        stride: usize,
+        count: usize,
+        head_dim: usize,
+        out: &mut [f32],
     ) {
-        let mut j = 0;
-        // SAFETY: the caller guarantees the offsets.
+        assert!(count <= 64 && out.len() >= head_dim * 64);
+        assert!(count == 0 || (count - 1) * stride + head_dim <= keys.len());
+        let (source, target) = (keys.as_ptr(), out.as_mut_ptr());
+        // SAFETY: every load is of eight elements of a row inside `keys` and every
+        // store of eight elements of a row of `out`, by the assertions above.
         unsafe {
-            while j + 16 <= n {
-                block::<RM, 2>(c.add(j), ldc, a, lda, b.add(j), ldb, depth);
-                j += 16;
-            }
-            if j < n {
-                block::<RM, 1>(c.add(j), ldc, a, lda, b.add(j), ldb, depth);
+            for j in (0..count).step_by(8) {
+                for d in (0..head_dim).step_by(8) {
+                    let load = |r: usize| _mm256_loadu_ps(source.add((j + r) * stride + d));
+                    let (r0, r1, r2, r3) = (load(0), load(1), load(2), load(3));
+                    let (r4, r5, r6, r7) = (load(4), load(5), load(6), load(7));
+                    let t0 = _mm256_unpacklo_ps(r0, r1);
+                    let t1 = _mm256_unpackhi_ps(r0, r1);
+                    let t2 = _mm256_unpacklo_ps(r2, r3);
+                    let t3 = _mm256_unpackhi_ps(r2, r3);
+                    let t4 = _mm256_unpacklo_ps(r4, r5);
+                    let t5 = _mm256_unpackhi_ps(r4, r5);
+                    let t6 = _mm256_unpacklo_ps(r6, r7);
+                    let t7 = _mm256_unpackhi_ps(r6, r7);
+                    let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+                    let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+                    let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+                    let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+                    let s4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+                    let s5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+                    let s6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+                    let s7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+                    let columns = [
+                        _mm256_permute2f128_ps::<0x20>(s0, s4),
+                        _mm256_permute2f128_ps::<0x20>(s1, s5),
+                        _mm256_permute2f128_ps::<0x20>(s2, s6),
+                        _mm256_permute2f128_ps::<0x20>(s3, s7),
+                        _mm256_permute2f128_ps::<0x31>(s0, s4),
+                        _mm256_permute2f128_ps::<0x31>(s1, s5),
+                        _mm256_permute2f128_ps::<0x31>(s2, s6),
+                        _mm256_permute2f128_ps::<0x31>(s3, s7),
+                    ];
+                    for (t, column) in columns.iter().enumerate() {
+                        _mm256_storeu_ps(target.add((d + t) * 64 + j), *column);
+                    }
+                }
             }
         }
     }
 
-    /// `simd_gemm` of ggml: six rows at a time, then one at a time.
+    /// `simd_gemm` of ggml: the same sums, with the loops the other way round, a
+    /// strip of 16 columns (then 8) at a time and in it six rows at a time (then
+    /// one), so that the strip of `b` stays in the cache for all the rows. Every
+    /// element is its own chain of fused multiply adds, so the order of the blocks
+    /// does not change a bit.
     ///
     /// # Safety
     ///
@@ -464,16 +521,31 @@ mod x86 {
         n: usize,
     ) {
         let (c, a, b) = (c.as_mut_ptr(), a.as_ptr(), b.as_ptr());
-        let mut i = 0;
+        let mut j = 0;
         // SAFETY: the caller guarantees the offsets.
         unsafe {
-            while i + 6 <= m {
-                strip::<6>(c.add(i * ldc), ldc, a.add(i * lda), lda, b, ldb, depth, n);
-                i += 6;
-            }
-            while i < m {
-                strip::<1>(c.add(i * ldc), ldc, a.add(i * lda), lda, b, ldb, depth, n);
-                i += 1;
+            while j < n {
+                let wide = j + 16 <= n;
+                let mut i = 0;
+                while i + 6 <= m {
+                    let (c, a) = (c.add(i * ldc + j), a.add(i * lda));
+                    if wide {
+                        block::<6, 2>(c, ldc, a, lda, b.add(j), ldb, depth);
+                    } else {
+                        block::<6, 1>(c, ldc, a, lda, b.add(j), ldb, depth);
+                    }
+                    i += 6;
+                }
+                while i < m {
+                    let (c, a) = (c.add(i * ldc + j), a.add(i * lda));
+                    if wide {
+                        block::<1, 2>(c, ldc, a, lda, b.add(j), ldb, depth);
+                    } else {
+                        block::<1, 1>(c, ldc, a, lda, b.add(j), ldb, depth);
+                    }
+                    i += 1;
+                }
+                j += if wide { 16 } else { 8 };
             }
         }
     }
@@ -702,5 +774,36 @@ mod tests {
         let text = std::fs::read_to_string(path).unwrap();
         println!("cases: {:?}", check_vectors(&text));
         check_vectors(&text).unwrap();
+    }
+
+    /// Time of the kernel for one head over a prompt of 512 rows, for the
+    /// shapes of the models: `cargo test --release -- --ignored --nocapture
+    /// times`.
+    #[test]
+    #[ignore = "a timing, not a test"]
+    fn times_of_one_head_over_512_rows() {
+        for (dk, groups) in [(64usize, 3usize), (128, 8)] {
+            let stride = dk * groups;
+            let rows_count = 512;
+            let case = {
+                let mut keys = noise(rows_count * stride, 5);
+                let mut values = noise(rows_count * stride, 6);
+                round_f16_scalar(&mut keys);
+                round_f16_scalar(&mut values);
+                (noise(rows_count * dk, 7), keys, values)
+            };
+            let mut out = vec![0.0f32; rows_count * dk];
+            let mut work = Work::default();
+            let mut best = f64::MAX;
+            for _ in 0..30 {
+                let begin = std::time::Instant::now();
+                rows(
+                    &case.0, dk, rows_count, 0, &case.1, &case.2, 0, stride, dk, 0.125, &mut out,
+                    dk, &mut work,
+                );
+                best = best.min(begin.elapsed().as_secs_f64());
+            }
+            println!("dk {dk}: {:.3} ms per head", best * 1e3);
+        }
     }
 }
