@@ -128,6 +128,7 @@ class TableTest(unittest.TestCase):
                          ["rabbit", "rabbit-i8", "rabbit-i8-b16", "rabbit-i8-b64-nopin",
                           "rabbit-i8-b64-4k", "rabbit-i8-b16-k42", "rabbit-i8-b16-k43",
                           "rabbit-i8-b16-k41", "rabbit-i8-b16-k32", "rabbit-i8-b16-k34",
+                          "rabbit-i8-b16-p42", "rabbit-i8-b16-p43",
                           "rabbit-i8-b64-profile", "rabbit-i8-b64",
                           "llama-t1-mlock", "llama-t1-default", "rabbit-llama-t1-mlock",
                           "rabbit-llama-t1-default"])
@@ -135,7 +136,7 @@ class TableTest(unittest.TestCase):
                          ["rabbit", "rabbit-t4", "rabbit-i8", "rabbit-i8-b16",
                           "rabbit-i8-b64-nopin", "rabbit-i8-b64-4k", "rabbit-i8-b16-k42",
                           "rabbit-i8-b16-k43", "rabbit-i8-b16-k41", "rabbit-i8-b16-k32",
-                          "rabbit-i8-b16-k34",
+                          "rabbit-i8-b16-k34", "rabbit-i8-b16-p42", "rabbit-i8-b16-p43",
                           "rabbit-i8-b64-profile", "rabbit-i8-b16-t4", "rabbit-i8-b64", "rabbit-i8-b64-t4",
                           "llama-t1-mlock", "llama-t4-mlock",
                           "llama-t4-default", "rabbit-llama-t1-mlock",
