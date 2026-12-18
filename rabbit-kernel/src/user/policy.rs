@@ -233,6 +233,31 @@ pub fn check_bind(socket_type: SocketType, port: u16) -> Result<(), i64> {
     }
 }
 
+/// The sockets that were open when the policy was installed, one bit per slot of
+/// the network table. Their descriptors may not be used afterwards: the policy
+/// checks a socket when it is made and when it is pointed at an address, and
+/// these were not.
+static PRE_INSTALL_SOCKETS: AtomicU64 = AtomicU64::new(0);
+
+/// A socket was made in slot `index`: it is newer than the policy.
+pub fn socket_made(index: usize) {
+    if index < 64 {
+        PRE_INSTALL_SOCKETS.fetch_and(!(1u64 << index), Ordering::SeqCst);
+    }
+}
+
+/// Refuse the use (`read`, `write`, `sendto`, `recvfrom`) of the socket in slot
+/// `index` once a policy is installed, if it was open before the install.
+pub fn check_socket_use(index: usize, call: &str) -> Result<(), i64> {
+    if index >= 64 || PRE_INSTALL_SOCKETS.load(Ordering::SeqCst) & (1u64 << index) == 0 {
+        return Ok(());
+    }
+    Err(deny(format_args!(
+        "{call} reason={:?} socket=opened-before-the-install",
+        Reason::NotGranted
+    )))
+}
+
 /// Refuse the inbound call `call` once a policy is installed.
 ///
 /// The policy has no capability for accepting connections, so with a policy
@@ -281,6 +306,7 @@ pub fn install(address: u64, length: u64) -> i64 {
             return EPERM;
         }
         *installed = Some(policy);
+        PRE_INSTALL_SOCKETS.store(crate::net::open_slots(), Ordering::SeqCst);
     }
     crate::kprintln!("POLICY installed bytes={length}");
     0

@@ -863,6 +863,9 @@ fn sys_sendto(
         Ok(index) => index,
         Err(error) => return error,
     };
+    if let Err(error) = policy::check_socket_use(index, "sendto") {
+        return error;
+    }
     match net::socket_type(index) {
         Ok(net::SocketType::Stream) => {
             // A stream has its other end from `connect`; an address here is a
@@ -922,6 +925,9 @@ fn sys_recvfrom(
         Ok(index) => index,
         Err(error) => return error,
     };
+    if let Err(error) = policy::check_socket_use(index, "recvfrom") {
+        return error;
+    }
 
     // The address of the sender is optional, but a length that is present has
     // to be large enough for the whole `sockaddr_in` before a datagram is

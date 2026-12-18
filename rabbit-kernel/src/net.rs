@@ -1144,6 +1144,15 @@ fn close_response(stream: &mut Stream) -> Option<Action> {
     }
 }
 
+/// The slots that hold a socket, one bit each (the first is slot zero).
+pub fn open_slots() -> u64 {
+    let _guard = lock();
+    let network = table();
+    (0..MAX_SOCKETS)
+        .filter(|&index| network.sockets[index].open || network.streams[index].is_some())
+        .fold(0u64, |mask, index| mask | (1 << index))
+}
+
 /// Kind of socket a slot holds.
 pub fn socket_type(index: usize) -> Result<SocketType, SocketError> {
     let _guard = lock();
