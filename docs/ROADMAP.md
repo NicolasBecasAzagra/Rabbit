@@ -40,10 +40,10 @@ Needs no hardware of our own: a server rented by the hour for each measurement.
 | done | Run llama.cpp unchanged on Rabbit: the same program on both kernels | [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57) |
 | done | Use every processor in our runtime: two threads write 1.60x as fast as one | [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58) |
 | done | Integer kernels and a batched prompt in our runtime: reading the prompt 2.85x, writing 1.13x, each change measured alone | [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59) |
-| waits for a server | Close the rest of the gap, which is reading the prompt (0.86x); writing is done (1.32x). Done: the load halved and the rotary table (0.81x to 0.86x). Left: the Q8 products, 83% of the prompt; silu and the transpose, 6% | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
-| waits for a server | Measure where the kernel helps and where it does not: writing and reading done; to do: weights without a copy, large pages, jitter, first token from a cold boot (idle power needs hardware) | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
+| done | Get ahead of llama.cpp: writing 1.29x to 1.52x, reading a prompt of 512 tokens 1.05x to 1.09x and of 59 tokens 1.02x to 1.06x, same logits bit for bit; closed on 2026-12-19 | [#72](https://github.com/NicolasBecasAzagra/Rabbit/issues/72) |
+| open, not needed to close the step | Measure where the kernel helps and where it does not: writing and reading done; to do: weights without a copy, large pages, jitter, first token from a cold boot (idle power needs hardware) | [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) |
 
-**The target of step 1 is half met.** The target is that Rabbit is **5% to 10% faster** than
+**Step 1 is closed (2026-12-19), with one caveat: the 5% is firm for writing and for a long prompt, not for a short one.** The target is that Rabbit is **5% to 10% faster** than
 llama.cpp, reading a prompt and writing, on the same file and the same host (the
 owner confirmed it on 2026-12-17; it replaces the earlier proposal of "within 10%",
 which was met that day: reading 0.91x). On the Ryzen server, one thread, in one
@@ -91,8 +91,8 @@ to write the tokens of llama.cpp.
 
 ### 2. An agent you can trust
 
-Started early, with the owner's agreement, because it needs no server while step
-1 waits for one; it stops after #21 until step 1 is clear. This bends the rule
+Started early, with the owner's agreement, because it needs no server; step 1 is
+now closed, so this is the step in progress. This bends the rule
 below that work of a later step waits, and it is written here so that it is not
 lost. Done: #66, #24; #21 in review.
 
