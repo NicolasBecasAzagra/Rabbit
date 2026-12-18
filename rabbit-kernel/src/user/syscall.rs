@@ -600,10 +600,12 @@ fn result(operation: Result<(), i64>) -> i64 {
 
 /// `write`: send `length` bytes from the user buffer to a descriptor.
 fn sys_write(descriptor: u64, buffer: u64, length: u64) -> i64 {
-    let Some(bytes) = user_bytes(buffer, length) else {
+    let mut bounce = [0u8; BOUNCE];
+    let count = usize::try_from(length).unwrap_or(usize::MAX).min(BOUNCE);
+    if !copy_in(buffer, &mut bounce[..count]) {
         return EFAULT;
-    };
-    fd::write(descriptor, bytes)
+    }
+    fd::write(descriptor, &bounce[..count])
 }
 
 /// `open`: open one entry of the initramfs archive.
@@ -707,12 +709,16 @@ fn sys_read(descriptor: u64, address: u64, length: u64) -> i64 {
     if length == 0 {
         return 0;
     }
-    // SAFETY: `user_range_writable` checked that every page of the range is
-    // mapped and writable in the user half. The program owns the buffer for the duration of the call
-    // and the kernel holds no other reference to it, so the mutable slice is
-    // unique while `fd::read` fills it.
-    let buffer = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length) };
-    fd::read(descriptor, buffer)
+    // The bytes go through a buffer of the kernel: the range was checked above
+    // so that a bad pointer fails before anything is consumed, and the copy back
+    // has a fault fixup for the thread that unmaps the buffer meanwhile.
+    let mut bounce = [0u8; BOUNCE];
+    let count = length.min(BOUNCE);
+    let read = fd::read(descriptor, &mut bounce[..count]);
+    if read > 0 && !copy_out(address, &bounce[..read as usize]) {
+        return EFAULT;
+    }
+    read
 }
 
 /// `poll`: report which descriptors are ready.
@@ -856,9 +862,14 @@ fn sys_sendto(
     address: u64,
     address_length: u64,
 ) -> i64 {
-    let Some(bytes) = user_bytes(buffer, length) else {
+    let mut bounce = [0u8; BOUNCE];
+    let requested = usize::try_from(length).unwrap_or(usize::MAX);
+    let count = requested.min(BOUNCE);
+    if !copy_in(buffer, &mut bounce[..count]) {
         return EFAULT;
-    };
+    }
+    let bytes = &bounce[..count];
+    let length = count as u64;
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
@@ -880,6 +891,10 @@ fn sys_sendto(
             }
         }
         Ok(net::SocketType::Datagram) => {
+            // A datagram does not split: more than the buffer holds is refused.
+            if requested > BOUNCE {
+                return EMSGSIZE;
+            }
             let destination = if address_length == 0 {
                 // An address of zero length means the socket already has an
                 // other end; `net::socket_send` reports `ENOTCONN` when it
@@ -948,14 +963,11 @@ fn sys_recvfrom(
     let Some(length) = user_range_writable(buffer, length) else {
         return EFAULT;
     };
-    // SAFETY: `user_range_writable` checked every page of the range and mapped
-    // the missing ones. The program owns the buffer for the duration of the
-    // call and the kernel holds no other reference to it.
-    let buffer = if length == 0 {
-        &mut []
-    } else {
-        unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, length) }
-    };
+    // The datagram goes through a buffer of the kernel and is copied back with a
+    // fault fixup (see `BOUNCE`).
+    let user_buffer = buffer;
+    let mut bounce = [0u8; BOUNCE];
+    let buffer = &mut bounce[..length.min(BOUNCE)];
 
     let kind = match net::socket_type(index) {
         Ok(kind) => kind,
@@ -964,6 +976,9 @@ fn sys_recvfrom(
     let received = match kind {
         net::SocketType::Stream => match net::socket_receive_stream(index, buffer) {
             Ok(Some(count)) => {
+                if !copy_out(user_buffer, &buffer[..count]) {
+                    return EFAULT;
+                }
                 let (peer_address, peer_port) = match net::socket_peer(index) {
                     Ok(peer) => peer,
                     Err(error) => return socket_errno(error),
@@ -986,6 +1001,9 @@ fn sys_recvfrom(
         },
     };
 
+    if !copy_out(user_buffer, &buffer[..received.length.min(buffer.len())]) {
+        return EFAULT;
+    }
     if let Some((address, address_length)) = destination {
         let result = write_sockaddr(
             address,
@@ -1821,18 +1839,47 @@ fn sys_getrusage(address: u64) -> i64 {
     }
 }
 
-/// Validate a user range and borrow it as bytes.
-fn user_bytes(address: u64, length: u64) -> Option<&'static [u8]> {
-    let length = user_range_faulted(address, length)?;
-    if length == 0 {
-        return Some(&[]);
+/// The most bytes one `read`, `write`, `sendto` or `recvfrom` moves through the
+/// kernel at a time: the kernel copies user memory into a buffer of its own (and
+/// back), so a thread that unmaps the memory meanwhile cannot fault the kernel.
+/// A call that is asked for more moves this many and says so, as Linux may.
+const BOUNCE: usize = 2048;
+
+/// Whether `[address, address + length)` is inside the user half, past the null
+/// page.
+fn user_span(address: u64, length: usize) -> bool {
+    match address.checked_add(length as u64) {
+        Some(end) => address >= PAGE_SIZE && end <= USER_SPACE_END,
+        None => false,
     }
-    // SAFETY: the range was checked to lie inside the user half and every page
-    // of it is mapped. The user program of this milestone owns it. The kernel
-    // runs at CPL 0 without SMAP, so it may read user pages. A concurrent user
-    // write could change the bytes while a call reads them; nothing else in
-    // the kernel reads that memory.
-    Some(unsafe { core::slice::from_raw_parts(address as *const u8, length) })
+}
+
+/// Copy user memory into `out`. `false` when a page of it is not there, which
+/// the demand paging could not provide: the copy has a fault fixup, so it never
+/// ends the program.
+pub(super) fn copy_in(address: u64, out: &mut [u8]) -> bool {
+    if out.is_empty() {
+        return true;
+    }
+    if !user_span(address, out.len()) {
+        return false;
+    }
+    // SAFETY: `out` is a kernel buffer of its length and the user end is inside
+    // the user half; a fault on it is recovered by the fixup.
+    unsafe { crate::fault::copy_user(out.as_mut_ptr(), address as *const u8, out.len()) }
+}
+
+/// Copy `bytes` into user memory. `false` when a page of the range is not there
+/// or is not writable.
+pub(super) fn copy_out(address: u64, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if !user_span(address, bytes.len()) {
+        return false;
+    }
+    // SAFETY: as `copy_in`, the other way round.
+    unsafe { crate::fault::copy_user(address as *mut u8, bytes.as_ptr(), bytes.len()) }
 }
 
 /// What came of reading a NUL terminated path out of user memory.
@@ -1857,12 +1904,11 @@ fn copy_user_path(address: u64, out: &mut [u8; PATH_COPY_LEN]) -> UserPath {
         let Some(position) = address.checked_add(offset as u64) else {
             return UserPath::Unreadable;
         };
-        if user_range(position, 1).is_none() {
+        let mut one = [0u8; 1];
+        if !copy_in(position, &mut one) {
             return UserPath::Unreadable;
         }
-        // SAFETY: the single byte at `position` was checked as mapped user
-        // memory above.
-        let byte = unsafe { (position as *const u8).read_volatile() };
+        let byte = one[0];
         if byte == 0 {
             return UserPath::Copied(offset);
         }
@@ -1979,34 +2025,24 @@ fn user_range_writable(address: u64, length: u64) -> Option<usize> {
 
 /// Read one value of type `T` from user memory.
 fn read_user<T: Copy>(address: u64) -> Option<T> {
-    let size = size_of::<T>() as u64;
-    user_range(address, size)?;
-    // SAFETY: the range was validated as mapped user memory and `T` is a plain
-    // old data type, so an unaligned read from the user address is sound.
-    Some(unsafe { (address as *const T).read_unaligned() })
+    let mut value = core::mem::MaybeUninit::<T>::zeroed();
+    // SAFETY: the value is zeroed, so every byte is initialized, and `T` is a
+    // plain old data type for which any bytes are a value.
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), size_of::<T>()) };
+    if !copy_in(address, bytes) {
+        return None;
+    }
+    // SAFETY: the bytes were all written by the copy or are zero.
+    Some(unsafe { value.assume_init() })
 }
 
 /// Read one 32-bit futex word from user memory.
-fn read_user_u32(address: u64) -> Option<u32> {
+pub(super) fn read_user_u32(address: u64) -> Option<u32> {
     read_user::<u32>(address)
 }
 
 /// Copy `bytes` into a user buffer, if the whole range is mapped.
 fn write_user_bytes(address: u64, bytes: &[u8]) -> bool {
-    let Some(length) = user_range(address, bytes.len() as u64) else {
-        return false;
-    };
-    if length == 0 {
-        return true;
-    }
-    if !pages_are_writable(address, length) {
-        return false;
-    }
-    // SAFETY: the destination range was checked to lie inside the user half and
-    // every page of it is mapped and writable, the source is a kernel buffer, and the two do
-    // not overlap.
-    unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
-    }
-    true
+    copy_out(address, bytes)
 }

@@ -286,13 +286,10 @@ pub fn install(address: u64, length: u64) -> i64 {
         return EFAULT;
     };
     let mut bytes = [0u8; MAX_ENCODED_LEN];
-    for (offset, byte) in bytes[..length].iter_mut().enumerate() {
-        // SAFETY: the range was checked as mapped user memory, and `offset` is
-        // below `length`. The read is volatile because the program owns the
-        // memory and may rewrite it while the kernel reads it: a plain read of
-        // a slice would be a data race, and the compiler may read a byte more
-        // than once. No reference to user memory is kept.
-        *byte = unsafe { core::ptr::read_volatile((address as *const u8).add(offset)) };
+    // A copy that cannot fault the kernel: the program owns the memory, may
+    // rewrite it while the kernel reads it, and may unmap it.
+    if !super::syscall::copy_in(address, &mut bytes[..length]) {
+        return EFAULT;
     }
     let Ok(policy) = Policy::decode(&bytes[..length]) else {
         return EINVAL;
