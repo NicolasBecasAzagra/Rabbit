@@ -109,6 +109,7 @@ What is not enforced:
 
 - `recvfrom` and every other call that names a path or an address are not
   checked: a program can still receive datagrams on a socket it may create.
+- A program can create and write files: a store in memory (`ramfs.rs`: 64 files of at most 1 MiB, 8 MiB in all) sits next to the read only archive, looked up first, under the same paths; a file needs its directory to exist (an archive directory or a name that a file lives under) and the policy decides where. There is no `unlink`, `mkdir` or `rename`, and a file of the archive cannot be written. `getdents64` lists a directory of the archive and the store together.
 - Files opened before the install stay readable afterwards (the agent opens the
   model first and needs it): the policy checks a path when it is opened. A socket
   that was open at the install is not usable: `read`, `write`, `sendto` and

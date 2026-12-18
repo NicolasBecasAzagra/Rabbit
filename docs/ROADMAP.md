@@ -104,7 +104,7 @@ declares.
 | order | work | issue |
 |---|---|---|
 | 1 | Close the gaps of the tool policy: #66 (the kernel writing into read only memory) and #24 (the denial count) done, #21 (bind) in review, #22, #23 and #25 open | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21) to [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25), [#66](https://github.com/NicolasBecasAzagra/Rabbit/issues/66) |
-| 2 | A writable file system, `write_file` and `list_dir` | [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) |
+| 2 | A writable file system, `write_file` and `list_dir`. Done: a store in memory next to the archive, `getdents64`, the tools on both kernels with the same program (`--tools`), their cost on both | [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) |
 | 3 | HTTPS. To decide first: in the kernel, as the issue says, or in the program | [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19) |
 | 4 | The Model Context Protocol, at its [current revision](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), which has no sessions. Done: the stdio transport, both generations of the protocol, a gate over pipes on Linux and a scripted client on Rabbit; left: the streamable HTTP transport | [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18) |
 
