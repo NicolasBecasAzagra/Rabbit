@@ -23,6 +23,8 @@ pub const EINVAL: i64 = -22;
 pub const ENOSYS: i64 = -38;
 /// Permission denied: the policy of the program does not list the request.
 pub const EACCES: i64 = -13;
+/// A datagram that does not fit the buffer of the kernel.
+pub const EMSGSIZE: i64 = -90;
 /// File exists.
 pub const EEXIST: i64 = -17;
 /// Is a directory.

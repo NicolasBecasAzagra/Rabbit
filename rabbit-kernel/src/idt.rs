@@ -246,6 +246,11 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
             crate::profile::count_fault();
             return;
         }
+        // A copy of a system call that touched a user page that is gone fails
+        // instead of ending the program.
+        if crate::fault::resume_after_user_fault(frame, address) {
+            return;
+        }
         fatal_page_fault(frame, address, outcome);
     }
 

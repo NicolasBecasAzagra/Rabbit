@@ -646,9 +646,9 @@ SMP_USER_DIR := $(TARGET_DIR)/smp-user
 
 # It boots once for each way the program ends while threads of it are running,
 # named by the file /exit of the archive. In the last one a thread unmaps memory
-# that a call of another one is using, and the kernel has to end the program,
-# which QEMU reports as status 41.
-SMP_USER_FAULT := user program FAILED: kernel access to unmapped user memory
+# that a call of another one is using, and the call has to answer EFAULT while
+# the kernel goes on (issue 22).
+SMP_USER_FAULT := SMP USER unmap under a call EFAULT
 
 run-smp-user: build
 	@rm -rf $(SMP_USER_DIR) && mkdir -p $(SMP_USER_DIR)/extra
@@ -667,7 +667,6 @@ run-smp-user: build
 		cat $(SMP_USER_DIR)/serial.log; \
 		expected=33; \
 		if [ $$mode = unmapped ]; then \
-			expected=41; \
 			grep -q '$(SMP_USER_FAULT)' $(SMP_USER_DIR)/serial.log || \
 				{ echo "no line with: $(SMP_USER_FAULT)"; exit 1; }; \
 		fi; \

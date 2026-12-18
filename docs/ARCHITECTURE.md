@@ -109,11 +109,16 @@ What is not enforced:
 
 - `recvfrom` and every other call that names a path or an address are not
   checked: a program can still receive datagrams on a socket it may create.
-- Descriptors opened before the install stay usable afterwards: reads on files,
-  and writes and `sendto` on sockets that were opened earlier, are not asked.
-- The helpers that read user memory have no fault fixup, so a sibling thread
-  that unmaps a range between the check and the copy can fault the kernel. This
-  holds for every system call that reads user memory.
+- Files opened before the install stay readable afterwards (the agent opens the
+  model first and needs it): the policy checks a path when it is opened. A socket
+  that was open at the install is not usable: `read`, `write`, `sendto` and
+  `recvfrom` on it answer `EACCES`.
+- The user copy helpers have a fault fixup (`rabbit_copy_user`, `fault.rs`): a
+  copy that touches a page that is not there, because a sibling thread unmapped
+  it, answers `EFAULT` and the kernel goes on. `read`, `write`, `sendto` and
+  `recvfrom` move at most 2048 bytes per call through a buffer of the kernel, and
+  say so in the count they return. A futex word that goes away under a wait
+  ends the wait with `EFAULT`.
 - The denial log is capped at sixteen lines per boot, and the count of the
   denials that were not printed is not kept.
 - The installed policy is copied on the kernel stack while it is decoded and

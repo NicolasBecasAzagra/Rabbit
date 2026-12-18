@@ -30,7 +30,7 @@ use crate::pit;
 use crate::sched;
 use crate::sync::{self, IrqSpinLock};
 
-use super::errno::{EAGAIN, ETIMEDOUT};
+use super::errno::{EAGAIN, EFAULT, ETIMEDOUT};
 use super::syscall;
 
 /// Maximum number of threads that can wait on a futex at the same time.
@@ -128,7 +128,9 @@ fn wait_inner(
         // A thread of a program that is exiting does not go to sleep.
         if syscall::exit_requested() {
             Some(0)
-        } else if read_word(address) != expected {
+        } else if read_word(address).is_none() {
+            Some(EFAULT)
+        } else if read_word(address) != Some(expected) {
             Some(EAGAIN)
         } else if let Some(index) = waiters.iter().position(|waiter| !waiter.active) {
             sched::block_current();
@@ -179,10 +181,19 @@ fn wait_inner(
                     // harmless: the futex contract already allows a spurious
                     // return, and it lets a program that never calls
                     // `FUTEX_WAKE` make progress.
-                    let changed = read_word(address) != expected;
-                    if expired || changed || syscall::exit_requested() {
+                    let word = read_word(address);
+                    let changed = word != Some(expected);
+                    if word.is_none() || expired || changed || syscall::exit_requested() {
                         waiters[index] = EMPTY;
-                        Some(if expired { ETIMEDOUT } else { 0 })
+                        // The page went away under the wait (another thread
+                        // unmapped it): the call fails, and the kernel lives.
+                        Some(if word.is_none() {
+                            EFAULT
+                        } else if expired {
+                            ETIMEDOUT
+                        } else {
+                            0
+                        })
                     } else {
                         // A wakeup meant for an earlier wait made the thread
                         // runnable.
@@ -285,17 +296,15 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
     i64::try_from(woken).unwrap_or(i64::MAX)
 }
 
-/// Read the futex word.
-///
-/// The caller checked that `address` is a mapped user address before it
-/// entered the wait. Another thread can unmap it while this one sleeps, and the
-/// read then ends the program, like any kernel access to unmapped user memory.
-fn read_word(address: u64) -> u32 {
-    // SAFETY: the address was validated as mapped user memory by the system
-    // call dispatcher. A page unmapped since faults, and the fault handler ends
-    // the program. The read is volatile, so every pass of the wait loop sees a
-    // new store.
-    unsafe { (address as *const u32).read_volatile() }
+/// Read the futex word, or `None` when its page is not there: another thread can
+/// unmap it while this one sleeps.
+fn read_word(address: u64) -> Option<u32> {
+    if address >= rabbit_elf::USER_SPACE_END {
+        // The self tests of the scheduler wait on a word of the kernel.
+        // SAFETY: only kernel code passes such an address, with a live word.
+        return Some(unsafe { (address as *const u32).read_volatile() });
+    }
+    syscall::read_user_u32(address)
 }
 
 /// Timer ticks that cover `nanoseconds`, rounded up.
