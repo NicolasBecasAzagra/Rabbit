@@ -801,7 +801,7 @@ mod x86 {
     ///
     /// As [`tile_scaled`].
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     unsafe fn tile_panel<const TOKENS: usize>(
         panel: *const u8,
         chunk: core::ops::Range<usize>,
@@ -834,35 +834,27 @@ mod x86 {
                 core::array::from_fn(|token| acts[first_token + token].scales.as_ptr());
             for (slot, block) in chunk.clone().enumerate() {
                 let at = panel.add(slot * PANEL_BLOCK);
-                let scales = [
-                    _mm256_loadu_ps(at.add(256) as *const f32),
-                    _mm256_loadu_ps(at.add(288) as *const f32),
-                    _mm256_loadu_ps(at.add(320) as *const f32),
-                    _mm256_loadu_ps(at.add(352) as *const f32),
-                ];
-                let bytes = [
-                    _mm256_loadu_si256(at as *const __m256i),
-                    _mm256_loadu_si256(at.add(32) as *const __m256i),
-                    _mm256_loadu_si256(at.add(64) as *const __m256i),
-                    _mm256_loadu_si256(at.add(96) as *const __m256i),
-                ];
-                let magnitude = [
-                    _mm256_loadu_si256(at.add(128) as *const __m256i),
-                    _mm256_loadu_si256(at.add(160) as *const __m256i),
-                    _mm256_loadu_si256(at.add(192) as *const __m256i),
-                    _mm256_loadu_si256(at.add(224) as *const __m256i),
-                ];
+                // The values of the panel are read where they are used and not
+                // held across the tokens: with the eight accumulators, the
+                // twelve vectors of four rows would not fit the sixteen
+                // registers, and the compiler spilled the accumulators. The
+                // volatile reads keep it from merging the loads of the tokens.
                 for token in 0..TOKENS {
                     let other =
                         _mm256_loadu_si256(act_bytes[token].add(block * BLOCK) as *const __m256i);
                     let other_scale = _mm256_broadcast_ss(&*act_scales[token].add(block));
                     for row in 0..4 {
-                        let signed = _mm256_sign_epi8(other, bytes[row]);
-                        let pairs = _mm256_maddubs_epi16(magnitude[row], signed);
+                        let bytes = core::ptr::read_volatile(at.add(32 * row) as *const __m256i);
+                        let magnitude =
+                            core::ptr::read_volatile(at.add(128 + 32 * row) as *const __m256i);
+                        let scale =
+                            core::ptr::read_volatile(at.add(256 + 32 * row) as *const __m256);
+                        let signed = _mm256_sign_epi8(other, bytes);
+                        let pairs = _mm256_maddubs_epi16(magnitude, signed);
                         let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, pairs));
                         // The scale of the product is the `f32` product of the
                         // two scales, as in the scalar order.
-                        let both = _mm256_mul_ps(scales[row], other_scale);
+                        let both = _mm256_mul_ps(scale, other_scale);
                         lane[token][row] = _mm256_fmadd_ps(both, sums, lane[token][row]);
                     }
                 }
