@@ -17,6 +17,7 @@ use super::{
     Pool, Result, Session, Tensor,
 };
 use crate::attn;
+use crate::fattn;
 use crate::math::{rms_norm, rope_angles, rope_with};
 use crate::matvec;
 use crate::q8int::{self, Activation};
@@ -576,6 +577,8 @@ impl Session<'_> {
         lap(&mut s.clock, Phase::ProductsQkv);
 
         let layer_base = index * cache_stride;
+        // The attention of `llama.cpp`, bit for bit, where the head size allows it.
+        let exact_attention = fattn::supports(dims.head_dim);
         for token in 0..count {
             let position = first + token;
             let q = &mut s.q[token * q_dim..(token + 1) * q_dim];
@@ -599,6 +602,12 @@ impl Session<'_> {
             self.keys[base..base + kv_dim].copy_from_slice(k);
             self.values[base..base + kv_dim]
                 .copy_from_slice(&s.v[token * kv_dim..(token + 1) * kv_dim]);
+            if exact_attention {
+                // The cache of `llama.cpp` holds binary16: what is read back
+                // is the value rounded to it.
+                fattn::round_f16(&mut self.keys[base..base + kv_dim]);
+                fattn::round_f16(&mut self.values[base..base + kv_dim]);
+            }
         }
 
         lap(&mut s.clock, Phase::RopeCache);
@@ -611,6 +620,24 @@ impl Session<'_> {
             let positions = first + token + 1;
             let attn = &mut s.attn[token * q_dim..(token + 1) * q_dim];
             attn.fill(0.0);
+            if exact_attention {
+                for head in 0..dims.q_heads {
+                    let kv_start = (head / group) * dims.head_dim;
+                    let q_start = head * dims.head_dim;
+                    fattn::row(
+                        &s.q[token * q_dim + q_start..][..dims.head_dim],
+                        &self.keys[layer_base..],
+                        &self.values[layer_base..],
+                        kv_start,
+                        kv_dim,
+                        positions,
+                        scale,
+                        &mut attn[q_start..q_start + dims.head_dim],
+                    );
+                    lap(&mut s.clock, Phase::AttentionScores);
+                }
+                continue;
+            }
             for head in 0..dims.q_heads {
                 let kv_start = (head / group) * dims.head_dim;
                 let q_start = head * dims.head_dim;
