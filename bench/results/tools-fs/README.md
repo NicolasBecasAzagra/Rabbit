@@ -10,7 +10,7 @@ The same program, `rabbit-agent.elf`, ran on 2026-12-19 on the Ryzen 5 PRO 3600 
 
 | call | Linux 6.8 | Rabbit |
 |---|---|---|
-| `write_file` (open, truncate, write, close) | 114 to 122 us | 2.2 us |
+| `write_file` (open, truncate, write, close) | 106 to 122 us | 2.2 us |
 | `read_file` | 6.4 to 6.8 us | 2.2 us |
 | `list_dir` (raw `openat`, `getdents64`) | 6.5 to 6.8 us | 5.4 us |
 
