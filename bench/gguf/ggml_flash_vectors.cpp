@@ -6,6 +6,7 @@
 // fewer than 64 rows.
 //
 // Usage: ggml_flash_vectors > flash_vectors.txt
+//        ggml_flash_vectors tiled > flash_tiled_vectors.txt   (64 rows or more)
 // Every case is four lines: `case N_Q N_KV N_HEAD N_HEAD_KV DK`, then the query,
 // the keys and the values (f32 bits in hex, the keys and values being the f32
 // that each f16 is, in the order of the tensors) and the output.
@@ -32,12 +33,14 @@ static float next() {
 }
 
 static void run_case(int n_q, int n_kv, int n_head, int n_head_kv, int dk, float scale_value) {
-    ggml_init_params params = {64u * 1024 * 1024, nullptr, false};
+    ggml_init_params params = {128u * 1024 * 1024, nullptr, false};
     ggml_context * ctx = ggml_init(params);
     ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dk, n_q, n_head, 1);
     ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dk, n_kv, n_head_kv, 1);
     ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dk, n_kv, n_head_kv, 1);
-    ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 64, 1, 1);
+    // ggml wants the rows of the mask padded to a multiple of 64.
+    const int mask_rows = ((n_q + 63) / 64) * 64;
+    ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, mask_rows, 1, 1);
     float * qd = (float *) q->data;
     for (int64_t i = 0; i < ggml_nelements(q); i++) {
         qd[i] = next() * 2.0f;
@@ -52,7 +55,7 @@ static void run_case(int n_q, int n_kv, int n_head, int n_head_kv, int dk, float
         vf[i] = ggml_fp16_to_fp32(vd[i]);
     }
     ggml_fp16_t * md = (ggml_fp16_t *) mask->data;
-    for (int row = 0; row < 64; row++) {
+    for (int row = 0; row < mask_rows; row++) {
         for (int col = 0; col < n_kv; col++) {
             // The first n_kv - n_q positions are the context, then the batch.
             const bool allowed = row < n_q && col <= (n_kv - n_q) + row;
@@ -81,7 +84,18 @@ static void run_case(int n_q, int n_kv, int n_head, int n_head_kv, int dk, float
     ggml_free(ctx);
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "tiled") == 0) {
+        // The batches of 64 rows or more take the tiled kernel; a decode step over
+        // 512 positions or more takes the split over the cache (one chunk here).
+        state = 20261218;
+        run_case(70, 100, 2, 1, 32, 0.17677669f);
+        run_case(65, 200, 1, 1, 32, 0.17677669f);
+        run_case(130, 130, 1, 1, 32, 0.17677669f);
+        run_case(66, 70, 1, 1, 64, 0.125f);
+        run_case(1, 520, 1, 1, 32, 0.17677669f);
+        return 0;
+    }
     // (rows, positions, heads, kv heads, head size, scale)
     run_case(1, 1, 1, 1, 64, 0.125f);
     run_case(1, 2, 1, 1, 64, 0.125f);

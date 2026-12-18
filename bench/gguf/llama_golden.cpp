@@ -138,7 +138,9 @@ int main(int argc, char ** argv) {
     llama_context_params context_params = llama_context_default_params();
     context_params.n_ctx = (uint32_t) (longest + (size_t) steps + 8);
     context_params.n_batch = (uint32_t) (longest + 8);
-    context_params.n_ubatch = context_params.n_batch;
+    // The default of llama.cpp: a prompt longer than 512 tokens is read in batches
+    // of 512 rows, and the kernel of the attention depends on the rows of a batch.
+    context_params.n_ubatch = std::min<uint32_t>(512, context_params.n_batch);
     context_params.n_threads = 1;
     context_params.n_threads_batch = 1;
     context_params.offload_kqv = false;
