@@ -28,6 +28,8 @@
 
 use core::cell::UnsafeCell;
 
+use alloc::vec::Vec;
+
 use rabbit_initramfs::Entry;
 use rabbit_mm::virt_to_phys;
 
@@ -36,9 +38,10 @@ use crate::net;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
-    EAGAIN, EBADF, EINVAL, EISDIR, EMFILE, ENODEV, ENOENT, ENOSYS, ENOTSOCK, ENOTTY, EOPNOTSUPP,
-    EPERM, EROFS, ESPIPE,
+    EAGAIN, EBADF, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOSYS, ENOTDIR, ENOTSOCK,
+    ENOTTY, EOPNOTSUPP, EPERM, EROFS, ESPIPE,
 };
+use super::ramfs;
 
 /// Number of descriptors in the table.
 const MAX_DESCRIPTORS: usize = 64;
@@ -66,6 +69,20 @@ const S_IFSOCK: u32 = 0o140000;
 pub(super) const O_ACCMODE: u64 = 0o3;
 /// `O_WRONLY`: a write only stream.
 const O_WRONLY: u64 = 1;
+/// `O_CREAT`: create the file when it does not exist.
+const O_CREAT: u64 = 0o100;
+/// `O_TRUNC`: empty the file when it is opened for writing.
+const O_TRUNC: u64 = 0o1000;
+/// `O_APPEND`: every write goes to the end.
+const O_APPEND: u64 = 0o2000;
+/// `O_DIRECTORY`: the path has to name a directory.
+const O_DIRECTORY: u64 = 0o200000;
+/// `S_IFDIR`: directory.
+const S_IFDIR: u32 = 0o040000;
+/// `S_IFREG`: regular file.
+const S_IFREG: u32 = 0o100000;
+/// Longest directory path a descriptor keeps.
+const MAX_DIR_PATH: usize = 120;
 
 /// `fcntl` command: duplicate with a minimum descriptor number.
 const F_DUPFD: u64 = 0;
@@ -96,9 +113,37 @@ struct File {
     offset: usize,
 }
 
+/// One open file of the writable store ([`ramfs`]).
+#[derive(Clone, Copy)]
+struct RamHandle {
+    /// Slot of the file in the store.
+    slot: usize,
+    /// Offset of the next byte.
+    offset: usize,
+    /// Opened for reading.
+    read: bool,
+    /// Opened for writing.
+    write: bool,
+    /// Every write goes to the end.
+    append: bool,
+}
+
+/// One open directory: the key of its path and how many entries `getdents64`
+/// already gave.
+#[derive(Clone, Copy)]
+struct DirHandle {
+    prefix: [u8; MAX_DIR_PATH],
+    length: usize,
+    next: usize,
+}
+
 /// What a descriptor refers to.
 #[derive(Clone, Copy)]
 enum Kind {
+    /// A file of the writable store.
+    Ram(RamHandle),
+    /// A directory, listed by `getdents64`.
+    Dir(DirHandle),
     /// One of the three standard streams, or `/dev/console`; writes reach the
     /// serial console. The stored mode is what `fstat` reports.
     Console(u32),
@@ -189,33 +234,157 @@ fn lock() -> Guard<'static> {
 /// character devices the archive carries keep their console and null
 /// behaviour; any other device node reports `ENODEV`.
 pub fn open(path: &[u8], flags: u64) -> i64 {
-    if flags & O_ACCMODE != 0 {
-        return EROFS;
-    }
-    let entry = match super::initramfs::resolve(path) {
-        Ok(Some(entry)) => entry,
-        Ok(None) | Err(_) => return ENOENT,
-    };
-    let kind = if entry.is_regular_file() {
-        Kind::File(File { entry, offset: 0 })
-    } else if entry.is_character_device() {
-        match entry.normalized_name() {
-            Some("dev/console") => Kind::Console(entry.mode()),
-            Some("dev/null") => Kind::Null(entry.mode()),
-            _ => return ENODEV,
-        }
-    } else if entry.is_directory() {
-        return EISDIR;
-    } else {
-        return EINVAL;
+    let mode = flags & O_ACCMODE;
+    let write = mode != 0;
+    let Ok(key) = ramfs::key(path) else {
+        return ENOENT;
     };
 
+    // A file of the writable store comes first: it is what the program made.
+    let kind = if let Some(slot) = ramfs::find(&key) {
+        if flags & O_DIRECTORY != 0 {
+            return ENOTDIR;
+        }
+        if write && flags & O_TRUNC != 0 {
+            ramfs::truncate(slot);
+        }
+        Kind::Ram(RamHandle {
+            slot,
+            offset: 0,
+            read: mode != O_WRONLY,
+            write,
+            append: flags & O_APPEND != 0,
+        })
+    } else if !write && ramfs::is_directory(&key) {
+        // A directory: of the archive, or a name that a file lives under. The
+        // lookup does not log, which the lookup of a file does on every call.
+        if key.len() > MAX_DIR_PATH {
+            return ENAMETOOLONG;
+        }
+        return open_directory(&key);
+    } else {
+        match super::initramfs::resolve(path) {
+            Ok(Some(entry)) => {
+                if entry.is_directory() {
+                    if write {
+                        return EISDIR;
+                    }
+                    return open_directory(&key);
+                }
+                if write {
+                    return EROFS;
+                }
+                if flags & O_DIRECTORY != 0 {
+                    return ENOTDIR;
+                }
+                if entry.is_regular_file() {
+                    Kind::File(File { entry, offset: 0 })
+                } else if entry.is_character_device() {
+                    match entry.normalized_name() {
+                        Some("dev/console") => Kind::Console(entry.mode()),
+                        Some("dev/null") => Kind::Null(entry.mode()),
+                        _ => return ENODEV,
+                    }
+                } else {
+                    return EINVAL;
+                }
+            }
+            Ok(None) | Err(_) => {
+                if !write && ramfs::is_directory(&key) {
+                    // A directory that only exists because a file lives under it.
+                    return open_directory(&key);
+                }
+                if !(write && flags & O_CREAT != 0) {
+                    return ENOENT;
+                }
+                if flags & O_DIRECTORY != 0 {
+                    return ENOTDIR;
+                }
+                // The directory the file goes in has to exist, as on Linux.
+                if !ramfs::is_directory(ramfs::parent(&key)) {
+                    return ENOENT;
+                }
+                let slot = match ramfs::create(&key) {
+                    Ok(slot) => slot,
+                    Err(error) => return error,
+                };
+                Kind::Ram(RamHandle {
+                    slot,
+                    offset: 0,
+                    read: mode != O_WRONLY,
+                    write: true,
+                    append: flags & O_APPEND != 0,
+                })
+            }
+        }
+    };
+    install_descriptor(kind)
+}
+
+/// Store `kind` in the lowest free descriptor.
+fn install_descriptor(kind: Kind) -> i64 {
     let guard = lock();
     let Some(index) = guard.table.free_from(0) else {
         return EMFILE;
     };
     guard.table.descriptors[index] = Some(kind);
     i64::try_from(index).unwrap_or(i64::MAX)
+}
+
+/// Open the directory named `key` for `getdents64`.
+fn open_directory(key: &[u8]) -> i64 {
+    if key.len() > MAX_DIR_PATH {
+        return ENAMETOOLONG;
+    }
+    let mut prefix = [0u8; MAX_DIR_PATH];
+    prefix[..key.len()].copy_from_slice(key);
+    install_descriptor(Kind::Dir(DirHandle {
+        prefix,
+        length: key.len(),
+        next: 0,
+    }))
+}
+
+/// `getdents64`: write the next entries of a directory into `out` as
+/// `struct linux_dirent64` records (inode, offset of the next record, length of
+/// this one, type, the name and its NUL, padded to eight bytes), `.` and `..`
+/// first. Returns the bytes written, and zero at the end.
+pub fn getdents(descriptor: u64, out: &mut [u8]) -> i64 {
+    let guard = lock();
+    let Ok(index) = usize::try_from(descriptor) else {
+        return EBADF;
+    };
+    let Some(kind) = guard.table.descriptors.get(index).copied().flatten() else {
+        return EBADF;
+    };
+    let Kind::Dir(mut handle) = kind else {
+        return ENOTDIR;
+    };
+    let mut entries: Vec<(Vec<u8>, bool)> = Vec::new();
+    entries.push((b".".to_vec(), true));
+    entries.push((b"..".to_vec(), true));
+    entries.extend(ramfs::children(&handle.prefix[..handle.length]));
+    let mut written = 0;
+    while let Some((name, directory)) = entries.get(handle.next) {
+        let record = (19 + name.len() + 1).next_multiple_of(8);
+        if written + record > out.len() {
+            if written == 0 {
+                return EINVAL;
+            }
+            break;
+        }
+        let at = &mut out[written..written + record];
+        at.fill(0);
+        at[..8].copy_from_slice(&((handle.next as u64) + 2).to_le_bytes());
+        at[8..16].copy_from_slice(&((handle.next as i64) + 1).to_le_bytes());
+        at[16..18].copy_from_slice(&(record as u16).to_le_bytes());
+        at[18] = if *directory { 4 } else { 8 };
+        at[19..19 + name.len()].copy_from_slice(name);
+        written += record;
+        handle.next += 1;
+    }
+    guard.table.descriptors[index] = Some(Kind::Dir(handle));
+    i64::try_from(written).unwrap_or(i64::MAX)
 }
 
 /// `write`: send bytes to the console, discard them for `/dev/null`, or fill the
@@ -236,7 +405,26 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
             i64::try_from(bytes.len()).unwrap_or(i64::MAX)
         }
         Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-        Kind::PipeRead(_) | Kind::File(_) => EBADF,
+        Kind::PipeRead(_) | Kind::File(_) | Kind::Dir(_) => EBADF,
+        Kind::Ram(mut handle) => {
+            if !handle.write {
+                return EBADF;
+            }
+            let at = if handle.append {
+                ramfs::size(handle.slot)
+            } else {
+                handle.offset
+            };
+            match ramfs::write_at(handle.slot, at, bytes) {
+                Ok(count) => {
+                    handle.offset = at + count;
+                    guard.table.descriptors[usize::try_from(descriptor).unwrap_or(0)] =
+                        Some(Kind::Ram(handle));
+                    i64::try_from(count).unwrap_or(i64::MAX)
+                }
+                Err(error) => error,
+            }
+        }
         Kind::Socket(index) => {
             // The socket path polls the card and can wait, so the table lock
             // must be gone before it runs.
@@ -296,6 +484,16 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
     match kind {
         Kind::Console(_) | Kind::Null(_) => 0,
         Kind::PipeWrite(_) => EBADF,
+        Kind::Dir(_) => EISDIR,
+        Kind::Ram(mut handle) => {
+            if !handle.read {
+                return EBADF;
+            }
+            let count = ramfs::read_at(handle.slot, handle.offset, buffer);
+            handle.offset += count;
+            guard.table.descriptors[index] = Some(Kind::Ram(handle));
+            i64::try_from(count).unwrap_or(i64::MAX)
+        }
         Kind::Socket(index) => {
             // The socket path polls the card and can wait, so the table lock
             // must be gone before it runs.
@@ -364,6 +562,21 @@ pub fn seek(descriptor: u64, offset: i64, whence: u64) -> i64 {
     let Some(kind) = guard.table.descriptors.get(index).copied().flatten() else {
         return EBADF;
     };
+    if let Kind::Ram(mut handle) = kind {
+        let base: i128 = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => handle.offset as i128,
+            SEEK_END => ramfs::size(handle.slot) as i128,
+            _ => return EINVAL,
+        };
+        let target = base + i128::from(offset);
+        let Ok(target) = usize::try_from(target) else {
+            return EINVAL;
+        };
+        handle.offset = target;
+        guard.table.descriptors[index] = Some(Kind::Ram(handle));
+        return i64::try_from(target).unwrap_or(i64::MAX);
+    }
     let Kind::File(mut file) = kind else {
         return ESPIPE;
     };
@@ -535,7 +748,12 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
         F_GETFL => {
             let guard = lock();
             match descriptor_kind(&guard.table.descriptors, descriptor) {
-                Some(Kind::Console(_) | Kind::Null(_) | Kind::File(_)) => 0,
+                Some(Kind::Console(_) | Kind::Null(_) | Kind::File(_) | Kind::Dir(_)) => 0,
+                Some(Kind::Ram(handle)) => match (handle.read, handle.write) {
+                    (true, true) => 2,
+                    (false, true) => O_WRONLY as i64,
+                    _ => 0,
+                },
                 Some(Kind::PipeWrite(_)) => O_WRONLY as i64,
                 Some(Kind::PipeRead(_)) => 0,
                 Some(Kind::Socket(_)) => 2,
@@ -556,6 +774,8 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         Kind::Console(mode) | Kind::Null(mode) => (mode, 0),
         Kind::PipeRead(_) | Kind::PipeWrite(_) => (S_IFIFO | 0o600, 0),
         Kind::File(file) => (file.entry.mode(), file.entry.data().len() as u64),
+        Kind::Ram(handle) => (S_IFREG | 0o644, ramfs::size(handle.slot) as u64),
+        Kind::Dir(_) => (S_IFDIR | 0o755, 0),
         Kind::Socket(_) => (S_IFSOCK | 0o600, 0),
     };
     Ok(stat_block(mode, 1, size))
@@ -567,6 +787,14 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
 /// execute bit still reports it. A path that climbs above the root or names no
 /// entry reports `ENOENT`, exactly like `openat`.
 pub fn stat_path(path: &[u8]) -> Result<[u8; STAT_SIZE], i64> {
+    if let Ok(key) = ramfs::key(path) {
+        if let Some(slot) = ramfs::find(&key) {
+            return Ok(stat_block(S_IFREG | 0o644, 1, ramfs::size(slot) as u64));
+        }
+        if ramfs::is_directory(&key) {
+            return Ok(stat_block(S_IFDIR | 0o755, 2, 0));
+        }
+    }
     match super::initramfs::resolve(path) {
         Ok(Some(entry)) => Ok(stat_block(entry.mode(), 1, entry.data().len() as u64)),
         Ok(None) | Err(_) => Err(ENOENT),
@@ -596,7 +824,9 @@ pub fn readable(descriptor: u64) -> bool {
         descriptor_kind(&guard.table.descriptors, descriptor)
     };
     match kind {
-        Some(Kind::Console(_) | Kind::Null(_) | Kind::File(_)) => true,
+        Some(Kind::Console(_) | Kind::Null(_) | Kind::File(_) | Kind::Ram(_) | Kind::Dir(_)) => {
+            true
+        }
         Some(Kind::PipeRead(index)) => {
             let guard = lock();
             guard.table.pipes[index].length > 0
@@ -619,7 +849,8 @@ pub fn writable(descriptor: u64) -> bool {
             let guard = lock();
             guard.table.pipes[index].length < PIPE_CAPACITY
         }
-        Some(Kind::PipeRead(_) | Kind::File(_)) => false,
+        Some(Kind::Ram(handle)) => handle.write,
+        Some(Kind::PipeRead(_) | Kind::File(_) | Kind::Dir(_)) => false,
         Some(Kind::Socket(index)) => net::socket_writable(index),
         None => false,
     }

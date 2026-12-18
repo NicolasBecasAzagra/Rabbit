@@ -494,7 +494,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         // the file does not exist, and a program that asks for the metadata
         // of a file that is there would believe it is gone.
         SYS_STATX => ENOSYS,
-        SYS_GETDENTS64 => ENOSYS,
+        SYS_GETDENTS64 => sys_getdents64(argument1, argument2, argument3),
         SYS_POLL => sys_poll(argument1, argument2),
         SYS_IOCTL => sys_ioctl(argument1),
         SYS_FCNTL => fd::fcntl(argument1, argument2, argument3),
@@ -719,6 +719,17 @@ fn sys_read(descriptor: u64, address: u64, length: u64) -> i64 {
         return EFAULT;
     }
     read
+}
+
+/// `getdents64`: the entries of a directory, through a buffer of the kernel.
+fn sys_getdents64(descriptor: u64, address: u64, length: u64) -> i64 {
+    let mut bounce = [0u8; BOUNCE];
+    let count = usize::try_from(length).unwrap_or(usize::MAX).min(BOUNCE);
+    let written = fd::getdents(descriptor, &mut bounce[..count]);
+    if written > 0 && !copy_out(address, &bounce[..written as usize]) {
+        return EFAULT;
+    }
+    written
 }
 
 /// `poll`: report which descriptors are ready.

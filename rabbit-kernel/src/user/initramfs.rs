@@ -90,6 +90,13 @@ pub fn install(initramfs: &Initramfs) {
     }
 }
 
+/// The entries of the installed archive, or none when there is no archive.
+pub fn entries() -> impl Iterator<Item = Entry<'static>> {
+    // SAFETY: as in `resolve`, the cell is written once before user mode.
+    let archive = unsafe { *ARCHIVE.0.get() };
+    archive.into_iter().flat_map(|archive| archive.entries())
+}
+
 /// Resolve an absolute path against the installed archive.
 ///
 /// Returns `Ok(None)` when no archive is installed, which is the boot without

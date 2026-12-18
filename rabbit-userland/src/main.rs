@@ -448,6 +448,47 @@ fn readonly_mapping() -> Result<bool, &'static str> {
     (again == bytes).then_some(true).ok_or("file-changed")
 }
 
+/// A file written, read back, appended to and found in a listing of its
+/// directory, on the writable store of the kernel (issue 15).
+fn ramfs_roundtrip() -> Result<(), &'static str> {
+    use std::io::Write;
+
+    std::fs::write("/ramfs.txt", b"hello ramfs").map_err(|_| "write")?;
+    let back = std::fs::read("/ramfs.txt").map_err(|_| "read")?;
+    (back == b"hello ramfs").then_some(()).ok_or("content")?;
+    // The size through `lseek`: the standard library asks `statx` first, which
+    // the kernel does not have.
+    let size = std::fs::File::open("/ramfs.txt")
+        .and_then(|mut file| std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)))
+        .map_err(|_| "size")?;
+    (size == 11).then_some(()).ok_or("size")?;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open("/ramfs.txt")
+        .map_err(|_| "append")?;
+    file.write_all(b" more").map_err(|_| "append-write")?;
+    drop(file);
+    let again = std::fs::read("/ramfs.txt").map_err(|_| "reread")?;
+    (again == b"hello ramfs more")
+        .then_some(())
+        .ok_or("appended")?;
+    let names: Vec<String> = std::fs::read_dir("/")
+        .map_err(|_| "dir")?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names
+        .iter()
+        .any(|name| name == "ramfs.txt")
+        .then_some(())
+        .ok_or("listing")?;
+    // A file in a directory that does not exist is refused, as on Linux.
+    std::fs::write("/no-such-directory/x", b"x")
+        .is_err()
+        .then_some(())
+        .ok_or("missing-directory")
+}
+
 /// Install the policy encoded in `bytes`.
 fn install(bytes: &[u8]) -> i64 {
     // SAFETY: the call reads `bytes.len()` bytes from a slice that is valid.
@@ -1097,6 +1138,14 @@ fn main() {
         Ok(false) => println!("VM READONLY SKIP no-initramfs"),
         Err(reason) => {
             println!("VM READONLY FAIL {reason}");
+            std::process::exit(1);
+        }
+    }
+
+    match ramfs_roundtrip() {
+        Ok(()) => println!("RAMFS OK"),
+        Err(reason) => {
+            println!("RAMFS FAIL {reason}");
             std::process::exit(1);
         }
     }

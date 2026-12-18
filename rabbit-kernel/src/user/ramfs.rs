@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! A writable file store in memory, next to the read only archive.
+//!
+//! The archive of the initramfs is not touched: it stays the file system of the
+//! boot, and what a program creates lives here, in the kernel heap, under the
+//! same paths. A path is looked up here first, then in the archive. There are no
+//! directories of their own: a directory exists when the archive has one by that
+//! name or when a file lives under it, so a program can create `agent/out.txt`
+//! next to `agent/hello.txt` and `list_dir` shows both.
+//!
+//! The store is small on purpose and says so: [`MAX_FILES`] files of at most
+//! [`MAX_FILE_BYTES`] each, and [`MAX_TOTAL_BYTES`] in all. A write beyond them
+//! answers `EFBIG` or `ENOSPC`. The policy decides who may write where; this
+//! module only keeps the bytes.
+
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+
+use crate::sync::IrqSpinLock;
+
+use super::errno::{EFBIG, EINVAL, ENAMETOOLONG, ENOSPC};
+
+/// Most files the store keeps.
+pub const MAX_FILES: usize = 64;
+/// Largest file.
+pub const MAX_FILE_BYTES: usize = 1 << 20;
+/// Most bytes in all the files.
+pub const MAX_TOTAL_BYTES: usize = 8 << 20;
+/// Longest normalized path.
+pub const MAX_NAME: usize = 255;
+
+/// One file.
+struct RamFile {
+    /// Normalized path, without a leading slash.
+    name: Vec<u8>,
+    /// Contents.
+    data: Vec<u8>,
+}
+
+/// The files, by slot. A removed file leaves `None`, so the slot of the others
+/// does not move.
+struct Store {
+    files: Vec<Option<RamFile>>,
+}
+
+struct Storage(UnsafeCell<Store>);
+
+// SAFETY: every access takes `LOCK` first.
+unsafe impl Sync for Storage {}
+
+static STORE: Storage = Storage(UnsafeCell::new(Store { files: Vec::new() }));
+static LOCK: IrqSpinLock = IrqSpinLock::new("user ramfs");
+
+/// Run `body` on the store with the lock held.
+fn with_store<R>(body: impl FnOnce(&mut Store) -> R) -> R {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held, so this is the only borrow of the cell.
+    body(unsafe { &mut *STORE.0.get() })
+}
+
+/// Reduce `path` to its components joined by `/`: empty components and `.` go,
+/// `..` removes the one before it, and one that climbs above the root is an
+/// error. The result has no leading or trailing slash, and the root is empty.
+pub fn key(path: &[u8]) -> Result<Vec<u8>, i64> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in path.split(|&byte| byte == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                if parts.pop().is_none() {
+                    return Err(EINVAL);
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut joined = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(part);
+    }
+    if joined.len() > MAX_NAME {
+        return Err(ENAMETOOLONG);
+    }
+    Ok(joined)
+}
+
+/// The parent of a key: everything before the last `/`, and empty for a name at
+/// the root.
+pub fn parent(key: &[u8]) -> &[u8] {
+    match key.iter().rposition(|&byte| byte == b'/') {
+        Some(position) => &key[..position],
+        None => &[],
+    }
+}
+
+/// The slot of the file named `key`.
+pub fn find(key: &[u8]) -> Option<usize> {
+    with_store(|store| {
+        store
+            .files
+            .iter()
+            .position(|file| file.as_ref().is_some_and(|file| file.name == key))
+    })
+}
+
+/// Create an empty file named `key` and return its slot. A name that exists is
+/// not created again: the caller looked it up first.
+pub fn create(key: &[u8]) -> Result<usize, i64> {
+    if key.is_empty() {
+        return Err(EINVAL);
+    }
+    with_store(|store| {
+        let file = RamFile {
+            name: key.to_vec(),
+            data: Vec::new(),
+        };
+        if let Some(slot) = store.files.iter().position(Option::is_none) {
+            store.files[slot] = Some(file);
+            return Ok(slot);
+        }
+        if store.files.len() >= MAX_FILES {
+            return Err(ENOSPC);
+        }
+        store.files.push(Some(file));
+        Ok(store.files.len() - 1)
+    })
+}
+
+/// Empty the file in `slot`.
+pub fn truncate(slot: usize) {
+    with_store(|store| {
+        if let Some(Some(file)) = store.files.get_mut(slot) {
+            file.data = Vec::new();
+        }
+    });
+}
+
+/// The length of the file in `slot`.
+pub fn size(slot: usize) -> usize {
+    with_store(|store| match store.files.get(slot) {
+        Some(Some(file)) => file.data.len(),
+        _ => 0,
+    })
+}
+
+/// Copy up to `out.len()` bytes of the file in `slot` from `offset`, and say how
+/// many.
+pub fn read_at(slot: usize, offset: usize, out: &mut [u8]) -> usize {
+    with_store(|store| {
+        let Some(Some(file)) = store.files.get(slot) else {
+            return 0;
+        };
+        let rest = file.data.get(offset..).unwrap_or(&[]);
+        let count = rest.len().min(out.len());
+        out[..count].copy_from_slice(&rest[..count]);
+        count
+    })
+}
+
+/// Write `bytes` at `offset` of the file in `slot`, growing it (the gap, if
+/// `offset` is past the end, reads as zeros). Returns how many bytes were
+/// written, which is all of them or an error.
+pub fn write_at(slot: usize, offset: usize, bytes: &[u8]) -> Result<usize, i64> {
+    with_store(|store| {
+        let total: usize = store
+            .files
+            .iter()
+            .flatten()
+            .map(|file| file.data.len())
+            .sum();
+        let Some(Some(file)) = store.files.get_mut(slot) else {
+            return Err(EINVAL);
+        };
+        let end = offset.checked_add(bytes.len()).ok_or(EFBIG)?;
+        if end > MAX_FILE_BYTES {
+            return Err(EFBIG);
+        }
+        let growth = end.saturating_sub(file.data.len());
+        if total + growth > MAX_TOTAL_BYTES {
+            return Err(ENOSPC);
+        }
+        if end > file.data.len() {
+            file.data.resize(end, 0);
+        }
+        file.data[offset..end].copy_from_slice(bytes);
+        Ok(bytes.len())
+    })
+}
+
+/// The names of the files, for a directory listing: each normalized path.
+pub fn names() -> Vec<Vec<u8>> {
+    with_store(|store| {
+        store
+            .files
+            .iter()
+            .flatten()
+            .map(|file| file.name.clone())
+            .collect()
+    })
+}
+
+/// The entries that are directly under the directory `prefix` (a key; empty for
+/// the root), from the archive and from the store, each with whether it is a
+/// directory. A name appears once.
+pub fn children(prefix: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let mut found: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut consider = |name: &[u8], is_directory: bool| {
+        let rest = if prefix.is_empty() {
+            name
+        } else {
+            match name
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(b"/"))
+            {
+                Some(rest) => rest,
+                None => return,
+            }
+        };
+        if rest.is_empty() {
+            return;
+        }
+        let (component, deeper) = match rest.iter().position(|&byte| byte == b'/') {
+            Some(position) => (&rest[..position], true),
+            None => (rest, false),
+        };
+        let directory = deeper || is_directory;
+        match found.iter_mut().find(|(known, _)| known == component) {
+            Some(entry) => entry.1 |= directory,
+            None => found.push((component.to_vec(), directory)),
+        }
+    };
+    for entry in super::initramfs::entries() {
+        let Some(name) = entry.normalized_name() else {
+            continue;
+        };
+        let name = name.trim_end_matches('/');
+        if name.is_empty() || name == "." {
+            continue;
+        }
+        consider(name.as_bytes(), entry.is_directory());
+    }
+    for name in names() {
+        consider(&name, false);
+    }
+    found
+}
+
+/// Whether `key` names a directory: the root, a directory of the archive, or a
+/// name that some file lives under.
+pub fn is_directory(key: &[u8]) -> bool {
+    if key.is_empty() {
+        return true;
+    }
+    for entry in super::initramfs::entries() {
+        let Some(name) = entry.normalized_name() else {
+            continue;
+        };
+        let name = name.trim_end_matches('/').as_bytes();
+        if name == key && entry.is_directory() {
+            return true;
+        }
+        if name
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with(b"/"))
+        {
+            return true;
+        }
+    }
+    names().iter().any(|name| {
+        name.strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with(b"/"))
+    })
+}
