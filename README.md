@@ -30,7 +30,7 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | runs Linux binaries | yes, in virtual machines (QEMU and KVM) |
 | runs an agent that finishes a task | yes, on one task and one host |
 | limits what the tools may do | yes: which files are read and which addresses are reached |
-| faster than llama.cpp on Linux (the target of step 1: 5% to 10% faster) | **writing, yes on one small model** (1.37x); **reading a prompt, 1.035x: faster, but short of the 1.05x floor**. The kernel is not the cause |
+| faster than llama.cpp on Linux (the target of step 1: 5% to 10% faster) | **writing, yes on one small model** (1.37x); **reading a prompt, yes** (1.11x; the target is met on this model and host, one thread). The kernel is not the cause |
 | physical machine, accelerator | no |
 
 ## Models it has run
