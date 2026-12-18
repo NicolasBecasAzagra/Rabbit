@@ -14,6 +14,7 @@
 //! MATVEC softmax shapes=<n> bit_exact=<true|false>
 //! MATVEC rope shapes=<n> bit_exact=<true|false>
 //! MATVEC fattn shapes=<n> bit_exact=<true|false>
+//! MATVEC expf shapes=<n> bit_exact=<true|false>
 //! MATVEC q4 path=<name> shapes=<n> bit_exact=<true|false>
 //! ```
 //!
@@ -429,6 +430,38 @@ fn check_rope() -> (usize, bool) {
                     .all(|(a, b)| a.to_bits() == b.to_bits());
             }
         }
+    }
+    (shapes, exact)
+}
+
+/// The exponential of glibc four at a time against one at a time, for arguments
+/// in and out of the range of the polynomial. The number of lengths and whether
+/// the bits were equal.
+fn check_expf() -> (usize, bool) {
+    use rabbit_infer::glibc::{expf, expf_in_place};
+    let mut stream = Stream(0x00c0_ffee_f00d_000a);
+    let mut shapes = 0;
+    let mut exact = true;
+    for length in [1usize, 3, 4, 5, 8, 63, 64, 257, 1000] {
+        let mut values: Vec<f32> = input(&mut stream, length, false)
+            .iter()
+            .enumerate()
+            .map(|(index, value)| match index % 11 {
+                0 => -value * 30.0,
+                1 => value * 40.0,
+                2 => -value * 3.0,
+                3 => f32::NEG_INFINITY,
+                4 => -value * 120.0,
+                _ => -value,
+            })
+            .collect();
+        let expected: Vec<f32> = values.iter().map(|value| expf(*value)).collect();
+        expf_in_place(&mut values);
+        shapes += 1;
+        exact &= values
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
     }
     (shapes, exact)
 }
@@ -958,6 +991,9 @@ fn main() {
     all &= exact;
     let (shapes, exact) = check_fattn();
     println!("MATVEC fattn shapes={shapes} bit_exact={exact}");
+    all &= exact;
+    let (shapes, exact) = check_expf();
+    println!("MATVEC expf shapes={shapes} bit_exact={exact}");
     all &= exact;
     #[cfg(target_os = "linux")]
     {
