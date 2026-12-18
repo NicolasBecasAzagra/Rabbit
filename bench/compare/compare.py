@@ -10,7 +10,7 @@ touches every configuration alike.
 Usage: bench/compare/compare.py --rabbit KERNEL --rabbit-elf ELF \
     --mainline IMAGE --llama ELF --model-dir DIR --out DIR [--accel kvm|tcg]
 
-DIR of --model-dir holds model.gguf and vocab.json.
+DIR of --model-dir holds model.gguf and vocab.json (and tokenizer_config.json for a Qwen3).
 
 What the columns mean:
   load_ms      program start to the start of the timed decode, the pin of the
@@ -342,11 +342,15 @@ def main(argv: list[str]) -> int:
     llama_cpio = args.out / "llama.cpio"
     for name, kernel, threads in configs:
         if kernel == "rabbit":
-            build_initramfs(rabbit_cpios[name], args.rabbit_elf, {
+            files = {
                 "model.gguf": model,
                 "vocab.json": args.model_dir / "vocab.json",
                 "config.json": rabbit_config(prompt, args.tokens, threads),
-            })
+            }
+            # A Qwen3 adds the tokens of its tokenizer_config.json to the vocabulary.
+            if (args.model_dir / "tokenizer_config.json").exists():
+                files["tokenizer_config.json"] = args.model_dir / "tokenizer_config.json"
+            build_initramfs(rabbit_cpios[name], args.rabbit_elf, files)
     build_initramfs(llama_cpio, args.llama, {
         "model.gguf": model,
         "bench.conf": "\n".join(["/model.gguf", str(args.tokens), *map(str, prompt)]) + "\n",

@@ -720,7 +720,10 @@ impl<'a> Model<'a> {
         let kv_heads = config.num_key_value_heads;
         let ffn = config.intermediate_size;
         let vocab = config.vocab_size;
-        let head_dim = hidden / q_heads;
+        let head_dim = config.head_dim();
+        let q_width = q_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| Error::new("model: query width overflow"))?;
         let kv_dim = kv_heads
             .checked_mul(head_dim)
             .ok_or_else(|| Error::new("model: key value width overflow"))?;
@@ -761,10 +764,10 @@ impl<'a> Model<'a> {
                 head_dim,
             )?;
 
-            require_matrix(&q_proj, hidden, hidden, "q_proj")?;
+            require_matrix(&q_proj, q_width, hidden, "q_proj")?;
             require_matrix(&k_proj, kv_dim, hidden, "k_proj")?;
             require_matrix(&v_proj, kv_dim, hidden, "v_proj")?;
-            require_matrix(&o_proj, hidden, hidden, "o_proj")?;
+            require_matrix(&o_proj, hidden, q_width, "o_proj")?;
             require_matrix(&gate_proj, ffn, hidden, "gate_proj")?;
             require_matrix(&up_proj, ffn, hidden, "up_proj")?;
             require_matrix(&down_proj, hidden, ffn, "down_proj")?;

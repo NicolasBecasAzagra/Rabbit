@@ -170,11 +170,25 @@
 use core::fmt;
 use std::collections::HashSet;
 
-use crate::config::{Config, Field};
+use crate::config::{Architecture, Config, Field};
 use crate::gguf::{Gguf, GgufError, TensorKind, Value};
 
-/// The architecture this module reads, `MODEL_ARCH.LLAMA` of `constants.py`.
+/// The architecture this module reads first, `MODEL_ARCH.LLAMA` of `constants.py`.
+/// Its keys are written with this prefix in this module; those of another
+/// architecture are the same names under the prefix of that architecture.
 pub const ARCHITECTURE: &str = "llama";
+
+/// `MODEL_ARCH.QWEN3`: the layout of [`ARCHITECTURE`] with an RMSNorm over every
+/// query and key head (`attn_q_norm`, `attn_k_norm`), RoPE of the two halves
+/// (the converter does not permute its matrices) and the same metadata keys under
+/// `qwen3.`.
+pub const ARCHITECTURE_QWEN3: &str = "qwen3";
+
+/// A key of this module, which is written for `llama`, under the prefix of
+/// `architecture`.
+fn rekey(architecture: &str, key: &str) -> String {
+    format!("{architecture}.{}", &key[ARCHITECTURE_PREFIX.len()..])
+}
 
 const KEY_ARCHITECTURE: &str = "general.architecture";
 const KEY_BLOCK_COUNT: &str = "llama.block_count";
@@ -285,7 +299,7 @@ impl fmt::Display for GgufModelError {
             Self::Container(error) => write!(formatter, "gguf: {error}"),
             Self::UnsupportedArchitecture(name) => write!(
                 formatter,
-                "gguf: unsupported architecture `{name}`, only `{ARCHITECTURE}` is read"
+                "gguf: unsupported architecture `{name}`, only `{ARCHITECTURE}` and `{ARCHITECTURE_QWEN3}` are read"
             ),
             Self::MissingKey(key) => write!(formatter, "gguf: missing metadata key `{key}`"),
             Self::WrongType { key, expected } => {
@@ -427,14 +441,18 @@ fn key_error(error: GgufError) -> GgufModelError {
 /// same as absent, and any other key under the prefix (a linear factor, YaRN, an
 /// original context length) changes the angles of the rotation, which this
 /// runtime does not.
-fn check_rope_scaling(gguf: &Gguf<'_>) -> Result<(), GgufModelError> {
+fn check_rope_scaling(gguf: &Gguf<'_>, architecture: &str) -> Result<(), GgufModelError> {
+    let prefix = rekey(architecture, ROPE_SCALING_PREFIX);
+    let linear = rekey(architecture, KEY_ROPE_SCALE_LINEAR);
+    let scaling_type = rekey(architecture, KEY_ROPE_SCALING_TYPE);
+    let scaling_factor = rekey(architecture, KEY_ROPE_SCALING_FACTOR);
     for (key, value) in gguf.metadata() {
-        if !key.starts_with(ROPE_SCALING_PREFIX) && *key != KEY_ROPE_SCALE_LINEAR {
+        if !key.starts_with(&prefix) && *key != linear {
             continue;
         }
-        let neutral = match (*key, value) {
-            (KEY_ROPE_SCALING_TYPE, Value::Str("none")) => true,
-            (KEY_ROPE_SCALING_FACTOR | KEY_ROPE_SCALE_LINEAR, Value::F32(factor)) => *factor == 1.0,
+        let neutral = match value {
+            Value::Str("none") => *key == scaling_type,
+            Value::F32(factor) => (*key == scaling_factor || *key == linear) && *factor == 1.0,
             _ => false,
         };
         if !neutral {
@@ -450,13 +468,18 @@ fn check_rope_scaling(gguf: &Gguf<'_>) -> Result<(), GgufModelError> {
 /// a `llama.*` key off [`ACCEPTED_KEYS`] and the keys of [`REFUSED_PREFIXES`].
 /// The RoPE scaling keys are answered by [`check_rope_scaling`], which runs
 /// first and lets only the neutral ones through.
-fn check_metadata(gguf: &Gguf<'_>) -> Result<(), GgufModelError> {
+fn check_metadata(gguf: &Gguf<'_>, architecture: &str) -> Result<(), GgufModelError> {
+    let prefix = format!("{architecture}.");
+    let scaling = rekey(architecture, ROPE_SCALING_PREFIX);
+    let linear = rekey(architecture, KEY_ROPE_SCALE_LINEAR);
     for (key, _) in gguf.metadata() {
-        if key.starts_with(ROPE_SCALING_PREFIX) || *key == KEY_ROPE_SCALE_LINEAR {
+        if key.starts_with(&scaling) || *key == linear {
             continue;
         }
-        let refused = if key.starts_with(ARCHITECTURE_PREFIX) {
-            !ACCEPTED_KEYS.contains(key)
+        let refused = if key.starts_with(&prefix) {
+            !ACCEPTED_KEYS
+                .iter()
+                .any(|accepted| rekey(architecture, accepted) == *key)
         } else {
             REFUSED_PREFIXES
                 .iter()
@@ -482,30 +505,32 @@ struct Expected {
 /// Read the model out of a parsed GGUF file.
 pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
     let architecture = gguf.get_str(KEY_ARCHITECTURE).map_err(key_error)?;
-    if architecture != ARCHITECTURE {
+    if architecture != ARCHITECTURE && architecture != ARCHITECTURE_QWEN3 {
         return Err(GgufModelError::UnsupportedArchitecture(
             architecture.to_string(),
         ));
     }
+    let qwen3 = architecture == ARCHITECTURE_QWEN3;
+    let key = |name: &str| rekey(architecture, name);
 
-    let layers = required_usize(gguf, KEY_BLOCK_COUNT)?;
-    let _context = required_usize(gguf, KEY_CONTEXT_LENGTH)?;
-    let hidden = required_usize(gguf, KEY_EMBEDDING_LENGTH)?;
-    let ffn = required_usize(gguf, KEY_FEED_FORWARD_LENGTH)?;
-    let heads = required_usize(gguf, KEY_HEAD_COUNT)?;
-    let epsilon = gguf.get_f32(KEY_RMS_EPSILON).map_err(key_error)?;
-    let kv_heads = optional_u32(gguf, KEY_HEAD_COUNT_KV)?.map(|count| count as usize);
-    let theta = match gguf.get(KEY_ROPE_FREQ_BASE) {
+    let layers = required_usize(gguf, &key(KEY_BLOCK_COUNT))?;
+    let _context = required_usize(gguf, &key(KEY_CONTEXT_LENGTH))?;
+    let hidden = required_usize(gguf, &key(KEY_EMBEDDING_LENGTH))?;
+    let ffn = required_usize(gguf, &key(KEY_FEED_FORWARD_LENGTH))?;
+    let heads = required_usize(gguf, &key(KEY_HEAD_COUNT))?;
+    let epsilon = gguf.get_f32(&key(KEY_RMS_EPSILON)).map_err(key_error)?;
+    let kv_heads = optional_u32(gguf, &key(KEY_HEAD_COUNT_KV))?.map(|count| count as usize);
+    let theta = match gguf.get(&key(KEY_ROPE_FREQ_BASE)) {
         None => None,
-        Some(_) => Some(gguf.get_f32(KEY_ROPE_FREQ_BASE).map_err(key_error)?),
+        Some(_) => Some(gguf.get_f32(&key(KEY_ROPE_FREQ_BASE)).map_err(key_error)?),
     };
     let eos = optional_u32(gguf, KEY_EOS_TOKEN)?;
-    let rope_dimension = optional_u32(gguf, KEY_ROPE_DIMENSION_COUNT)?;
-    let key_length = optional_u32(gguf, KEY_KEY_LENGTH)?;
-    let vocab_key = optional_u32(gguf, KEY_VOCAB_SIZE)?;
-    let value_length = optional_u32(gguf, KEY_VALUE_LENGTH)?;
-    check_rope_scaling(gguf)?;
-    check_metadata(gguf)?;
+    let rope_dimension = optional_u32(gguf, &key(KEY_ROPE_DIMENSION_COUNT))?;
+    let key_length = optional_u32(gguf, &key(KEY_KEY_LENGTH))?;
+    let vocab_key = optional_u32(gguf, &key(KEY_VOCAB_SIZE))?;
+    let value_length = optional_u32(gguf, &key(KEY_VALUE_LENGTH))?;
+    check_rope_scaling(gguf, architecture)?;
+    check_metadata(gguf, architecture)?;
 
     if gguf.tensor(ROPE_FREQS_TENSOR).is_some() {
         return Err(GgufModelError::UnsupportedRopeFreqs);
@@ -516,23 +541,29 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
             "the embedding length {hidden} is not a multiple of the head count {heads}"
         )));
     }
-    let head_dim = hidden / heads;
-    if !head_dim.is_multiple_of(2) {
+    // A `qwen3` says the width of its heads, which need not be the width over
+    // the heads (Qwen3-0.6B: 16 heads of 128 over 1024); a `llama` is derived.
+    let head_dim = match (qwen3, key_length) {
+        (true, Some(width)) => width as usize,
+        _ => hidden / heads,
+    };
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
         return Err(GgufModelError::BadHeadSize {
-            key: KEY_EMBEDDING_LENGTH.to_string(),
+            key: key(KEY_EMBEDDING_LENGTH),
         });
     }
-    for (key, value) in [
+    for (name, value) in [
         (KEY_ROPE_DIMENSION_COUNT, rope_dimension),
         (KEY_KEY_LENGTH, key_length),
         (KEY_VALUE_LENGTH, value_length),
     ] {
         if value.is_some_and(|value| value as usize != head_dim) {
-            return Err(GgufModelError::BadHeadSize {
-                key: key.to_string(),
-            });
+            return Err(GgufModelError::BadHeadSize { key: key(name) });
         }
     }
+    let q_width = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| GgufModelError::BadConfig("the query width overflows".to_string()))?;
     let kv_count = kv_heads.unwrap_or(heads);
     let kv_dim = kv_count
         .checked_mul(head_dim)
@@ -557,23 +588,28 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
     let h = hidden as u64;
     let f = ffn as u64;
     let kv = kv_dim as u64;
+    let q = q_width;
     let mut expected = vec![Expected {
         gguf: "token_embd.weight".to_string(),
         name: "model.embed_tokens.weight".to_string(),
         dims: vec![h, vocab as u64],
     }];
     for layer in 0..layers {
-        let per_layer: [(&str, &str, Vec<u64>); 9] = [
+        let mut per_layer: Vec<(&str, &str, Vec<u64>)> = vec![
             ("attn_norm", "input_layernorm", vec![h]),
-            ("attn_q", "self_attn.q_proj", vec![h, h]),
+            ("attn_q", "self_attn.q_proj", vec![h, q as u64]),
             ("attn_k", "self_attn.k_proj", vec![h, kv]),
             ("attn_v", "self_attn.v_proj", vec![h, kv]),
-            ("attn_output", "self_attn.o_proj", vec![h, h]),
+            ("attn_output", "self_attn.o_proj", vec![q as u64, h]),
             ("ffn_norm", "post_attention_layernorm", vec![h]),
             ("ffn_gate", "mlp.gate_proj", vec![h, f]),
             ("ffn_up", "mlp.up_proj", vec![h, f]),
             ("ffn_down", "mlp.down_proj", vec![f, h]),
         ];
+        if qwen3 {
+            per_layer.push(("attn_q_norm", "self_attn.q_norm", vec![head_dim as u64]));
+            per_layer.push(("attn_k_norm", "self_attn.k_norm", vec![head_dim as u64]));
+        }
         for (gguf_part, hf_part, dims) in per_layer {
             expected.push(Expected {
                 gguf: format!("blk.{layer}.{gguf_part}.weight"),
@@ -677,7 +713,15 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
     config.vocab_size = vocab;
     config.tie_word_embeddings = tied;
     config.eos_token_id = eos.unwrap_or(0);
-    config.rope_interleaved = true;
+    // The converter permutes the query and key matrices of a `llama` so that its
+    // RoPE pairs neighbours; a `qwen3` is not permuted and rotates the two halves.
+    config.rope_interleaved = !qwen3;
+    if qwen3 {
+        config.architecture = Architecture::Qwen3;
+        if head_dim != hidden / heads {
+            config.head_dim = Some(head_dim);
+        }
+    }
     for field in [
         Field::HiddenSize,
         Field::NumHiddenLayers,
@@ -784,6 +828,139 @@ mod tests {
         );
         assert!(model.tensors.iter().all(|t| t.kind == TensorKind::F32));
         assert_eq!(model.data_offset % 32, 0);
+    }
+
+    /// The synthetic file as a `qwen3`: the keys under `qwen3.` and the two head
+    /// norms of every block.
+    fn qwen3_builder() -> GgufBuilder {
+        let mut file = builder();
+        for (key, value) in file.metadata.iter_mut() {
+            if let Some(rest) = key.strip_prefix("llama.") {
+                *key = format!("qwen3.{rest}");
+            }
+            if key == "general.architecture" {
+                *value = Meta::Str("qwen3".into());
+            }
+        }
+        let head_dim = spec().head_dim() as u64;
+        for layer in 0..spec().layers {
+            for name in ["attn_q_norm", "attn_k_norm"] {
+                file.tensors.push(GgufTensorOut {
+                    name: format!("blk.{layer}.{name}.weight"),
+                    dims: vec![head_dim],
+                    ggml_type: 0,
+                    data: zeros(head_dim as usize * 4),
+                });
+            }
+        }
+        file
+    }
+
+    #[test]
+    fn a_qwen3_binds_the_head_norms_and_rotates_the_two_halves() {
+        let model = load_builder(&qwen3_builder()).unwrap();
+        let config = &model.config;
+        assert_eq!(config.architecture, Architecture::Qwen3);
+        assert!(!config.rope_interleaved);
+        assert_eq!(config.rope_theta, 500_000.0);
+        assert_eq!(model.tensors.len(), 2 + 2 * 11);
+        let by_name = |name: &str| model.tensors.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            by_name("model.layers.1.self_attn.q_norm.weight").gguf_name,
+            "blk.1.attn_q_norm.weight"
+        );
+        assert_eq!(by_name("model.layers.0.self_attn.k_norm.weight").shape, [4]);
+    }
+
+    #[test]
+    fn a_qwen3_may_have_heads_wider_than_the_width_over_the_heads() {
+        // 4 heads of 8 over a width of 16, as Qwen3-0.6B has 16 of 128 over 1024.
+        let mut file = qwen3_builder();
+        file.metadata
+            .push(("qwen3.attention.key_length".into(), Meta::U32(8)));
+        file.metadata
+            .push(("qwen3.attention.value_length".into(), Meta::U32(8)));
+        *file.meta("qwen3.rope.dimension_count").unwrap() = Meta::U32(8);
+        for tensor in file.tensors.iter_mut() {
+            let (dims, bytes) = match tensor.name.rsplit('.').nth(1) {
+                Some("attn_q") => (vec![16u64, 32], 16 * 32 * 4),
+                Some("attn_output") => (vec![32u64, 16], 32 * 16 * 4),
+                Some("attn_q_norm" | "attn_k_norm") => (vec![8u64], 8 * 4),
+                _ => continue,
+            };
+            tensor.dims = dims;
+            tensor.data = zeros(bytes);
+        }
+        // The key and value matrices are 2 heads of 8.
+        for tensor in file.tensors.iter_mut() {
+            if matches!(tensor.name.rsplit('.').nth(1), Some("attn_k" | "attn_v")) {
+                tensor.dims = vec![16, 16];
+                tensor.data = zeros(16 * 16 * 4);
+            }
+        }
+        let model = load_builder(&file).unwrap();
+        assert_eq!(model.config.head_dim(), 8);
+        assert_eq!(model.config.head_dim, Some(8));
+        let by_name = |name: &str| model.tensors.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            by_name("model.layers.0.self_attn.q_proj.weight").shape,
+            [32, 16]
+        );
+        assert_eq!(
+            by_name("model.layers.0.self_attn.o_proj.weight").shape,
+            [16, 32]
+        );
+        assert_eq!(by_name("model.layers.1.self_attn.q_norm.weight").shape, [8]);
+        // A llama does not take the width from the key: it is derived, and a key
+        // that says another is a bad head size.
+        let mut llama = builder();
+        llama
+            .metadata
+            .push(("llama.attention.key_length".into(), Meta::U32(8)));
+        assert!(matches!(
+            load_builder(&llama),
+            Err(GgufModelError::BadHeadSize { .. })
+        ));
+    }
+
+    #[test]
+    fn a_qwen3_without_its_head_norms_or_with_llama_keys_is_refused() {
+        let mut file = qwen3_builder();
+        file.tensors
+            .retain(|tensor| tensor.name != "blk.1.attn_k_norm.weight");
+        assert!(matches!(
+            load_builder(&file),
+            Err(GgufModelError::MissingTensor(name)) if name == "blk.1.attn_k_norm.weight"
+        ));
+        // Head norms in a llama are tensors the decoder does not have.
+        let mut llama = builder();
+        llama.tensors.push(GgufTensorOut {
+            name: "blk.0.attn_q_norm.weight".into(),
+            dims: vec![4],
+            ggml_type: 0,
+            data: zeros(16),
+        });
+        assert!(matches!(
+            load_builder(&llama),
+            Err(GgufModelError::UnexpectedTensor(_))
+        ));
+        // A key of the other prefix is not accepted as one of this architecture.
+        let mut mixed = qwen3_builder();
+        mixed
+            .metadata
+            .push(("llama.attention.key_length".into(), Meta::U32(4)));
+        assert!(
+            load_builder(&mixed).is_ok(),
+            "other prefixes are other keys"
+        );
+        let mut unknown = qwen3_builder();
+        unknown
+            .metadata
+            .push(("qwen3.attention.sliding_window".into(), Meta::U32(4)));
+        assert!(matches!(
+            load_builder(&unknown),
+            Err(GgufModelError::UnsupportedMetadata { .. })
+        ));
     }
 
     #[test]
