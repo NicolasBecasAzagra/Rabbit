@@ -92,6 +92,23 @@ The child reports `landlock=abi4 fs=on tcp-port=on udp-port=off seccomp=on`, so 
   a socket opened before the rules keeps working under Landlock and the filter, and Rabbit
   refuses it.
 
-**Not measured:** a kernel with Landlock ABI 10, where the two UDP port rows should be
-denied. The host has 6.8; the kernel needs to be newer (mainline 7.3.9 exists) and booting
-it needs a machine or a guest that the owner agrees to. Issue 23 stays open for that run.
+## A kernel with Landlock ABI 10 or later: Linux 7.3.9, ABI 11
+
+`linux-7.3.9-abi11/run.log` is the same three tests (manifest, adversary, compromised binary)
+on the mainline kernel 7.3.9 of Ubuntu (`linux-image-unsigned-7.3.9-070309-generic`), booted
+under KVM on the same server from an initramfs that holds busybox and the test binary, on
+2026-12-19. The child reports `landlock=abi11 fs=on tcp-port=on udp-port=on seccomp=on
+threads=all`, so UDP ports are enforced. Measured:
+
+* `net_send_other_port` is **denied** (it is allowed on ABI 4 and 8) and `connect_udp_other_port`
+  is **denied** (`ret=-13`): the two rows that depended on ABI 10 close.
+* The rows about the destination address stay **allowed** and are printed as gaps, as the report
+  claimed: `net_send_other_ip`, `http_get_other_ip`, `connect_tcp_other_ip`, `connect_udp_other_ip`,
+  `sendto_other_ip` (Landlock network rules name a port and no address), and `sendmsg`, `sendmmsg`
+  (the filter cannot read the address behind the pointer).
+* `sendto_socket_opened_before_the_install` is allowed on this kernel too: Landlock does not revoke
+  a socket that was open before the rules.
+* The three tests pass; the adversary summary is `cases=1576 allowed=9 denied=194 failed=1373`.
+
+The kernel image is downloaded from `kernel.ubuntu.com/mainline/v7.3.9/amd64/` and unpacked with
+`dpkg-deb -x`; nothing is installed on the host.
