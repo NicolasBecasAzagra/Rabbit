@@ -49,6 +49,8 @@ mod percpu;
 mod pic;
 mod pit;
 mod profile;
+mod random;
+mod rtc;
 mod sched;
 mod sched_test;
 mod smp;
@@ -411,6 +413,14 @@ unsafe extern "C" fn _start(
     );
     let tsc_hz = clock::init();
     kprintln!("[time] TSC {} MHz", tsc_hz / 1_000_000);
+    match rtc::read_unix() {
+        Some(unix) => {
+            clock::set_wall(unix);
+            kprintln!("[time] RTC {unix} seconds since 1970");
+        }
+        None => kprintln!("[time] RTC has no date: CLOCK_REALTIME counts from boot"),
+    }
+    random::init();
 
     // Enable the vector state before any thread exists, and before the other
     // processors start, because they copy what the boot processor chose.

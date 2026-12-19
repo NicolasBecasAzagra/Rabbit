@@ -41,6 +41,14 @@ prlimit64 302           getcpu 309              getrandom 318          membarrie
 rseq 334
 ```
 
+`getrandom` and `AT_RANDOM` come from a ChaCha20 generator with fast key erasure, seeded by
+`RDSEED` (or `RDRAND`) and re-keyed from `RDRAND` at every request (`random.rs`; the block
+function is checked against RFC 8439 at boot). A processor with neither instruction is
+reported in the log and its numbers are not for cryptography (QEMU's default `qemu64` is one:
+use `-cpu Skylake-Client` or `host`). `clock_gettime(CLOCK_REALTIME)` and `gettimeofday` are
+the time of the RTC at boot plus the time since boot (`rtc.rs`), so a program can check the
+dates of a certificate; the other clocks count from boot.
+
 Not implemented yet, and they return `-ENOSYS`: `readlink` 89, `getdents64`
 217, `statx` 332, `execve` 59, `wait4` 61, and everything that needs sockets
 or a file system.
