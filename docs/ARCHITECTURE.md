@@ -198,6 +198,16 @@ Milestones M0 to M3 are implemented, verified locally and asserted in CI:
   Linux musl target, runs unmodified: the loader learned position independent
   executables and the system call table grew to what `std` needs.
 
+This section is the state at M4b and is kept as history. The milestones since
+then (the agent, the tool policy, HTTPS, the Model Context Protocol over standard
+input and output, UEFI with an initramfs, NVMe) are in the
+[README](../README.md#status) and the five steps are in the
+[roadmap](ROADMAP.md). The kernel modules added by them: `random` (a ChaCha20
+generator seeded by the processor, with a known answer test at boot), `rtc` (the
+wall clock), `fault` (the fix up that turns a faulting copy of user memory into
+`EFAULT`), `user/ramfs` (the writable store in memory), `nvme` and `user/disk`
+(the read only disk, see [BOOT.md](BOOT.md#the-disk)).
+
 The next milestone in that plan was M5: a file system, an initramfs and process
 support, so the kernel can run a distribution init instead of a single
 program. Before the benchmark phase, the frame metadata has to become dynamic so the kernel can
@@ -279,7 +289,7 @@ A cargo workspace with one crate per concern:
 | `rabbit-bootinfo` | Pure parsing of the boot handover structures (PVH `start_info`, memory map). Host-testable, no hardware access. |
 | `rabbit-drivers` | Device drivers: the 16550A UART and the isa-debug-exit device. |
 | `rabbit-uefi` | The UEFI loader, a PE32+ application for `x86_64-unknown-uefi` with its own minimal FFI. It embeds the kernel ELF, builds a PVH `start_info` from the UEFI memory map, leaves boot services and hands over to the PVH entry. Not part of the kernel build; `make uefi` builds it. |
-| `rabbit-kernel` | The `no_std` kernel binary: entry, memory management, scheduler, the PIC, the PIT and the syscall layer. |
+| `rabbit-kernel` | The `no_std` kernel binary: entry, memory management, scheduler, the PIC, the PIT, the syscall layer, the network card, the NVMe disk, the random generator and the clock. |
 | `rabbit-elf` | ELF parser. Pure, host-testable. |
 | `rabbit-mm` | Physical frame allocator (buddy), kernel heap (slab), virtual memory. |
 | `rabbit-sched` | Kernel threads, wait queues, scheduler. |

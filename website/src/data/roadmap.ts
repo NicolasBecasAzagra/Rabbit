@@ -29,10 +29,10 @@ export const roadmapSteps: RoadmapStep[] = [
     question: 'Can it do real work without breaking its rules?',
     proof: 'A task with files and HTTPS finished, and a published set of attacks, all refused.',
     work: [
-      { text: 'Close the gaps of the tool policy', issues: [21, 22, 23, 24, 25] },
-      { text: 'Write and list files', issues: [15] },
-      { text: 'HTTPS', issues: [19] },
-      { text: 'The Model Context Protocol, so existing apps can use its tools (over standard input and output: done; over HTTP: left)', issues: [18] },
+      { text: 'Done: close the gaps of the tool policy (Landlock measured on two ABIs)', issues: [21, 22, 23, 24, 25] },
+      { text: 'Done: write and list files', issues: [15] },
+      { text: 'Done: HTTPS, with the certificate checked', issues: [19] },
+      { text: 'The Model Context Protocol, so existing apps can use its tools (over standard input and output: done; over HTTP: left, it needs the kernel to let a program listen)', issues: [18] },
     ],
   },
   {
@@ -40,10 +40,10 @@ export const roadmapSteps: RoadmapStep[] = [
     question: 'Does it run on hardware?',
     proof: 'A named machine starts from a USB stick and the agent finishes a task on it.',
     work: [
-      { text: 'Start through UEFI, with a screen', issues: [26] },
-      { text: 'Load models from an NVMe disk', issues: [27] },
-      { text: 'Drive that machine’s network card', issues: [60] },
-      { text: 'First start on the machine', issues: [28] },
+      { text: 'Done in QEMU: start through UEFI with an initramfs and a command line (a screen is not required)', issues: [26] },
+      { text: 'Done in QEMU: load models from an NVMe disk (a 1.8 GB model in 2.1 s)', issues: [27] },
+      { text: 'Waits for a machine: drive its network card', issues: [60] },
+      { text: 'Waits for a machine: first start on it', issues: [28] },
     ],
   },
   {
@@ -51,7 +51,7 @@ export const roadmapSteps: RoadmapStep[] = [
     question: 'Can it use the hardware that does most of the work?',
     proof: 'One computation on the device matches the processor, then a model runs on it.',
     work: [
-      { text: 'Decide which one, in writing', issues: [34] },
+      { text: 'Done: decide which one, in writing (not yet: no driver until a machine with a device exists)', issues: [34] },
       { text: 'The first computation on it', issues: [35] },
     ],
   },

@@ -1,8 +1,8 @@
 # Rabbit: a Linux-ABI kernel in Rust, measured against mainline
 
 **Repository**: <https://github.com/NicolasBecasAzagra/Rabbit>
-**Status**: milestones M0 to M4c, M8, M9, E1, E2, E2b, E3a, E3b, E4, E5 and E6 are implemented and
-asserted in CI, and the rig has been run under KVM on a bare metal host (M15).
+**Status**: milestones M0 to M4c, M8, M9, M10 to M20, E1, E2, E2b, E3a, E3b, E4, E5 and E6 are implemented and
+asserted in CI (the list is in the [README](README.md#status); the chapters below cover the measurements up to M15, and the later ones are summarised in [the last chapter before the losses](#results-reading-from-an-nvme-disk)), and the rig has been run under KVM on a bare metal host (M15).
 The measurement below was produced by the rig in this repository, from the raw
 rows in `bench/results/`.
 
@@ -1063,6 +1063,29 @@ RABBIT_REQUIRE_LANDLOCK=1 cargo test --manifest-path rabbit-agent/Cargo.toml \
 The table comes from the raw logs with `python3 bench/policy/build_table.py`,
 and its tests with `python3 -m unittest discover -s bench/policy`.
 
+## Results: reading from an NVMe disk
+
+One server (Ryzen 5 PRO 3600), QEMU with KVM, an emulated NVMe controller backed
+by a file in the page cache of the host. The figures bound the driver and the
+kernel path, not a drive. Data and method: [bench/results/nvme](bench/results/nvme/README.md).
+
+| read of one file into memory | time |
+|---|---|
+| 80 MB, before the fix | 3293 ms |
+| 80 MB, after | 96 ms |
+| 300 MB, after | 330 ms |
+| 800 MB, after | 847 ms (0.94 GB/s) |
+
+Timing it found a loss of the kernel that no earlier test had: `sys_read` checked
+the whole destination buffer on every call and a call returns 2048 bytes at most,
+so reading a large file in one call cost the square of its size (800 MB did not
+finish in 150 s). It now checks what it can fill. The same fix speeds up the files
+of the initramfs. A real 1.8 GB model (SmolLM2-1.7B, Q8_0) loads from the disk in
+2.1 s and answers `The capital of France is Paris.`.
+
+What this does not show: a physical drive, a model larger than memory (the disk
+file is read once, not mapped), more than one command in flight.
+
 ## Losses
 
 - **The thread workload was a loss and then became a win.** With eager
@@ -1175,7 +1198,9 @@ serial log, so the claims in this document are checked on every push.
   memory; a kernel that unpacks fewer bytes per weight, or that keeps the nibbles
   packed longer, is the next step of the vector work.
 - **Real hardware.** The numbers under KVM are one virtualised processor. A
-  physical machine booting Rabbit is the next rung of the roadmap.
+  physical machine booting Rabbit is the next rung of the roadmap; UEFI, an
+  initramfs and an NVMe disk already work in QEMU, and the owner has no machine
+  yet. The [decision on an accelerator](docs/ACCELERATOR.md) waits for one too.
 - **A scheduler with a better tail, and more than one processor.** A server
   that batches requests lives on the latency of the tail. The kernel starts
   more processors since M9, but every dataset published here is one
