@@ -241,7 +241,9 @@ impl Mapping {
             // drive when asked and has no page of it to point a mapping at. The
             // model is read into memory once instead, which is what loading a
             // model from a disk means; the file has to fit in RAM.
-            let mut bytes = Vec::new();
+            let size = usize::try_from(file.metadata()?.len())
+                .map_err(|_| Error::new("mapping: file is too large for this target"))?;
+            let mut bytes = Vec::with_capacity(size);
             file.read_to_end(&mut bytes)?;
             return Ok(Self::from_bytes(bytes));
         }
