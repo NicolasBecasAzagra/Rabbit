@@ -52,6 +52,8 @@
 //! delivering the next frame. A datagram receive still reports a would block
 //! instead of sleeping, exactly as before.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use core::cell::UnsafeCell;
 
 use rabbit_arch::cpu;
@@ -377,9 +379,13 @@ impl Stream {
     /// clock and the local port make it differ between two runs and between
     /// two sockets of one run.
     fn initial_sequence(&self) -> u32 {
+        // The clock keeps two connections of the same ports apart in time; the
+        // secret of the boot (RFC 6528) keeps a host that is not on the path from
+        // guessing the number.
         (pit::ticks() as u32)
             .wrapping_mul(64_000)
-            .wrapping_add(u32::from(self.local_port))
+            .wrapping_add(isn_secret())
+            .wrapping_add(u32::from(self.local_port).wrapping_mul(0x9e37_79b1))
     }
 
     /// Apply the time that passed since the last call to the connection.
@@ -2157,12 +2163,49 @@ fn log_segment(
     }
 }
 
+/// A number that is drawn once per boot and kept: the key of the initial sequence
+/// numbers.
+fn isn_secret() -> u32 {
+    static SECRET: AtomicU32 = AtomicU32::new(0);
+    let known = SECRET.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let mut bytes = [0u8; 4];
+    crate::random::fill(&mut bytes);
+    let drawn = u32::from_le_bytes(bytes) | 1;
+    match SECRET.compare_exchange(0, drawn, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => drawn,
+        Err(other) => other,
+    }
+}
+
 /// Port the kernel should hand to a socket that asked for zero.
+///
+/// The next one after the last one given, starting at a random place (RFC 6056):
+/// the lowest free port again and again would give a server that is still in
+/// TIME_WAIT for the last connection the same four numbers, and it answers a reset.
 fn allocate_port(
     sockets: &[Socket; MAX_SOCKETS],
     streams: &[Option<Stream>; MAX_SOCKETS],
 ) -> Option<u16> {
-    (EPHEMERAL_FIRST..=EPHEMERAL_LAST).find(|&port| !port_taken(sockets, streams, port))
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let span = u32::from(EPHEMERAL_LAST - EPHEMERAL_FIRST) + 1;
+    let mut start = NEXT.load(Ordering::Relaxed);
+    if start == 0 {
+        let mut bytes = [0u8; 4];
+        crate::random::fill(&mut bytes);
+        start = u32::from_le_bytes(bytes) % span + 1;
+    }
+    for step in 0..span {
+        let offset = (start - 1 + step) % span;
+        let port = EPHEMERAL_FIRST + offset as u16;
+        if !port_taken(sockets, streams, port) {
+            NEXT.store(offset + 2, Ordering::Relaxed);
+            return Some(port);
+        }
+    }
+    None
 }
 
 /// `true` when an open socket already owns `port`.
