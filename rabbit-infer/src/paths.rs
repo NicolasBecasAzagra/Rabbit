@@ -188,9 +188,30 @@ fn resolve_from(value: Option<OsString>) -> Result<(Paths, &'static str)> {
             };
             Ok((Paths::under(root), "environment"))
         }
-        None => Ok((Paths::guest(), "guest")),
+        None => {
+            let (paths, source) = pick_guest_root(|path| std::fs::File::open(path).is_ok());
+            Ok((paths, source))
+        }
     }
 }
+
+/// Where a guest run finds the model: the initramfs root when it holds one, and
+/// `/disk` when the root has none and the disk the kernel mounts there does.
+/// When neither has one the root stays the initramfs, so the error names the
+/// files the run has always looked for.
+pub fn pick_guest_root(exists: impl Fn(&str) -> bool) -> (Paths, &'static str) {
+    let has_model = |root: &str| {
+        exists(&format!("{root}model.safetensors")) || exists(&format!("{root}model.gguf"))
+    };
+    if !has_model("/") && has_model(DISK_ROOT) {
+        (Paths::under("/disk".to_string()), "disk")
+    } else {
+        (Paths::guest(), "guest")
+    }
+}
+
+/// The disk mount, with the trailing slash the file names are appended to.
+const DISK_ROOT: &str = "/disk/";
 
 #[cfg(test)]
 mod tests {
@@ -201,6 +222,21 @@ mod tests {
     };
     use crate::matvec::Path;
     use std::ffi::OsString;
+
+    #[test]
+    fn the_model_is_taken_from_the_disk_only_when_the_root_has_none() {
+        use super::pick_guest_root;
+        let on_disk = |path: &str| path == "/disk/model.gguf";
+        let (paths, source) = pick_guest_root(on_disk);
+        assert_eq!(
+            (paths.model.as_str(), source),
+            ("/disk/model.safetensors", "disk")
+        );
+        assert_eq!(paths.gguf, "/disk/model.gguf");
+        let both = |path: &str| path == "/disk/model.gguf" || path == "/model.safetensors";
+        assert_eq!(pick_guest_root(both).1, "guest");
+        assert_eq!(pick_guest_root(|_| false).1, "guest");
+    }
 
     #[test]
     fn the_request_file_sits_at_the_root_like_the_others() {

@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-uefi-nvme run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -244,6 +244,29 @@ infer-gguf-initramfs: infer
 	cp $(INFER_GGUF_MODEL)/model.gguf $(INFER_GGUF_MODEL)/vocab.json \
 		$(INFER_GGUF_MODEL)/config.json $(INFER_GGUF_STAGE)/
 	EXTRA_DIR=$(INFER_GGUF_STAGE) bench/mkinitramfs.sh $(INFER_GGUF_INITRAMFS) $(INFER_ELF)
+
+# The same runtime with the same GGUF model, but the model sits on an NVMe disk
+# and the initramfs carries only the program (issue 27): the runtime finds no
+# model at the root, takes /disk, and reads the file from the drive.
+INFER_DISK_DIR := $(TARGET_DIR)/infer-disk
+
+infer-disk: infer-gguf-initramfs build
+	@rm -rf $(INFER_DISK_DIR) && mkdir -p $(INFER_DISK_DIR)
+	@sh bench/mkdisk.sh $(INFER_DISK_DIR)/disk.img $(INFER_GGUF_STAGE)
+	@TMPDIR=$(INFER_DISK_DIR) sh bench/mkinitramfs.sh $(INFER_DISK_DIR)/initramfs.cpio $(INFER_ELF)
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 1024M \
+		-kernel $(KERNEL) -initrd $(INFER_DISK_DIR)/initramfs.cpio \
+		-drive file=$(INFER_DISK_DIR)/disk.img,if=none,id=nvm,format=raw,readonly=on \
+		-device nvme,serial=rabbit,drive=nvm \
+		-display none -monitor none -no-reboot \
+		-serial file:$(INFER_DISK_DIR)/serial.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(INFER_DISK_DIR)/serial.log; \
+	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
+	grep -q "^INFER root source=disk path=/disk" $(INFER_DISK_DIR)/serial.log || { echo "the model did not come from the disk"; exit 1; }; \
+	grep -q "^INFER model=/disk/model.gguf weights=F32 " $(INFER_DISK_DIR)/serial.log || { echo "no INFER model line"; exit 1; }; \
+	grep -q "^INFER OK" $(INFER_DISK_DIR)/serial.log || { echo "no INFER OK"; exit 1; }; \
+	echo "model read from the NVMe disk"
 
 # The tool calling agent over the runtime, built with the same rust-lld recipe
 # and packed with the same model. The default task reads /vocab.json from the
