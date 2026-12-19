@@ -263,14 +263,11 @@ impl<'a> Archive<'a> {
                 found: self.bytes.len(),
             })?;
 
-        let magic = header.get(0..6).ok_or(ParseError::BadMagic { offset })?;
-        if magic != MAGIC_NEWC && magic != MAGIC_CRC {
-            return Err(ParseError::BadMagic { offset });
-        }
-
-        let mode = number(header, 14, offset)?;
-        let file_size = number(header, 54, offset)?;
-        let name_size = number(header, 94, offset)?;
+        let Header {
+            mode,
+            file_size,
+            name_size,
+        } = parse_header(header, offset)?;
 
         let name_start = header_end;
         let name_end = name_start
@@ -386,6 +383,50 @@ fn entry_components<'a>(entry: &Entry<'a>) -> Option<Components<'a>> {
     Some(components)
 }
 
+/// The fields of one `newc` header that a reader needs to walk an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    /// File type and permission bits.
+    pub mode: u32,
+    /// Bytes of data after the name.
+    pub file_size: u32,
+    /// Bytes of the name, the terminating zero included.
+    pub name_size: u32,
+}
+
+/// Parse the fixed header of one entry.
+///
+/// `header` holds at least [`HEADER_SIZE`] bytes; `offset` is where the entry
+/// starts and only serves the error report. A reader that cannot hold the
+/// archive in memory (a block device) reads the header, then the name, and
+/// skips the data with [`next_entry`].
+pub fn parse_header(header: &[u8], offset: usize) -> Result<Header, ParseError> {
+    let header = header
+        .get(..HEADER_SIZE)
+        .ok_or(ParseError::Truncated { offset })?;
+    let magic = &header[0..6];
+    if magic != MAGIC_NEWC && magic != MAGIC_CRC {
+        return Err(ParseError::BadMagic { offset });
+    }
+    Ok(Header {
+        mode: number(header, 14, offset)?,
+        file_size: number(header, 54, offset)?,
+        name_size: number(header, 94, offset)?,
+    })
+}
+
+/// Offsets of the data and of the next entry for an entry at `offset`.
+///
+/// Returns `(data_start, next)`. `None` when an offset does not fit.
+pub fn next_entry(offset: u64, header: &Header) -> Option<(u64, u64)> {
+    let name_end = offset
+        .checked_add(HEADER_SIZE as u64)?
+        .checked_add(u64::from(header.name_size))?;
+    let data_start = name_end.checked_add(3)? & !3;
+    let data_end = data_start.checked_add(u64::from(header.file_size))?;
+    Some((data_start, data_end.checked_add(3)? & !3))
+}
+
 /// Read one eight digit hexadecimal number from `header`.
 ///
 /// `at` is the offset inside the fixed header; `entry_offset` only serves the
@@ -421,6 +462,52 @@ const fn align4(value: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_header_walks_without_the_whole_archive() {
+        let mut bytes = std::vec::Vec::new();
+        let name = b"a.txt\0";
+        bytes.extend_from_slice(b"070701");
+        for (index, value) in [
+            0u32,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            5,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32,
+            0,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let _ = index;
+            bytes.extend_from_slice(std::format!("{value:08x}").as_bytes());
+        }
+        let header = parse_header(&bytes, 0).unwrap();
+        assert_eq!(header.mode, 0o100644);
+        assert_eq!(header.file_size, 5);
+        assert_eq!(header.name_size, 6);
+        // 110 + 6 = 116, already aligned; 5 bytes of data end at 121, so the next
+        // entry starts at 124.
+        assert_eq!(next_entry(0, &header), Some((116, 124)));
+        assert_eq!(next_entry(2, &header), Some((120, 128)));
+    }
+
+    #[test]
+    fn a_header_with_a_bad_magic_is_refused() {
+        let bytes = [b'x'; HEADER_SIZE];
+        assert_eq!(
+            parse_header(&bytes, 7),
+            Err(ParseError::BadMagic { offset: 7 })
+        );
+        assert!(parse_header(&bytes[..10], 7).is_err());
+    }
+
     /// The archive of the agent has to resolve the files the runtime opens.
     #[test]
     fn the_agent_archive_resolves_its_files() {

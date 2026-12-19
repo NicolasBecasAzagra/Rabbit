@@ -28,6 +28,7 @@
 //! threads; once they have all stopped, thread 0 returns to the kernel frame
 //! saved by the assembly entry and [`run`] reports the exit status.
 
+mod disk;
 mod errno;
 mod fd;
 pub(crate) mod futex;

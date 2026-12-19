@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-uefi-user run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -646,6 +646,32 @@ run-uefi-user: build
 	[ $$status -eq 0 ] || exit $$status; \
 	grep -q 'ARGS OK one two' $(UEFI_USER_DIR)/out.log || { echo "no ARGS OK one two line"; exit 1; }; \
 	grep -q 'USER OK' $(UEFI_USER_DIR)/out.log || { echo "no USER OK line"; exit 1; }
+
+# The user program with a disk behind it: the same initramfs, plus an NVMe
+# controller whose namespace holds a cpio archive that the kernel mounts at
+# /disk (issue 27). The file is random, so a read that returns anything but its
+# bytes cannot match the hash that is computed here with another tool.
+NVME_DIR := $(TARGET_DIR)/nvme
+
+run-nvme: build
+	@rm -rf $(NVME_DIR) && mkdir -p $(NVME_DIR)/tree
+	@head -c 3000000 /dev/urandom > $(NVME_DIR)/tree/known.bin
+	@sh bench/mkdisk.sh $(NVME_DIR)/disk.img $(NVME_DIR)/tree
+	@TMPDIR=$(NVME_DIR) sh bench/mkinitramfs.sh $(NVME_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(QEMU) -M q35 -cpu Skylake-Client -m $(or $(QEMU_MEM),512M) \
+		-kernel $(KERNEL) -initrd $(NVME_DIR)/initramfs.cpio \
+		-append "-- one two" \
+		-drive file=$(NVME_DIR)/disk.img,if=none,id=nvm,format=raw,readonly=on \
+		-device nvme,serial=rabbit,drive=nvm$(NVME_FLAGS) \
+		-display none -monitor none -no-reboot \
+		-serial file:$(NVME_DIR)/serial.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(NVME_DIR)/serial.log; \
+	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
+	want=$$(python3 bench/fnv.py $(NVME_DIR)/tree/known.bin); \
+	grep -q "DISK OK bytes=3000000 fnv=$$want" $(NVME_DIR)/serial.log || \
+		{ echo "no DISK OK line with fnv=$$want"; exit 1; }; \
+	echo "disk OK: 3000000 bytes read through NVMe with hash $$want"
 
 # The multiprocessor boot. The kernel finds the processors in the ACPI table
 # and starts them, so this is the only way to exercise that path.

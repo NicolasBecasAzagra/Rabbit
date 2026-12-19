@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The disk as a read only file system, mounted at `/disk`.
+//!
+//! The format on the disk is the one of the initramfs: a `newc` `cpio` archive
+//! that starts at byte zero of the first namespace. Using the same format
+//! means one tool builds both, and the parser of `rabbit_initramfs` is the one
+//! that reads the headers. The difference is where the bytes live: the
+//! initramfs is in RAM, while the disk can be larger than RAM, so nothing is
+//! copied here. A lookup walks the headers with small reads, one per entry,
+//! and skips the data; a read of an open file goes to the driver at the
+//! offset of the data.
+//!
+//! There is no write path: opening a file for writing reports `EROFS`, as the
+//! initramfs does. The mount has no directories to list: a name is a path in
+//! the archive and `/disk` itself is not a directory a program can open.
+
+use rabbit_initramfs::{next_entry, parse_header, HEADER_SIZE, TRAILER_NAME};
+
+use crate::nvme;
+
+/// The mount point.
+pub const MOUNT: &[u8] = b"/disk";
+
+/// Longest name the walk compares; a longer name never matches.
+const NAME_LIMIT: usize = 256;
+
+/// Entries the walk visits before it gives up, so a damaged archive ends.
+const ENTRY_LIMIT: usize = 1 << 20;
+
+/// File type bits of `mode`.
+const S_IFMT: u32 = 0o170000;
+/// Regular file.
+const S_IFREG: u32 = 0o100000;
+
+/// A file found on the disk.
+#[derive(Clone, Copy)]
+pub struct DiskFile {
+    /// Byte of the disk where the data starts.
+    pub start: u64,
+    /// Length of the file.
+    pub size: u64,
+    /// File type and permission bits.
+    pub mode: u32,
+}
+
+/// Why a path did not resolve to a file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lookup {
+    /// The path is not under the mount point.
+    NotMounted,
+    /// There is no disk, or the archive does not name this file.
+    Missing,
+    /// The path climbs above the mount point.
+    Escapes,
+    /// The disk failed while it was read.
+    Io,
+}
+
+/// The part of `path` after the mount point, when it is under it.
+fn relative(path: &[u8]) -> Option<&[u8]> {
+    let rest = path.strip_prefix(MOUNT)?;
+    if rest.is_empty() || rest[0] == b'/' {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// `true` when `path` is the mount point or something under it.
+pub fn is_mounted_path(path: &[u8]) -> bool {
+    relative(path).is_some()
+}
+
+/// Components of a path with the empty ones and `.` dropped, or `None` when a
+/// `..` would climb out.
+fn same_name(wanted: &[u8], found: &[u8]) -> bool {
+    let mut left = wanted
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty() && *part != b".");
+    let mut right = found
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty() && *part != b".");
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
+/// `true` when a path has a `..` component.
+fn climbs(path: &[u8]) -> bool {
+    path.split(|byte| *byte == b'/').any(|part| part == b"..")
+}
+
+/// Find the regular file `path` names on the disk.
+pub fn lookup(path: &[u8]) -> Result<DiskFile, Lookup> {
+    let Some(wanted) = relative(path) else {
+        return Err(Lookup::NotMounted);
+    };
+    if climbs(wanted) {
+        return Err(Lookup::Escapes);
+    }
+    if nvme::capacity().is_none() {
+        return Err(Lookup::Missing);
+    }
+    let mut offset = 0u64;
+    for _ in 0..ENTRY_LIMIT {
+        let mut fixed = [0u8; HEADER_SIZE];
+        nvme::read(offset, &mut fixed).map_err(|_| Lookup::Io)?;
+        let Ok(header) = parse_header(&fixed, offset as usize) else {
+            return Err(Lookup::Missing);
+        };
+        let Some((data_start, next)) = next_entry(offset, &header) else {
+            return Err(Lookup::Missing);
+        };
+        let name_size = header.name_size as usize;
+        if name_size == 0 {
+            return Err(Lookup::Missing);
+        }
+        if name_size <= NAME_LIMIT {
+            let mut name = [0u8; NAME_LIMIT];
+            nvme::read(offset + HEADER_SIZE as u64, &mut name[..name_size])
+                .map_err(|_| Lookup::Io)?;
+            let name = &name[..name_size - 1];
+            if name == TRAILER_NAME {
+                return Err(Lookup::Missing);
+            }
+            if header.mode & S_IFMT == S_IFREG && same_name(wanted, name) {
+                return Ok(DiskFile {
+                    start: data_start,
+                    size: u64::from(header.file_size),
+                    mode: header.mode,
+                });
+            }
+        }
+        offset = next;
+    }
+    Err(Lookup::Missing)
+}
+
+/// Read from `file` at `offset` into `out`. Returns the bytes read, which is
+/// zero at the end of the file.
+pub fn read_at(file: &DiskFile, offset: u64, out: &mut [u8]) -> Result<usize, Lookup> {
+    if offset >= file.size {
+        return Ok(0);
+    }
+    let count = out.len().min((file.size - offset) as usize);
+    nvme::read(file.start + offset, &mut out[..count]).map_err(|_| Lookup::Io)?;
+    Ok(count)
+}

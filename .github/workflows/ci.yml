@@ -607,6 +607,17 @@ jobs:
           grep -qF "USER OK exit=0" uefi-user-clean.log
           grep -qF "boot OK through UEFI (QEMU exit status 33)" uefi-user-clean.log
 
+      - name: Read a file from an NVMe disk
+        run: |
+          # A controller of QEMU holds a cpio archive with a random file of 3 MB
+          # (issue 27). The kernel mounts it at /disk; the user program reads the
+          # file and prints its hash, which the target compares with the one of
+          # python. It runs with 512 and with 4096 byte blocks.
+          make run-nvme | tee nvme.log
+          grep -qF "[nvme] disk: 6144 blocks of 512 bytes" nvme.log
+          make run-nvme NVME_FLAGS=,logical_block_size=4096,physical_block_size=4096 | tee nvme4k.log
+          grep -qF "[nvme] disk: 768 blocks of 4096 bytes" nvme4k.log
+
       - name: Same tokens on every code path
         timeout-minutes: 20
         run: |

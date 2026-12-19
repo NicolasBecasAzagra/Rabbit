@@ -44,6 +44,7 @@ mod ioapic;
 mod lapic;
 mod memory;
 mod net;
+mod nvme;
 mod pci;
 mod percpu;
 mod pic;
@@ -384,6 +385,10 @@ unsafe extern "C" fn _start(
     // interrupt, so the bus is enumerated before the interrupt controller is
     // reprogrammed.
     pci::enumerate();
+
+    // The disk is polled like the network card, so it comes up before the
+    // interrupt controller too. A machine without one boots as before.
+    nvme::init();
 
     // Take the network card when the machine carries one. The legacy window
     // is polled, so this stays before the interrupt controller is programmed

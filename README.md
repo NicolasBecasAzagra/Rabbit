@@ -308,6 +308,17 @@ way, and the CI checks its arguments and the exit status). It needs `0x100000`
 and the page at `0x8000` to be free, writes only to COM1 and has no
 framebuffer, so no physical machine has booted it.
 
+A disk is read through NVMe ([#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27)):
+`rabbit-kernel/src/nvme.rs` brings up one controller (admin queue and one I/O
+queue pair, polled) and reads the first namespace; `user/disk.rs` mounts it at
+`/disk` read only. The format is a `cpio` archive, the one of the initramfs, so
+the same parser reads it and nothing is copied into RAM: a read goes to the
+drive at the offset of the file. `make run-nvme` boots QEMU with such a disk,
+and the program reads a random 3 MB file and prints its hash, which the target
+compares with the one of Python. It does not implement namespaces beyond the
+first, power states, the write path, interrupts or metadata, and it has only
+run on QEMU's emulated controller.
+
 ## How this was built
 
 Rabbit was written with the assistance of an AI agent, and this is stated
