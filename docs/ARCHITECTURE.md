@@ -607,3 +607,20 @@ paths are:
 
 Credibility comes from green CI, a documented syscall table versioned against
 Linux, small reviewable commits, and code that reads like a person wrote it.
+
+
+## HTTPS
+
+TLS is in the program, not in the kernel (issue 19): a fix of the protocol is a new agent and
+not a new kernel, and the kernel's part is small and checked on its own: random numbers that can
+hold keys (`random.rs`), a clock with a date (`rtc.rs`), `writev`, and TCP ports and sequence
+numbers that an outsider cannot guess. `tls.rs` of the agent uses `rustls` with the Graviola
+provider (assembly proven correct by s2n-bignum, no C compiler). The `http_get` tool takes
+`https://` addresses; the chain of the server up to a root, the dates against `CLOCK_REALTIME`, the
+signature of the handshake and the name (a DNS name or an IP address that the certificate lists) are
+checked, and a failure is the tool result `error tls <reason>`. The roots are those of the Mozilla
+store, or, when `/ca.pem` is in the initramfs or `RABBIT_CA_FILE` names a file, only the roots of that
+file (read before the policy is installed; a named file that cannot be read is an error and not a
+fall back to the whole web). The processor needs `aes`, `ssse3`, `avx`, `avx2`, `adx`, `bmi2` and
+`pclmulqdq`. The numbers are in `bench/results/https/`. Not done: client certificates, revocation
+checks (OCSP, CRL), a store of roots that can change, and session resumption.
