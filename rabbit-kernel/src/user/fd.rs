@@ -38,8 +38,8 @@ use crate::net;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
-    EAGAIN, EBADF, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOSYS, ENOTDIR, ENOTSOCK,
-    ENOTTY, EOPNOTSUPP, EPERM, EROFS, ESPIPE,
+    EAGAIN, EBADF, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOSYS, ENOTDIR,
+    ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EROFS, ESPIPE,
 };
 use super::ramfs;
 
@@ -113,6 +113,15 @@ struct File {
     offset: usize,
 }
 
+/// One open file of the disk ([`super::disk`]).
+#[derive(Clone, Copy)]
+struct DiskHandle {
+    /// Where the data is and how long it is.
+    file: super::disk::DiskFile,
+    /// Offset of the next byte `read` returns.
+    offset: u64,
+}
+
 /// One open file of the writable store ([`ramfs`]).
 #[derive(Clone, Copy)]
 struct RamHandle {
@@ -156,6 +165,8 @@ enum Kind {
     PipeWrite(usize),
     /// One file of the initramfs archive.
     File(File),
+    /// One file of the disk, mounted at `/disk` and read only.
+    Disk(DiskHandle),
     /// A socket, named by its slot in [`crate::net`]. The kind of the socket
     /// (datagram or stream) is the business of that module.
     Socket(usize),
@@ -236,6 +247,9 @@ fn lock() -> Guard<'static> {
 pub fn open(path: &[u8], flags: u64) -> i64 {
     let mode = flags & O_ACCMODE;
     let write = mode != 0;
+    if super::disk::is_mounted_path(path) {
+        return open_disk(path, write, flags);
+    }
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
@@ -319,6 +333,25 @@ pub fn open(path: &[u8], flags: u64) -> i64 {
         }
     };
     install_descriptor(kind)
+}
+
+/// Open a file of the disk. The mount is read only, so a request to write
+/// reports `EROFS`, whether the file exists or not.
+fn open_disk(path: &[u8], write: bool, flags: u64) -> i64 {
+    use super::disk::{lookup, Lookup};
+    if write {
+        return EROFS;
+    }
+    match lookup(path) {
+        Ok(file) => {
+            if flags & O_DIRECTORY != 0 {
+                return ENOTDIR;
+            }
+            install_descriptor(Kind::Disk(DiskHandle { file, offset: 0 }))
+        }
+        Err(Lookup::Io) => EIO,
+        Err(_) => ENOENT,
+    }
 }
 
 /// Store `kind` in the lowest free descriptor.
@@ -405,7 +438,7 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
             i64::try_from(bytes.len()).unwrap_or(i64::MAX)
         }
         Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-        Kind::PipeRead(_) | Kind::File(_) | Kind::Dir(_) => EBADF,
+        Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) => EBADF,
         Kind::Ram(mut handle) => {
             if !handle.write {
                 return EBADF;
@@ -530,6 +563,21 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
             pipe.length -= count;
             i64::try_from(count).unwrap_or(i64::MAX)
         }
+        Kind::Disk(handle) => {
+            // The read waits for the controller, so the table lock goes first.
+            drop(guard);
+            match super::disk::read_at(&handle.file, handle.offset, buffer) {
+                Ok(count) => {
+                    let guard = lock();
+                    if let Some(Some(Kind::Disk(current))) = guard.table.descriptors.get_mut(index)
+                    {
+                        current.offset = handle.offset + count as u64;
+                    }
+                    i64::try_from(count).unwrap_or(i64::MAX)
+                }
+                Err(_) => EIO,
+            }
+        }
         Kind::File(mut file) => {
             let remaining = file.entry.data().get(file.offset..).unwrap_or(&[]);
             let count = remaining.len().min(buffer.len());
@@ -575,6 +623,21 @@ pub fn seek(descriptor: u64, offset: i64, whence: u64) -> i64 {
         };
         handle.offset = target;
         guard.table.descriptors[index] = Some(Kind::Ram(handle));
+        return i64::try_from(target).unwrap_or(i64::MAX);
+    }
+    if let Kind::Disk(mut handle) = kind {
+        let base: i128 = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => handle.offset as i128,
+            SEEK_END => handle.file.size as i128,
+            _ => return EINVAL,
+        };
+        let target = base + i128::from(offset);
+        let Ok(target) = u64::try_from(target) else {
+            return EINVAL;
+        };
+        handle.offset = target;
+        guard.table.descriptors[index] = Some(Kind::Disk(handle));
         return i64::try_from(target).unwrap_or(i64::MAX);
     }
     let Kind::File(mut file) = kind else {
@@ -748,7 +811,9 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
         F_GETFL => {
             let guard = lock();
             match descriptor_kind(&guard.table.descriptors, descriptor) {
-                Some(Kind::Console(_) | Kind::Null(_) | Kind::File(_) | Kind::Dir(_)) => 0,
+                Some(
+                    Kind::Console(_) | Kind::Null(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_),
+                ) => 0,
                 Some(Kind::Ram(handle)) => match (handle.read, handle.write) {
                     (true, true) => 2,
                     (false, true) => O_WRONLY as i64,
@@ -774,6 +839,7 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         Kind::Console(mode) | Kind::Null(mode) => (mode, 0),
         Kind::PipeRead(_) | Kind::PipeWrite(_) => (S_IFIFO | 0o600, 0),
         Kind::File(file) => (file.entry.mode(), file.entry.data().len() as u64),
+        Kind::Disk(handle) => (handle.file.mode, handle.file.size),
         Kind::Ram(handle) => (S_IFREG | 0o644, ramfs::size(handle.slot) as u64),
         Kind::Dir(_) => (S_IFDIR | 0o755, 0),
         Kind::Socket(_) => (S_IFSOCK | 0o600, 0),
@@ -794,6 +860,12 @@ pub fn stat_path(path: &[u8]) -> Result<[u8; STAT_SIZE], i64> {
         if ramfs::is_directory(&key) {
             return Ok(stat_block(S_IFDIR | 0o755, 2, 0));
         }
+    }
+    if super::disk::is_mounted_path(path) {
+        return match super::disk::lookup(path) {
+            Ok(file) => Ok(stat_block(file.mode, 1, file.size)),
+            Err(_) => Err(ENOENT),
+        };
     }
     match super::initramfs::resolve(path) {
         Ok(Some(entry)) => Ok(stat_block(entry.mode(), 1, entry.data().len() as u64)),
@@ -824,9 +896,14 @@ pub fn readable(descriptor: u64) -> bool {
         descriptor_kind(&guard.table.descriptors, descriptor)
     };
     match kind {
-        Some(Kind::Console(_) | Kind::Null(_) | Kind::File(_) | Kind::Ram(_) | Kind::Dir(_)) => {
-            true
-        }
+        Some(
+            Kind::Console(_)
+            | Kind::Null(_)
+            | Kind::File(_)
+            | Kind::Disk(_)
+            | Kind::Ram(_)
+            | Kind::Dir(_),
+        ) => true,
         Some(Kind::PipeRead(index)) => {
             let guard = lock();
             guard.table.pipes[index].length > 0
@@ -850,7 +927,7 @@ pub fn writable(descriptor: u64) -> bool {
             guard.table.pipes[index].length < PIPE_CAPACITY
         }
         Some(Kind::Ram(handle)) => handle.write,
-        Some(Kind::PipeRead(_) | Kind::File(_) | Kind::Dir(_)) => false,
+        Some(Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_)) => false,
         Some(Kind::Socket(index)) => net::socket_writable(index),
         None => false,
     }

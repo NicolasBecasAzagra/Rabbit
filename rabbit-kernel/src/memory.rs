@@ -698,6 +698,18 @@ pub fn kernel_virtual_base() -> u64 {
 /// such a hole, so their windows are installed here with the same large page
 /// the direct map uses for RAM.
 pub fn map_mmio(physical: u64) -> bool {
+    map_window(physical, 0x83)
+}
+
+/// Map one 2 MiB window of device registers: like [`map_mmio`], but with write
+/// through and cache disable set, so a read of a register reaches the device
+/// and a write is not held back (PCI Express devices need it; the interrupt
+/// controllers of the machine are on the older path).
+pub fn map_mmio_uncached(physical: u64) -> bool {
+    map_window(physical, 0x83 | (1 << 3) | (1 << 4))
+}
+
+fn map_window(physical: u64, flags: u64) -> bool {
     if physical >= DIRECT_MAP_SPAN {
         return false;
     }
@@ -713,7 +725,7 @@ pub fn map_mmio(physical: u64) -> bool {
     // window is below the direct map span and aligned to the large page size.
     unsafe {
         pdpt.add(directory).write(page_physical | 0x3);
-        page.add(entry).write(window | 0x83);
+        page.add(entry).write(window | flags);
         rabbit_arch::cpu::flush_tlb();
     }
     true

@@ -9,6 +9,8 @@
 pub const EPERM: i64 = -1;
 /// No such file or directory.
 pub const ENOENT: i64 = -2;
+/// Input/output error: the disk failed.
+pub const EIO: i64 = -5;
 /// Bad file descriptor.
 pub const EBADF: i64 = -9;
 /// Resource temporarily unavailable.

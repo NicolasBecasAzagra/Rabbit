@@ -449,6 +449,46 @@ fn readonly_mapping() -> Result<bool, &'static str> {
     (again == bytes).then_some(true).ok_or("file-changed")
 }
 
+/// The file system of the disk, when the machine has one: `/disk/known.bin`
+/// is read in full and in pieces, hashed with FNV-1a, and the mount is checked
+/// to refuse writes. `Ok(None)` means there is no disk, which is not a failure.
+fn disk_roundtrip() -> Result<Option<(usize, u64)>, &'static str> {
+    use std::io::{Seek, SeekFrom};
+
+    let whole = match std::fs::read("/disk/known.bin") {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("read"),
+    };
+    let hash = whole.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    // A piece from the middle through `lseek` must equal the same bytes of
+    // the whole file.
+    let mut file = std::fs::File::open("/disk/known.bin").map_err(|_| "open")?;
+    let at = whole.len() / 3;
+    file.seek(SeekFrom::Start(at as u64)).map_err(|_| "seek")?;
+    let mut piece = [0u8; 100];
+    let want = piece.len().min(whole.len() - at);
+    file.read_exact(&mut piece[..want]).map_err(|_| "piece")?;
+    (piece[..want] == whole[at..at + want])
+        .then_some(())
+        .ok_or("piece content")?;
+    // Writing is refused (EROFS is 30) and a name that is not there is missing.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .open("/disk/known.bin")
+    {
+        Err(error) if error.raw_os_error() == Some(30) => {}
+        _ => return Err("write allowed"),
+    }
+    match std::fs::File::open("/disk/no-such-file") {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("missing file found"),
+    }
+    Ok(Some((whole.len(), hash)))
+}
+
 /// A file written, read back, appended to and found in a listing of its
 /// directory, on the writable store of the kernel (issue 15).
 fn ramfs_roundtrip() -> Result<(), &'static str> {
@@ -1200,6 +1240,15 @@ fn main() {
         Ok(()) => println!("RAMFS OK"),
         Err(reason) => {
             println!("RAMFS FAIL {reason}");
+            std::process::exit(1);
+        }
+    }
+
+    match disk_roundtrip() {
+        Ok(Some((bytes, hash))) => println!("DISK OK bytes={bytes} fnv={hash:016x}"),
+        Ok(None) => println!("DISK none"),
+        Err(reason) => {
+            println!("DISK FAIL {reason}");
             std::process::exit(1);
         }
     }
