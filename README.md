@@ -29,7 +29,8 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 |---|---|
 | runs Linux binaries | yes, in virtual machines (QEMU and KVM) |
 | runs an agent that finishes a task | yes, on one task and one host |
-| limits what the tools may do | yes: which files are read and which addresses are reached |
+| limits what the tools may do | yes: which files are read and written, which addresses and ports are reached, and a socket opened before the limits is refused; 1576 attack cases and 47 raw system calls are run against it on Rabbit and on Linux (Landlock ABI 4, 8 and 11) |
+| talks to the world over HTTPS and to people's clients over the model context protocol | yes: TLS 1.3 with the certificate, its dates and its name checked (a wrong name and an expired certificate are refused), and the protocol over standard input and output; not yet the HTTP transport of the protocol |
 | faster than llama.cpp on Linux (the target of step 1: 5% to 10% faster) | **writing, yes** (1.29x to 1.52x on four models); **reading a prompt, yes at 512 tokens** (1.05x to 1.09x on four models) **and by a little at 59 tokens** (1.02x to 1.06x: the 5% floor on two of the four); **the same logits as llama.cpp bit for bit** on five models (SmolLM2 135M, 360M, 1.7B, Qwen3-0.6B and 1.7B). One processor, one thread, Q8_0, [data](bench/results/compare-kvm/models-20261218/README.md) |
 | physical machine, accelerator | no |
 
@@ -40,7 +41,7 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | Qwen3-1.7B | 8-bit (Q8) | Rabbit, KVM on a physical server | finishes its agent task, 3 runs of 3 |
 | SmolLM2-135M | bfloat16, Q8, Q4 | Rabbit, KVM on a physical server | bfloat16 and Q8 give the reference tokens; Q4 does not |
 | SmolLM2-135M-Instruct | bfloat16 | Rabbit, KVM and emulator | writes text, never finishes an agent task |
-| SmolLM2-135M | GGUF Q8_0 | Rabbit, KVM on a physical server | compared with llama.cpp, same tokens, slower |
+| SmolLM2-135M, 360M, 1.7B, Qwen3-0.6B, Qwen3-1.7B | GGUF Q8_0 | Rabbit, KVM on a physical server | compared with llama.cpp: the same logits bit for bit, faster (see above) |
 
 ## Measured
 
