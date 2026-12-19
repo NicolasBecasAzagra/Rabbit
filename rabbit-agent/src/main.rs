@@ -122,6 +122,7 @@ mod mcp;
 mod scratch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod seccomp;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod tls;
 mod tools;
 
