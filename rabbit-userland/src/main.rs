@@ -452,14 +452,22 @@ fn readonly_mapping() -> Result<bool, &'static str> {
 /// The file system of the disk, when the machine has one: `/disk/known.bin`
 /// is read in full and in pieces, hashed with FNV-1a, and the mount is checked
 /// to refuse writes. `Ok(None)` means there is no disk, which is not a failure.
-fn disk_roundtrip() -> Result<Option<(usize, u64)>, &'static str> {
+fn disk_roundtrip() -> Result<Option<(usize, u64, f64)>, &'static str> {
     use std::io::{Seek, SeekFrom};
 
-    let whole = match std::fs::read("/disk/known.bin") {
-        Ok(bytes) => bytes,
+    let started = std::time::Instant::now();
+    let mut file = match std::fs::File::open("/disk/known.bin") {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("read"),
+        Err(_) => return Err("open"),
     };
+    // The size first, so the buffer is allocated once instead of growing while
+    // the file is read.
+    let size = file.seek(SeekFrom::End(0)).map_err(|_| "size")?;
+    file.seek(SeekFrom::Start(0)).map_err(|_| "rewind")?;
+    let mut whole = vec![0u8; size as usize];
+    file.read_exact(&mut whole).map_err(|_| "read")?;
+    let read_ms = started.elapsed().as_secs_f64() * 1000.0;
     let hash = whole.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
@@ -486,7 +494,7 @@ fn disk_roundtrip() -> Result<Option<(usize, u64)>, &'static str> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Err("missing file found"),
     }
-    Ok(Some((whole.len(), hash)))
+    Ok(Some((whole.len(), hash, read_ms)))
 }
 
 /// A file written, read back, appended to and found in a listing of its
@@ -1245,7 +1253,9 @@ fn main() {
     }
 
     match disk_roundtrip() {
-        Ok(Some((bytes, hash))) => println!("DISK OK bytes={bytes} fnv={hash:016x}"),
+        Ok(Some((bytes, hash, ms))) => {
+            println!("DISK OK bytes={bytes} fnv={hash:016x} read_ms={ms:.1}")
+        }
         Ok(None) => println!("DISK none"),
         Err(reason) => {
             println!("DISK FAIL {reason}");

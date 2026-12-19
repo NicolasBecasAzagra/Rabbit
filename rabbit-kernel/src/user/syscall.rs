@@ -766,7 +766,13 @@ fn sys_newfstatat(dirfd: u64, path: u64, address: u64, flags: u64) -> i64 {
 /// borrows the archive module memory, so the copy goes straight from the
 /// reserved archive to the program.
 fn sys_read(descriptor: u64, address: u64, length: u64) -> i64 {
-    let Some(length) = user_range_writable(address, length) else {
+    // A call returns at most one buffer of the kernel, so only that much of the
+    // range is checked. Checking all of it made every call of a program that
+    // reads a large file in one `read` walk the whole remaining buffer: the cost
+    // of reading a file of N bytes grew with N squared (80 MB took 3.3 s, where
+    // 20 MB took 0.23 s). A bad address further in is reported by the call that
+    // reaches it, as on Linux.
+    let Some(length) = user_range_writable(address, length.min(BOUNCE as u64)) else {
         return EFAULT;
     };
     if length == 0 {
