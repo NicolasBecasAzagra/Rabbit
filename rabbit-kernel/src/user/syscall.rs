@@ -86,6 +86,10 @@ const SYS_READ: u64 = 0;
 const SYS_OPEN: u64 = 2;
 /// `write` system call number.
 const SYS_WRITE: u64 = 1;
+/// `readv`.
+const SYS_READV: u64 = 19;
+/// `writev`.
+const SYS_WRITEV: u64 = 20;
 /// `close` system call number.
 const SYS_CLOSE: u64 = 3;
 /// `fstat` system call number.
@@ -469,6 +473,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
     let result = match number {
         SYS_READ => sys_read(argument1, argument2, argument3),
         SYS_WRITE => sys_write(argument1, argument2, argument3),
+        SYS_READV => sys_readv(argument1, argument2, argument3),
+        SYS_WRITEV => sys_writev(argument1, argument2, argument3),
         SYS_OPEN => sys_open(argument1, argument2),
         SYS_OPENAT => sys_openat(argument1, argument2, argument3),
         SYS_CLOSE => fd::close(argument1),
@@ -592,6 +598,77 @@ fn sys_write(descriptor: u64, buffer: u64, length: u64) -> i64 {
         return EFAULT;
     }
     fd::write(descriptor, &bounce[..count])
+}
+
+/// The most `struct iovec` a `readv` or `writev` reads: with 2048 bytes moved per
+/// call, the rest could not be used anyway.
+const MAX_IOVEC: u64 = 64;
+
+/// `writev`: gather the buffers of the vector into the bounce buffer, as many as
+/// it holds, and write them as one `write`.
+fn sys_writev(descriptor: u64, vector: u64, count: u64) -> i64 {
+    if count > MAX_IOVEC {
+        return EINVAL;
+    }
+    let mut bounce = [0u8; BOUNCE];
+    let mut filled = 0;
+    for index in 0..count {
+        let Some([base, length]) = read_user::<[u64; 2]>(vector + index * 16) else {
+            return EFAULT;
+        };
+        let take = usize::try_from(length)
+            .unwrap_or(usize::MAX)
+            .min(BOUNCE - filled);
+        if !copy_in(base, &mut bounce[filled..filled + take]) {
+            return EFAULT;
+        }
+        filled += take;
+        if filled == BOUNCE {
+            break;
+        }
+    }
+    fd::write(descriptor, &bounce[..filled])
+}
+
+/// `readv`: one `read` into the bounce buffer, handed out to the buffers of the
+/// vector in order.
+fn sys_readv(descriptor: u64, vector: u64, count: u64) -> i64 {
+    if count > MAX_IOVEC {
+        return EINVAL;
+    }
+    let mut buffers = [[0u64; 2]; MAX_IOVEC as usize];
+    let mut capacity = 0usize;
+    for index in 0..count {
+        let Some(entry) = read_user::<[u64; 2]>(vector + index * 16) else {
+            return EFAULT;
+        };
+        buffers[index as usize] = entry;
+        capacity = capacity.saturating_add(usize::try_from(entry[1]).unwrap_or(usize::MAX));
+    }
+    let capacity = capacity.min(BOUNCE);
+    if capacity == 0 {
+        return 0;
+    }
+    let mut bounce = [0u8; BOUNCE];
+    let read = fd::read(descriptor, &mut bounce[..capacity]);
+    if read <= 0 {
+        return read;
+    }
+    let mut given = 0usize;
+    let total = read as usize;
+    for [base, length] in &buffers[..count as usize] {
+        if given == total {
+            break;
+        }
+        let take = usize::try_from(*length)
+            .unwrap_or(usize::MAX)
+            .min(total - given);
+        if !copy_out(*base, &bounce[given..given + take]) {
+            return EFAULT;
+        }
+        given += take;
+    }
+    read
 }
 
 /// `open`: open one entry of the initramfs archive.
