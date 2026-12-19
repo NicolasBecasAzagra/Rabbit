@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-uefi-user run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -603,6 +603,12 @@ OVMF_VARS ?= $(firstword $(wildcard \
 UEFI_ESP := $(TARGET_DIR)/uefi-esp
 UEFI_VARS := $(TARGET_DIR)/uefi-vars.fd
 UEFI_MEM ?= 512M
+UEFI_LOG := $(TARGET_DIR)/uefi-serial.log
+# Optional files the loader reads from the root of the ESP: an initramfs and a
+# kernel command line (issue 26).
+UEFI_INITRAMFS ?=
+UEFI_CMDLINE ?=
+UEFI_USER_DIR := $(TARGET_DIR)/uefi-user
 
 # The same kernel booted through the UEFI loader: QEMU starts the firmware,
 # the firmware starts BOOTX64.EFI from a directory used as a FAT disk, and the
@@ -612,19 +618,34 @@ run-uefi: uefi
 		echo "no OVMF firmware found: install the ovmf package or pass OVMF_CODE and OVMF_VARS"; exit 1; }
 	@rm -rf $(UEFI_ESP) && mkdir -p $(UEFI_ESP)/EFI/BOOT
 	@cp $(UEFI_EFI) $(UEFI_ESP)/EFI/BOOT/BOOTX64.EFI
+	@if [ -n "$(UEFI_INITRAMFS)" ]; then cp $(UEFI_INITRAMFS) $(UEFI_ESP)/initramfs.cpio; fi
+	@if [ -n "$(UEFI_CMDLINE)" ]; then printf '%s\n' '$(UEFI_CMDLINE)' > $(UEFI_ESP)/cmdline.txt; fi
 	@cp $(OVMF_VARS) $(UEFI_VARS)
 	@$(QEMU) -M q35 -m $(UEFI_MEM) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,file=$(UEFI_VARS) \
 		-drive format=raw,file=fat:rw:$(UEFI_ESP) \
 		-display none -monitor none -no-reboot \
-		-serial stdio \
+		-serial file:$(UEFI_LOG) \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(UEFI_LOG); \
 	if [ $$status -eq 33 ]; then \
 		echo "boot OK through UEFI (QEMU exit status 33)"; \
 	else \
 		echo "unexpected QEMU exit status $$status"; exit $$status; \
 	fi
+
+# The user program from an initramfs and a command line, both read by the UEFI
+# loader from the ESP. The program prints the arguments it was given.
+run-uefi-user: build
+	@rm -rf $(UEFI_USER_DIR) && mkdir -p $(UEFI_USER_DIR)
+	@TMPDIR=$(UEFI_USER_DIR) sh bench/mkinitramfs.sh $(UEFI_USER_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(MAKE) --no-print-directory -o musl-std run-uefi UEFI_INITRAMFS=$(UEFI_USER_DIR)/initramfs.cpio \
+		UEFI_CMDLINE='-- one two' UEFI_MEM=1G > $(UEFI_USER_DIR)/out.log; status=$$?; \
+	cat $(UEFI_USER_DIR)/out.log; \
+	[ $$status -eq 0 ] || exit $$status; \
+	grep -q 'ARGS OK one two' $(UEFI_USER_DIR)/out.log || { echo "no ARGS OK one two line"; exit 1; }; \
+	grep -q 'USER OK' $(UEFI_USER_DIR)/out.log || { echo "no USER OK line"; exit 1; }
 
 # The multiprocessor boot. The kernel finds the processors in the ACPI table
 # and starts them, so this is the only way to exercise that path.

@@ -81,8 +81,26 @@ const START_INFO_LIMIT: u64 = 0xF_FFFF;
 /// Descriptors of headroom over the map size seen before the buffers below are
 /// allocated: allocating and merging both change the count.
 const MEMMAP_SLACK_ENTRIES: usize = 64;
-/// Module slots reserved in the start info area; none is used yet.
+/// Module slots reserved in the start info area: the initramfs.
 const MODULE_SLOTS: usize = 1;
+/// Bytes of the command line the loader reads from the ESP and hands to the
+/// kernel, with the NUL.
+const CMDLINE_BYTES: usize = 512;
+/// The file of the ESP that holds the initramfs, and the one that holds the
+/// command line (UCS-2, NUL terminated).
+const INITRAMFS_PATH: [u16; 16] = utf16(b"\\initramfs.cpio\0");
+const CMDLINE_PATH: [u16; 13] = utf16(b"\\cmdline.txt\0");
+
+/// An ASCII byte string as UCS-2, which is what a path of the firmware is.
+const fn utf16<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut index = 0;
+    while index < N {
+        out[index] = bytes[index] as u16;
+        index += 1;
+    }
+    out
+}
 /// Offset of the module list in the start info area, right after the header.
 const MODLIST_OFFSET: usize = size_of::<HvmStartInfo>();
 /// Offset of the memory map array, right after the module slots.
@@ -209,6 +227,8 @@ type GetMemoryMap =
 type AllocatePool = unsafe extern "efiapi" fn(u32, usize, *mut *mut u8) -> Status;
 type FreePool = unsafe extern "efiapi" fn(*mut u8) -> Status;
 type ExitBootServices = unsafe extern "efiapi" fn(Handle, usize) -> Status;
+type HandleProtocol =
+    unsafe extern "efiapi" fn(Handle, *const [u8; 16], *mut *mut c_void) -> Status;
 
 /// `EFI_BOOT_SERVICES`, up to `ExitBootServices`.
 #[repr(C)]
@@ -222,10 +242,74 @@ struct BootServices {
     get_memory_map: GetMemoryMap,
     allocate_pool: AllocatePool,
     free_pool: FreePool,
-    /// Entries between `FreePool` and `ExitBootServices`, unused here.
-    unused: [usize; 19],
+    /// Entries between `FreePool` and `HandleProtocol`, unused here.
+    unused: [usize; 9],
+    handle_protocol: HandleProtocol,
+    /// Entries between `HandleProtocol` and `ExitBootServices`, unused here.
+    unused_after: [usize; 9],
     exit_boot_services: ExitBootServices,
 }
+
+/// `EFI_LOADED_IMAGE_PROTOCOL`, up to the device the image was loaded from.
+#[repr(C)]
+struct LoadedImage {
+    revision: u32,
+    parent_handle: Handle,
+    system_table: *const SystemTable,
+    device_handle: Handle,
+}
+
+/// `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`.
+#[repr(C)]
+struct SimpleFileSystem {
+    revision: u64,
+    open_volume: unsafe extern "efiapi" fn(*mut SimpleFileSystem, *mut *mut FileProtocol) -> Status,
+}
+
+/// `EFI_FILE_PROTOCOL`, up to `GetInfo`.
+#[repr(C)]
+struct FileProtocol {
+    revision: u64,
+    open: unsafe extern "efiapi" fn(
+        *mut FileProtocol,
+        *mut *mut FileProtocol,
+        *const u16,
+        u64,
+        u64,
+    ) -> Status,
+    close: unsafe extern "efiapi" fn(*mut FileProtocol) -> Status,
+    delete: usize,
+    read: unsafe extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut u8) -> Status,
+    write: usize,
+    get_position: usize,
+    set_position: usize,
+    get_info: unsafe extern "efiapi" fn(
+        *mut FileProtocol,
+        *const [u8; 16],
+        *mut usize,
+        *mut u8,
+    ) -> Status,
+}
+
+/// The part of `EFI_FILE_INFO` that is read: the size of the file.
+#[repr(C)]
+struct FileInfo {
+    size: u64,
+    file_size: u64,
+    physical_size: u64,
+}
+
+const LOADED_IMAGE_GUID: [u8; 16] = [
+    0xA1, 0x31, 0x1B, 0x5B, 0x62, 0x95, 0xD2, 0x11, 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
+];
+const SIMPLE_FILE_SYSTEM_GUID: [u8; 16] = [
+    0x22, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
+];
+const FILE_INFO_GUID: [u8; 16] = [
+    0x92, 0x6E, 0x57, 0x09, 0x3F, 0x6D, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
+];
+/// `EFI_FILE_MODE_READ`.
+const FILE_MODE_READ: u64 = 1;
 
 /// `EFI_MEMORY_DESCRIPTOR`. The firmware may use a larger stride, so a map
 /// is always walked with the descriptor size that `GetMemoryMap` returns.
@@ -256,7 +340,15 @@ const _: () = {
     assert!(offset_of!(BootServices, get_memory_map) == 56);
     assert!(offset_of!(BootServices, allocate_pool) == 64);
     assert!(offset_of!(BootServices, free_pool) == 72);
+    assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
+    assert!(offset_of!(LoadedImage, device_handle) == 24);
+    assert!(offset_of!(SimpleFileSystem, open_volume) == 8);
+    assert!(offset_of!(FileProtocol, open) == 8);
+    assert!(offset_of!(FileProtocol, close) == 16);
+    assert!(offset_of!(FileProtocol, read) == 32);
+    assert!(offset_of!(FileProtocol, get_info) == 64);
+    assert!(offset_of!(FileInfo, file_size) == 8);
     assert!(offset_of!(MemoryDescriptor, kind) == 0);
     assert!(offset_of!(MemoryDescriptor, physical_start) == 8);
     assert!(offset_of!(MemoryDescriptor, virtual_start) == 16);
@@ -820,7 +912,8 @@ fn allocate_buffers(bs: &BootServices) -> Buffers {
         fail("cannot size the memory map");
     };
     let entries = size / stride + MEMMAP_SLACK_ENTRIES;
-    let pages = (MEMMAP_OFFSET + entries * size_of::<HvmMemmapEntry>()).div_ceil(PAGE_SIZE);
+    let pages =
+        (MEMMAP_OFFSET + entries * size_of::<HvmMemmapEntry>() + CMDLINE_BYTES).div_ceil(PAGE_SIZE);
     let area = match allocate_pages(
         bs,
         alloc_type::MAX_ADDRESS,
@@ -845,6 +938,133 @@ fn allocate_buffers(bs: &BootServices) -> Buffers {
     }
 }
 
+/// What the loader found on the volume it was started from.
+struct BootFiles {
+    /// Physical address and size of the initramfs, when `\initramfs.cpio` is
+    /// there.
+    initramfs: Option<(u64, u64)>,
+    /// The command line, NUL terminated, when `\cmdline.txt` is there.
+    cmdline: [u8; CMDLINE_BYTES],
+    cmdline_length: usize,
+}
+
+/// Open the root directory of the volume the image was loaded from.
+fn open_volume(bs: &BootServices, image: Handle) -> Option<*mut FileProtocol> {
+    let mut loaded: *mut c_void = ptr::null_mut();
+    // SAFETY: `image` is the handle the firmware gave to `efi_main`, the GUID is
+    // a 16 byte array and `loaded` is a valid pointer to write the interface in.
+    let status = unsafe { (bs.handle_protocol)(image, &LOADED_IMAGE_GUID, &mut loaded) };
+    if status != EFI_SUCCESS || loaded.is_null() {
+        return None;
+    }
+    // SAFETY: the firmware returned a loaded image protocol, which is valid
+    // while boot services run.
+    let device = unsafe { (*(loaded as *const LoadedImage)).device_handle };
+    let mut volume: *mut c_void = ptr::null_mut();
+    // SAFETY: as above, for the file system protocol of the device.
+    let status = unsafe { (bs.handle_protocol)(device, &SIMPLE_FILE_SYSTEM_GUID, &mut volume) };
+    if status != EFI_SUCCESS || volume.is_null() {
+        return None;
+    }
+    let mut root: *mut FileProtocol = ptr::null_mut();
+    let volume = volume as *mut SimpleFileSystem;
+    // SAFETY: `volume` is the interface the firmware returned; `root` is a valid
+    // pointer to write the directory in.
+    let status = unsafe { ((*volume).open_volume)(volume, &mut root) };
+    (status == EFI_SUCCESS && !root.is_null()).then_some(root)
+}
+
+/// Open `path` on `root` and return the file and its size.
+fn open_file(root: *mut FileProtocol, path: &[u16]) -> Option<(*mut FileProtocol, usize)> {
+    let mut file: *mut FileProtocol = ptr::null_mut();
+    // SAFETY: `root` is an open directory, `path` is NUL terminated UCS-2 and
+    // `file` is a valid pointer to write the handle in.
+    let status = unsafe { ((*root).open)(root, &mut file, path.as_ptr(), FILE_MODE_READ, 0) };
+    if status != EFI_SUCCESS || file.is_null() {
+        return None;
+    }
+    // The information record is the three sizes, the dates, the attributes and
+    // the name: 512 bytes hold any name this loader asks for.
+    let mut info = [0u64; 64];
+    let mut size = size_of_val(&info);
+    // SAFETY: `file` is open, the buffer is `size` bytes and 8-byte aligned.
+    let status =
+        unsafe { ((*file).get_info)(file, &FILE_INFO_GUID, &mut size, info.as_mut_ptr().cast()) };
+    if status != EFI_SUCCESS {
+        // SAFETY: `file` is open.
+        unsafe { ((*file).close)(file) };
+        return None;
+    }
+    // SAFETY: the firmware filled a `FileInfo` at the start of the buffer.
+    let length = unsafe { (*(info.as_ptr() as *const FileInfo)).file_size };
+    Some((file, usize::try_from(length).ok()?))
+}
+
+/// Read `length` bytes of an open file into `buffer`, and close it.
+fn read_file(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
+    let mut count = length;
+    // SAFETY: `file` is open and `buffer` has room for `length` bytes.
+    let status = unsafe { ((*file).read)(file, &mut count, buffer) };
+    // SAFETY: `file` is open.
+    unsafe { ((*file).close)(file) };
+    status == EFI_SUCCESS && count == length
+}
+
+/// Read `\initramfs.cpio` and `\cmdline.txt` from the volume the loader was
+/// started from, as a boot manager reads what it boots. A file that is not there
+/// is not an error: the kernel then boots without it, as it does through PVH
+/// when no module is given.
+fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
+    let mut files = BootFiles {
+        initramfs: None,
+        cmdline: [0; CMDLINE_BYTES],
+        cmdline_length: 0,
+    };
+    let Some(root) = open_volume(bs, image) else {
+        serial_str("rabbit-uefi: no file system on the boot volume\n");
+        return files;
+    };
+    if let Some((file, length)) = open_file(root, &INITRAMFS_PATH) {
+        let pages = length.div_ceil(PAGE_SIZE).max(1);
+        match allocate_pages(bs, alloc_type::ANY_PAGES, LOADER_DATA, 0, pages) {
+            Ok(address) => {
+                if read_file(file, address as *mut u8, length) {
+                    serial_str("rabbit-uefi: initramfs ");
+                    serial_dec(length as u64);
+                    serial_str(" bytes at 0x");
+                    serial_hex(address);
+                    serial_str("\n");
+                    files.initramfs = Some((address, length as u64));
+                } else {
+                    fail("cannot read \\initramfs.cpio");
+                }
+            }
+            Err(status) => fail_status("cannot allocate pages for the initramfs", status),
+        }
+    }
+    if let Some((file, length)) = open_file(root, &CMDLINE_PATH) {
+        if length >= CMDLINE_BYTES {
+            fail("\\cmdline.txt is longer than 511 bytes");
+        }
+        if !read_file(file, files.cmdline.as_mut_ptr(), length) {
+            fail("cannot read \\cmdline.txt");
+        }
+        // A trailing newline is not part of the command line.
+        let mut end = length;
+        while end > 0 && matches!(files.cmdline[end - 1], b'\n' | b'\r') {
+            end -= 1;
+            files.cmdline[end] = 0;
+        }
+        files.cmdline_length = end;
+        serial_str("rabbit-uefi: cmdline ");
+        serial_dec(end as u64);
+        serial_str(" bytes\n");
+    }
+    // SAFETY: `root` is an open directory.
+    unsafe { ((*root).close)(root) };
+    files
+}
+
 /// Build the start info from the final memory map and check it with the parser
 /// the kernel uses.
 ///
@@ -862,6 +1082,7 @@ fn build_start_info(
     map: &MemoryMap,
     rsdp: u64,
     buffers: Buffers,
+    files: &BootFiles,
 ) -> Result<BootInfo<'static>, &'static str> {
     let count = collect_ranges(map, buffers.sorted)?;
     let merged = merge_adjacent(&buffers.sorted[..count], buffers.merged)
@@ -881,7 +1102,22 @@ fn build_start_info(
             .push_memmap(start, length, kind)
             .map_err(|_| "memory map does not fit the start info area")?;
     }
-    let (start, memmap, modules) = writer.finish();
+    if let Some((paddr, size)) = files.initramfs {
+        writer
+            .push_module(paddr, size, 0)
+            .map_err(|_| "the initramfs does not fit the module list")?;
+    }
+    let (mut start, memmap, modules) = writer.finish();
+    if files.cmdline_length != 0 {
+        // The command line lives at the end of the area, below 1 MiB with the
+        // rest of the start info, where the kernel reads it.
+        let at =
+            buffers.area + (MEMMAP_OFFSET + buffers.entries * size_of::<HvmMemmapEntry>()) as u64;
+        // SAFETY: `allocate_buffers` reserved `CMDLINE_BYTES` after the memory
+        // map entries of the area, and nothing else uses them.
+        unsafe { ptr::copy_nonoverlapping(files.cmdline.as_ptr(), at as *mut u8, CMDLINE_BYTES) };
+        start.cmdline_paddr = at;
+    }
     // SAFETY: same area, and the tables above are the only other references.
     let start = unsafe { store_header(buffers.area, start) };
     BootInfo::parse(start, memmap, modules).map_err(|_| "start info rejected")
@@ -918,6 +1154,9 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     // SAFETY: the kernel range was just allocated and nothing else uses it.
     unsafe { load_kernel(&kernel) };
 
+    // The files of the volume are read before the buffers of the map, because
+    // each allocation changes the map that `ExitBootServices` is given.
+    let files = load_boot_files(bs, image);
     let buffers = allocate_buffers(bs);
     let (area, handover) = (buffers.area, buffers.handover);
     let mut map = first_memory_map(bs).unwrap_or_else(|reason| fail(reason));
@@ -927,7 +1166,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     serial_hex(rsdp);
     serial_str("\n");
 
-    let info = build_start_info(&map, rsdp, buffers).unwrap_or_else(|reason| fail(reason));
+    let info = build_start_info(&map, rsdp, buffers, &files).unwrap_or_else(|reason| fail(reason));
     serial_str("rabbit-uefi: start info ok, memmap=");
     serial_dec(info.memmap().len() as u64);
     serial_str(" entries, ram=");

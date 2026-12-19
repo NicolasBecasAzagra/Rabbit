@@ -301,9 +301,12 @@ builds `rabbit-uefi`, a PE32+ application that embeds the kernel, loads it at
 its physical address, builds the same PVH start info from the UEFI memory map,
 leaves boot services and jumps to the PVH entry. `make run-uefi` boots it under
 QEMU with OVMF, and the CI does the same with one and four processors. That is
-all it is tested on: an emulated firmware. It needs `0x100000` and the page at
-`0x8000` to be free, writes only to COM1, and has no framebuffer, no initramfs
-and no command line yet, so no physical machine has booted it.
+all it is tested on: an emulated firmware. It reads `\initramfs.cpio` and
+`\cmdline.txt` from the disk it was started from and hands them over as the
+module and the command line (`make run-uefi-user` boots the user program that
+way, and the CI checks its arguments and the exit status). It needs `0x100000`
+and the page at `0x8000` to be free, writes only to COM1 and has no
+framebuffer, so no physical machine has booted it.
 
 ## How this was built
 
