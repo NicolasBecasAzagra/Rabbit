@@ -127,6 +127,12 @@ hardest step. It starts with a written go or no-go
 ([#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34)) and only then a
 first computation ([#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35)).
 
+**The go or no-go is written ([ACCELERATOR.md](ACCELERATOR.md), 2026-12-19): no
+driver code yet, a bounded study once a machine with a device of the family
+exists.** The server has no such device, and the licence of the firmware could
+not be read. The document lists six milestones with exit criteria and where the
+work stops.
+
 The route to study first is the one of tinygrad, whose
 [AM driver](https://docs.tinygrad.org/developer/am/) drives AMD RDNA3 and RDNA4
 cards from user space without the Linux driver. If that carries over, the kernel

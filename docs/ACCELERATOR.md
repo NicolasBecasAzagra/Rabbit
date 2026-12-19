@@ -1,0 +1,146 @@
+# The first accelerator: a go or no-go
+
+Issue [#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34). Written
+2026-12-19. No code for a device is merged before this document is accepted.
+
+## Decision
+
+**No-go for a driver today. Go for a bounded study (M0 below), on one condition:
+a machine with the candidate device exists.**
+
+Reasons, in the order they weigh:
+
+1. **There is no device to test on.** The only machine of the project is the
+   rented server: an AMD Ryzen 5 PRO 3600, which has no integrated GPU, and a
+   BMC display adapter (`lspci`: ASPEED 1a03:2000). The owner has no physical
+   machine yet (step 3, issues #28 and #60). A driver that has never touched the
+   device is not a driver. Every exit criterion below needs the real device.
+2. **The route exists, and it is smaller than a graphics driver.** Another
+   project drives the same family from user space without the Linux driver
+   (see *The route*), so what the kernel has to give is device registers, memory
+   the device can reach, and interrupts. It is not a display stack.
+3. **One input is unverified: the licence of the firmware.** The device does not
+   start without signed firmware blobs from AMD. Their licence decides whether
+   an image of Rabbit may carry them. This document could not read the text
+   (see *What is not verified*), so it cannot call this a go.
+
+## The candidate
+
+An integrated GPU of a recent AMD processor, of the RDNA3 or RDNA4 generation,
+because it is the family the route below covers and because the instruction
+set is public (RDNA3 and RDNA4 ISA PDFs and a machine readable form on GPUOpen).
+The exact part is not chosen: it follows the machine the owner gets, and the
+hardware matrix of [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38).
+
+## The route
+
+What was read, and what it says.
+
+**The AM driver of tinygrad** is "a userspace driver targeting AMD's
+RDNA3/RDNA4" ([docs](https://docs.tinygrad.org/developer/am/)). With the Linux
+`amdgpu` module unloaded it takes the device over. Its documented choices:
+
+- one compute queue bound straight to the MEC, "bypassing MES"; one SDMA queue;
+- one `VMID` and one 3-level page directory, up to 512 GB of virtual space;
+- a boot that either does a full set up (after a reset) or keeps what a previous
+  run of the driver left, flagged in `regSCRATCH_REG7`.
+
+Its source ([`amdev.py`](https://github.com/tinygrad/tinygrad/blob/master/tinygrad/runtime/support/am/amdev.py))
+shows the order of the bring up, which is the work list of this project:
+
+| step | what | needs from the kernel |
+|---|---|---|
+| 1 | disable ASPM on the endpoint, map BAR0 (VRAM), BAR2 (doorbells), BAR5 (registers) | PCI config access, uncached memory mapping (Rabbit has both for NVMe) |
+| 2 | read the VRAM size and the IP discovery table at the top of VRAM | the BAR, nothing else |
+| 3 | build the register maps from the versions found | none |
+| 4 | load firmware: `psp_*_sos.bin`, `smu_*.bin`, `sdma_*.bin`, `gc_*_{pfp,me,mec,imu,rlc}.bin` | the blobs, from the initramfs or the disk |
+| 5 | start the blocks in order: SOC, GMC (memory), IH (interrupts), PSP (loads and validates firmware), SMU (clocks, resets), GFX, SDMA | MMIO, delays |
+| 6 | if the device was in an unknown state, a "mode1 reset" first | PCI reset |
+| 7 | submit work: PM4 packets on the compute queue, rung by a doorbell | memory the device reads, a doorbell write |
+
+Where the driver keeps the buffers the device reads from host memory, it uses
+`mmap` with `MAP_LOCKED`, physical addresses from `/proc/self/pagemap`, and,
+when an IOMMU translates, `vfio` (`VFIO_IOMMU_MAP_DMA`) and an event file for
+interrupts
+([`system.py`](https://github.com/tinygrad/tinygrad/blob/master/tinygrad/runtime/support/system.py)).
+All of that is a Linux facility Rabbit does not have, and the kernel would have
+to provide its equivalent: **memory that is pinned, contiguous where the device
+needs it, and mapped for the device (safe DMA)**. That is the largest piece the
+kernel owes. Doing it without an IOMMU means the device can read any memory, so
+it is a hole in the promise that the kernel keeps the agent to its rules; with
+the IOMMU it is a domain per device, which Rabbit does not program yet.
+
+**What the kernel documents about the blocks.** The `amdgpu` documentation
+describes the PSP as the block that "validates and loads firmwares for other
+blocks", the SMU as the power and reset microcontroller, the IH as the interrupt
+ring buffers, the GMC as the per-process virtual address spaces, and says that
+on GFX 11 and newer the MES replaces the KIQ
+([driver core](https://docs.kernel.org/gpu/amdgpu/driver-core.html)). It does not
+list the blobs a boot needs; the list above comes from the code of tinygrad.
+
+**What AMD publishes.** The RDNA3 and RDNA4 ISA, which says how to write the
+program the compute units run, and a document on the MES firmware that is "an
+overview" and "not meant to serve as a programming guide"
+([GPUOpen](https://gpuopen.com/amd-isa-documentation/)). The register names and
+offsets, the PM4 packet formats and the firmware interfaces are in the headers
+of the Linux driver, which is the working reference; they are not a vendor
+manual.
+
+## What is not verified
+
+- **The licence of the firmware.** The text of `LICENSE.amdgpu` of
+  `linux-firmware` could not be fetched (a 404, a 403 and a page that did not
+  load). A secondary source, the Debian packaging of the same files, classifies
+  the AMD graphics blobs as `binary-redist-AMD-restrictive`, which says there are
+  conditions and does not say which. An older AMD blob licence of the same kind
+  (the `amd_blobs` agreement of coreboot) permits redistribution in binary form
+  and forbids modification and reverse engineering. **Until the text is read, the
+  project assumes the weakest reading: the blobs may be redistributed unmodified,
+  with the licence, and nothing more.** Consequence: an image that carries them is
+  possible but the project does not edit them, and the licence has to be shipped.
+- **The behaviour of any part on this route.** Everything above is the reading of
+  documentation and of another project's source. Nothing was run, because there
+  is nothing to run it on.
+- **The state of the device when the firmware of the machine hands over.** A
+  physical machine boots through UEFI, whose GOP driver may have initialised the
+  device. The "unknown state, reset first" path of the route is the answer, and
+  it is the part most likely to differ between machines.
+- **Whether the speed is there.** An integrated GPU shares system memory with
+  the CPU. The first figure that matters is the bandwidth it gets against the
+  cores already in use: token generation is limited by reading the weights.
+  Issue #35 measures it; this document does not promise it.
+
+## Milestones and exit criteria
+
+| | work | exit criterion | stop if |
+|---|---|---|---|
+| M0 | the machine: a part of the family on the table, a serial line, the firmware blobs, the licence text read | the licence allows what the image needs, and the device answers a register read from a program on the machine | the licence forbids carrying the blobs, or no part of the family can be had |
+| M1 | the kernel reads the device: PCI config, BARs mapped uncached, VRAM size and the IP discovery table printed | the printed versions equal those the Linux driver reports on the same machine | the table cannot be read without a vendor secret |
+| M2 | memory the device can reach: pinned, contiguous, mapped for the device, and a policy for who may ask | a DMA copy by the SDMA queue of a known pattern in both directions, byte for byte | the device can only be made safe with a facility the platform lacks (an IOMMU), and the owner does not accept the risk |
+| M3 | firmware and start: PSP, SMU, GMC, IH, GFX and one compute queue | one PM4 packet that writes a value to memory is executed and the value is read back | the PSP refuses the blobs and no supported order of loading is found within the documentation |
+| M4 | the first dispatch (issue #35): a matrix product on the compute units | equals the CPU path within a stated tolerance; the same operation is timed on both and the report says which is faster | the device is slower than the CPU on the same machine and no step explains why |
+| M5 | the product used by the runtime for the weights it holds in device memory | the logits equal the CPU path within the tolerance; a speed against llama.cpp on the same machine is reported with its losses | M4 stopped |
+
+**Where the project stops.** At each "stop if" column, the work ends and this
+document is updated with the reason. The claim of speed does not depend on an
+accelerator: step 1 stands on the CPU. A failed accelerator costs this step, not
+the others.
+
+## Next
+
+1. The owner gets a machine with a part of the family (also needed by #28 and
+   #60). The machine is chosen with a device of this family in mind.
+2. M0, starting with the licence text, read from a source that loads.
+3. This document is accepted or changed by the owner before M1.
+
+## Sources
+
+| source | what was taken from it | read in full |
+|---|---|---|
+| [tinygrad, AM driver](https://docs.tinygrad.org/developer/am/) | the scope, the queues, the boot states | yes |
+| [`amdev.py`](https://github.com/tinygrad/tinygrad/blob/master/tinygrad/runtime/support/am/amdev.py) | the bring up order and the firmware files | yes (summary by a helper, 25 KB) |
+| [`system.py`](https://github.com/tinygrad/tinygrad/blob/master/tinygrad/runtime/support/system.py) | host DMA memory, BARs, vfio | yes (summary by a helper, 32 KB) |
+| [Linux `amdgpu` driver core](https://docs.kernel.org/gpu/amdgpu/driver-core.html) | what each block does | first 40 KB read, the rest summarised |
+| [GPUOpen ISA documentation](https://gpuopen.com/amd-isa-documentation/) | which documents are public | the page, not the PDFs |
+| Debian `firmware-nonfree` copyright file | the class of the licence of the blobs | search result only |
+| `LICENSE.amdgpu` | the actual terms | **not read** |
