@@ -4,13 +4,14 @@
 
 Usage: server.py CERT KEY PORT-FILE [LOG-FILE]
 
-It listens on all interfaces on a port of the system's choosing, writes the port
+It listens on all interfaces on a port of the system's choosing (or `TLS_PORT`), writes the port
 to PORT-FILE, and answers every request with 200 and the text `hello over tls`,
 logging the request line it read INSIDE the TLS session and the version and the
 cipher that were negotiated, so the gate can check that the server saw the
 request of the agent in the session.
 """
 import http.server
+import os
 import ssl
 import sys
 
@@ -40,7 +41,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-server = http.server.HTTPServer(("0.0.0.0", 0), Handler)
+server = http.server.HTTPServer(("0.0.0.0", int(os.environ.get("TLS_PORT", "0"))), Handler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(cert, key)
 server.socket = context.wrap_socket(server.socket, server_side=True)
