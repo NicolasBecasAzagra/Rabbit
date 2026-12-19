@@ -677,11 +677,12 @@ run-uefi-user: build
 # controller whose namespace holds a cpio archive that the kernel mounts at
 # /disk (issue 27). The file is random, so a read that returns anything but its
 # bytes cannot match the hash that is computed here with another tool.
+NVME_BYTES ?= 3000000
 NVME_DIR := $(TARGET_DIR)/nvme
 
 run-nvme: build
 	@rm -rf $(NVME_DIR) && mkdir -p $(NVME_DIR)/tree
-	@head -c 3000000 /dev/urandom > $(NVME_DIR)/tree/known.bin
+	@head -c $(NVME_BYTES) /dev/urandom > $(NVME_DIR)/tree/known.bin
 	@sh bench/mkdisk.sh $(NVME_DIR)/disk.img $(NVME_DIR)/tree
 	@TMPDIR=$(NVME_DIR) sh bench/mkinitramfs.sh $(NVME_DIR)/initramfs.cpio $(USERLAND_ELF)
 	@$(QEMU) -M q35 -cpu Skylake-Client -m $(or $(QEMU_MEM),512M) \
@@ -695,9 +696,9 @@ run-nvme: build
 	cat $(NVME_DIR)/serial.log; \
 	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
 	want=$$(python3 bench/fnv.py $(NVME_DIR)/tree/known.bin); \
-	grep -q "DISK OK bytes=3000000 fnv=$$want" $(NVME_DIR)/serial.log || \
+	grep -q "DISK OK bytes=$(NVME_BYTES) fnv=$$want" $(NVME_DIR)/serial.log || \
 		{ echo "no DISK OK line with fnv=$$want"; exit 1; }; \
-	echo "disk OK: 3000000 bytes read through NVMe with hash $$want"
+	echo "disk OK: $(NVME_BYTES) bytes read through NVMe with hash $$want"
 
 # The same disk through the UEFI loader: the firmware enumerates the NVMe
 # controller and assigns its registers an address of its own (above 4 GiB with
@@ -706,7 +707,7 @@ UEFI_NVME_DIR := $(TARGET_DIR)/nvme-uefi
 
 run-uefi-nvme: build
 	@rm -rf $(UEFI_NVME_DIR) && mkdir -p $(UEFI_NVME_DIR)/tree
-	@head -c 3000000 /dev/urandom > $(UEFI_NVME_DIR)/tree/known.bin
+	@head -c $(NVME_BYTES) /dev/urandom > $(UEFI_NVME_DIR)/tree/known.bin
 	@sh bench/mkdisk.sh $(UEFI_NVME_DIR)/disk.img $(UEFI_NVME_DIR)/tree
 	@TMPDIR=$(UEFI_NVME_DIR) sh bench/mkinitramfs.sh $(UEFI_NVME_DIR)/initramfs.cpio $(USERLAND_ELF)
 	@$(MAKE) --no-print-directory -o musl-std run-uefi UEFI_INITRAMFS=$(UEFI_NVME_DIR)/initramfs.cpio \
@@ -716,7 +717,7 @@ run-uefi-nvme: build
 	cat $(UEFI_NVME_DIR)/out.log; \
 	[ $$status -eq 0 ] || exit $$status; \
 	want=$$(python3 bench/fnv.py $(UEFI_NVME_DIR)/tree/known.bin); \
-	grep -q "DISK OK bytes=3000000 fnv=$$want" $(UEFI_NVME_DIR)/out.log || \
+	grep -q "DISK OK bytes=$(NVME_BYTES) fnv=$$want" $(UEFI_NVME_DIR)/out.log || \
 		{ echo "no DISK OK line with fnv=$$want"; exit 1; }; \
 	echo "disk OK through UEFI: hash $$want"
 
