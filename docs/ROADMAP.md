@@ -115,7 +115,7 @@ serial line or the screen when it fails to boot.
 
 | order | work | issue |
 |---|---|---|
-| 1 | UEFI boot with a screen, a command line and the files of the system | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26) |
+| 1 | UEFI boot with a command line and the files of the system. Done in QEMU/OVMF: initramfs and command line from the disk; left: a framebuffer (not required) and a physical machine | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26) |
 | 2 | NVMe, so the model loads from a disk | [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27) |
 | 3 | The network card of that machine | [#60](https://github.com/NicolasBecasAzagra/Rabbit/issues/60) |
 | 4 | The first boot, with the agent running | [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) |

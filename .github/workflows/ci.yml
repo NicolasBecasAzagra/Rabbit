@@ -594,6 +594,19 @@ jobs:
           grep -qF "SMP processors=4" uefi-smp-clean.log
           grep -qF "SMP OK cpus=4" uefi-smp-clean.log
 
+      - name: Boot the user program through UEFI with an initramfs and a command line
+        run: |
+          # The loader reads \initramfs.cpio and \cmdline.txt from the disk
+          # and hands them over as a module and a command line (issue 26).
+          # The program must see the arguments of the file, and the boot must
+          # end with status 33 like the PVH one.
+          make run-uefi-user | tee uefi-user.log
+          tr -d '\r' < uefi-user.log > uefi-user-clean.log
+          grep -qE "rabbit-uefi: initramfs [0-9]+ bytes at 0x" uefi-user-clean.log
+          grep -qF "ARGS OK one two" uefi-user-clean.log
+          grep -qF "USER OK exit=0" uefi-user-clean.log
+          grep -qF "boot OK through UEFI (QEMU exit status 33)" uefi-user-clean.log
+
       - name: Same tokens on every code path
         timeout-minutes: 20
         run: |
