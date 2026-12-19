@@ -14,14 +14,14 @@ import { goal, roadmapSteps, rules } from '../../data/roadmap';
     <ol class="steps">
       {
         roadmapSteps.map((step, index) => (
-          <li class={index === 0 ? 'step step-now' : 'step'}>
+          <li class={index === 1 ? 'step step-now' : 'step'}>
             <span class="step-number" aria-hidden="true">{index + 1}</span>
             <div class="step-body">
               <div class="step-head">
                 <h3>{step.title}</h3>
                 <span class="step-state">
-                  <Mark kind={index === 0 ? 'solid' : 'hollow'} label="State:" />
-                  {index === 0 ? 'Now' : 'Later'}
+                  <Mark kind={step.done || index === 1 ? 'solid' : 'hollow'} label="State:" />
+                  {step.state}
                 </span>
               </div>
               <p class="step-question">{step.question}</p>

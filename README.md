@@ -43,6 +43,7 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | SmolLM2-135M | bfloat16, Q8, Q4 | Rabbit, KVM on a physical server | bfloat16 and Q8 give the reference tokens; Q4 does not |
 | SmolLM2-135M-Instruct | bfloat16 | Rabbit, KVM and emulator | writes text, never finishes an agent task |
 | SmolLM2-135M, 360M, 1.7B, Qwen3-0.6B, Qwen3-1.7B | GGUF Q8_0 | Rabbit, KVM on a physical server | compared with llama.cpp: the same logits bit for bit, faster (see above) |
+| SmolLM2-1.7B | GGUF Q8_0, 1.82 GB | Rabbit, KVM, from an emulated NVMe disk | loads in 2.1 s and answers `The capital of France is Paris.` |
 
 ## Measured
 
@@ -58,25 +59,35 @@ Figures from a KVM virtual machine on one physical server (AMD Ryzen 5 PRO
 | map and touch memory, per MiB | **61 us** | 138 us |
 | fault in memory, 4 KiB pages, per MiB | 237 us | **174 us** |
 
-**The model, against llama.cpp on Linux**, same GGUF file, SmolLM2-135M
-([data](bench/results/compare-kvm/README.md)):
+**The model, against llama.cpp on Linux**, the same GGUF files (Q8_0), one thread,
+the same session for both ([data](bench/results/compare-kvm/models-20261218/README.md)):
 
-| median of five, 1 thread | `rabbit-infer`, `f32` | `rabbit-infer`, integer + batches | llama.cpp on Rabbit | llama.cpp on Linux |
-|---|---|---|---|---|
-| tokens written per second | 52.10 | **129.02** | 97.46 | 96.48 |
-| prompt tokens read per second | 58.15 | 245.76 | 284.46 | **286.52** |
-| program start to first token | 1063 ms | 289 ms | 264 ms | **258 ms** |
+| Rabbit over llama.cpp on Linux | reading, prompt of 512 tokens | writing | the tokens |
+|---|---|---|---|
+| SmolLM2-135M | **1.091x** (308.4 / 282.8 tok/s) | **1.390x** (101.8 / 73.2) | 64 of 64 equal |
+| SmolLM2-360M | **1.075x** (111.3 / 103.5) | **1.524x** (43.5 / 28.5) | 64 of 64 equal |
+| Qwen3-0.6B | **1.073x** (78.1 / 72.8) | **1.293x** (25.7 / 19.9) | 64 of 64 equal |
+| SmolLM2-1.7B | **1.051x** (23.1 / 22.0) | **1.495x** (10.4 / 6.9) | 64 of 64 equal |
+
+With a prompt of 59 tokens reading is 1.02x to 1.06x, and the 5% is not firm
+there. The logits are the same `f32` bit for bit as those of llama.cpp (the
+largest difference of the top logit is 0 on every case), on five models.
 
 The same llama.cpp binary writes within 1% of the same speed on both kernels, so
-the kernel is not where the speed of writing is. With integer activations, a
-kernel that reads the weights in order and the prompt in batches, `rabbit-infer`
-now **writes 1.32x as fast as llama.cpp** on the same kernel, on this one small
-model, and still **reads the prompt at 0.86x** (it was 0.20x). Two threads make
-it about 1.5x faster. A profile of the prompt found that loading the model took
-97 ms of which 59 were a check that copied each scale (now 49 ms in all, llama.cpp
-on Rabbit 56) and that the rotary angles were recomputed for every head; both
-are fixed. One model, one prompt, a fourth server of one type
-([data](bench/results/compare-kvm/README.md)).
+the kernel is not where the speed of writing is: the gain belongs to the
+runtime (integer activations, a kernel that reads the weights in order, the
+prompt in batches of 128, and a tiled attention that is the one of ggml, bit for
+bit). Two threads make `rabbit-infer` about 1.5x faster. What this does not show:
+one thread, one quantization, small models, one host (a Ryzen 5 PRO 3600), and
+differences between sessions of a point or two that the dataset documents. The
+first row of this project, on SmolLM2-135M with `f32` weights, lost to llama.cpp
+(52 against 96 tokens per second written, 0.20x reading); it is kept in
+[the first comparison](bench/results/compare-kvm/README.md).
+
+**A disk**, in QEMU with KVM and an emulated NVMe controller
+([data](bench/results/nvme/README.md)): a file of 800 MB reads in 847 ms
+(0.94 GB/s), and a model of 1.8 GB loads in 2.1 s. A physical drive was not
+measured.
 
 The first figures of the project were taken under QEMU TCG, an emulator, and are
 kept, labelled, in [REPORT.md](REPORT.md).
@@ -200,6 +211,16 @@ make test           # host unit tests of every crate
 make fmt-check      # the format of every crate
 make clippy         # the clippy of every crate, for its target
 make clippy-host    # the clippy of every crate, for the host
+```
+
+The boots that need more than the kernel (each one is a step of the CI):
+
+```sh
+make run-uefi-user  # through the UEFI loader, with an initramfs and a command line (OVMF)
+make run-uefi-nvme  # the same, with an NVMe disk
+make run-nvme       # an NVMe disk with a file of known hash, read through the ABI
+make infer-disk     # the inference runtime with its model on that disk
+make run-listen     # a client of the host reaches a program that listens in the guest
 ```
 
 Boot directly with QEMU:

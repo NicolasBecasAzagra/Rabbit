@@ -13,11 +13,11 @@ import { url } from '../lib/paths';
           <p>
             A kernel: the core of an operating system, the layer between programs and the processor
             and memory. It is written from scratch in Rust and answers programs the way Linux does,
-            for the 60 system calls it has so far.
+            for the 80 system calls it has so far.
           </p>
           <p>
             The same repository has two programs that run on it: one that runs a language model, and
-            an agent that lets the model call tools, such as fetching a web address.
+            an agent that lets the model call tools, such as fetching a page over HTTPS, keeping it in a file and reading it back.
           </p>
         </dd>
       </div>
@@ -30,9 +30,10 @@ import { url } from '../lib/paths';
             cheaper, and can the kernel itself limit what an AI agent is allowed to do?
           </p>
           <p>
-            So far: some kernel operations are cheaper, others cost more, and the model writes at
-            about the same speed. In one test run, the kernel refused calls that the Linux setup let
-            through.
+            So far: some kernel operations are cheaper, others cost more. On one processor thread
+            the runtime writes 1.3 to 1.5 times as fast as llama.cpp and reads a long prompt 1.05 to
+            1.09 times as fast, with the same numbers bit for bit. In one test run, the kernel
+            refused calls that the Linux setup let through.
           </p>
         </dd>
       </div>
@@ -43,9 +44,11 @@ import { url } from '../lib/paths';
             The aim is to be the fastest system for running AI locally. That is a goal, not a result.
           </p>
           <p>
-            Today it is far from it: llama.cpp on Linux is faster in every timed figure measured so far.
-            Still open: booting on a physical machine and a first accelerator. If the experiments show
-            no gain from the kernel, the claim of speed is dropped. <a href={url('/roadmap')}>See the roadmap</a>.
+            Today it is ahead of llama.cpp on one thread, on small models, and nowhere else: one
+            processor thread, one quantization, four models. Still open: booting on a physical
+            machine (it already starts through UEFI and reads an NVMe disk, but only in QEMU) and a
+            first accelerator, whose decision is written and says not yet. If the experiments show no
+            gain from the kernel, the claim of speed is dropped. <a href={url('/roadmap')}>See the roadmap</a>.
           </p>
         </dd>
       </div>
