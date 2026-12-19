@@ -618,6 +618,13 @@ jobs:
           make run-nvme NVME_FLAGS=,logical_block_size=4096,physical_block_size=4096 | tee nvme4k.log
           grep -qF "[nvme] disk: 768 blocks of 4096 bytes" nvme4k.log
 
+      - name: Read a file from an NVMe disk through UEFI
+        run: |
+          # The firmware enumerates the controller and gives its registers an
+          # address; the kernel moves them into the window it maps (issue 27).
+          make run-uefi-nvme | tee uefi-nvme.log
+          grep -qF "[nvme] disk: 6144 blocks of 512 bytes" uefi-nvme.log
+
       - name: Same tokens on every code path
         timeout-minutes: 20
         run: |

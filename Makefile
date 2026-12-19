@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-uefi-nvme run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -608,6 +608,8 @@ UEFI_LOG := $(TARGET_DIR)/uefi-serial.log
 # kernel command line (issue 26).
 UEFI_INITRAMFS ?=
 UEFI_CMDLINE ?=
+# Extra QEMU arguments, for a device the firmware has to enumerate.
+UEFI_QEMU_EXTRA ?=
 UEFI_USER_DIR := $(TARGET_DIR)/uefi-user
 
 # The same kernel booted through the UEFI loader: QEMU starts the firmware,
@@ -625,6 +627,7 @@ run-uefi: uefi
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,file=$(UEFI_VARS) \
 		-drive format=raw,file=fat:rw:$(UEFI_ESP) \
+		$(UEFI_QEMU_EXTRA) \
 		-display none -monitor none -no-reboot \
 		-serial file:$(UEFI_LOG) \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
@@ -672,6 +675,27 @@ run-nvme: build
 	grep -q "DISK OK bytes=3000000 fnv=$$want" $(NVME_DIR)/serial.log || \
 		{ echo "no DISK OK line with fnv=$$want"; exit 1; }; \
 	echo "disk OK: 3000000 bytes read through NVMe with hash $$want"
+
+# The same disk through the UEFI loader: the firmware enumerates the NVMe
+# controller and assigns its registers an address of its own (above 4 GiB with
+# OVMF), and the kernel has to move them into the window it can map.
+UEFI_NVME_DIR := $(TARGET_DIR)/nvme-uefi
+
+run-uefi-nvme: build
+	@rm -rf $(UEFI_NVME_DIR) && mkdir -p $(UEFI_NVME_DIR)/tree
+	@head -c 3000000 /dev/urandom > $(UEFI_NVME_DIR)/tree/known.bin
+	@sh bench/mkdisk.sh $(UEFI_NVME_DIR)/disk.img $(UEFI_NVME_DIR)/tree
+	@TMPDIR=$(UEFI_NVME_DIR) sh bench/mkinitramfs.sh $(UEFI_NVME_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(MAKE) --no-print-directory -o musl-std run-uefi UEFI_INITRAMFS=$(UEFI_NVME_DIR)/initramfs.cpio \
+		UEFI_CMDLINE='-- one two' UEFI_MEM=1G \
+		UEFI_QEMU_EXTRA='-drive file=$(UEFI_NVME_DIR)/disk.img,if=none,id=nvm,format=raw,readonly=on -device nvme,serial=rabbit,drive=nvm' \
+		> $(UEFI_NVME_DIR)/out.log; status=$$?; \
+	cat $(UEFI_NVME_DIR)/out.log; \
+	[ $$status -eq 0 ] || exit $$status; \
+	want=$$(python3 bench/fnv.py $(UEFI_NVME_DIR)/tree/known.bin); \
+	grep -q "DISK OK bytes=3000000 fnv=$$want" $(UEFI_NVME_DIR)/out.log || \
+		{ echo "no DISK OK line with fnv=$$want"; exit 1; }; \
+	echo "disk OK through UEFI: hash $$want"
 
 # The multiprocessor boot. The kernel finds the processors in the ACPI table
 # and starts them, so this is the only way to exercise that path.
