@@ -333,9 +333,6 @@ const GROUP_EXITING: u64 = 1 << 8;
 /// network calls.
 const EXIT_TIMEOUT_TICKS: u64 = 10 * pit::TICK_HZ;
 
-/// Counter that makes the random bytes differ between boots.
-static RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-
 extern "C" {
     /// Assembly entry point installed in `IA32_LSTAR`.
     fn rabbit_syscall_entry();
@@ -433,28 +430,17 @@ pub unsafe fn enter(entry: u64, stack: u64) -> u64 {
     unsafe { rabbit_enter_user_mode(entry, stack) }
 }
 
-/// Yield 16 bytes of pseudo random data for `AT_RANDOM`.
-///
-/// This is deliberately not a cryptographic generator: it only has to give the
-/// program a pointer it can read, and the value changes between boots.
+/// Yield 16 random bytes for `AT_RANDOM`.
 pub fn random_bytes() -> [u8; 16] {
     let mut output = [0u8; RANDOM_CHUNK];
     random_fill(&mut output);
     output
 }
 
-/// Fill `bytes` from the pseudo random generator.
+/// Fill `bytes` from the generator of the kernel (ChaCha20 seeded by the
+/// hardware, see `random.rs`).
 fn random_fill(bytes: &mut [u8]) {
-    let mut state = RANDOM_STATE.load(Ordering::Relaxed);
-    for chunk in bytes.chunks_mut(8) {
-        // xorshift64*: cheap, deterministic and adequate for the placeholder.
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let value = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        chunk.copy_from_slice(&value.to_le_bytes()[..chunk.len()]);
-    }
-    RANDOM_STATE.store(state, Ordering::Relaxed);
+    crate::random::fill(bytes);
 }
 
 /// Rust half of the system call entry.
@@ -528,7 +514,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_CLONE3 => ENOSYS,
         SYS_PRCTL => 0,
         SYS_UNAME => sys_uname(argument1),
-        SYS_CLOCK_GETTIME => sys_clock_gettime(argument2),
+        SYS_CLOCK_GETTIME => sys_clock_gettime(argument1, argument2),
         SYS_GETTIMEOFDAY => sys_gettimeofday(argument1, argument2),
         SYS_GETRANDOM => sys_getrandom(argument1, argument2),
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
@@ -1406,8 +1392,14 @@ fn sys_uname(address: u64) -> i64 {
 }
 
 /// `clock_gettime`: seconds and nanoseconds since boot.
-fn sys_clock_gettime(timespec: u64) -> i64 {
-    let (seconds, nanoseconds) = clock_now();
+fn sys_clock_gettime(clock: u64, timespec: u64) -> i64 {
+    // `CLOCK_REALTIME` (0) and its coarse twin (5) are the wall clock; the
+    // others count from boot.
+    let (seconds, nanoseconds) = if matches!(clock, 0 | 5) {
+        crate::clock::wall_now()
+    } else {
+        clock_now()
+    };
     let mut buffer = [0u8; TIME_SIZE];
     buffer[0..8].copy_from_slice(&(seconds as i64).to_le_bytes());
     buffer[8..16].copy_from_slice(&(nanoseconds as i64).to_le_bytes());
@@ -1420,7 +1412,7 @@ fn sys_clock_gettime(timespec: u64) -> i64 {
 
 /// `gettimeofday`: the same clock in `struct timeval` form.
 fn sys_gettimeofday(timeval: u64, timezone: u64) -> i64 {
-    let (seconds, nanoseconds) = clock_now();
+    let (seconds, nanoseconds) = crate::clock::wall_now();
     let mut buffer = [0u8; TIME_SIZE];
     buffer[0..8].copy_from_slice(&(seconds as i64).to_le_bytes());
     buffer[8..16].copy_from_slice(&((nanoseconds / 1000) as i64).to_le_bytes());

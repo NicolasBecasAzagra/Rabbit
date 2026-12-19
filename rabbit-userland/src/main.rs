@@ -60,6 +60,7 @@ const SYS_RABBIT_POLICY: i64 = 500;
 const SYS_READ: i64 = 0;
 const SYS_OPENAT: i64 = 257;
 const SYS_SYNC: i64 = 162;
+const SYS_GETRANDOM: i64 = 318;
 const SYS_SOCKET: i64 = 41;
 const SYS_CONNECT: i64 = 42;
 const SYS_SENDTO: i64 = 44;
@@ -487,6 +488,52 @@ fn ramfs_roundtrip() -> Result<(), &'static str> {
         .is_err()
         .then_some(())
         .ok_or("missing-directory")
+}
+
+/// What a TLS client needs from the kernel (issue 19): random bytes that are not
+/// the same twice and not zero, in a short and in a long request, and a wall
+/// clock that says a date of this decade.
+fn entropy_and_time() -> Result<&'static str, &'static str> {
+    let mut first = [0u8; 64];
+    let mut second = [0u8; 64];
+    // SAFETY: the call writes at most 64 bytes into each array, which are valid.
+    let (a, b) = unsafe {
+        (
+            syscall(SYS_GETRANDOM, [first.as_mut_ptr() as usize, 64, 0, 0, 0, 0]),
+            syscall(
+                SYS_GETRANDOM,
+                [second.as_mut_ptr() as usize, 64, 0, 0, 0, 0],
+            ),
+        )
+    };
+    (a == 64 && b == 64)
+        .then_some(())
+        .ok_or("getrandom-count")?;
+    (first != second).then_some(()).ok_or("getrandom-repeats")?;
+    (first.iter().any(|&byte| byte != 0))
+        .then_some(())
+        .ok_or("getrandom-zero")?;
+    let mut long = vec![0u8; 5000];
+    // SAFETY: the call writes at most 5000 bytes into `long`, which has them.
+    let count = unsafe {
+        syscall(
+            SYS_GETRANDOM,
+            [long.as_mut_ptr() as usize, 5000, 0, 0, 0, 0],
+        )
+    };
+    (count == 5000).then_some(()).ok_or("getrandom-long")?;
+    (long[..64] != long[64..128])
+        .then_some(())
+        .ok_or("getrandom-blocks")?;
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "clock-before-1970")?
+        .as_secs();
+    Ok(if seconds > 1_700_000_000 {
+        "wall-clock"
+    } else {
+        "no-wall-clock"
+    })
 }
 
 /// Install the policy encoded in `bytes`.
@@ -1142,6 +1189,13 @@ fn main() {
         }
     }
 
+    match entropy_and_time() {
+        Ok(clock) => println!("RANDOM OK {clock}"),
+        Err(reason) => {
+            println!("RANDOM FAIL {reason}");
+            std::process::exit(1);
+        }
+    }
     match ramfs_roundtrip() {
         Ok(()) => println!("RAMFS OK"),
         Err(reason) => {

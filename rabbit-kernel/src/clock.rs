@@ -26,6 +26,10 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 /// Calibrated time stamp counter rate, zero when the counter is unusable.
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 
+/// Seconds since 1970 at the instant the clock reports zero, from the RTC; zero
+/// when there is none, and then `CLOCK_REALTIME` is the time since boot.
+static WALL_AT_ZERO: AtomicU64 = AtomicU64::new(0);
+
 /// Counter value at which the clock reports zero.
 static BASE_TSC: AtomicU64 = AtomicU64::new(0);
 
@@ -95,4 +99,17 @@ pub fn now() -> (u64, u64) {
     let seconds = u64::try_from(nanoseconds / NANOS_PER_SECOND).unwrap_or(u64::MAX);
     let nanoseconds = u64::try_from(nanoseconds % NANOS_PER_SECOND).unwrap_or(0);
     (seconds, nanoseconds)
+}
+
+/// Remember that the wall clock read `unix_seconds` just now.
+pub fn set_wall(unix_seconds: u64) {
+    let (uptime, _) = now();
+    WALL_AT_ZERO.store(unix_seconds.saturating_sub(uptime), Ordering::Release);
+}
+
+/// Seconds and nanoseconds since 1970 when the RTC gave a date, since boot
+/// otherwise (as [`now`]).
+pub fn wall_now() -> (u64, u64) {
+    let (seconds, nanoseconds) = now();
+    (seconds + WALL_AT_ZERO.load(Ordering::Acquire), nanoseconds)
 }
