@@ -24,7 +24,8 @@ const sources = [
   { slug: 'quantization', file: 'docs/QUANTIZATION.md', order: 4 },
   { slug: 'learning', file: 'docs/LEARNING.md', order: 5 },
   { slug: 'vm-setup', file: 'docs/VM-SETUP.md', order: 6 },
-  { slug: 'report', file: 'REPORT.md', order: 7 },
+  { slug: 'accelerator', file: 'docs/ACCELERATOR.md', order: 7 },
+  { slug: 'report', file: 'REPORT.md', order: 8 },
 ];
 
 const LAYOUT = '../../layouts/DocLayout.astro';

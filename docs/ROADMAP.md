@@ -13,20 +13,21 @@ data, and a loss is published like a win. There are no dates.
 |---|---|
 | the kernel | boots in virtual machines, runs static Linux binaries, llama.cpp among them |
 | models | up to Qwen3-1.7B on the CPU |
-| agent | finishes one task; its files and addresses are limited by the kernel |
+| agent | finishes a task that fetches a page over HTTPS, keeps it in a file, reads it back and lists it, on both kernels; its files, addresses and sockets are limited by the kernel; speaks the Model Context Protocol over standard input and output |
 | llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
 | our runtime against llama.cpp on Linux | **writes 1.29x to 1.52x and reads 1.02x to 1.09x as fast (1.05x to 1.09x with a prompt of 512 tokens, 1.02x to 1.06x with one of 59), with the same logits bit for bit** (SmolLM2 135M, 360M, 1.7B and Qwen3-0.6B), against llama.cpp on the same kernel, one thread (0.54x and 0.20x at the start); load 53 ms against 75 ms on the 135M ([data](../bench/results/compare-kvm/models-20261218/README.md)); one processor |
 | processors | the threads of a program run on every processor the kernel starts; two threads make our runtime 1.5x to 1.6x faster (KVM, one model) |
-| physical machine, accelerator | none |
+| disk and firmware | boots through UEFI with an initramfs and a command line, and reads a disk through NVMe (a 1.8 GB model loads in 2.1 s); **in QEMU only** |
+| physical machine, accelerator | none: the owner has no machine yet, and the server has no GPU |
 
 ## The five steps
 
 | step | the question it answers | proof that closes it |
 |---|---|---|
-| **1. Fast on the CPU** (now) | Can it be faster than what people use? | the same file on the same host, 5% to 10% faster than llama.cpp reading and writing (the target of the owner, confirmed 2026-12-17) |
-| 2. An agent you can trust | Can it do real work without getting out of its rules? | a task with files and HTTPS finished, and a published set of attacks, all refused |
-| 3. A real computer | Does it run on hardware? | a named machine boots from USB and the agent finishes a task on it |
-| 4. An accelerator | Can it use the hardware that does most of the work? | one computation on the device matches the CPU, then a model runs on it |
+| 1. Fast on the CPU (closed 2026-12-19) | Can it be faster than what people use? | the same file on the same host, 5% to 10% faster than llama.cpp reading and writing (the target of the owner, confirmed 2026-12-17) |
+| **2. An agent you can trust** (almost closed) | Can it do real work without getting out of its rules? | a task with files and HTTPS finished, and a published set of attacks, all refused |
+| **3. A real computer** (done in QEMU; waits for a machine) | Does it run on hardware? | a named machine boots from USB and the agent finishes a task on it |
+| 4. An accelerator (go or no-go written) | Can it use the hardware that does most of the work? | one computation on the device matches the CPU, then a model runs on it |
 | 5. A system people install | Can someone else use it? | a downloadable image, the API their apps speak and a list of tested machines |
 
 ### 1. Fast on the CPU
@@ -92,9 +93,9 @@ to write the tokens of llama.cpp.
 ### 2. An agent you can trust
 
 Started early, with the owner's agreement, because it needs no server; step 1 is
-now closed, so this is the step in progress. This bends the rule
-below that work of a later step waits, and it is written here so that it is not
-lost. Done: #66, #24; #21 in review.
+closed. This bent the rule below that work of a later step waits, and it is
+written here so that it is not lost. Done: #66, #24, #21, #22, #23, #25, #15 and
+#19; #18 is done over standard input and output.
 
 This is what sets Rabbit apart. Sandboxes for agents already isolate them in
 microVMs such as Firecracker or behind gVisor; Rabbit is not a replacement for
@@ -103,7 +104,7 @@ declares.
 
 | order | work | issue |
 |---|---|---|
-| 1 | Close the gaps of the tool policy: #66 (the kernel writing into read only memory) and #24 (the denial count) done, #21 (bind), #22 (a copy of user memory that faults answers `EFAULT`) and #25 (a socket opened before the install is refused) done, #23 (Landlock ABI 10) open: the Ubuntu host (ABI 4) is measured, a kernel with ABI 10 is not | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21) to [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25), [#66](https://github.com/NicolasBecasAzagra/Rabbit/issues/66) |
+| 1 | Close the gaps of the tool policy: #66 (the kernel writing into read only memory) and #24 (the denial count) done, #21 (bind), #22 (a copy of user memory that faults answers `EFAULT`), #25 (a socket opened before the install is refused) and #23 (Landlock measured on ABI 4 and on ABI 11, a Linux 7.3.9 booted in QEMU) done | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21) to [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25), [#66](https://github.com/NicolasBecasAzagra/Rabbit/issues/66) |
 | 2 | A writable file system, `write_file` and `list_dir`. Done: a store in memory next to the archive, `getdents64`, the tools on both kernels with the same program (`--tools`), their cost on both | [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15) |
 | 3 | HTTPS, in the program (not in the kernel): `rustls` with the Graviola provider, the chain, the dates and the name checked, a gate with a certificate of its own on both kernels, and the kernel prerequisites it found: a real `getrandom`, a wall clock, `writev`, random ephemeral ports | [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19) |
 | 4 | The Model Context Protocol, at its [current revision](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), which has no sessions. Done: the stdio transport, both generations of the protocol, a gate over pipes on Linux and a scripted client on Rabbit; left: the streamable HTTP transport | [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18) |
@@ -117,8 +118,8 @@ serial line or the screen when it fails to boot.
 |---|---|---|
 | 1 | UEFI boot with a command line and the files of the system. Done in QEMU/OVMF: initramfs and command line from the disk; left: a framebuffer (not required) and a physical machine | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26) |
 | 2 | NVMe, so the model loads from a disk. Done in QEMU: a polled driver (admin queue and one I/O queue pair, first namespace, read only) and the disk mounted at `/disk` as a `cpio` archive read in place, 3 MB file read through the ABI with a matching hash on 512 and 4096 byte blocks; the same through UEFI with OVMF (`make run-uefi-nvme`, in CI); the inference runtime also loads its model from the disk (`make infer-disk`, same tokens as from the archive, in CI); a 1.8 GB model (SmolLM2-1.7B Q8_0) loads from it in 2.1 s on KVM and answers correctly ([data](../bench/results/nvme/README.md)); not done: a real drive, and a model larger than RAM (the file is read once, not mapped) | [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27) |
-| 3 | The network card of that machine | [#60](https://github.com/NicolasBecasAzagra/Rabbit/issues/60) |
-| 4 | The first boot, with the agent running | [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) |
+| 3 | The network card of that machine. Waits for a machine: the owner has none yet | [#60](https://github.com/NicolasBecasAzagra/Rabbit/issues/60) |
+| 4 | The first boot, with the agent running. Waits for a machine | [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) |
 
 ### 4. An accelerator
 

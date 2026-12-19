@@ -32,7 +32,8 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | limits what the tools may do | yes: which files are read and written, which addresses and ports are reached, and a socket opened before the limits is refused; 1576 attack cases and 47 raw system calls are run against it on Rabbit and on Linux (Landlock ABI 4, 8 and 11) |
 | talks to the world over HTTPS and to people's clients over the model context protocol | yes: TLS 1.3 with the certificate, its dates and its name checked (a wrong name and an expired certificate are refused), and the protocol over standard input and output; not yet the HTTP transport of the protocol |
 | faster than llama.cpp on Linux (the target of step 1: 5% to 10% faster) | **writing, yes** (1.29x to 1.52x on four models); **reading a prompt, yes at 512 tokens** (1.05x to 1.09x on four models) **and by a little at 59 tokens** (1.02x to 1.06x: the 5% floor on two of the four); **the same logits as llama.cpp bit for bit** on five models (SmolLM2 135M, 360M, 1.7B, Qwen3-0.6B and 1.7B). One processor, one thread, Q8_0, [data](bench/results/compare-kvm/models-20261218/README.md) |
-| physical machine, accelerator | no |
+| disk and firmware | UEFI boot with an initramfs and a command line, and a read only NVMe disk (a 1.8 GB model loads in 2.1 s); **in QEMU only** |
+| physical machine, accelerator | no: the owner has no machine yet and the server has no GPU; the [decision on the accelerator](docs/ACCELERATOR.md) is written |
 
 ## Models it has run
 
@@ -157,6 +158,11 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | E6 | The agent: model, tool call, tool result and model, with a grammar that forces the call | done |
 | M14 | The tool policy: the kernel enforces the manifest of the tools, measured against Landlock and seccomp | done |
 | M15 | The rig under KVM on a bare metal host, and what it found: the vector state of a thread, a copy in `mlock`, the cost of a fault | done |
+| M16 | Faster than llama.cpp on one CPU: tiled flash attention, integer kernels, a batched prompt, the same logits bit for bit | done |
+| M17 | The agent can keep files (a store in memory, `getdents64`), speak HTTPS (`rustls` in the program, a real `getrandom`, a wall clock) and the Model Context Protocol over standard input and output | done |
+| M18 | The policy closed: bind, faulting copies answer `EFAULT`, sockets before the install refused, Landlock measured on ABI 4 and ABI 11 | done |
+| M19 | UEFI loader with an initramfs and a command line from the boot disk (QEMU and OVMF) | done |
+| M20 | NVMe driver and a read only disk at `/disk`; the runtime loads its model from it (QEMU) | done |
 
 </details>
 
@@ -167,10 +173,10 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Milestone | Issues | Why it is next |
 |---|---|---|
-| **1. Fast on the CPU** | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55), [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56), [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57), [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58), [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) | **Now.** llama.cpp on Linux is faster in every timed figure. The threads of a program now use every processor; llama.cpp itself now runs on Rabbit and writes the same tokens (emulation; speed not measured). |
-| **2. An agent you can trust** | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21), [#22](https://github.com/NicolasBecasAzagra/Rabbit/issues/22), [#23](https://github.com/NicolasBecasAzagra/Rabbit/issues/23), [#24](https://github.com/NicolasBecasAzagra/Rabbit/issues/24), [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25), [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15), [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19), [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18) | Real work, with files and HTTPS, without getting out of the rules of its tools. |
-| **3. A real computer** | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#60](https://github.com/NicolasBecasAzagra/Rabbit/issues/60), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) | No physical machine has booted Rabbit. |
-| **4. An accelerator** | [#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34), [#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35) | Most of the speed of local inference is there. It starts with a written go or no-go. |
+| **1. Fast on the CPU** | [#55](https://github.com/NicolasBecasAzagra/Rabbit/issues/55), [#56](https://github.com/NicolasBecasAzagra/Rabbit/issues/56), [#57](https://github.com/NicolasBecasAzagra/Rabbit/issues/57), [#58](https://github.com/NicolasBecasAzagra/Rabbit/issues/58), [#59](https://github.com/NicolasBecasAzagra/Rabbit/issues/59), [#33](https://github.com/NicolasBecasAzagra/Rabbit/issues/33) | Closed on 2026-12-19: writing 1.29x to 1.52x and reading 1.02x to 1.09x as fast as llama.cpp on one thread, the same logits bit for bit; the 5% is firm for writing and a long prompt, not a short one. |
+| **2. An agent you can trust** | [#21](https://github.com/NicolasBecasAzagra/Rabbit/issues/21), [#22](https://github.com/NicolasBecasAzagra/Rabbit/issues/22), [#23](https://github.com/NicolasBecasAzagra/Rabbit/issues/23), [#24](https://github.com/NicolasBecasAzagra/Rabbit/issues/24), [#25](https://github.com/NicolasBecasAzagra/Rabbit/issues/25), [#15](https://github.com/NicolasBecasAzagra/Rabbit/issues/15), [#19](https://github.com/NicolasBecasAzagra/Rabbit/issues/19), [#18](https://github.com/NicolasBecasAzagra/Rabbit/issues/18) | Done: files, HTTPS, the policy gaps and the protocol over standard input and output. Left: the protocol over HTTP, which needs the kernel to let a program listen. |
+| **3. A real computer** | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26), [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27), [#60](https://github.com/NicolasBecasAzagra/Rabbit/issues/60), [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) | UEFI with an initramfs and a command line, and NVMe with a 1.8 GB model, work in QEMU. **No physical machine has booted Rabbit**: the network card and the first boot wait for one. |
+| **4. An accelerator** | [#34](https://github.com/NicolasBecasAzagra/Rabbit/issues/34), [#35](https://github.com/NicolasBecasAzagra/Rabbit/issues/35) | Most of the speed of local inference is there. The [go or no-go](docs/ACCELERATOR.md) is written: no driver until a machine with a device of the family exists. |
 | **5. A system people install** | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36), [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37), [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38), [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16), [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39), [#41](https://github.com/NicolasBecasAzagra/Rabbit/issues/41), [#42](https://github.com/NicolasBecasAzagra/Rabbit/issues/42) | The API the apps already speak, an image to boot and a list of tested machines. |
 
 The goal is a computer you own that runs AI agents fast, and whose kernel keeps
@@ -261,7 +267,7 @@ rabbit-netstream/  the stream round trip client, the same binary on both kernels
 rabbit-infer/      the inference runtime, the grammar, the merge encoder
 rabbit-agent/      the agent loop: model, tool call, tool result
 bench/             the rig, the workloads, the reference build, the datasets
-docs/              architecture, boot protocol, benchmarking, VM setup
+docs/              roadmap, architecture, boot protocol, benchmarking, accelerator decision, VM setup
 scripts/           the generator of the interrupt stubs
 ```
 
@@ -347,6 +353,9 @@ answer, and this repository is one answer to it.
 
 - **[REPORT.md](REPORT.md)** - the measurements, the findings, the losses and the threats to validity.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - crates, design decisions, milestone ladder, risks, stop rules.
+- [docs/ROADMAP.md](docs/ROADMAP.md) - the five steps, what is done in each and what waits.
+- [docs/ACCELERATOR.md](docs/ACCELERATOR.md) - the written go or no-go for the first accelerator, with its sources and stop points.
+- [bench/results/nvme/](bench/results/nvme/README.md) - reading a file and a 1.8 GB model from the NVMe disk.
 - [docs/BOOT.md](docs/BOOT.md) - PVH boot protocol, trampoline, memory map, debugging.
 - [docs/BENCHMARKING.md](docs/BENCHMARKING.md) - the method, and the raw numbers with their caveats.
 - [bench/results/kvm/](bench/results/kvm/README.md) - the rig under KVM on a bare metal host: the table, the five stages, and the raw data.

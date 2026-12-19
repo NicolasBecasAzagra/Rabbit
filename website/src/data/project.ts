@@ -292,6 +292,51 @@ export const milestones: Milestone[] = [
     verification: 'The runtime against the reference, with the digest of the checkpoint.',
   },
   {
+    id: 'M20',
+    name: 'A disk through NVMe',
+    delivers:
+      'A polled NVMe driver (admin queue and one I/O queue pair, first namespace, read only) and the disk mounted at /disk as a cpio archive read in place. The inference runtime loads its model from it: a 1.8 GB model in 2.1 s under KVM. Only an emulated controller was tried.',
+    state: 'done',
+    exit: 'A file of known hash is read through the ABI on 512 and 4096 byte blocks, also after a boot through UEFI, and the runtime generates the same tokens from the disk as from the archive.',
+    verification: 'make run-nvme, make run-uefi-nvme and make infer-disk in CI; bench/results/nvme/ holds the timings.',
+  },
+  {
+    id: 'M19',
+    name: 'UEFI with an initramfs',
+    delivers:
+      'The UEFI loader reads \\initramfs.cpio and \\cmdline.txt from the boot volume and hands them over as the module and the command line. Tried in QEMU with OVMF only.',
+    state: 'done',
+    exit: 'The user program started through UEFI sees its arguments and the boot ends with status 33.',
+    verification: 'make run-uefi-user in CI.',
+  },
+  {
+    id: 'M18',
+    name: 'The policy closed',
+    delivers:
+      'The gaps of the tool policy closed: bind, a faulting copy of user memory answers EFAULT, a socket opened before the install is refused, and Landlock measured on ABI 4 and on ABI 11 (a Linux 7.3.9 booted in QEMU).',
+    state: 'done',
+    exit: 'Every attack case is refused on Rabbit and the same raw calls give the same answer on Linux.',
+    verification: 'The adversary and compromised tables in CI, and bench/results/policy/.',
+  },
+  {
+    id: 'M17',
+    name: 'Files, HTTPS and MCP',
+    delivers:
+      'A writable store in memory with getdents64, HTTPS in the program (rustls, a real getrandom, a wall clock, readv and writev), and the Model Context Protocol over standard input and output. One task fetches a page, keeps it, reads it back and lists it, on both kernels.',
+    state: 'done',
+    exit: 'The task finishes on Rabbit and on Linux with a certificate and a name checked; a wrong name and an expired certificate are refused.',
+    verification: 'The HTTPS and MCP gates in CI; bench/results/https/ and bench/results/task/.',
+  },
+  {
+    id: 'M16',
+    name: 'Faster than llama.cpp on one CPU',
+    delivers:
+      'Tiled flash attention, integer kernels and a batched prompt in the runtime. On one thread it writes 1.29x to 1.52x as fast as llama.cpp and reads a prompt 1.02x to 1.09x as fast, with the same logits bit for bit.',
+    state: 'done',
+    exit: 'Five percent or more over llama.cpp on the same file and host, with the logits equal; the floor holds for writing and for a long prompt, not for a short one.',
+    verification: 'bench/results/compare-kvm/models-20261218/ holds the raw runs, and a comparison row runs in CI under emulation.',
+  },
+  {
     id: 'M15',
     name: 'The rig under KVM',
     delivers:
@@ -312,15 +357,15 @@ export const milestones: Milestone[] = [
   {
     id: 'M13',
     name: 'TLS',
-    delivers: 'TLS in the kernel, so the agent can read the certificate of an API.',
-    state: 'next',
+    delivers: 'TLS so the agent can read the certificate of an API. Done in the program, not in the kernel (M17).',
+    state: 'done',
     exit: 'Against a server with a certificate.',
-    verification: 'The networking gate in CI.',
+    verification: 'The HTTPS gate in CI.',
   },
   {
     id: 'v0.9',
     name: 'Real hardware',
-    delivers: 'Rabbit boots on a named physical x86_64 machine, with a disk and a console, and runs the agent there.',
+    delivers: 'Rabbit boots on a named physical x86_64 machine, with a disk and a console, and runs the agent there. UEFI, an initramfs and an NVMe disk work in QEMU (M19, M20); the machine itself waits: the owner has none yet.',
     state: 'next',
     exit: 'A named machine boots Rabbit from a USB stick and the agent answers one task of the probe.',
     verification: 'The boot log of the machine, committed under bench/results/, and a second boot that reproduces it.',
@@ -329,7 +374,7 @@ export const milestones: Milestone[] = [
     id: 'v0.10',
     name: 'Fast on the CPU',
     delivers: 'Vector kernels, the GGUF format and a model of one billion parameters or more, on the processor alone. Those three are done (issues 29, 30 and 31); AVX-512 is still open (issue 39).',
-    state: 'next',
+    state: 'done',
     exit: 'The SSE2 and AVX2 paths of Q8 and Q4 give the same tokens as the scalar path (AVX-512 is tracked apart until a machine can run it), and a model of one billion parameters or more runs with its weights mapped.',
     verification: 'Token for token against the reference in CI, and a dataset with the raw logs.',
   },
@@ -344,7 +389,7 @@ export const milestones: Milestone[] = [
   {
     id: 'v0.12',
     name: 'One accelerator',
-    delivers: 'One integrated or discrete accelerator driven from the kernel, chosen after a written go or no-go.',
+    delivers: 'One integrated or discrete accelerator driven from the kernel, chosen after a written go or no-go. The decision is written (docs/ACCELERATOR.md): no driver until a machine with a device of the RDNA3 or RDNA4 family exists; the licence of the firmware is still to be read.',
     state: 'next',
     exit: 'A matrix product computed by the device equals the CPU path within a stated tolerance, and the report says which is faster.',
     verification: 'A boot test on the named machine and a dataset with the raw logs.',
@@ -587,6 +632,9 @@ export const build = {
     { cmd: 'make clippy', what: 'The clippy of every crate, for its target.' },
     { cmd: 'make clippy-host', what: 'The clippy of every crate, for the host.' },
     { cmd: 'make agent agent-initramfs', what: 'Build the agent and its initramfs.' },
+    { cmd: 'make run-uefi-user', what: 'Boot the user program through UEFI with an initramfs and a command line (needs OVMF).' },
+    { cmd: 'make run-nvme', what: 'Boot with an NVMe disk and read a file of known hash from it.' },
+    { cmd: 'make infer-disk', what: 'Run the inference runtime with its model on the NVMe disk.' },
     { cmd: 'make print-kernel-path', what: 'Print the path of the built kernel.' },
   ],
   qemu: `qemu-system-x86_64 -M q35 -m 512M \\
