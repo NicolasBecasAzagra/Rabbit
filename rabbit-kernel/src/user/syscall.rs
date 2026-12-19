@@ -130,6 +130,11 @@ const SYS_SOCKET: u64 = 41;
 const SYS_CONNECT: u64 = 42;
 /// `accept` system call number.
 const SYS_ACCEPT: u64 = 43;
+
+/// `accept4` system call number: `accept` with flags, which the standard library
+/// uses. The flags (`SOCK_NONBLOCK`, `SOCK_CLOEXEC`) change nothing here: a
+/// descriptor of this kernel is not inherited, and a socket waits for the wire.
+const SYS_ACCEPT4: u64 = 288;
 /// `sendto` system call number.
 const SYS_SENDTO: u64 = 44;
 /// `recvfrom` system call number.
@@ -556,7 +561,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_TGKILL => sys_tgkill(argument1, argument2),
         SYS_SOCKET => sys_socket(argument1, argument2, argument3),
         SYS_CONNECT => sys_connect(argument1, argument2, argument3),
-        SYS_ACCEPT => sys_accept(argument1, argument2, argument3),
+        SYS_ACCEPT | SYS_ACCEPT4 => sys_accept(argument1, argument2, argument3),
         SYS_BIND => sys_bind(argument1, argument2, argument3),
         SYS_LISTEN => sys_listen(argument1, argument2),
         SYS_SENDTO => sys_sendto(
@@ -1116,13 +1121,18 @@ fn sys_getsockname(descriptor: u64, address: u64, length: u64) -> i64 {
 /// A datagram socket has no connection to wait for, so the call is refused
 /// with the error Linux uses for an operation a socket type does not support.
 fn sys_listen(descriptor: u64, _backlog: u64) -> i64 {
-    if let Err(error) = policy::check_inbound("listen") {
-        return error;
-    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
     };
+    // The port the socket is bound to; zero when it is not, which a policy has to
+    // list as such to allow it.
+    let port = net::socket_local(index).map_or(0, |(_, port)| port);
+    if let Err(error) =
+        policy::check_socket_use(index, "listen").and_then(|()| policy::check_listen(port))
+    {
+        return error;
+    }
     match net::socket_listen(index) {
         Ok(()) => 0,
         Err(error) => socket_errno(error),
@@ -1134,13 +1144,13 @@ fn sys_listen(descriptor: u64, _backlog: u64) -> i64 {
 /// The accepted socket gets a descriptor of its own, and the listening socket
 /// keeps waiting for the next connection.
 fn sys_accept(descriptor: u64, address: u64, length: u64) -> i64 {
-    if let Err(error) = policy::check_inbound("accept") {
-        return error;
-    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
     };
+    if let Err(error) = policy::check_accept(index) {
+        return error;
+    }
     let destination = if address == 0 {
         None
     } else {

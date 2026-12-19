@@ -1432,6 +1432,12 @@ pub fn socket_accept(index: usize) -> Result<usize, SocketError> {
                 let mut listening = Connection::new(stream.local_port, 0);
                 let _ = listening.on(Event::Listen { sequence });
                 stream.connection = Some(listening);
+                // The listener forgets the peer: its endpoints now belong to the
+                // accepted socket, and a listener that kept them would take the
+                // segments of that connection first, because it sits in a lower
+                // slot of the table.
+                stream.remote_address = [0; 4];
+                stream.remote_port = 0;
                 connection.map(|connection| (connection, endpoints))
             } else {
                 None

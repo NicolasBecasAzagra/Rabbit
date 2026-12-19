@@ -16,8 +16,9 @@
 //! * the protocol of that socket must be the default or the one of its type,
 //!   TCP for a stream and UDP for a datagram: SCTP, UDP-Lite and ICMP are other
 //!   protocols behind the same two types, and the manifest names none of them;
-//! * `listen`, `accept` and `accept4` are refused with `EACCES`, because the
-//!   manifest has no inbound capability;
+//! * `listen`, `accept` and `accept4` are refused with `EACCES`, unless the
+//!   manifest grants `NetListen`; which port may be listened on is the business
+//!   of the bind rule, not of this filter;
 //! * `io_uring_setup`, `io_uring_enter` and `io_uring_register` are refused
 //!   with `EACCES`, because a ring can open a socket (`IORING_OP_SOCKET`) and
 //!   run `connect` and `accept` without going through the calls above.
@@ -201,6 +202,12 @@ pub fn build(granted: Capabilities) -> [SockFilter; PROGRAM_LEN] {
     } else {
         RET_DENY
     };
+    // The inbound calls go where the capability sends them.
+    let inbound = if granted.contains(Capability::NetListen) {
+        ALLOW
+    } else {
+        DENY
+    };
     [
         load(OFFSET_ARCH),
         equal(1, AUDIT_ARCH_X86_64, 2, KILL),
@@ -212,9 +219,9 @@ pub fn build(granted: Capabilities) -> [SockFilter; PROGRAM_LEN] {
             k: X32_SYSCALL_BIT,
         },
         equal(4, SYS_SOCKET, SOCKET_CHECK, 5),
-        equal(5, SYS_LISTEN, DENY, 6),
-        equal(6, SYS_ACCEPT, DENY, 7),
-        equal(7, SYS_ACCEPT4, DENY, 8),
+        equal(5, SYS_LISTEN, inbound, 6),
+        equal(6, SYS_ACCEPT, inbound, 7),
+        equal(7, SYS_ACCEPT4, inbound, 8),
         equal(8, SYS_IO_URING_SETUP, DENY, 9),
         equal(9, SYS_IO_URING_ENTER, DENY, 10),
         equal(10, SYS_IO_URING_REGISTER, DENY, ALLOW),
@@ -495,6 +502,18 @@ mod tests {
             assert_eq!(
                 verdict(BOTH, AUDIT_ARCH_X86_64, number, NO_ARGUMENT, NO_ARGUMENT),
                 RET_DENY,
+                "call {number}"
+            );
+        }
+    }
+
+    #[test]
+    fn inbound_calls_need_the_listen_capability() {
+        const LISTEN: &[Capability] = &[Capability::NetTcp, Capability::NetListen];
+        for number in [SYS_LISTEN, SYS_ACCEPT, SYS_ACCEPT4] {
+            assert_eq!(
+                verdict(LISTEN, AUDIT_ARCH_X86_64, number, NO_ARGUMENT, NO_ARGUMENT),
+                RET_ALLOW,
                 "call {number}"
             );
         }

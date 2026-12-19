@@ -740,6 +740,64 @@ fn run_get(endpoint: &Endpoint) -> Result<(), String> {
     Ok(())
 }
 
+/// Accept one connection on `http_port`, under a policy that grants exactly that
+/// listener, and echo the first line (issue 18, the capability to listen).
+///
+/// The policy has `NetTcp` and `NetListen` and lists one bind, the port of the
+/// listener. The run checks the three things that make the capability safe:
+/// the listener works, another port cannot be bound, and (by the policy, not by
+/// this code) nothing else is granted.
+#[cfg(target_os = "linux")]
+fn run_listen_test(endpoint: &Endpoint) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    use rabbit_policy::{Capabilities, Capability, Policy};
+
+    let port = endpoint.http_port;
+    let mut granted = Capabilities::EMPTY;
+    granted.insert(Capability::NetTcp);
+    granted.insert(Capability::NetListen);
+    let mut policy = Policy::new(granted);
+    policy
+        .add_bind(Protocol::Tcp, port)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let mut wire = [0; rabbit_policy::MAX_ENCODED_LEN];
+    let bytes = policy
+        .encode(&mut wire)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let answer = capability::install(&wire[..bytes]);
+    let settled = capability::settle(&policy, answer, bytes);
+    eprintln!("{}", settled.line);
+    if !settled.enforced {
+        return Err("the policy is not enforced by this kernel".to_string());
+    }
+    println!("LISTEN kernel={}", capability::kernel(answer));
+
+    // Another port is not the program's to take, even with the capability.
+    match TcpListener::bind(("0.0.0.0", port.wrapping_add(1))) {
+        Err(error) => println!("LISTEN other-port refused errno={:?}", error.raw_os_error()),
+        Ok(_) => return Err("a port that is not listed was bound".to_string()),
+    }
+
+    let listener =
+        TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
+    println!("LISTEN ready port={port}");
+    let (mut stream, peer) = listener
+        .accept()
+        .map_err(|error| format!("accept: {error}"))?;
+    println!("LISTEN accepted peer={}", peer.ip());
+    let mut line = String::new();
+    BufReader::new(&stream)
+        .read_line(&mut line)
+        .map_err(|error| format!("read: {error}"))?;
+    let line = line.trim_end();
+    writeln!(stream, "ECHO {line}").map_err(|error| format!("write: {error}"))?;
+    stream.flush().map_err(|error| format!("flush: {error}"))?;
+    println!("LISTEN OK bytes={}", line.len());
+    Ok(())
+}
+
 /// Serve the model context protocol on standard input and output, under the
 /// policy of the agent, until the client closes standard input. Nothing but the
 /// messages of the protocol is written to standard output.
@@ -1078,6 +1136,8 @@ fn main() {
         run_task(&endpoint).map_err(Into::into)
     } else if endpoint.get || asked("--get") {
         run_get(&endpoint).map_err(Into::into)
+    } else if asked("--listen-test") {
+        run_listen_test(&endpoint).map_err(Into::into)
     } else if asked("--mcp") {
         run_mcp(&endpoint).map_err(Into::into)
     } else if endpoint.mcp_selftest || asked("--mcp-selftest") {
