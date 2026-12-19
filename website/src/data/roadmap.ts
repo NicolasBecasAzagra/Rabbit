@@ -2,6 +2,9 @@
 // ones of the README table.
 export type RoadmapStep = {
   title: string;
+  /** Where the step stands, in words: the mark follows `done`. */
+  state: string;
+  done: boolean;
   question: string;
   proof: string;
   work: { text: string; issues: number[] }[];
@@ -12,6 +15,8 @@ export const goal = 'A computer you own that runs AI agents fast, and whose kern
 export const roadmapSteps: RoadmapStep[] = [
   {
     title: 'Fast on the CPU',
+    state: 'Done, 2026-12-19',
+    done: true,
     question: 'Can it be faster than what people use?',
     proof: 'The same file on the same server, 5% to 10% faster than llama.cpp reading and writing.',
     work: [
@@ -26,6 +31,8 @@ export const roadmapSteps: RoadmapStep[] = [
   },
   {
     title: 'An agent you can trust',
+    state: 'Now: nearly done',
+    done: false,
     question: 'Can it do real work without breaking its rules?',
     proof: 'A task with files and HTTPS finished, and a published set of attacks, all refused.',
     work: [
@@ -37,6 +44,8 @@ export const roadmapSteps: RoadmapStep[] = [
   },
   {
     title: 'A real computer',
+    state: 'Done in QEMU, waits for a machine',
+    done: false,
     question: 'Does it run on hardware?',
     proof: 'A named machine starts from a USB stick and the agent finishes a task on it.',
     work: [
@@ -48,6 +57,8 @@ export const roadmapSteps: RoadmapStep[] = [
   },
   {
     title: 'An accelerator',
+    state: 'Decision written: not yet',
+    done: false,
     question: 'Can it use the hardware that does most of the work?',
     proof: 'One computation on the device matches the processor, then a model runs on it.',
     work: [
@@ -57,6 +68,8 @@ export const roadmapSteps: RoadmapStep[] = [
   },
   {
     title: 'A system people install',
+    state: 'Later',
+    done: false,
     question: 'Can someone else use it?',
     proof: 'A downloadable image, the API their apps speak and a list of tested machines.',
     work: [

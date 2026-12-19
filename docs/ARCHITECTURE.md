@@ -105,8 +105,12 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
     zero, the ephemeral port the kernel chooses, for each protocol it grants, so
     a socket can get a local port and a bind to a port the program picks is
     refused.
-  - `listen` and `accept`: refused, because the policy has no inbound
-    capability.
+  - `listen` and `accept`: refused unless the policy grants `NetListen`. With
+    it, `listen` also needs the port the socket is bound to as a listed TCP
+    bind, so a program that was not given a port cannot open one by listening,
+    and `accept` refuses a socket that was open before the policy was installed.
+    The manifests of the tools never grant `NetListen`; the program that serves
+    does (`rabbit-agent --listen-test`, `make run-listen`).
 - **Unknown system calls** already return `-ENOSYS`; the policy does not change
   that.
 - **Log lines.** The names a program chooses are sanitized before the kernel

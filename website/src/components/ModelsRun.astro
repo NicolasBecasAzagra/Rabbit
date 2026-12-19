@@ -29,7 +29,29 @@ type Model = {
 const server = 'Rabbit, in a KVM virtual machine on a physical server';
 const paths = { label: 'bench/results/paths-kvm', href: tree('bench/results/paths-kvm') };
 
+const compare = { label: 'bench/results/compare-kvm/models-20261218', href: tree('bench/results/compare-kvm/models-20261218') };
+
 const models: Model[] = [
+  {
+    name: 'SmolLM2 135M, 360M, 1.7B; Qwen3-0.6B',
+    format: '8-bit (GGUF Q8_0)',
+    place: 'server',
+    where: server,
+    verdict: 'works',
+    state: 'Faster than llama.cpp, same logits',
+    text: 'Compared with llama.cpp on the same files, one thread. Writing is 1.29x to 1.52x as fast and reading a prompt of 512 tokens 1.05x to 1.09x (1.02x to 1.06x with one of 59, where the 5% is not firm). The logits are the same bit for bit, and the 64 tokens of every boot equal those of llama.cpp. Qwen3-1.7B has the same logits and no timed row, because its file is larger than QEMU takes in an initramfs.',
+    source: [compare],
+  },
+  {
+    name: 'SmolLM2-1.7B',
+    format: '8-bit (GGUF Q8_0), 1.82 GB, from a disk',
+    place: 'server',
+    where: `${server}, with an emulated NVMe disk`,
+    verdict: 'works',
+    state: 'Loads from a disk',
+    text: 'The model sits on an NVMe disk, not in the initramfs. The runtime reads it in 2.0 s (0.92 GB/s) and answers "The capital of France is Paris." The disk is the one QEMU emulates, not a real drive.',
+    source: [{ label: 'bench/results/nvme', href: tree('bench/results/nvme') }],
+  },
   {
     name: 'Qwen3-1.7B',
     format: '8-bit (Q8), 1.83 GB',

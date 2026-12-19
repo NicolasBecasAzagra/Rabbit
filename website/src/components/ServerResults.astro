@@ -5,7 +5,7 @@ import Verdict, { type VerdictKind } from './Verdict.astro';
 import { meta } from '../data/project';
 import { url } from '../lib/paths';
 import { loadKvm } from '../lib/kvm';
-import { loadLlama, loadPaths, loadQwen } from '../lib/results';
+import { loadPaths, loadQwen } from '../lib/results';
 
 interface Props {
   /** Show the link to the benchmarks page (on the home page). */
@@ -16,7 +16,16 @@ const { more = false } = Astro.props;
 const rows = loadKvm();
 const paths = loadPaths();
 const qwen = loadQwen();
-const llama = loadLlama();
+// The final comparison with llama.cpp: bench/results/compare-kvm/models-20261218,
+// one thread, Q8_0, the ratio of Rabbit over llama.cpp on Linux. Writing and the
+// prompt of 512 tokens are from the table of 512 tokens; the prompt of 59 tokens
+// is a range because the 5% is not firm there.
+const llama = [
+  { model: 'SmolLM2-135M', long: '1.091x', write: '1.390x', rabbit: '308.4 / 101.8', linux: '282.8 / 73.2' },
+  { model: 'SmolLM2-360M', long: '1.075x', write: '1.524x', rabbit: '111.3 / 43.5', linux: '103.5 / 28.5' },
+  { model: 'Qwen3-0.6B', long: '1.073x', write: '1.293x', rabbit: '78.1 / 25.7', linux: '72.8 / 19.9' },
+  { model: 'SmolLM2-1.7B', long: '1.051x', write: '1.495x', rabbit: '23.1 / 10.4', linux: '22.0 / 6.9' },
+];
 
 // The plain name of each row of the table, and the group it belongs to. Level is
 // the model and the agent: the report reads 0.98x to 1.04x there as no ranking.
@@ -163,39 +172,45 @@ const file = (path: string) => `${meta.repo}/blob/main/${path}`;
       </div>
     </div>
 
-    <div class="group group-behind">
+    <div class="group group-ahead">
       <div class="group-head">
         <h3>Against llama.cpp, the program most people use</h3>
-        <Verdict kind="behind" label="Rabbit loses every timed row" />
+        <Verdict kind="ahead" label="Ahead, with the same logits" />
       </div>
       <p>
-        SmolLM2-135M, 8-bit, the same file and prompt for both. llama.cpp runs on Linux. Two virtual
-        processors; Rabbit’s program uses one thread.
+        Four models, 8-bit (Q8_0), the same file and prompt for both, one thread. llama.cpp runs on
+        Linux. Rabbit’s program writes 1.29x to 1.52x as fast and reads a prompt of 512 tokens 1.05x
+        to 1.09x as fast. With a prompt of 59 tokens the gain is 1.02x to 1.06x and the 5% is not
+        firm. The logits are the same bit for bit on every model.
       </p>
       <table role="table">
         <thead role="rowgroup">
           <tr role="row">
-            <th scope="col" role="columnheader">Median of five runs</th>
-            <th scope="col" role="columnheader" class="num">Rabbit</th>
-            <th scope="col" role="columnheader" class="num">llama.cpp, 1 thread</th>
-            <th scope="col" role="columnheader" class="num">llama.cpp, 2 threads</th>
+            <th scope="col" role="columnheader">Model</th>
+            <th scope="col" role="columnheader" class="num">Reading 512 tokens, Rabbit over llama.cpp</th>
+            <th scope="col" role="columnheader" class="num">Writing, Rabbit over llama.cpp</th>
+            <th scope="col" role="columnheader" class="num">Tokens per second, Rabbit (read / write)</th>
+            <th scope="col" role="columnheader" class="num">Tokens per second, llama.cpp (read / write)</th>
           </tr>
         </thead>
         <tbody role="rowgroup">
           {llama.map((r) => (
             <tr role="row">
-              <th scope="row" role="rowheader">{r.name}</th>
+              <th scope="row" role="rowheader">{r.model}</th>
+              <td role="cell" class="num" data-label="Reading 512 tokens">{r.long}</td>
+              <td role="cell" class="num" data-label="Writing">{r.write}</td>
               <td role="cell" class="num" data-label="Rabbit">{r.rabbit}</td>
-              <td role="cell" class="num" data-label="llama.cpp, 1 thread">{r.one}</td>
-              <td role="cell" class="num" data-label="llama.cpp, 2 threads">{r.two}</td>
+              <td role="cell" class="num" data-label="llama.cpp">{r.linux}</td>
             </tr>
           ))}
         </tbody>
       </table>
       <p class="source">
-        These are two different programs, so the table does not say how much of the gap belongs to
-        the kernel. Source:{' '}
-        <a href={tree('bench/results/compare-kvm')}>bench/results/compare-kvm</a>.
+        The same llama.cpp binary runs within 1% of the same speed on both kernels, so the gain
+        belongs to the runtime, not to the kernel. One processor thread, one quantization and four
+        small models; one host, medians of three to five boots, a session of the host with the
+        governor on performance. Source:{' '}
+        <a href={tree('bench/results/compare-kvm/models-20261218')}>bench/results/compare-kvm/models-20261218</a>.
       </p>
     </div>
 

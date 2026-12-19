@@ -55,7 +55,7 @@ export const layers: Layer[] = [
     id: 'runtime',
     name: 'The runtime',
     role: 'A runtime that serves a model',
-    body: 'The weights are mapped from the initramfs, kept resident, and read by a decoder written from scratch: RMSNorm, rotary embeddings, grouped query attention, the gated feed forward block and a key value cache. It generates the same tokens as the reference implementation, one for one. Where the initramfs holds a 2 MiB chunk of the weights on a 2 MiB boundary, a large page maps it in place; otherwise it is copied once while enough memory is free, and a copied file takes twice its memory. The published figures were measured before large pages in place.',
+    body: 'The weights come from the initramfs, mapped and kept resident, or from an NVMe disk, read once into memory. A decoder written from scratch reads them: RMSNorm, rotary embeddings, grouped query attention, the gated feed forward block and a key value cache, in integer arithmetic with a tiled attention. On one thread, it writes 1.29x to 1.52x as fast as llama.cpp and reads a long prompt 1.05x to 1.09x as fast, with the same logits bit for bit. A short prompt is a smaller gain, 1.02x to 1.06x, and the 5% is not firm there.',
     crates: ['rabbit-infer', 'rabbit-initramfs'],
     differentiator: 'No dependency outside the Rust standard library.',
   },
@@ -63,15 +63,15 @@ export const layers: Layer[] = [
     id: 'agent',
     name: 'The agent',
     role: 'An agent that acts',
-    body: 'The model answers with a tool call, the kernel runs the tool, and the model answers again. The shape of the call is not a request in the prompt but an automaton over bytes: the answer cannot be anything but a well formed call of a declared tool, with the keys that tool needs, each of them once, with the type the tool expects.',
+    body: 'The model answers with a tool call, the program runs the tool, and the model answers again. The shape of the call is not a request in the prompt but an automaton over bytes: the answer cannot be anything but a well formed call of a declared tool, with the keys that tool needs, each of them once, with the type the tool expects. The tools read, write and list files, fetch over HTTPS and send datagrams, and the kernel limits each one to what its manifest declares. The agent also speaks the Model Context Protocol over standard input and output.',
     crates: ['rabbit-agent', 'rabbit-http'],
     differentiator: 'A grammar that forces the answer to be a well formed call of a declared tool.',
   },
   {
     id: 'network',
     name: 'The network',
-    role: 'The fourth layer',
-    body: 'The guest enumerates the bus, claims a network device, resolves the address of the gateway, sends a datagram to a server on the host and reads the answer, with the socket calls of the Linux ABI. The agent has a tool that does it, so the loop of the agent reaches the network.',
+    role: 'The hands that reach the world',
+    body: 'The guest enumerates the bus, claims a network device, resolves the address of the gateway, and speaks IPv4, UDP and TCP with the socket calls of the Linux ABI. TLS 1.3 runs in the program, with the certificate, its dates and its name checked. A program can also listen and accept, but only under a policy that lists the port.',
     crates: ['rabbit-net', 'rabbit-netclient', 'rabbit-netstream', 'rabbit-http'],
     differentiator: 'A stack sized for the agent loop, not for the general case.',
   },
@@ -79,11 +79,11 @@ export const layers: Layer[] = [
 
 export const agentTools = [
   { name: 'read_file', what: 'Read a file of the machine.' },
-  { name: 'list_dir', what: 'List a directory. Waits for getdents64 in the kernel (issue 15).' },
-  { name: 'write_file', what: 'Write a file. Waits for a writable file system (issue 15).' },
+  { name: 'list_dir', what: 'List a directory, of the archive and of the writable store.' },
+  { name: 'write_file', what: 'Write a file, to a store in memory (64 files, 1 MiB each).' },
   { name: 'compute', what: 'Run a computation.' },
   { name: 'net_send', what: 'Send a datagram over UDP.' },
-  { name: 'http_get', what: 'Call an API over HTTP.' },
+  { name: 'http_get', what: 'Call an API over HTTP or HTTPS.' },
   { name: 'done', what: 'End the loop with an answer.' },
 ];
 
@@ -577,7 +577,7 @@ export const faq: { question: string; answer: string }[] = [
   {
     question: 'Does it run on my machine?',
     answer:
-      'It runs inside a virtual machine: QEMU on x86_64, with -M q35, emulated or with KVM. It has never booted directly on hardware; that is a later rung of the roadmap.',
+      'It runs inside a virtual machine: QEMU on x86_64, with -M q35, emulated or with KVM. It also starts through UEFI and reads an NVMe disk, in QEMU. It has never booted directly on hardware, because the owner has no machine for it yet; that is step 3 of the roadmap.',
   },
   {
     question: 'What does it need?',
@@ -587,12 +587,12 @@ export const faq: { question: string; answer: string }[] = [
   {
     question: 'Which models has it run?',
     answer:
-      'On Rabbit: SmolLM2-135M (base and Instruct) and Qwen3-1.7B. With the 135M base model, the 8-bit format reproduces the reference tokens and the 4-bit format changes the answer. Only Qwen3-1.7B finishes the agent task. The home page lists each one and where it ran.',
+      'On Rabbit: SmolLM2 135M, 360M and 1.7B and Qwen3-0.6B and 1.7B in GGUF Q8_0, with the same logits as llama.cpp bit for bit; the 135M also in bfloat16 and 4-bit (the 4-bit format changes the answer). Only Qwen3-1.7B finishes the agent task. The home page lists each one and where it ran.',
   },
   {
     question: 'Does the agent call cloud APIs?',
     answer:
-      'The model is local, inside the initramfs. The agent can also reach the network: a tool speaks HTTP to an API and another sends a datagram. It is an agent with a local brain and hands that reach the world.',
+      'The model is local, inside the initramfs or on an NVMe disk. The agent can also reach the network: a tool speaks HTTP or HTTPS to an API, checking the certificate, and another sends a datagram. Both are limited by the kernel to the addresses the manifest lists.',
   },
   {
     question: 'Is it safe to run?',
@@ -664,17 +664,24 @@ export const repository = [
   { crate: 'rabbit-userland', what: 'the test program that runs unmodified in ring 3' },
   { crate: 'rabbit-bench', what: 'the workload that measures the kernel' },
   { crate: 'rabbit-infer', what: 'the inference runtime, the grammar, the merge encoder' },
-  { crate: 'rabbit-agent', what: 'the agent loop: model, tool call, tool result' },
+  { crate: 'rabbit-agent', what: 'the agent loop, its tools, HTTPS, the Model Context Protocol and the attack tables' },
+  { crate: 'rabbit-policy', what: 'the capability policy of a program, shared by the agent and the kernel' },
   { crate: 'rabbit-net', what: 'the protocols of the network path' },
   { crate: 'rabbit-netclient', what: 'the client of the network' },
   { crate: 'rabbit-netstream', what: 'the stream of the network' },
   { crate: 'rabbit-http', what: 'the HTTP of the agent' },
   { crate: 'bench', what: 'the rig, the workloads, the reference build, the datasets' },
-  { crate: 'docs', what: 'architecture, boot protocol, benchmarking, VM setup' },
+  { crate: 'docs', what: 'roadmap, architecture, boot protocol, benchmarking, accelerator decision, VM setup' },
   { crate: 'scripts', what: 'the generator of the interrupt stubs' },
 ];
 
 export const docs = [
+  {
+    slug: 'accelerator',
+    title: 'The accelerator decision',
+    summary: 'A written go or no-go for the first accelerator: the route, what is not verified, the milestones and where the work stops.',
+    file: 'docs/ACCELERATOR.md',
+  },
   {
     slug: 'architecture',
     title: 'Architecture',

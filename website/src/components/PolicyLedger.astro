@@ -156,6 +156,14 @@ const links = [
         about the destination address do not.
       </p>
       <p>
+        <strong>Later runs.</strong>{' '}
+        The table is the one of that run. Since then the policy grew (a socket opened before the
+        limits is refused, a faulting copy of user memory answers <span class="data">EFAULT</span>,
+        a listener needs a capability and a listed port) and the same raw calls were run on Linux
+        with Landlock ABI 4 (Ubuntu, kernel 6.8) and ABI 11 (kernel 7.3.9 started in QEMU); those
+        runs are in <a href={`${meta.repo}/tree/main/bench/results/policy`}>the dataset</a>, not in this table.
+      </p>
+      <p>
         <strong>Prior art.</strong>{' '}
         Rabbit is not the first to enforce a policy on the tool calls of an agent. See{' '}
         <a href="https://arxiv.org/abs/2604.16870">Governed MCP</a>, Agate (AgenticOS workshop of SOSP 2026) and{' '}
