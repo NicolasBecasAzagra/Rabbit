@@ -392,6 +392,12 @@ fn measured(fields: &str, link: &crate::link::Link) -> String {
 /// [`ANSWER_CHARS`] characters and the result says how many were left out. A
 /// body the server did not send and a body of zero bytes are different results:
 /// `body=none` and `bytes=0`.
+/// A byte stream the request goes out on and the answer comes in on: a socket,
+/// or a TLS connection over one.
+trait Wire: Read + Write {}
+
+impl<T: Read + Write> Wire for T {}
+
 fn http_get(call: &Call) -> (String, String, Option<RoundTrip>) {
     let query = match string_arg(call, "query") {
         Ok(query) => query,
@@ -428,13 +434,35 @@ fn http_get(call: &Call) -> (String, String, Option<RoundTrip>) {
     };
 
     let link = crate::link::ensure();
-    let mut socket = match TcpStream::connect((host, url.port)) {
+    let tcp = match TcpStream::connect((host, url.port)) {
         Ok(socket) => socket,
         Err(error) => return (io_error(&error), measured("", link), None),
     };
     // A kernel that does not implement the timeout of a socket refuses the
     // option; the loop below then relies on the retries alone.
-    let _ = socket.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = tcp.set_read_timeout(Some(READ_TIMEOUT));
+    // For `https` the handshake runs here, and its time is told apart from the
+    // round trip of the request.
+    let mut tls_note = String::new();
+    let mut socket: Box<dyn Wire> = if url.is_secure() {
+        let begun = Instant::now();
+        match crate::tls::connect(host, tcp) {
+            Ok(stream) => {
+                let micros = u64::try_from(begun.elapsed().as_micros()).unwrap_or(u64::MAX);
+                tls_note = format!(" tls_us={micros}");
+                Box::new(stream)
+            }
+            Err(reason) => {
+                return (
+                    format!("error tls {reason}"),
+                    measured(" tls=refused", link),
+                    None,
+                )
+            }
+        }
+    } else {
+        Box::new(tcp)
+    };
     if let Err(error) = socket.write_all(&request[..written]) {
         return (io_error(&error), measured("", link), None);
     }
@@ -511,7 +539,10 @@ fn http_get(call: &Call) -> (String, String, Option<RoundTrip>) {
     }
     (
         result,
-        measured(&format!(" retries={retries} rt_us={micros}"), link),
+        measured(
+            &format!(" retries={retries} rt_us={micros}{tls_note}"),
+            link,
+        ),
         Some(RoundTrip { micros, retries }),
     )
 }
