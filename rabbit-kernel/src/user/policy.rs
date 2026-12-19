@@ -258,14 +258,28 @@ pub fn check_socket_use(index: usize, call: &str) -> Result<(), i64> {
     )))
 }
 
-/// Refuse the inbound call `call` once a policy is installed.
+/// Ask whether the program may listen on `port`, the port its socket is bound
+/// to (zero when it is not bound yet).
 ///
-/// The policy has no capability for accepting connections, so with a policy
-/// installed there is nothing that could allow it.
-pub fn check_inbound(call: &str) -> Result<(), i64> {
-    match with_installed(|_| ()) {
-        None => Ok(()),
-        Some(()) => Err(deny(format_args!("{call}"))),
+/// With a policy installed, listening needs the `NetListen` capability and the
+/// port listed as a TCP bind, so a program that was not given a port cannot
+/// open one by listening.
+pub fn check_listen(port: u16) -> Result<(), i64> {
+    match with_installed(|policy| policy.check_listen(port)) {
+        None | Some(Verdict::Allow) => Ok(()),
+        Some(Verdict::Deny(reason)) => Err(deny(format_args!(
+            "listen reason={reason:?} proto=tcp port={port}"
+        ))),
+    }
+}
+
+/// Ask whether the program may accept a connection on the socket in slot
+/// `index`: it needs `NetListen`, and the socket has to be newer than the policy.
+pub fn check_accept(index: usize) -> Result<(), i64> {
+    check_socket_use(index, "accept")?;
+    match with_installed(|policy| policy.may_accept()) {
+        None | Some(true) => Ok(()),
+        Some(false) => Err(deny(format_args!("accept reason={:?}", Reason::NotGranted))),
     }
 }
 

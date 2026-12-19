@@ -625,6 +625,13 @@ jobs:
           make run-uefi-nvme | tee uefi-nvme.log
           grep -qF "[nvme] disk: 6144 blocks of 512 bytes" uefi-nvme.log
 
+      - name: A program accepts a connection from outside the guest
+        run: |
+          # The capability to listen (issue 18): the agent holds a policy with
+          # NetListen and one listed bind, QEMU forwards a port of the host to it,
+          # and a client of the host gets its line back. Another port is refused.
+          make run-listen
+
       - name: Same tokens on every code path
         timeout-minutes: 20
         run: |

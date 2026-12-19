@@ -104,6 +104,10 @@ pub enum Capability {
     NetUdp,
     /// Open connections of TCP.
     NetTcp,
+    /// Accept connections of TCP on a port the policy lists as a bind. The
+    /// capability alone grants nothing: the socket still needs `NetTcp`, and the
+    /// port still has to be a listed bind.
+    NetListen,
 }
 
 impl Capability {
@@ -113,6 +117,7 @@ impl Capability {
             Self::FsWrite => 2,
             Self::NetUdp => 4,
             Self::NetTcp => 8,
+            Self::NetListen => 16,
         }
     }
 }
@@ -126,7 +131,7 @@ impl Capabilities {
     pub const EMPTY: Self = Self(0);
 
     /// Every bit that names a capability.
-    const KNOWN: u8 = 0b1111;
+    const KNOWN: u8 = 0b1_1111;
 
     /// Whether `capability` is in the set.
     pub const fn contains(self, capability: Capability) -> bool {
@@ -511,6 +516,25 @@ impl Policy {
         }
     }
 
+    /// Ask whether the program may listen on `port`, the port its socket is
+    /// bound to.
+    ///
+    /// Listening needs `NetListen` and the port as a listed TCP bind, the same
+    /// entry that lets the program bind it: a program that was never allowed to
+    /// bind a port cannot listen on it, and a program that may bind a port is not
+    /// thereby allowed to accept connections on it.
+    pub fn check_listen(&self, port: u16) -> Verdict {
+        if !self.granted.contains(Capability::NetListen) {
+            return Verdict::Deny(Reason::NotGranted);
+        }
+        self.check_bind(Protocol::Tcp, port)
+    }
+
+    /// Whether the program may accept connections at all: it needs `NetListen`.
+    pub fn may_accept(&self) -> bool {
+        self.granted.contains(Capability::NetListen)
+    }
+
     /// Write the policy into `out` and return the bytes used.
     ///
     /// The layout is the magic, the version, the capability byte, then the
@@ -687,7 +711,7 @@ mod tests {
         assert!(set.contains(Capability::NetUdp));
         assert!(!set.contains(Capability::NetTcp));
         assert_eq!(Capabilities::from_bits(set.bits()), Some(set));
-        assert_eq!(Capabilities::from_bits(0b1_0000), None);
+        assert_eq!(Capabilities::from_bits(0b10_0000), None);
     }
 
     #[test]
@@ -1112,7 +1136,7 @@ mod tests {
         assert_eq!(Policy::decode(&wrong), Err(Reason::Malformed));
 
         let mut wrong = bytes;
-        wrong[5] |= 0b1_0000;
+        wrong[5] |= 0b10_0000;
         assert_eq!(Policy::decode(&wrong), Err(Reason::Malformed));
     }
 
@@ -1242,6 +1266,44 @@ mod tests {
             policy.check_bind(Protocol::Udp, 0),
             Verdict::Deny(Reason::BindNotListed)
         );
+    }
+
+    #[test]
+    fn listening_needs_the_capability_and_a_listed_bind() {
+        let mut tcp = Capabilities::EMPTY;
+        tcp.insert(Capability::NetTcp);
+        let mut policy = Policy::new(tcp);
+        policy.add_bind(Protocol::Tcp, 8080).unwrap();
+        // The bind alone does not allow a listener.
+        assert_eq!(policy.check_listen(8080), Verdict::Deny(Reason::NotGranted));
+        assert!(!policy.may_accept());
+
+        let mut both = tcp;
+        both.insert(Capability::NetListen);
+        let mut policy = Policy::new(both);
+        policy.add_bind(Protocol::Tcp, 8080).unwrap();
+        assert_eq!(policy.check_listen(8080), Verdict::Allow);
+        assert!(policy.may_accept());
+        // The capability alone does not allow another port.
+        assert_eq!(
+            policy.check_listen(9090),
+            Verdict::Deny(Reason::BindNotListed)
+        );
+        assert_eq!(policy.check_listen(0), Verdict::Deny(Reason::BindNotListed));
+    }
+
+    #[test]
+    fn the_listen_capability_survives_the_wire() {
+        let mut set = Capabilities::EMPTY;
+        set.insert(Capability::NetTcp);
+        set.insert(Capability::NetListen);
+        let mut policy = Policy::new(set);
+        policy.add_bind(Protocol::Tcp, 80).unwrap();
+        let mut bytes = [0u8; MAX_ENCODED_LEN];
+        let length = policy.encode(&mut bytes).unwrap();
+        let back = Policy::decode(&bytes[..length]).unwrap();
+        assert_eq!(back, policy);
+        assert!(back.granted().contains(Capability::NetListen));
     }
 
     #[test]
