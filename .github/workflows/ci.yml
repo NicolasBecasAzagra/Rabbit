@@ -1130,6 +1130,76 @@ jobs:
           grep -qxF "MCP selftest requests=7 answers=6" mcp-boot.log
           grep -q '^MCP < {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":\[{"type":"text","text":"value=42"}\],"isError":false}}$' mcp-boot.log
           grep -q '"code":-32022' mcp-boot.log
+      - name: Speak HTTPS with the agent
+        run: |
+          # The `http_get` tool over TLS (issue 19), against a server whose
+          # certificate this run makes with its own authority, on this Linux and
+          # on Rabbit through the same program. A certificate for the right
+          # address is read (the server sees the request inside TLS 1.3); one
+          # for another name and one that has expired are refused, and the line
+          # says why.
+          make agent
+          certs="$RUNNER_TEMP/tls"
+          sh bench/tls/make-certs.sh "$certs"
+          for cert in server wrong expired; do
+            rm -f "$certs/port-$cert"
+            python3 bench/tls/server.py "$certs/$cert.pem" "$certs/$cert.key" \
+              "$certs/port-$cert" "$certs/log-$cert.txt" > /dev/null 2>&1 &
+          done
+          for cert in server wrong expired; do
+            for _ in $(seq 1 50); do test -s "$certs/port-$cert" && break; sleep 0.2; done
+          done
+          expect() { # file text
+            grep -qF -- "$2" "$1" || { echo "missing in $1: $2"; cat "$1"; exit 1; }
+          }
+          for cert in server wrong expired; do
+            port="$(cat "$certs/port-$cert")"
+            RABBIT_CA_FILE="$certs/ca.pem" ./rabbit-agent/rabbit-agent.elf --get \
+              --address=127.0.0.1 --http_port="$port" --scheme=https --path=/agent \
+              | tee "$certs/linux-$cert.log" | cut -c1-200
+          done
+          expect "$certs/linux-server.log" "GET round=5 result=status=200 reason=OK bytes=14"
+          expect "$certs/linux-server.log" "content=hello over tls"
+          expect "$certs/linux-server.log" "tls_us="
+          expect "$certs/linux-wrong.log" "certificate not valid for name"
+          expect "$certs/linux-expired.log" "certificate expired"
+          expect "$certs/log-server.txt" "TLS-SERVER request GET /agent version=TLSv1.3"
+          # Rabbit: the roots go in the initramfs as /ca.pem, the guest reaches the
+          # servers of the host at 10.0.2.2, and the processor has the instructions
+          # the cryptography needs (and RDSEED for the kernel).
+          for cert in server wrong expired; do
+            port="$(cat "$certs/port-$cert")"
+            stage="$RUNNER_TEMP/tls-stage-$cert"
+            rm -rf "$stage"
+            mkdir -p "$stage/agent"
+            echo hello > "$stage/agent/hello.txt"
+            cp "$certs/ca.pem" "$stage/ca.pem"
+            printf 'address=10.0.2.2\nport=9999\nhttp_port=%s\nscheme=https\npath=/agent\nget=1\n' \
+              "$port" > "$stage/net.conf"
+            EXTRA_DIR="$stage" bench/mkinitramfs.sh "$RUNNER_TEMP/tls-$cert.cpio" \
+              rabbit-agent/rabbit-agent.elf
+            set +e
+            timeout 600 qemu-system-x86_64 -M q35 -cpu Skylake-Client -m 512M \
+              -kernel "$(make -s print-kernel-path)" \
+              -initrd "$RUNNER_TEMP/tls-$cert.cpio" \
+              -device virtio-net-pci,netdev=n0 -netdev user,id=n0 \
+              -display none -monitor none -no-reboot \
+              -serial "file:tls-$cert.log" \
+              -device isa-debug-exit,iobase=0xf4,iosize=0x04
+            status=$?
+            set -e
+            echo "QEMU exit status: $status"
+            tr -d '\r' < "tls-$cert.log" | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > "tls-$cert-boot.log"
+            grep -a "^GET\|^\[random\]\|^\[time\]" "tls-$cert-boot.log" | cut -c1-200
+            test "$status" -eq 33
+            expect "tls-$cert-boot.log" "[random] seeded from RDSEED"
+          done
+          expect tls-server-boot.log "GET round=5 result=status=200 reason=OK bytes=14"
+          expect tls-server-boot.log "content=hello over tls"
+          expect tls-wrong-boot.log "certificate not valid for name"
+          expect tls-expired-boot.log "certificate expired"
+          expect "$certs/log-server.txt" "TLS-SERVER request GET /agent version=TLSv1.3"
+
       - name: Run the file tools on both kernels
         run: |
           # `write_file`, `read_file` and `list_dir` against a directory, under a
