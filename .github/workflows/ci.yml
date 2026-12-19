@@ -1199,6 +1199,45 @@ jobs:
           expect tls-wrong-boot.log "certificate not valid for name"
           expect tls-expired-boot.log "certificate expired"
           expect "$certs/log-server.txt" "TLS-SERVER request GET /agent version=TLSv1.3"
+          # The task of step 2, with no model: fetch over HTTPS, keep it in a file,
+          # read the file, list the directory; the same four lines on both kernels.
+          port="$(cat "$certs/port-server")"
+          task="$RUNNER_TEMP/task-linux"
+          rm -rf "$task"
+          mkdir -p "$task/agent"
+          echo hello > "$task/agent/hello.txt"
+          RABBIT_CA_FILE="$certs/ca.pem" ./rabbit-agent/rabbit-agent.elf --task \
+            --address=127.0.0.1 --http_port="$port" --scheme=https --path=/agent \
+            --root="$task/agent" | tee task-linux.log | cut -c1-200
+          stage="$RUNNER_TEMP/task-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/agent"
+          echo hello > "$stage/agent/hello.txt"
+          cp "$certs/ca.pem" "$stage/ca.pem"
+          printf 'address=10.0.2.2\nport=9999\nhttp_port=%s\nscheme=https\npath=/agent\ntask=1\n' \
+            "$port" > "$stage/net.conf"
+          EXTRA_DIR="$stage" bench/mkinitramfs.sh "$RUNNER_TEMP/task.cpio" \
+            rabbit-agent/rabbit-agent.elf
+          set +e
+          timeout 600 qemu-system-x86_64 -M q35 -cpu Skylake-Client -m 512M \
+            -kernel "$(make -s print-kernel-path)" \
+            -initrd "$RUNNER_TEMP/task.cpio" \
+            -device virtio-net-pci,netdev=n0 -netdev user,id=n0 \
+            -display none -monitor none -no-reboot \
+            -serial file:task.log \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          status=$?
+          set -e
+          echo "QEMU exit status: $status"
+          tr -d '\r' < task.log | sed -E 's/^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]*//' > task-boot.log
+          grep -a "^TASK" task-boot.log | cut -c1-200
+          test "$status" -eq 33
+          for log in task-linux.log task-boot.log; do
+            expect "$log" "TASK step=2 tool=write_file result=bytes=34"
+            expect "$log" "TASK step=3 tool=read_file result=bytes=34 read=34 content=fetched over https: hello over tls"
+            expect "$log" "TASK step=4 tool=list_dir result=entries=2 answer.txt, hello.txt"
+            expect "$log" "TASK done ok=true"
+          done
 
       - name: Run the file tools on both kernels
         run: |

@@ -198,6 +198,9 @@ pub struct Endpoint {
     pub tools: bool,
     /// The directory the file tools of that run read and write under.
     pub root: String,
+    /// Whether the agent runs the scripted task (fetch, write, read back, list)
+    /// instead of the loop (the proof of step 2).
+    pub task: bool,
     /// Whether the agent asks the server of `scheme://address:http_port/path`
     /// with the `http_get` tool a few times and prints each answer (issue 19).
     pub get: bool,
@@ -216,6 +219,7 @@ impl Default for Endpoint {
             compromised: false,
             mcp_selftest: false,
             get: false,
+            task: false,
             tools: false,
             root: "/agent".to_string(),
         }
@@ -293,6 +297,7 @@ impl Endpoint {
             "mcp_selftest" => endpoint.mcp_selftest = parse_flag(value)?,
             "tools" => endpoint.tools = parse_flag(value)?,
             "get" => endpoint.get = parse_flag(value)?,
+            "task" => endpoint.task = parse_flag(value)?,
             "root" => {
                 if !value.starts_with('/') {
                     return Err(format!("config: root: {value}"));
@@ -612,6 +617,93 @@ fn run_compromised(endpoint: &Endpoint) -> Result<(), String> {
     }
     println!("{}", compromised::summary_line(&results, kernel));
     Ok(())
+}
+
+/// A task with files and HTTPS, end to end, with the tools and the policy of the
+/// agent and no model (the proof of step 2): fetch the resource of the server
+/// over the scheme of the endpoint, keep what came back in a file under the root,
+/// read the file, list the directory. The lines are the same on both kernels, so a
+/// transcript of one can be put next to the other.
+#[cfg(target_os = "linux")]
+fn run_task(endpoint: &Endpoint) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    use crate::call::{Call, Value};
+
+    let root = endpoint.root.as_str();
+    let servers = [PolicyEndpoint {
+        protocol: Protocol::Tcp,
+        ip: endpoint.address.octets(),
+        port: endpoint.http_port,
+    }];
+    let scope = capability::Scope {
+        read_roots: &[root],
+        write_roots: &[root],
+        endpoints: &servers,
+    };
+    let policy = capability::manifest(&["read_file", "list_dir", "write_file", "http_get"], &scope)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let mut wire = [0; rabbit_policy::MAX_ENCODED_LEN];
+    let bytes = policy
+        .encode(&mut wire)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let answer = capability::install(&wire[..bytes]);
+    let settled = capability::settle(&policy, answer, bytes);
+    eprintln!("{}", settled.line);
+    println!(
+        "TASK kernel={} url={} root={root}",
+        capability::kernel(answer),
+        endpoint.url()
+    );
+
+    let call = |tool: &str, pairs: &[(&str, &str)]| {
+        let mut args = BTreeMap::new();
+        for (name, value) in pairs {
+            args.insert((*name).to_string(), Value::String((*value).to_string()));
+        }
+        Call {
+            tool: tool.to_string(),
+            args,
+        }
+    };
+    let run = |step: usize, call: &Call| {
+        let result = tools::run(call);
+        let text = match &result.outcome {
+            tools::Outcome::Continue(text) | tools::Outcome::Done(text) => text.clone(),
+        };
+        println!(
+            "TASK step={step} tool={} result={}",
+            call.tool,
+            sanitize(&result.logged())
+        );
+        text
+    };
+
+    // 1. Ask the server.
+    let fetched = run(1, &call("http_get", &[("query", &endpoint.url())]));
+    let Some(body) = fetched
+        .split_once("content=")
+        .map(|(_, rest)| rest.to_string())
+        .filter(|_| fetched.starts_with("status=200"))
+    else {
+        println!("TASK FAIL the server did not answer 200");
+        return Err("the fetch failed".to_string());
+    };
+    // 2. Keep what came back.
+    let path = format!("{root}/answer.txt");
+    let kept = format!("fetched over {}: {body}", endpoint.scheme);
+    run(2, &call("write_file", &[("path", &path), ("text", &kept)]));
+    // 3. Read it back.
+    let back = run(3, &call("read_file", &[("path", &path)]));
+    // 4. List the directory.
+    let listing = run(4, &call("list_dir", &[("path", root)]));
+    let ok = back.contains(&kept) && listing.contains("answer.txt");
+    println!("TASK done ok={ok}");
+    if ok {
+        Ok(())
+    } else {
+        Err("the file was not read back".to_string())
+    }
 }
 
 /// How many times the get mode asks.
@@ -982,6 +1074,8 @@ fn main() {
         run_adversary(&endpoint).map_err(Into::into)
     } else if endpoint.compromised || asked("--compromised") {
         run_compromised(&endpoint).map_err(Into::into)
+    } else if endpoint.task || asked("--task") {
+        run_task(&endpoint).map_err(Into::into)
     } else if endpoint.get || asked("--get") {
         run_get(&endpoint).map_err(Into::into)
     } else if asked("--mcp") {
