@@ -317,7 +317,7 @@ impl fmt::Display for Error {
             Error::ReservedHeader => {
                 write!(formatter, "the writer owns this header, it cannot be given")
             }
-            Error::SchemeUnsupported => write!(formatter, "the scheme is not http"),
+            Error::SchemeUnsupported => write!(formatter, "the scheme is not http or https"),
             Error::UrlMalformed { reason } => write!(formatter, "the address is invalid: {reason}"),
         }
     }

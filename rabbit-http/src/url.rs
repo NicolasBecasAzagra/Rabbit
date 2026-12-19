@@ -4,19 +4,22 @@
 //! `http://10.0.2.2:8080/index.html?q=1` is the form an argument of a tool
 //! takes. [`Url`] takes it apart into the scheme, the host, the port, the path
 //! and the query, because that is what the request line and the `Host` header
-//! need, and it refuses an address this client cannot reach. `https` is refused
-//! with [`Error::SchemeUnsupported`]: the client speaks HTTP and has no TLS.
+//! need, and it refuses an address this client cannot reach. `https` is taken
+//! apart like `http` (with 443 as the default port) and says so in
+//! [`Url::is_secure`]: this crate speaks HTTP, and the program that opens the
+//! connection puts TLS under it. Any other scheme is
+//! [`Error::SchemeUnsupported`].
 
 use crate::Error;
 
 /// An HTTP address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Url<'a> {
-    /// Scheme of the address, always `http`.
+    /// Scheme of the address, `http` or `https` as the person wrote it.
     pub scheme: &'a str,
     /// Host name or address, with the brackets of an IPv6 address.
     pub host: &'a str,
-    /// Port, or 80 when the address did not name one.
+    /// Port, or 80 (443 for `https`) when the address did not name one.
     pub port: u16,
     /// Path of the resource, always starting with `/`.
     pub path: &'a str,
@@ -36,9 +39,13 @@ impl<'a> Url<'a> {
                 reason: "it has no scheme",
             });
         };
-        if !scheme.eq_ignore_ascii_case("http") {
+        let default_port = if scheme.eq_ignore_ascii_case("http") {
+            80
+        } else if scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
             return Err(Error::SchemeUnsupported);
-        }
+        };
         let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         let tail = &rest[authority_end..];
@@ -52,7 +59,7 @@ impl<'a> Url<'a> {
                 reason: "it carries user information",
             });
         }
-        let (host, port) = split_authority(authority)?;
+        let (host, port) = split_authority(authority, default_port)?;
         if host.is_empty() {
             return Err(Error::UrlMalformed {
                 reason: "it has no host",
@@ -86,6 +93,11 @@ impl<'a> Url<'a> {
         })
     }
 
+    /// Whether the address asks for TLS.
+    pub fn is_secure(&self) -> bool {
+        self.scheme.eq_ignore_ascii_case("https")
+    }
+
     /// The target of the request line: the path and the query.
     ///
     /// A caller that needs one string writes both parts next to each other,
@@ -97,7 +109,7 @@ impl<'a> Url<'a> {
 }
 
 /// Split `host:port` of an authority, with the brackets of IPv6.
-fn split_authority(authority: &str) -> Result<(&str, u16), Error> {
+fn split_authority(authority: &str, default_port: u16) -> Result<(&str, u16), Error> {
     if let Some(rest) = authority.strip_prefix('[') {
         let Some(close) = rest.find(']') else {
             return Err(Error::UrlMalformed {
@@ -108,7 +120,7 @@ fn split_authority(authority: &str) -> Result<(&str, u16), Error> {
         let after = &authority[close + 2..];
         let port = match after.strip_prefix(':') {
             Some(port) => parse_port(port)?,
-            None if after.is_empty() => 80,
+            None if after.is_empty() => default_port,
             None => {
                 return Err(Error::UrlMalformed {
                     reason: "the bytes after the host are not a port",
@@ -126,7 +138,7 @@ fn split_authority(authority: &str) -> Result<(&str, u16), Error> {
             }
             Ok((host, parse_port(port)?))
         }
-        None => Ok((authority, 80)),
+        None => Ok((authority, default_port)),
     }
 }
 
@@ -195,7 +207,12 @@ mod tests {
 
     #[test]
     fn an_address_the_client_cannot_reach_is_refused_with_its_reason() {
-        assert_eq!(Url::parse("https://h/"), Err(Error::SchemeUnsupported));
+        assert_eq!(Url::parse("ftp://h/"), Err(Error::SchemeUnsupported));
+        let secure = Url::parse("https://h/x").expect("the address is valid");
+        assert!(secure.is_secure() && secure.port == 443);
+        assert_eq!(Url::parse("https://h:8443/").expect("valid").port, 8443);
+        assert_eq!(Url::parse("https://[::1]/").expect("valid").port, 443);
+        assert!(!Url::parse("http://h/").expect("valid").is_secure());
         assert!(Url::parse("10.0.2.2:8080/x").is_err());
         assert!(Url::parse("http://").is_err());
         assert!(Url::parse("http://h:0/").is_err());

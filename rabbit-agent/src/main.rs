@@ -122,6 +122,7 @@ mod mcp;
 mod scratch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod seccomp;
+mod tls;
 mod tools;
 
 use std::net::Ipv4Addr;
@@ -196,6 +197,9 @@ pub struct Endpoint {
     pub tools: bool,
     /// The directory the file tools of that run read and write under.
     pub root: String,
+    /// Whether the agent asks the server of `scheme://address:http_port/path`
+    /// with the `http_get` tool a few times and prints each answer (issue 19).
+    pub get: bool,
 }
 
 impl Default for Endpoint {
@@ -210,6 +214,7 @@ impl Default for Endpoint {
             adversary: false,
             compromised: false,
             mcp_selftest: false,
+            get: false,
             tools: false,
             root: "/agent".to_string(),
         }
@@ -233,63 +238,80 @@ impl Endpoint {
     pub fn from_text(text: &str) -> Result<Self, String> {
         let mut endpoint = Self::default();
         for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                return Err(format!("config: line without a key: {line}"));
-            };
-            let value = value.trim();
-            match key.trim() {
-                "address" => {
-                    endpoint.address = value
-                        .parse()
-                        .map_err(|_| format!("config: address: {value}"))?
-                }
-                "port" => {
-                    endpoint.port = value
-                        .parse()
-                        .map_err(|_| format!("config: port: {value}"))?
-                }
-                "http_port" => {
-                    endpoint.http_port = value
-                        .parse()
-                        .map_err(|_| format!("config: http_port: {value}"))?
-                }
-                "scheme" => {
-                    if !value.eq_ignore_ascii_case("http") {
-                        return Err(format!("config: scheme: {value}"));
-                    }
-                    endpoint.scheme = "http".to_string();
-                }
-                "path" => {
-                    if !value.starts_with('/') {
-                        return Err(format!("config: path: {value}"));
-                    }
-                    endpoint.path = value.to_string();
-                }
-                "selftest" => endpoint.selftest = parse_flag(value)?,
-                "adversary" => endpoint.adversary = parse_flag(value)?,
-                "compromised" => endpoint.compromised = parse_flag(value)?,
-                "mcp_selftest" => endpoint.mcp_selftest = parse_flag(value)?,
-                "tools" => endpoint.tools = parse_flag(value)?,
-                "root" => {
-                    if !value.starts_with('/') {
-                        return Err(format!("config: root: {value}"));
-                    }
-                    endpoint.root = value.to_string();
-                }
-                other => return Err(format!("config: unknown key: {other}")),
-            }
+            endpoint.apply_line(line)?;
         }
-        if endpoint.port == 0 {
+        endpoint.check()?;
+        Ok(endpoint)
+    }
+
+    /// Read one `key=value` line (an empty one or a comment changes nothing).
+    pub fn apply_line(&mut self, line: &str) -> Result<(), String> {
+        let endpoint = self;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(());
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("config: line without a key: {line}"));
+        };
+        let value = value.trim();
+        match key.trim() {
+            "address" => {
+                endpoint.address = value
+                    .parse()
+                    .map_err(|_| format!("config: address: {value}"))?
+            }
+            "port" => {
+                endpoint.port = value
+                    .parse()
+                    .map_err(|_| format!("config: port: {value}"))?
+            }
+            "http_port" => {
+                endpoint.http_port = value
+                    .parse()
+                    .map_err(|_| format!("config: http_port: {value}"))?
+            }
+            "scheme" => {
+                if value.eq_ignore_ascii_case("http") {
+                    endpoint.scheme = "http".to_string();
+                } else if value.eq_ignore_ascii_case("https") {
+                    endpoint.scheme = "https".to_string();
+                } else {
+                    return Err(format!("config: scheme: {value}"));
+                }
+            }
+            "path" => {
+                if !value.starts_with('/') {
+                    return Err(format!("config: path: {value}"));
+                }
+                endpoint.path = value.to_string();
+            }
+            "selftest" => endpoint.selftest = parse_flag(value)?,
+            "adversary" => endpoint.adversary = parse_flag(value)?,
+            "compromised" => endpoint.compromised = parse_flag(value)?,
+            "mcp_selftest" => endpoint.mcp_selftest = parse_flag(value)?,
+            "tools" => endpoint.tools = parse_flag(value)?,
+            "get" => endpoint.get = parse_flag(value)?,
+            "root" => {
+                if !value.starts_with('/') {
+                    return Err(format!("config: root: {value}"));
+                }
+                endpoint.root = value.to_string();
+            }
+            other => return Err(format!("config: unknown key: {other}")),
+        }
+        endpoint.check()
+    }
+
+    /// The ports have to be positive.
+    fn check(&self) -> Result<(), String> {
+        if self.port == 0 {
             return Err("config: port must be positive".to_string());
         }
-        if endpoint.http_port == 0 {
+        if self.http_port == 0 {
             return Err("config: http_port must be positive".to_string());
         }
-        Ok(endpoint)
+        Ok(())
     }
 
     /// The endpoint of the datagram in the `ADDRESS:PORT` form the tool takes.
@@ -588,6 +610,40 @@ fn run_compromised(endpoint: &Endpoint) -> Result<(), String> {
         println!("{line}");
     }
     println!("{}", compromised::summary_line(&results, kernel));
+    Ok(())
+}
+
+/// How many times the get mode asks.
+#[cfg(target_os = "linux")]
+const GET_ROUNDS: u32 = 5;
+
+/// Ask the server of the endpoint with the `http_get` tool, under the policy of
+/// the agent, and print each answer with the cost of the handshake (issue 19).
+/// The URL is `scheme://address:http_port/path`, so `https` runs the handshake
+/// and the check of the certificate, and a certificate that is not for the
+/// address is an `error tls ...` line.
+#[cfg(target_os = "linux")]
+fn run_get(endpoint: &Endpoint) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    use crate::call::{Call, Value};
+
+    let kernel = enforce(endpoint)?;
+    println!("GET kernel={kernel} url={}", endpoint.url());
+    let mut args = BTreeMap::new();
+    args.insert("query".to_string(), Value::String(endpoint.url()));
+    let call = Call {
+        tool: "http_get".to_string(),
+        args,
+    };
+    let mut failed = false;
+    for round in 1..=GET_ROUNDS {
+        let step = tools::run(&call);
+        let line = sanitize(&step.logged());
+        println!("GET round={round} result={line}");
+        failed |= line.starts_with("error");
+    }
+    println!("GET done failed={failed}");
     Ok(())
 }
 
@@ -902,11 +958,31 @@ fn main() {
     {
         endpoint.root = root.to_string();
     }
+    // The address of the server, the scheme and the path on a Linux that has no
+    // initramfs to put a configuration in.
+    for argument in &arguments {
+        let Some((key, value)) = argument
+            .strip_prefix("--")
+            .and_then(|rest| rest.split_once('='))
+        else {
+            continue;
+        };
+        if matches!(key, "address" | "port" | "http_port" | "scheme" | "path") {
+            if let Err(error) = endpoint.apply_line(&format!("{key}={value}")) {
+                eprintln!("AGENT ERR {error}");
+                leave(1);
+            }
+        }
+    }
+    // The roots of TLS are read before the policy is installed.
+    tls::prepare();
     let asked = |flag: &str| arguments.iter().any(|argument| argument == flag);
     let result = if endpoint.adversary || asked("--adversary") {
         run_adversary(&endpoint).map_err(Into::into)
     } else if endpoint.compromised || asked("--compromised") {
         run_compromised(&endpoint).map_err(Into::into)
+    } else if endpoint.get || asked("--get") {
+        run_get(&endpoint).map_err(Into::into)
     } else if asked("--mcp") {
         run_mcp(&endpoint).map_err(Into::into)
     } else if endpoint.mcp_selftest || asked("--mcp-selftest") {
@@ -1028,7 +1104,11 @@ mod tests {
             Err("config: http_port must be positive".to_string())
         );
         assert!(Endpoint::from_text("http_port=70000\n").is_err());
-        assert!(Endpoint::from_text("scheme=https\n").is_err());
+        assert!(Endpoint::from_text("scheme=ftp\n").is_err());
+        assert_eq!(
+            Endpoint::from_text("scheme=HTTPS\n").unwrap().scheme,
+            "https"
+        );
         assert!(Endpoint::from_text("path=index.html\n").is_err());
     }
 
