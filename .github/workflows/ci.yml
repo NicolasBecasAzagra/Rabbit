@@ -884,6 +884,17 @@ jobs:
           tokens="$(grep '^INFER tokens ' infer-boot.log)"
           grep -qxF "$tokens" infer-gguf-boot.log
 
+      - name: Boot the inference runtime with the model on an NVMe disk
+        run: |
+          # The model is not in the initramfs: it is on an NVMe disk that the
+          # kernel mounts at /disk, and the runtime takes it from there (issue
+          # 27). The tokens must be those of the same model read from the archive.
+          make infer-disk | tee infer-disk.log
+          tr -d '\r' < infer-disk.log > infer-disk-boot.log
+          test "$(grep -c '^INFER tokens ' infer-disk-boot.log)" -eq 1
+          tokens="$(grep '^INFER tokens ' infer-boot.log)"
+          grep -qxF "$tokens" infer-disk-boot.log
+
       - name: Run the agent loop in the guest
         run: |
           # The agent is the fourth program: it asks the model for a tool

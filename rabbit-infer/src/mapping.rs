@@ -46,6 +46,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 
+/// `true` for a path on the disk the kernel mounts at `/disk`.
+pub fn is_disk_path(path: &str) -> bool {
+    path.starts_with("/disk/")
+}
+
 /// Whether a mapping asks for large pages. On unless the config says `huge: false`.
 static HUGE_PAGES: AtomicBool = AtomicBool::new(true);
 
@@ -231,6 +236,15 @@ impl Mapping {
     #[cfg(target_os = "linux")]
     pub fn open(path: &str) -> Result<Self> {
         let mut file = open_readonly(path)?;
+        if is_disk_path(path) {
+            // A file of the disk cannot be mapped: the kernel reads it from the
+            // drive when asked and has no page of it to point a mapping at. The
+            // model is read into memory once instead, which is what loading a
+            // model from a disk means; the file has to fit in RAM.
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            return Ok(Self::from_bytes(bytes));
+        }
         let file_len = usize::try_from(file.metadata()?.len())
             .map_err(|_| Error::new("mapping: file is too large for this target"))?;
         let mapped_len = file_len / PAGE_SIZE * PAGE_SIZE;

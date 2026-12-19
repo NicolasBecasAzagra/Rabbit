@@ -116,7 +116,7 @@ serial line or the screen when it fails to boot.
 | order | work | issue |
 |---|---|---|
 | 1 | UEFI boot with a command line and the files of the system. Done in QEMU/OVMF: initramfs and command line from the disk; left: a framebuffer (not required) and a physical machine | [#26](https://github.com/NicolasBecasAzagra/Rabbit/issues/26) |
-| 2 | NVMe, so the model loads from a disk. Done in QEMU: a polled driver (admin queue and one I/O queue pair, first namespace, read only) and the disk mounted at `/disk` as a `cpio` archive read in place, 3 MB file read through the ABI with a matching hash on 512 and 4096 byte blocks; the same through UEFI with OVMF (`make run-uefi-nvme`, in CI); not done: a real drive and a model of gigabytes read from it | [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27) |
+| 2 | NVMe, so the model loads from a disk. Done in QEMU: a polled driver (admin queue and one I/O queue pair, first namespace, read only) and the disk mounted at `/disk` as a `cpio` archive read in place, 3 MB file read through the ABI with a matching hash on 512 and 4096 byte blocks; the same through UEFI with OVMF (`make run-uefi-nvme`, in CI); the inference runtime also loads its model from the disk (`make infer-disk`, same tokens as from the archive, in CI); not done: a real drive and a model of gigabytes read from it | [#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27) |
 | 3 | The network card of that machine | [#60](https://github.com/NicolasBecasAzagra/Rabbit/issues/60) |
 | 4 | The first boot, with the agent running | [#28](https://github.com/NicolasBecasAzagra/Rabbit/issues/28) |
 
