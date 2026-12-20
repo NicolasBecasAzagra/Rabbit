@@ -11,10 +11,9 @@
 //! saves and restores the interrupt flag and then spins, which cannot deadlock
 //! because no path holds the lock across a block.
 
-use core::cell::UnsafeCell;
-
 use rabbit_mm::pin::{Pin, PinError, PinTable};
 
+use super::space;
 use crate::sync::IrqSpinLock;
 
 /// Slots in the table.
@@ -25,14 +24,6 @@ use crate::sync::IrqSpinLock;
 /// every page of it still fits when no large page is available.
 pub const CAPACITY: usize = 2048;
 
-struct Storage(UnsafeCell<PinTable<CAPACITY>>);
-
-// SAFETY: the table is only reached through [`with`], which holds [`LOCK`] for
-// the duration of the call.
-unsafe impl Sync for Storage {}
-
-static PINS: Storage = Storage(UnsafeCell::new(PinTable::new()));
-
 /// Guards the table.
 static LOCK: IrqSpinLock = IrqSpinLock::new("user pins");
 
@@ -41,7 +32,7 @@ fn with<R>(f: impl FnOnce(&mut PinTable<CAPACITY>) -> R) -> R {
     let _guard = LOCK.lock();
     // SAFETY: every access goes through this function, which holds the lock, so
     // the mutable borrow cannot overlap another one.
-    let table = unsafe { &mut *PINS.0.get() };
+    let table = unsafe { &mut *space::current().pins() };
     f(table)
 }
 

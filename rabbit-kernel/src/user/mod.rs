@@ -38,6 +38,7 @@ mod paging;
 mod pins;
 mod policy;
 mod ramfs;
+mod space;
 mod stack;
 mod syscall;
 pub(crate) mod vm;

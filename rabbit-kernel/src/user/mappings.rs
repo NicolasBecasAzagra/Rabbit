@@ -21,6 +21,7 @@ use core::cell::UnsafeCell;
 
 use rabbit_mm::mapping::{Mapping, MappingError, MappingTable};
 
+use super::space;
 use crate::sync::IrqSpinLock;
 
 /// Slots in the table.
@@ -33,14 +34,6 @@ use crate::sync::IrqSpinLock;
 /// the table has room for a thousand and the lookup that scans it is the
 /// price.
 pub const CAPACITY: usize = 1024;
-
-struct Storage(UnsafeCell<MappingTable<CAPACITY>>);
-
-// SAFETY: the table is only reached through [`with`], which holds [`LOCK`] for
-// the duration of the call.
-unsafe impl Sync for Storage {}
-
-static MAPPINGS: Storage = Storage(UnsafeCell::new(MappingTable::new()));
 
 /// Working copy of the table for the edits that have to be atomic.
 ///
@@ -64,7 +57,7 @@ fn with<R>(f: impl FnOnce(&mut MappingTable<CAPACITY>) -> R) -> R {
     let _guard = LOCK.lock();
     // SAFETY: every access goes through this function, which holds the lock, so
     // the mutable borrow cannot overlap another one.
-    let table = unsafe { &mut *MAPPINGS.0.get() };
+    let table = unsafe { &mut *space::current().mappings() };
     f(table)
 }
 
