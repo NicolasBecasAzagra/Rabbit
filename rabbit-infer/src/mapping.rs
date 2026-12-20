@@ -30,17 +30,17 @@
 //! for the whole boot. A kernel without the memory for a copy leaves that block
 //! on 4 KiB pages of the archive.
 //!
-//! The system calls exist on Linux only. Every other host builds the same
+//! The system calls are the ones of x86-64 Linux. Every other host (aarch64 Linux among them) builds the same
 //! [`Mapping`] over bytes it holds in memory ([`Mapping::from_bytes`]), with the
 //! same split into whole pages and a final partial page, so the model code and
 //! its tests run unchanged there. On such a host [`Mapping::open`] reads the
 //! file into memory instead of mapping it.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::fs::File;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::io::{Read, Seek, SeekFrom};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -83,25 +83,25 @@ const PAGE_SIZE: usize = 4096;
 /// Large page size of the target.
 const LARGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SYS_OPENAT: u64 = 257;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SYS_MMAP: u64 = 9;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SYS_MUNMAP: u64 = 11;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SYS_MADVISE: u64 = 28;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SYS_MLOCK: u64 = 149;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const AT_FDCWD: u64 = -100i64 as u64;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const O_RDONLY: u64 = 0;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const PROT_READ: u64 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MAP_PRIVATE: u64 = 2;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MADV_HUGEPAGE: u64 = 14;
 
 /// Open a path from the initramfs read only.
@@ -110,7 +110,7 @@ const MADV_HUGEPAGE: u64 = 14;
 /// Rabbit implements the Linux `openat` entry point instead. The descriptor is
 /// wrapped in a [`File`], so reads, seeks and the final close use the same
 /// standard library code as everywhere else.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn open_readonly(path: &str) -> Result<File> {
     match open_descriptor(path) {
         Ok(descriptor) => {
@@ -129,7 +129,7 @@ pub fn open_readonly(path: &str) -> Result<File> {
 ///
 /// The config file is optional: the runtime falls back to its documented
 /// defaults when it is absent. Every other error is still a failure.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn open_readonly_optional(path: &str) -> Result<Option<File>> {
     match open_descriptor(path) {
         Ok(descriptor) => {
@@ -149,7 +149,7 @@ pub fn open_readonly_optional(path: &str) -> Result<Option<File>> {
 /// `openat(AT_FDCWD, path, O_RDONLY)`.
 ///
 /// Returns the raw descriptor, or the negative Linux error number.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn open_descriptor(path: &str) -> core::result::Result<i32, i64> {
     let mut terminated = Vec::with_capacity(path.len() + 1);
     terminated.extend_from_slice(path.as_bytes());
@@ -225,7 +225,7 @@ impl Mapping {
 
     /// Read `path` into memory. Hosts without the Linux system calls map no
     /// file.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     pub fn open(path: &str) -> Result<Self> {
         let bytes = std::fs::read(path)
             .map_err(|error| Error::new(format!("open {path} failed: {error}")))?;
@@ -233,7 +233,7 @@ impl Mapping {
     }
 
     /// Open `path` and map its whole pages read only.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn open(path: &str) -> Result<Self> {
         let mut file = open_readonly(path)?;
         if is_disk_path(path) {
@@ -349,7 +349,7 @@ impl Mapping {
         if self.mapped_len == 0 || self.memory.is_some() {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             for offset in self.touched_blocks() {
                 // SAFETY: the offset is inside the mapped prefix, which is
@@ -377,7 +377,7 @@ impl Mapping {
                 Ok(())
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
             Ok(())
         }
@@ -475,10 +475,10 @@ impl Mapping {
 }
 
 impl Drop for Mapping {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     fn drop(&mut self) {}
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn drop(&mut self) {
         if self.mapped_len == 0 || self.memory.is_some() {
             return;
@@ -497,7 +497,7 @@ impl Drop for Mapping {
 ///
 /// The caller must keep `descriptor` open for the duration of the mapping and
 /// must not touch the returned range except through the mapping.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 unsafe fn map_read(descriptor: i32, length: usize) -> Result<*mut u8> {
     let address: i64;
     // SAFETY: the caller upholds the descriptor contract; the instruction only
@@ -531,7 +531,7 @@ unsafe fn map_read(descriptor: i32, length: usize) -> Result<*mut u8> {
 ///
 /// Returns `true` when the kernel accepted the advice. The mapping is already
 /// valid without it, so a refusal only means the range stays on 4 KiB pages.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn request_huge_pages(base: *mut u8, length: usize) -> bool {
     let result: i64;
     // SAFETY: `base` and `length` are the values a successful `mmap` returned,
@@ -556,7 +556,7 @@ fn request_huge_pages(base: *mut u8, length: usize) -> bool {
 /// # Safety
 ///
 /// `address` and `length` must be the values a successful `mmap` returned.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 unsafe fn unmap(address: *mut u8, length: usize) {
     let result: i64;
     // SAFETY: the caller upholds the mapping contract above.
