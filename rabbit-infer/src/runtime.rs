@@ -719,6 +719,9 @@ fn print_profile(stage: &str, session: &mut crate::model::Session<'_>) {
     }
 }
 
+// The callback is the eighth argument: it belongs to the one call that streams, and
+// a struct for it would be built and taken apart by that call alone.
+#[allow(clippy::too_many_arguments)]
 fn generate_session(
     prompt: &[u32],
     count: usize,
