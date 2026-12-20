@@ -1,0 +1,12 @@
+{
+ "voice": "Daniel (en_GB), macOS say, rate 168",
+ "lines": {
+  "s1": "This is Rabbit. A computer you own, that runs A.I. agents fast, and whose kernel keeps them to their rules.",
+  "s2": "An agent runs tools because a model told it to. In Rabbit, the kernel lets each tool do what it declared, and nothing else. A port that was not listed is refused, before any code runs.",
+  "s3": "On one thread, on the same files, Rabbit's runtime writes up to one and a half times as fast as llama dot C P P, and reads a long prompt up to nine percent faster. And it computes the same numbers, bit for bit.",
+  "s4": "It finishes real work. The agent fetches a page over H T T P S, checking the certificate, keeps it in a file, reads it back, and lists the folder. On Rabbit, and on Linux.",
+  "s5": "It starts through U E F I, and reads its model from an N V M e disk: one point eight gigabytes in two seconds. Then it answers: the capital of France is Paris.",
+  "s6": "What it has not done yet: boot on a physical machine, or use an accelerator. Those are the next steps, and the plan is public.",
+  "s7": "Rabbit. Open source. A kernel for agents you can trust."
+ }
+}

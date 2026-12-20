@@ -1,0 +1,61 @@
+WEBVTT
+
+00:00:00.500 --> 00:00:01.501
+This is Rabbit.
+
+00:00:01.501 --> 00:00:07.440
+A computer you own, that runs AI agents fast, and whose kernel keeps them to their rules.
+
+00:00:08.940 --> 00:00:12.049
+An agent runs tools because a model told it to.
+
+00:00:12.049 --> 00:00:17.011
+In Rabbit, the kernel lets each tool do what it declared, and nothing else.
+
+00:00:17.011 --> 00:00:20.980
+A port that was not listed is refused, before any code runs.
+
+00:00:22.480 --> 00:00:33.176
+On one thread, on the same files, Rabbit's runtime writes up to one and a half times as fast as llama.cpp, and reads a long prompt up to nine percent faster.
+
+00:00:33.176 --> 00:00:36.310
+And it computes the same numbers, bit for bit.
+
+00:00:37.810 --> 00:00:39.446
+It finishes real work.
+
+00:00:39.446 --> 00:00:48.295
+The agent fetches a page over HTTPS, checking the certificate, keeps it in a file, reads it back, and lists the folder.
+
+00:00:48.295 --> 00:00:50.080
+On Rabbit, and on Linux.
+
+00:00:51.580 --> 00:00:55.875
+It starts through UEFI, and reads its model from an NVMe disk:
+
+00:00:55.875 --> 00:00:58.714
+one point eight gigabytes in two seconds.
+
+00:00:58.714 --> 00:00:59.823
+Then it answers:
+
+00:00:59.823 --> 00:01:01.970
+the capital of France is Paris.
+
+00:01:03.470 --> 00:01:05.115
+What it has not done yet:
+
+00:01:05.115 --> 00:01:08.405
+boot on a physical machine, or use an accelerator.
+
+00:01:08.405 --> 00:01:11.630
+Those are the next steps, and the plan is public.
+
+00:01:13.130 --> 00:01:13.673
+Rabbit.
+
+00:01:13.673 --> 00:01:14.603
+Open source.
+
+00:01:14.603 --> 00:01:17.240
+A kernel for agents you can trust.
