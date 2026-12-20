@@ -14,7 +14,6 @@
 use rabbit_mm::pin::{Pin, PinError, PinTable};
 
 use super::space;
-use crate::sync::IrqSpinLock;
 
 /// Slots in the table.
 ///
@@ -24,12 +23,9 @@ use crate::sync::IrqSpinLock;
 /// every page of it still fits when no large page is available.
 pub const CAPACITY: usize = 2048;
 
-/// Guards the table.
-static LOCK: IrqSpinLock = IrqSpinLock::new("user pins");
-
 /// Run `f` with the pin table.
 fn with<R>(f: impl FnOnce(&mut PinTable<CAPACITY>) -> R) -> R {
-    let _guard = LOCK.lock();
+    let _guard = space::current().lock_pins();
     // SAFETY: every access goes through this function, which holds the lock, so
     // the mutable borrow cannot overlap another one.
     let table = unsafe { &mut *space::current().pins() };

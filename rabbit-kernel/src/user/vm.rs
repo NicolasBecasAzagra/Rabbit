@@ -97,15 +97,13 @@ use super::errno::{EEXIST, EINVAL, ENODEV, ENOMEM, EROFS};
 use super::{fd, mappings, paging, pins, space};
 use crate::memory;
 use crate::percpu;
-use crate::sync::{IrqLockGuard, IrqSpinLock};
+use crate::sync::IrqLockGuard;
 use crate::tlb;
 
-/// Guards the user half: its page tables, its records and its frames.
-static LOCK: IrqSpinLock = IrqSpinLock::new("user memory");
-
-/// Take the user memory lock.
+/// Take the lock of the user half of the current address space: its page
+/// tables, its records and its frames.
 pub(crate) fn lock() -> IrqLockGuard<'static> {
-    LOCK.lock()
+    space::current().lock_memory()
 }
 
 /// Frames a [`Gather`] holds before it has to flush.
