@@ -19,9 +19,6 @@ use std::path::Path;
 
 use rabbit_infer::sha256::{hex, Sha256};
 
-/// Where the store is on a machine that has a disk.
-pub const ROOT: &str = "/disk/models";
-
 /// The file that carries the digests of a model.
 pub const CHECKSUMS: &str = "SHA256";
 
