@@ -19,6 +19,7 @@ use rabbit_mm::mapping::MappingTable;
 use rabbit_mm::pin::PinTable;
 
 use super::{mappings, pins};
+use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 /// First address handed out by `mmap`, 4 GiB.
 ///
@@ -31,6 +32,14 @@ pub struct AddressSpace {
     mappings: UnsafeCell<MappingTable<{ mappings::CAPACITY }>>,
     /// Pins of `mlock`, guarded by the lock of [`pins`].
     pins: UnsafeCell<PinTable<{ pins::CAPACITY }>>,
+    /// Guards the user half of this space: its page tables, its records and its
+    /// frames. It is the outermost lock; the two below it, and the memory
+    /// manager under them, are taken after it and never before.
+    memory_lock: IrqSpinLock,
+    /// Guards [`Self::mappings`].
+    mappings_lock: IrqSpinLock,
+    /// Guards [`Self::pins`].
+    pins_lock: IrqSpinLock,
     /// Next address the bump allocator of anonymous mappings hands out.
     pub next_mapping: AtomicU64,
     /// Current program break, set by the loader before the program starts.
@@ -46,9 +55,27 @@ impl AddressSpace {
         Self {
             mappings: UnsafeCell::new(MappingTable::new()),
             pins: UnsafeCell::new(PinTable::new()),
+            memory_lock: IrqSpinLock::new("user memory"),
+            mappings_lock: IrqSpinLock::new("user mappings"),
+            pins_lock: IrqSpinLock::new("user pins"),
             next_mapping: AtomicU64::new(MMAP_BASE),
             program_break: AtomicU64::new(0),
         }
+    }
+
+    /// Take the lock of the whole space.
+    pub(super) fn lock_memory(&self) -> IrqLockGuard<'_> {
+        self.memory_lock.lock()
+    }
+
+    /// Take the lock of the mapping table.
+    pub(super) fn lock_mappings(&self) -> IrqLockGuard<'_> {
+        self.mappings_lock.lock()
+    }
+
+    /// Take the lock of the pin table.
+    pub(super) fn lock_pins(&self) -> IrqLockGuard<'_> {
+        self.pins_lock.lock()
     }
 
     /// The mapping table. The caller holds the lock of [`mappings`].
