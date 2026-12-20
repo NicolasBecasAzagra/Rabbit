@@ -73,7 +73,29 @@ Nothing: no hardware, no server beyond the one the rest of the work uses. The so
 the `musl` source of `posix_spawn`, `execve(2)`, `wait4(2)`, `signal(7)` and the `x86-64`
 ABI of the signal frame, which are public.
 
+## What reading `vm.rs` showed
+
+The question above is answered: **P0 is a rewrite, not a table.** Everything the memory
+module keeps is one global: the mapping table, the pin table, the program break and the
+next free mapping address are statics, and the page tables are the kernel's own, with the
+user half under PML4 entry 0 of one static root (`mm_pml4`). There is no `CR3` switch on
+entry and no teardown on exit ([`user/paging.rs`](../rabbit-kernel/src/user/paging.rs),
+[`user/mod.rs`](../rabbit-kernel/src/user/mod.rs)). So the first step is to turn those
+statics into one value, an address space, that a process owns:
+
+1. a struct that holds the mappings, the pins, the break, the next mapping address and its
+   own PML4 (with the kernel half copied in);
+2. one lock for each address space, and the global lock kept only for the frame allocator,
+   so the order is fixed: address space, then memory manager;
+3. `CR3` loaded when a thread of that process is scheduled, and the shoot-down of a
+   removed translation sent only to the processors that run that address space;
+4. the teardown on exit: the frames, then the page table pages (which the design today never
+   gives back, and must start to).
+
+Each of the four is its own pull request, and the whole set of tests that exists
+(`run-smp-user`, the policy tables, the compared programs) must pass between them with one
+process, so a step that changes nothing a program can see is the proof that it is right.
+
 ## Next
 
-P0, which starts by reading `vm.rs` for the one thing the plan depends on: whether the lock
-can be split by address space. The answer decides whether P0 is a table or a rewrite.
+P0 as the four steps above, starting with the first, which changes no behaviour.
