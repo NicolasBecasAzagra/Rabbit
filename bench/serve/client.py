@@ -13,6 +13,7 @@ status is 0 only when all nine do.
 import http.client
 import json
 import sys
+import time
 
 host, port = sys.argv[1], int(sys.argv[2])
 META = {
@@ -23,16 +24,20 @@ META = {
 }
 BOTH = "application/json, text/event-stream"
 failed = []
+last_ms = 0.0
 
 
 def send(method, body=None, headers=None, path="/mcp"):
+    global last_ms
     connection = http.client.HTTPConnection(host, port, timeout=60)
     data = None if body is None else json.dumps(body)
     base = {"Accept": BOTH, "Content-Type": "application/json"}
     base.update(headers or {})
+    started = time.perf_counter()
     connection.request(method, path, body=data, headers=base)
     response = connection.getresponse()
     text = response.read().decode()
+    last_ms = (time.perf_counter() - started) * 1000
     result = (response.status, dict(response.getheaders()), text)
     connection.close()
     return result
@@ -40,7 +45,7 @@ def send(method, body=None, headers=None, path="/mcp"):
 
 def check(name, condition, detail=""):
     if condition:
-        print(f"CLIENT ok {name}")
+        print(f"CLIENT ok {name} ms={last_ms:.1f}")
     else:
         failed.append(name)
         print(f"CLIENT FAIL {name} {detail}")

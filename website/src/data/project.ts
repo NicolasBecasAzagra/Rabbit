@@ -719,6 +719,12 @@ export const docs = [
     file: 'docs/API.md',
   },
   {
+    slug: 'hardware',
+    title: 'The hardware matrix',
+    summary: 'Every machine that was tested, when and at which commit, with its boot log. Only virtual machines so far.',
+    file: 'docs/HARDWARE.md',
+  },
+  {
     slug: 'accelerator',
     title: 'The accelerator decision',
     summary: 'A written go or no-go for the first accelerator: the route, what is not verified, the milestones and where the work stops.',
