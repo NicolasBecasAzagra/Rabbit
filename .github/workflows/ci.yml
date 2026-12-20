@@ -679,6 +679,11 @@ jobs:
           # verifies.
           make run-image
 
+      - name: The hardware matrix has a log for every row
+        run: |
+          # Issue 38: a machine is listed only with the log of its boot.
+          python3 bench/matrix/check.py
+
       - name: Same tokens on every code path
         timeout-minutes: 20
         run: |

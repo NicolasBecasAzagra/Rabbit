@@ -33,7 +33,7 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | talks to the world over HTTPS and to people's clients over the model context protocol | yes: TLS 1.3 with the certificate, its dates and its name checked (a wrong name and an expired certificate are refused), and the protocol over standard input and output and over HTTP (the streamable transport, one connection at a time) |
 | faster than llama.cpp on Linux (the target of step 1: 5% to 10% faster) | **writing, yes** (1.29x to 1.52x on four models); **reading a prompt, yes at 512 tokens** (1.05x to 1.09x on four models) **and by a little at 59 tokens** (1.02x to 1.06x: the 5% floor on two of the four); **the same logits as llama.cpp bit for bit** on five models (SmolLM2 135M, 360M, 1.7B, Qwen3-0.6B and 1.7B). One processor, one thread, Q8_0, [data](bench/results/compare-kvm/models-20261218/README.md) |
 | disk and firmware | UEFI boot with an initramfs and a command line, and a read only NVMe disk (a 1.8 GB model loads in 2.1 s); **in QEMU only** |
-| physical machine, accelerator | no: the owner has no machine yet and the server has no GPU; the [decision on the accelerator](docs/ACCELERATOR.md) is written |
+| physical machine, accelerator | no: the owner has no machine yet and the server has no GPU; the [hardware matrix](docs/HARDWARE.md) lists only virtual machines, each with its boot log, and the [decision on the accelerator](docs/ACCELERATOR.md) is written |
 
 ## Models it has run
 
@@ -380,6 +380,7 @@ answer, and this repository is one answer to it.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - crates, design decisions, milestone ladder, risks, stop rules.
 - [docs/ROADMAP.md](docs/ROADMAP.md) - the five steps, what is done in each and what waits.
 - [docs/API.md](docs/API.md) - the chat endpoint of OpenAI and the Model Context Protocol over HTTP: what is served, what is not, and the proof.
+- [docs/HARDWARE.md](docs/HARDWARE.md) - the hardware matrix: what was tested, when, at which commit, with the log; no physical machine yet.
 - [docs/ACCELERATOR.md](docs/ACCELERATOR.md) - the written go or no-go for the first accelerator, with its sources and stop points.
 - [bench/results/nvme/](bench/results/nvme/README.md) - reading a file and a 1.8 GB model from the NVMe disk.
 - [docs/BOOT.md](docs/BOOT.md) - PVH boot protocol, trampoline, memory map, debugging.
