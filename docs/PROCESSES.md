@@ -96,6 +96,29 @@ Each of the four is its own pull request, and the whole set of tests that exists
 (`run-smp-user`, the policy tables, the compared programs) must pass between them with one
 process, so a step that changes nothing a program can see is the proof that it is right.
 
+## What reading the context switch showed (P0.3)
+
+`CR3` is written once, in the boot trampoline, and once more by each processor that starts
+([`trampoline.s`](../rabbit-kernel/src/trampoline.s), [`ap_trampoline.s`](../rabbit-kernel/src/ap_trampoline.s)).
+The context switch ([`context.s`](../rabbit-kernel/src/context.s)) saves the callee saved
+registers and the two GS bases and nothing else. So the third step is small in code and
+large in risk:
+
+* a `cr3` field in the thread, written to `CR3` in the switch **only when it differs** from
+  the running one, so a switch between threads of one process costs what it costs now;
+* a new PML4 for a process made by copying entries 256 to 511 of the boot one. That is only
+  correct while no PML4 entry of the kernel half is added after the copy; the plan is to
+  fill every kernel half entry (the direct map, the kernel image, the MMIO window) at boot,
+  so a copy is always complete, and to test that by comparing the two halves after each
+  boot step;
+* the shoot-down of a translation (`tlb.rs`) goes today to every processor; with several
+  spaces it has to go to those that run the space, or to all of them with the space as a
+  tag, which is the safe first version.
+
+It is tried first with a second PML4 that is a copy of the first and a program that runs
+under it, so that every test that exists still has to pass before a real second program
+exists.
+
 ## Next
 
 P0 as the four steps above, starting with the first, which changes no behaviour.
