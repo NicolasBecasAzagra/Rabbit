@@ -38,7 +38,7 @@ mod paging;
 mod pins;
 mod policy;
 mod ramfs;
-mod space;
+pub(crate) mod space;
 mod stack;
 mod syscall;
 pub(crate) mod vm;
@@ -182,6 +182,12 @@ pub fn run(program: &Program) -> u64 {
     // The boot thread starts without thread local storage; `arch_prctl` moves
     // the base once the program asks for it.
     syscall::load_fs_base(0);
+    // The program runs under a page table root of its own, a copy of the boot one.
+    if space::use_private_root() {
+        crate::kprintln!("[user] page table root: a private copy is loaded");
+    } else {
+        crate::kprintln!("[user] no frame for a private page table root; keeping the boot one");
+    }
     crate::tlb::enter_user();
 
     // SAFETY: `load` mapped the entry point and the stack in the user half, the

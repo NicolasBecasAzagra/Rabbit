@@ -156,6 +156,20 @@ mod imp {
         value
     }
 
+    /// Load CR3 with the physical address of a top level page table.
+    ///
+    /// # Safety
+    ///
+    /// `value` must be the physical address of a valid top level table whose
+    /// kernel half maps the running code, the stack and the direct map, because
+    /// the next instruction is fetched through it.
+    pub unsafe fn write_cr3(value: u64) {
+        // SAFETY: the caller guarantees the table maps what runs next.
+        unsafe {
+            asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+        }
+    }
+
     /// Drop the cached translation of one page.
     pub fn invalidate_page(address: u64) {
         // SAFETY: `invlpg` only removes the entry for `address` from the TLB.
@@ -289,6 +303,11 @@ mod imp {
     /// The host has no page tables to invalidate.
     pub unsafe fn flush_tlb() {}
 
+    /// # Safety
+    ///
+    /// The host has no page tables, so nothing can be corrupted.
+    pub unsafe fn write_cr3(_value: u64) {}
+
     /// Host stub: does nothing.
     pub fn invalidate_page(_address: u64) {}
 
@@ -315,5 +334,6 @@ mod imp {
 
 pub use imp::{
     cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, flush_tlb, halt_loop, hlt,
-    invalidate_page, read_cr2, read_cr3, read_msr, read_tsc, write_msr, write_protect_on, Cpuid,
+    invalidate_page, read_cr2, read_cr3, read_msr, read_tsc, write_cr3, write_msr,
+    write_protect_on, Cpuid,
 };
