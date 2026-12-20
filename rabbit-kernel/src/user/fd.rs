@@ -342,6 +342,18 @@ fn open_disk(path: &[u8], write: bool, flags: u64) -> i64 {
     if write {
         return EROFS;
     }
+    // A directory of the archive is opened like one of the initramfs, and listed by
+    // `getdents64` from the disk.
+    if let Ok(key) = ramfs::key(path) {
+        let relative = key
+            .strip_prefix(b"disk")
+            .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest));
+        if let Some(relative) = relative {
+            if super::disk::is_directory(relative) {
+                return open_directory(&key);
+            }
+        }
+    }
     match lookup(path) {
         Ok(file) => {
             if flags & O_DIRECTORY != 0 {
@@ -396,7 +408,15 @@ pub fn getdents(descriptor: u64, out: &mut [u8]) -> i64 {
     let mut entries: Vec<(Vec<u8>, bool)> = Vec::new();
     entries.push((b".".to_vec(), true));
     entries.push((b"..".to_vec(), true));
-    entries.extend(ramfs::children(&handle.prefix[..handle.length]));
+    let key = &handle.prefix[..handle.length];
+    match key.strip_prefix(b"disk") {
+        // The mount: its names come from the disk, not from the archive of the boot.
+        Some(rest) if rest.is_empty() || rest.starts_with(b"/") => {
+            let relative = rest.strip_prefix(b"/").unwrap_or(rest);
+            entries.extend(super::disk::children(relative));
+        }
+        _ => entries.extend(ramfs::children(key)),
+    }
     let mut written = 0;
     while let Some((name, directory)) = entries.get(handle.next) {
         let record = (19 + name.len() + 1).next_multiple_of(8);
@@ -862,6 +882,14 @@ pub fn stat_path(path: &[u8]) -> Result<[u8; STAT_SIZE], i64> {
         }
     }
     if super::disk::is_mounted_path(path) {
+        if let Ok(key) = ramfs::key(path) {
+            let relative = key
+                .strip_prefix(b"disk")
+                .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest));
+            if relative.is_some_and(super::disk::is_directory) {
+                return Ok(stat_block(S_IFDIR | 0o755, 2, 0));
+            }
+        }
         return match super::disk::lookup(path) {
             Ok(file) => Ok(stat_block(file.mode, 1, file.size)),
             Err(_) => Err(ENOENT),

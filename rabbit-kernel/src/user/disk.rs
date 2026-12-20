@@ -21,6 +21,8 @@
 //! initramfs does. The mount has no directories to list: a name is a path in
 //! the archive and `/disk` itself is not a directory a program can open.
 
+use alloc::vec::Vec;
+
 use rabbit_initramfs::{next_entry, parse_header, HEADER_SIZE, TRAILER_NAME};
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -103,6 +105,8 @@ const ENTRY_LIMIT: usize = 1 << 20;
 const S_IFMT: u32 = 0o170000;
 /// Regular file.
 const S_IFREG: u32 = 0o100000;
+/// Directory.
+const S_IFDIR: u32 = 0o040000;
 
 /// A file found on the disk.
 #[derive(Clone, Copy)]
@@ -218,6 +222,105 @@ pub fn lookup(path: &[u8]) -> Result<DiskFile, Lookup> {
         offset = next;
     }
     Err(Lookup::Missing)
+}
+
+/// Visit every entry of the archive in order with its name as a key (no leading or
+/// trailing slash, no `.` or empty component) and whether it is a directory.
+///
+/// Returns an error when the disk fails; a damaged header ends the walk, as in a
+/// lookup, because what follows it cannot be trusted.
+fn walk(mut each: impl FnMut(&[u8], bool)) -> Result<(), Lookup> {
+    let Some((base, length)) = extent() else {
+        return Err(Lookup::Missing);
+    };
+    let mut offset = 0u64;
+    for _ in 0..ENTRY_LIMIT {
+        if offset + HEADER_SIZE as u64 > length {
+            return Ok(());
+        }
+        let mut fixed = [0u8; HEADER_SIZE];
+        nvme::read(base + offset, &mut fixed).map_err(|_| Lookup::Io)?;
+        let Ok(header) = parse_header(&fixed, offset as usize) else {
+            return Ok(());
+        };
+        let Some((_, next)) = next_entry(offset, &header) else {
+            return Ok(());
+        };
+        let name_size = header.name_size as usize;
+        if name_size == 0 {
+            return Ok(());
+        }
+        if name_size <= NAME_LIMIT {
+            let mut name = [0u8; NAME_LIMIT];
+            nvme::read(base + offset + HEADER_SIZE as u64, &mut name[..name_size])
+                .map_err(|_| Lookup::Io)?;
+            let name = &name[..name_size - 1];
+            if name == TRAILER_NAME {
+                return Ok(());
+            }
+            if let Ok(key) = super::ramfs::key(&[b"/", name].concat()) {
+                if !key.is_empty() {
+                    each(&key, header.mode & S_IFMT == S_IFDIR);
+                }
+            }
+        }
+        offset = next;
+    }
+    Ok(())
+}
+
+/// The names directly under `directory` (a key relative to the mount, empty for the
+/// mount itself), each with whether it is a directory. A name appears once, in the
+/// order the archive first names it.
+pub fn children(directory: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let mut found: Vec<(Vec<u8>, bool)> = Vec::new();
+    let _ = walk(|name, is_directory| {
+        let rest = if directory.is_empty() {
+            name
+        } else {
+            match name
+                .strip_prefix(directory)
+                .and_then(|rest| rest.strip_prefix(b"/"))
+            {
+                Some(rest) => rest,
+                None => return,
+            }
+        };
+        if rest.is_empty() {
+            return;
+        }
+        let (component, deeper) = match rest.iter().position(|&byte| byte == b'/') {
+            Some(position) => (&rest[..position], true),
+            None => (rest, false),
+        };
+        let directory = deeper || is_directory;
+        match found.iter_mut().find(|(known, _)| known == component) {
+            Some(entry) => entry.1 |= directory,
+            None => found.push((component.to_vec(), directory)),
+        }
+    });
+    found
+}
+
+/// Whether `directory` (a key relative to the mount) is a directory of the archive:
+/// the mount itself when there is a disk, a directory entry, or the parent of a name.
+pub fn is_directory(directory: &[u8]) -> bool {
+    if directory.is_empty() {
+        return extent().is_some();
+    }
+    let mut yes = false;
+    let _ = walk(|name, is_directory| {
+        if name == directory && is_directory {
+            yes = true;
+        }
+        if name
+            .strip_prefix(directory)
+            .is_some_and(|rest| rest.starts_with(b"/"))
+        {
+            yes = true;
+        }
+    });
+    yes
 }
 
 /// Read from `file` at `offset` into `out`. Returns the bytes read, which is
