@@ -1,0 +1,79 @@
+# Processes, signals and dynamic linking: a plan
+
+Issue [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16). Written 2026-12-20.
+**Nothing of this is built.** The issue says it waits for "what the software of an agent
+asks for", and this document says what that is and in which order to build it, so the
+work does not start from the hardest part.
+
+## Where the kernel is
+
+| | today |
+|---|---|
+| processes | one, with the number 1; the threads of a program share one address space (`CLONE_VM`) under one lock ([`user/vm.rs`](../rabbit-kernel/src/user/vm.rs)) |
+| `clone` | threads only: it needs `CLONE_VM` and `CLONE_THREAD`, anything else is `EINVAL` |
+| `fork`, `vfork`, `execve`, `wait4` | not there |
+| signals | `rt_sigaction` reports a default action and keeps none; `rt_sigprocmask` keeps no mask; `kill` and `tgkill` answer for process 1 only |
+| dynamic linking | the loader reads static executables (and position independent ones that need no interpreter) |
+| policy | one policy for the one program, installed once, enforced at `openat`, `newfstatat`, `socket`, `connect`, `sendto`, `bind`, `listen` and `accept` |
+
+## What an agent asks for
+
+An agent that does real work runs programs: a compiler, `git`, a formatter, `python`, a
+shell one-liner. It does not ask for a distribution. It asks for four things, in this
+order of how often they come up:
+
+1. **Run a program and read what it printed** (`posix_spawn`, or `fork` and `execve`, and
+   `wait4`, with a pipe for the output).
+2. **Kill a program that runs too long** (a signal, and `wait4` to reap it).
+3. **Programs that are not static** (a shared C library, `python` and its modules).
+4. **A shell** (pipelines, redirections, job control), which is mostly 1 and 2 again.
+
+## The order, and why
+
+The cheap way in is not `fork`. A `fork` copies an address space, which needs one address
+space for each process, copy on write to be affordable, and a rewrite of the one lock that
+the whole of `vm.rs` stands on. But the way the standard library of `musl` starts a
+program is `posix_spawn`, which is `clone(CLONE_VM | CLONE_VFORK)` followed by `execve` in
+the child: the child shares the parent's memory until the `execve` replaces it, and the
+parent waits. That asks for far less:
+
+| step | what | exit criterion | the point where it stops |
+|---|---|---|---|
+| P0 | a table of processes: a number, a parent, an exit status, the state; `getpid`, `getppid`, `wait4` that reaps an exited child | a program makes a child thread of a new process and reads its status | the table needs the lock to be split and it cannot be split without a rewrite of `vm.rs`: then P0 is that rewrite, and is planned alone |
+| P1 | `clone(CLONE_VM \| CLONE_VFORK)`: the parent sleeps until the child `execve`s or exits | the `posix_spawn` of `musl` returns in the parent with a child number | none expected |
+| P2 | `execve`: a new address space for the new program, loaded as the first program is, with the arguments and the environment; the old one is released | a program starts another static program and `wait4` gives its status; the output goes through a pipe | the address space of a process must be separate from the one of the kernel's idle loop in a way the memory manager cannot yet do |
+| P3 | the policy across `execve`: the child has the policy of the parent and **can only lose capabilities**; a new capability of the manifest, `exec`, lists the programs it may start by path and by digest | an attack of the table of the tool policy tries to `execve` a program that is not listed, and is refused | if a rule that cannot be bypassed by a path (a hard link, a `..`, a file written and then run) is not found, no `exec` is offered at all and the agent runs only what is in its initramfs |
+| P4 | signals: delivery to a process, `rt_sigaction` with a handler, `rt_sigreturn`, the mask, `SIGKILL` that cannot be caught, `SIGCHLD` | a handler runs and the program goes on; `kill` stops a child that loops | none expected, but the frame of a signal is part of the ABI and needs care |
+| P5 | `fork` proper: address space copy with copy on write | `fork` and `execve` of `busybox sh` run `ls \| wc -l` | the cost of the copy, measured, is worse than a `vfork` for every program the agent runs: then `fork` is not worth its complexity |
+| P6 | dynamic linking: the loader of `musl` (`ld-musl`) as the interpreter, `mmap` of the shared objects, `PT_INTERP` read by the kernel | a dynamically linked program of a small library runs and resolves its symbols | the interpreter needs a call the kernel cannot give (`mprotect` of a file mapping, `MAP_FIXED` over a mapping) |
+| P7 | the shell test suite: commands run on Rabbit and on mainline, the output compared byte for byte | the suite runs in the CI | what differs is the kernel's and not a deliberate choice |
+
+P0 to P4 are what an agent needs. P5 to P7 are what "ordinary software" needs, and they
+come after, in that order, only if the agent's software asks for them.
+
+## What can go wrong
+
+* **The policy is the product.** Everything the kernel enforces today is enforced for one
+  program. A program that starts programs multiplies what the policy has to cover: the
+  descriptors it hands on, the files it leaves, the sockets it opens before the install.
+  Each of the attacks the tables already run has to be run again from a child, and the
+  rule is that a child never has more than its parent (P3). A step that cannot keep that is
+  not merged, whatever it unlocks.
+* **The lock.** The one lock of the memory module is the cheapest thing that works for
+  threads and the first thing a second address space breaks. P0 may be a rewrite, and the
+  plan says so instead of pretending it is a table.
+* **Zombies and signals are the ABI.** The values and the order of delivery are Linux's, and
+  a test that runs the same program on mainline is the only way to be sure. Every step has
+  one.
+* **`fork` is not a goal.** It is the most expensive item and the least needed one.
+
+## What is needed from outside
+
+Nothing: no hardware, no server beyond the one the rest of the work uses. The sources are
+the `musl` source of `posix_spawn`, `execve(2)`, `wait4(2)`, `signal(7)` and the `x86-64`
+ABI of the signal frame, which are public.
+
+## Next
+
+P0, which starts by reading `vm.rs` for the one thing the plan depends on: whether the lock
+can be split by address space. The answer decides whether P0 is a table or a rewrite.
