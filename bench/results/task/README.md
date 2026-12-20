@@ -16,5 +16,5 @@ Only the URL, the root and the timings differ (the handshake took 5 s on Rabbit 
 emulation of the processor; with KVM it is the 11 ms of `bench/results/https/`). The CI step "Speak
 HTTPS with the agent" asserts these lines on both kernels on every push.
 
-The attacks that this task runs under are the ones of `bench/results/policy/`: the adversary (1576
-cases) and the compromised binary (47 raw calls), on Rabbit and on Linux with Landlock ABI 4, 8 and 11.
+The attacks that this task runs under are the ones of `bench/results/policy/`: the adversary (1575
+cases on Rabbit, 1576 on Linux) and the compromised binary (47 raw calls), on Rabbit and on Linux with Landlock ABI 4, 8 and 11.
