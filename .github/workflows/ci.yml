@@ -632,6 +632,25 @@ jobs:
           # and a client of the host gets its line back. Another port is refused.
           make run-listen
 
+      - name: Serve the Model Context Protocol over HTTP, on Rabbit and on Linux
+        run: |
+          # The streamable HTTP transport (issue 18): the agent listens under a
+          # policy that lists one port, and the same client checks the rules of the
+          # transport on both kernels.
+          make run-serve-mcp
+          port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+          ./rabbit-agent/rabbit-agent.elf --serve-mcp --http_port="$port" --serve-requests=9 > serve-linux.log 2>&1 &
+          agent=$!
+          for _ in $(seq 1 30); do
+            grep -q "SERVE kernel=linux mcp port=$port ready" serve-linux.log && break
+            sleep 1
+          done
+          python3 bench/serve/client.py 127.0.0.1 "$port" | tee client-linux.log
+          wait "$agent"
+          cat serve-linux.log
+          test "$(grep -c '^CLIENT ok' client-linux.log)" -eq 9
+          grep -q "^SERVE done requests=9" serve-linux.log
+
       - name: Same tokens on every code path
         timeout-minutes: 20
         run: |

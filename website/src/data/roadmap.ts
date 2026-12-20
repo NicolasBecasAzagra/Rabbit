@@ -39,7 +39,7 @@ export const roadmapSteps: RoadmapStep[] = [
       { text: 'Done: close the gaps of the tool policy (Landlock measured on two ABIs)', issues: [21, 22, 23, 24, 25] },
       { text: 'Done: write and list files', issues: [15] },
       { text: 'Done: HTTPS, with the certificate checked', issues: [19] },
-      { text: 'The Model Context Protocol, so existing apps can use its tools (over standard input and output: done; over HTTP: left, it needs the kernel to let a program listen)', issues: [18] },
+      { text: 'The Model Context Protocol, so existing apps can use its tools (over standard input and output and over HTTP: done, with a client of the host checking the rules of the transport on Rabbit and on Linux)', issues: [18] },
     ],
   },
   {

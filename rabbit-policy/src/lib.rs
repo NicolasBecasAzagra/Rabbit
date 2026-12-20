@@ -376,6 +376,12 @@ impl Policy {
         }
     }
 
+    /// Add `capability` to the ones the policy grants. Granting a capability the
+    /// policy already holds changes nothing; no rule is added by it.
+    pub const fn grant(&mut self, capability: Capability) {
+        self.granted.insert(capability);
+    }
+
     /// The capabilities the policy grants.
     pub const fn granted(&self) -> Capabilities {
         self.granted

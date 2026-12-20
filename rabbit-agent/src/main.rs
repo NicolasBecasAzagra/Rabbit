@@ -111,6 +111,8 @@ mod capability;
 mod compromised;
 mod encode;
 mod expression;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod httpd;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod landlock;
 mod link;
@@ -798,6 +800,76 @@ fn run_listen_test(endpoint: &Endpoint) -> Result<(), String> {
     Ok(())
 }
 
+/// Install the policy of a server: the manifest of the tools, `NetListen` and one
+/// listed bind, the port it listens on.
+#[cfg(target_os = "linux")]
+fn enforce_serving(endpoint: &Endpoint, port: u16) -> Result<&'static str, String> {
+    use rabbit_policy::Capability;
+
+    let (mut policy, _) = manifest_of(endpoint)?;
+    policy.grant(Capability::NetListen);
+    policy
+        .add_bind(Protocol::Tcp, port)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let mut wire = [0; rabbit_policy::MAX_ENCODED_LEN];
+    let bytes = policy
+        .encode(&mut wire)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let answer = capability::install(&wire[..bytes]);
+    let settled = capability::settle(&policy, answer, bytes);
+    eprintln!("{}", settled.line);
+    if !settled.enforced {
+        return Err("the policy is not enforced by this kernel".to_string());
+    }
+    Ok(capability::kernel(answer))
+}
+
+/// Serve the model context protocol over HTTP on `http_port`, under the policy of
+/// the agent plus the one port, until `requests` requests were answered (forever
+/// when there is no limit). One connection at a time, one request on each.
+#[cfg(target_os = "linux")]
+fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String> {
+    use std::net::TcpListener;
+
+    let port = endpoint.http_port;
+    let kernel = enforce_serving(endpoint, port)?;
+    let listener =
+        TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
+    println!("SERVE kernel={kernel} mcp port={port} ready");
+    let mut served = 0usize;
+    for stream in listener.incoming() {
+        let mut stream = stream.map_err(|error| format!("accept: {error}"))?;
+        let reply = match httpd::read_request(&mut stream) {
+            Ok(request) => {
+                let reply = httpd::route_mcp(&request);
+                println!(
+                    "SERVE request method={} path={} status={}",
+                    sanitize(&request.method),
+                    sanitize(request.path()),
+                    reply.status
+                );
+                reply
+            }
+            Err(error) => match httpd::read_failure(error) {
+                Some(reply) => {
+                    println!("SERVE request unreadable status={}", reply.status);
+                    reply
+                }
+                None => continue,
+            },
+        };
+        if let Err(error) = httpd::write_reply(&mut stream, &reply) {
+            println!("SERVE write failed: {error}");
+        }
+        served += 1;
+        if requests.is_some_and(|limit| served >= limit) {
+            break;
+        }
+    }
+    println!("SERVE done requests={served}");
+    Ok(())
+}
+
 /// Serve the model context protocol on standard input and output, under the
 /// policy of the agent, until the client closes standard input. Nothing but the
 /// messages of the protocol is written to standard output.
@@ -1138,6 +1210,12 @@ fn main() {
         run_get(&endpoint).map_err(Into::into)
     } else if asked("--listen-test") {
         run_listen_test(&endpoint).map_err(Into::into)
+    } else if asked("--serve-mcp") {
+        let requests = arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix("--serve-requests="))
+            .and_then(|count| count.parse().ok());
+        run_serve_mcp(&endpoint, requests).map_err(Into::into)
     } else if asked("--mcp") {
         run_mcp(&endpoint).map_err(Into::into)
     } else if endpoint.mcp_selftest || asked("--mcp-selftest") {

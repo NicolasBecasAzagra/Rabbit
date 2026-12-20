@@ -397,6 +397,34 @@ fn check_meta(request: &Request, id: &str) -> Option<String> {
     }
 }
 
+/// What a transport needs to know about a message before it answers it.
+pub struct Peek {
+    /// The method of the message.
+    pub method: String,
+    /// The `_meta` protocol version, which only a client of the revision without
+    /// sessions sends.
+    pub version: Option<String>,
+    /// The tool of a `tools/call`.
+    pub name: Option<String>,
+    /// A message with no `id`: it has no answer.
+    pub notification: bool,
+}
+
+/// Read the parts of a message that the headers of the HTTP transport repeat, or
+/// `None` when the line is not a message.
+pub fn peek(line: &str) -> Option<Peek> {
+    let request = parse(line).ok()?;
+    if request.method.is_empty() {
+        return None;
+    }
+    Some(Peek {
+        notification: request.id.is_none(),
+        method: request.method,
+        version: request.version,
+        name: request.name,
+    })
+}
+
 /// The answer to one line, or `None` for a notification, which has none.
 pub fn handle(line: &str) -> Option<String> {
     let Ok(request) = parse(line) else {

@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-listen run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -276,6 +276,15 @@ run-listen: agent build
 	@mkdir -p $(LISTEN_DIR)
 	@sh bench/mkinitramfs.sh $(LISTEN_DIR)/initramfs.cpio $(AGENT_ELF)
 	@sh bench/listen/gate.sh $(KERNEL) $(LISTEN_DIR)/initramfs.cpio $(LISTEN_DIR)
+
+# The HTTP transport of the Model Context Protocol: the agent serves /mcp on a port
+# that QEMU forwards, and a client of the host checks the rules of the transport.
+SERVE_DIR := $(TARGET_DIR)/serve
+
+run-serve-mcp: agent build
+	@mkdir -p $(SERVE_DIR)
+	@sh bench/mkinitramfs.sh $(SERVE_DIR)/initramfs.cpio $(AGENT_ELF)
+	@sh bench/serve/gate.sh $(KERNEL) $(SERVE_DIR)/initramfs.cpio $(SERVE_DIR)
 
 # The tool calling agent over the runtime, built with the same rust-lld recipe
 # and packed with the same model. The default task reads /vocab.json from the
