@@ -164,11 +164,9 @@ impl Header {
             return None;
         }
         let mut name = [0u16; NAME_UNITS];
-        for (unit, pair) in name
-            .iter_mut()
-            .zip(raw[56..56 + 2 * NAME_UNITS].chunks_exact(2))
-        {
-            *unit = u16::from_le_bytes([pair[0], pair[1]]);
+        let (pairs, _) = raw[56..56 + 2 * NAME_UNITS].as_chunks::<2>();
+        for (unit, pair) in name.iter_mut().zip(pairs) {
+            *unit = u16::from_le_bytes(*pair);
         }
         Some(Entry {
             first_lba: le64(raw, 32),
