@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: arm64
+
+# The host tests of the inference runtime, golden token comparisons included, on an
+# arm64 Linux runner (issue 42). The main workflow runs on x86_64 only, so the
+# aarch64 paths of `rabbit-infer` (the NEON kernels and the scalar fallbacks) are not
+# tested there. It runs on demand and when the runtime changes, not on every change.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/arm64.yml
+      - rabbit-infer/**
+      - rust-toolchain.toml
+
+permissions:
+  contents: read
+
+jobs:
+  infer:
+    name: rabbit-infer tests on arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+
+      - name: Record the processor
+        run: |
+          uname -m
+          lscpu | grep -E '^(Architecture|Model name)' | tee "$RUNNER_TEMP/lscpu.log"
+          test "$(uname -m)" = aarch64
+
+      - name: Host tests of the runtime
+        run: |
+          set -o pipefail
+          cargo test --manifest-path rabbit-infer/Cargo.toml --lib \
+            --target "$(rustc -vV | sed -n 's/^host: //p')" \
+            --target-dir "$HOME/.cache/rabbit/target/infer-host" \
+            | tee "$RUNNER_TEMP/tests.log"
+          grep -E '^test result: ok\.' "$RUNNER_TEMP/tests.log"
+
+      - name: Golden tokens of llama.cpp
+        run: |
+          set -o pipefail
+          cargo test --manifest-path rabbit-infer/Cargo.toml --lib \
+            --target "$(rustc -vV | sed -n 's/^host: //p')" \
+            --target-dir "$HOME/.cache/rabbit/target/infer-host" \
+            golden_compare -- --nocapture --test-threads=1 \
+            | tee "$RUNNER_TEMP/golden.log"
+          for file in synth-f32 synth-F16 synth-Q8_0 synth-Q4_K_M; do
+            grep -q "GOLDEN file=$file\.gguf prompts=" "$RUNNER_TEMP/golden.log"
+          done
+          grep 'GOLDEN ' "$RUNNER_TEMP/golden.log" \
+            | sed -E 's/^test [^ ]+ \.\.\. //' > "$RUNNER_TEMP/golden-lines.log"
+          {
+            echo '## GOLDEN summaries on arm64'
+            echo '```'
+            cat "$RUNNER_TEMP/golden-lines.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
