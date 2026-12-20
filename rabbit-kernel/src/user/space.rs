@@ -13,7 +13,8 @@
 //! keep the locks they had, and the order stays as `vm.rs` documents it.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::AtomicU64;
+use core::ptr::addr_of;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use rabbit_mm::mapping::MappingTable;
 use rabbit_mm::pin::PinTable;
@@ -25,6 +26,11 @@ use crate::sync::{IrqLockGuard, IrqSpinLock};
 ///
 /// It is above the image, the break, the program header page and the stack.
 pub const MMAP_BASE: u64 = 0x0000_0001_0000_0000;
+
+extern "C" {
+    /// Top level page table built by the boot trampoline.
+    static mm_pml4: u8;
+}
 
 /// Everything the kernel keeps for the memory of one user program.
 pub struct AddressSpace {
@@ -40,6 +46,9 @@ pub struct AddressSpace {
     mappings_lock: IrqSpinLock,
     /// Guards [`Self::pins`].
     pins_lock: IrqSpinLock,
+    /// Virtual address of the top level page table of this space, through the
+    /// direct map or the kernel image; zero means the table the boot code built.
+    root: AtomicU64,
     /// Next address the bump allocator of anonymous mappings hands out.
     pub next_mapping: AtomicU64,
     /// Current program break, set by the loader before the program starts.
@@ -58,8 +67,20 @@ impl AddressSpace {
             memory_lock: IrqSpinLock::new("user memory"),
             mappings_lock: IrqSpinLock::new("user mappings"),
             pins_lock: IrqSpinLock::new("user pins"),
+            root: AtomicU64::new(0),
             next_mapping: AtomicU64::new(MMAP_BASE),
             program_break: AtomicU64::new(0),
+        }
+    }
+
+    /// The top level page table of this space, as the kernel reaches it.
+    ///
+    /// Every walk of the user half starts here and nowhere else, so a second
+    /// space only has to give a second root.
+    pub(super) fn root(&self) -> *mut u64 {
+        match self.root.load(Ordering::Acquire) {
+            0 => addr_of!(mm_pml4) as *mut u64,
+            root => root as *mut u64,
         }
     }
 
