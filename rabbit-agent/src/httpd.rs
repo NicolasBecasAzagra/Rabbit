@@ -217,7 +217,7 @@ pub fn read_failure(error: ReadError) -> Option<Reply> {
 /// A browser sends `Origin` on a request that a page made; a tool does not. A page
 /// of another site that makes the request is the attack the rule is for (DNS
 /// rebinding), so an origin that is neither this host nor loopback is refused.
-fn origin_is_local(origin: &str, host: Option<&str>) -> bool {
+pub(crate) fn origin_is_local(origin: &str, host: Option<&str>) -> bool {
     let Some((_, rest)) = origin.split_once("://") else {
         return false;
     };

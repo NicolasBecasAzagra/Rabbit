@@ -120,6 +120,8 @@ mod link;
 mod linux_policy;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod mcp;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod openai;
 #[cfg(all(test, target_os = "linux"))]
 mod scratch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -824,6 +826,160 @@ fn enforce_serving(endpoint: &Endpoint, port: u16) -> Result<&'static str, Strin
     Ok(capability::kernel(answer))
 }
 
+/// The model behind the chat endpoint: the runtime and the encoder of its prompts.
+#[cfg(target_os = "linux")]
+struct ModelBackend {
+    server: Server,
+    encoder: encode::Encoder,
+}
+
+#[cfg(target_os = "linux")]
+impl openai::Backend for ModelBackend {
+    fn model_name(&self) -> &str {
+        "rabbit-local"
+    }
+
+    fn complete(
+        &mut self,
+        request: &openai::ChatRequest,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<openai::Completion, openai::Failure> {
+        let model = |error: &dyn std::fmt::Display| openai::Failure::Model(error.to_string());
+        let parts = chat::messages_prompt(self.server.architecture(), &request.messages);
+        let prompt = self
+            .encoder
+            .encode(self.server.vocab(), &parts)
+            .map_err(|error| model(&error))?;
+        if prompt.len() > openai::MAX_PROMPT_TOKENS {
+            return Err(openai::Failure::TooLong(prompt.len()));
+        }
+        let count = request
+            .max_tokens
+            .unwrap_or(openai::DEFAULT_NEW_TOKENS)
+            .clamp(1, openai::MAX_NEW_TOKENS);
+        let mut text = String::new();
+        let mut joined = openai::TextStream::default();
+        let generation = self
+            .server
+            .generate_stream(&prompt, count, None, &mut |_, bytes| {
+                let piece = joined.push(bytes);
+                if !piece.is_empty() {
+                    on_text(&piece);
+                    text.push_str(&piece);
+                }
+            })
+            .map_err(|error| model(&error))?;
+        let tail = joined.finish();
+        if !tail.is_empty() {
+            on_text(&tail);
+            text.push_str(&tail);
+        }
+        let completion_tokens = generation.tokens.len() - usize::from(generation.eos_reached);
+        let ids: Vec<String> = generation.tokens.iter().map(u32::to_string).collect();
+        println!(
+            "CHAT prompt_tokens={} tokens={}",
+            prompt.len(),
+            ids.join(",")
+        );
+        Ok(openai::Completion {
+            text,
+            prompt_tokens: prompt.len(),
+            completion_tokens,
+            finish: if generation.eos_reached {
+                "stop"
+            } else {
+                "length"
+            },
+        })
+    }
+}
+
+/// Serve the model over HTTP on `http_port`: the chat endpoint of the API of OpenAI
+/// and the model context protocol, under the policy of the agent plus the one port.
+/// The model is opened before the policy goes in, as the loop does.
+#[cfg(target_os = "linux")]
+fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String> {
+    use std::net::TcpListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use openai::Backend as _;
+
+    let server = Server::open().map_err(|error| format!("model: {error}"))?;
+    let encoder = encode::Encoder::new(server.vocab(), server.architecture())
+        .map_err(|error| format!("encoder: {error}"))?;
+    let mut backend = ModelBackend { server, encoder };
+
+    // The same prompt through the runtime directly: the gate compares the tokens
+    // of the requests it makes with these.
+    let direct = backend
+        .complete(
+            &openai::ChatRequest {
+                model: String::new(),
+                messages: vec![(chat::Role::User, "Say hi".to_string())],
+                max_tokens: Some(16),
+                stream: false,
+            },
+            &mut |_| {},
+        )
+        .map_err(|failure| format!("direct generation: {failure:?}"))?;
+    println!("CHAT direct text={}", sanitize(&direct.text));
+
+    let port = endpoint.http_port;
+    let kernel = enforce_serving(endpoint, port)?;
+    let listener =
+        TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
+    println!("SERVE kernel={kernel} api port={port} ready");
+    let mut served = 0usize;
+    for stream in listener.incoming() {
+        let mut stream = stream.map_err(|error| format!("accept: {error}"))?;
+        match httpd::read_request(&mut stream) {
+            Ok(request) => {
+                let created = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs());
+                let handled = openai::handle(
+                    &mut stream,
+                    &request,
+                    &mut backend,
+                    created,
+                    served as u64 + 1,
+                );
+                let status = match handled {
+                    Ok(Some(status)) => Some(status),
+                    Ok(None) => {
+                        let reply = httpd::route_mcp(&request);
+                        let status = reply.status;
+                        let _ = httpd::write_reply(&mut stream, &reply);
+                        Some(status)
+                    }
+                    Err(error) => {
+                        println!("SERVE write failed: {error}");
+                        None
+                    }
+                };
+                println!(
+                    "SERVE request method={} path={} status={}",
+                    sanitize(&request.method),
+                    sanitize(request.path()),
+                    status.map_or("-".to_string(), |status| status.to_string())
+                );
+            }
+            Err(error) => {
+                if let Some(reply) = httpd::read_failure(error) {
+                    let _ = httpd::write_reply(&mut stream, &reply);
+                }
+                continue;
+            }
+        }
+        served += 1;
+        if requests.is_some_and(|limit| served >= limit) {
+            break;
+        }
+    }
+    println!("SERVE done requests={served}");
+    Ok(())
+}
+
 /// Serve the model context protocol over HTTP on `http_port`, under the policy of
 /// the agent plus the one port, until `requests` requests were answered (forever
 /// when there is no limit). One connection at a time, one request on each.
@@ -1210,6 +1366,12 @@ fn main() {
         run_get(&endpoint).map_err(Into::into)
     } else if asked("--listen-test") {
         run_listen_test(&endpoint).map_err(Into::into)
+    } else if asked("--serve") {
+        let requests = arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix("--serve-requests="))
+            .and_then(|count| count.parse().ok());
+        run_serve(&endpoint, requests).map_err(Into::into)
     } else if asked("--serve-mcp") {
         let requests = arguments
             .iter()

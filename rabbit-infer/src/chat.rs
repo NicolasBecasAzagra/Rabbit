@@ -118,6 +118,33 @@ pub fn tool_prompt(
     prompt
 }
 
+/// Build the prompt of a conversation of any shape, the one of a chat API.
+///
+/// Every message is one block in the order it came, as the template writes them, and
+/// the prompt ends with the assistant marker so the model answers. No system block
+/// is added when the conversation has none: the caller says what it wants the model
+/// to be told. A Qwen3 prompt gets its empty reasoning block, as in [`tool_prompt`].
+pub fn messages_prompt(architecture: Architecture, messages: &[(Role, String)]) -> Vec<Part> {
+    let end_of_text = match architecture {
+        Architecture::Llama => "\n",
+        Architecture::Qwen3 => "",
+    };
+    let mut prompt = Vec::new();
+    for (role, text) in messages {
+        push_block(&mut prompt, *role, text, end_of_text);
+    }
+    prompt.push(Part::Marker(IM_START));
+    push_text(&mut prompt, Role::Assistant.name());
+    push_text(&mut prompt, "\n");
+    if architecture == Architecture::Qwen3 {
+        for marker in THINK_MARKERS {
+            prompt.push(Part::Marker(marker));
+            push_text(&mut prompt, "\n\n");
+        }
+    }
+    prompt
+}
+
 /// The names of the markers the vocabulary does not carry.
 ///
 /// A marker counts as present only when the vocabulary has it as one exact
@@ -166,7 +193,7 @@ fn system_text(system: &str, tools: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{missing_markers, tool_prompt, Part, Role, IM_END, IM_START};
+    use super::{messages_prompt, missing_markers, tool_prompt, Part, Role, IM_END, IM_START};
     use crate::config::Architecture;
     use crate::vocab::Vocab;
 
@@ -179,6 +206,27 @@ mod tests {
                 Part::Text(text) => text.as_str(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_conversation_is_written_block_by_block_and_ends_on_the_assistant() {
+        let messages = [
+            (Role::User, String::from("hi")),
+            (Role::Assistant, String::from("hello")),
+            (Role::User, String::from("again")),
+        ];
+        let llama = render(&messages_prompt(Architecture::Llama, &messages));
+        assert_eq!(
+            llama,
+            format!(
+                "{IM_START}user\nhi\n{IM_END}\n{IM_START}assistant\nhello\n{IM_END}\n{IM_START}user\nagain\n{IM_END}\n{IM_START}assistant\n"
+            )
+        );
+        // No system block appears by itself.
+        assert!(!llama.contains("system"));
+        let qwen = render(&messages_prompt(Architecture::Qwen3, &messages));
+        assert!(qwen.starts_with(&format!("{IM_START}user\nhi{IM_END}\n")));
+        assert!(qwen.ends_with("<think>\n\n</think>\n\n"));
     }
 
     #[test]

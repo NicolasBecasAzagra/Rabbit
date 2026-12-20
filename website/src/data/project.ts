@@ -677,6 +677,12 @@ export const repository = [
 
 export const docs = [
   {
+    slug: 'api',
+    title: 'The API of the model',
+    summary: 'The chat endpoint of OpenAI and the Model Context Protocol over HTTP: what is served, what is not, and how it is proved.',
+    file: 'docs/API.md',
+  },
+  {
     slug: 'accelerator',
     title: 'The accelerator decision',
     summary: 'A written go or no-go for the first accelerator: the route, what is not verified, the milestones and where the work stops.',
