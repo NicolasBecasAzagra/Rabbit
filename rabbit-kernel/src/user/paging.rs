@@ -16,18 +16,13 @@
 //! when the range was marked with `madvise(MADV_HUGEPAGE)`. The tables are
 //! created on demand, so an `mmap` that is never touched takes no frame.
 
-use core::ptr::addr_of;
 use core::sync::atomic::{fence, Ordering};
 
 use rabbit_mm::paging;
 use rabbit_mm::{phys_to_virt, FRAME_SIZE, LARGE_PAGE_ORDER};
 
+use super::space;
 use crate::memory;
-
-extern "C" {
-    /// Top level page table built by the boot trampoline.
-    static mm_pml4: u8;
-}
 
 /// Physical address an entry points at.
 fn entry_address(entry: u64) -> u64 {
@@ -100,7 +95,7 @@ fn present_entries(table: *mut u64, count: usize) -> impl Iterator<Item = (u64, 
 /// whether it is a 2 MiB leaf over allocated memory or a frame of one that was
 /// split.
 pub fn for_each_leaf(mut visit: impl FnMut(u64, u64, bool)) {
-    let root = addr_of!(mm_pml4) as *mut u64;
+    let root = space::current().root();
     // The lower half of the PML4 is the user half.
     for (first, entry) in present_entries(root, paging::ENTRIES / 2) {
         let pdpt = table_pointer(entry_address(entry));
@@ -126,9 +121,9 @@ pub fn for_each_leaf(mut visit: impl FnMut(u64, u64, bool)) {
 /// Pointer to the page directory entry that maps the 2 MiB span of `address`.
 fn directory_entry(address: u64) -> Option<*mut u64> {
     let indices = paging::Indices::of(address);
-    // SAFETY: `mm_pml4` is the static page table page the kernel loads in CR3,
+    // SAFETY: the root of the current address space is the page table page the kernel loads in CR3,
     // and every entry followed below was present in the previous level.
-    let mut table = addr_of!(mm_pml4) as *mut u64;
+    let mut table = space::current().root();
     for index in [indices.pml4, indices.pdpt] {
         let entry = read_entry(table, index);
         if entry & paging::PRESENT == 0 {
@@ -323,8 +318,8 @@ pub fn map_page(address: u64, physical: u64, writable: bool) -> Option<()> {
         return None;
     }
     let indices = paging::Indices::of(address);
-    // SAFETY: `mm_pml4` is the static page table page the kernel loads in CR3.
-    let mut table = addr_of!(mm_pml4) as *mut u64;
+    // SAFETY: the root of the current address space is the page table page the kernel loads in CR3.
+    let mut table = space::current().root();
     for index in [indices.pml4, indices.pdpt, indices.directory] {
         table = next_table(table, index)?;
     }
@@ -361,8 +356,8 @@ pub fn map_large_page(address: u64, physical: u64, writable: bool) -> Option<()>
         return None;
     }
     let indices = paging::Indices::of(address);
-    // SAFETY: `mm_pml4` is the static page table page the kernel loads in CR3.
-    let mut table = addr_of!(mm_pml4) as *mut u64;
+    // SAFETY: the root of the current address space is the page table page the kernel loads in CR3.
+    let mut table = space::current().root();
     for index in [indices.pml4, indices.pdpt] {
         table = next_table(table, index)?;
     }
