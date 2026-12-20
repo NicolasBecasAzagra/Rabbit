@@ -94,7 +94,7 @@ use rabbit_mm::pin::Pin;
 use rabbit_mm::{phys_to_virt, LARGE_PAGE_ORDER};
 
 use super::errno::{EEXIST, EINVAL, ENODEV, ENOMEM, EROFS};
-use super::{fd, mappings, paging, pins};
+use super::{fd, mappings, paging, pins, space};
 use crate::memory;
 use crate::percpu;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
@@ -183,19 +183,8 @@ enum Backing {
 /// 2 GiB, so the break can never reach either of them.
 const BREAK_LIMIT: u64 = 0x0000_0000_1000_0000;
 
-/// First address handed out by `mmap`, 4 GiB.
-///
-/// It is above the image, the break, the program header page and the stack.
-const MMAP_BASE: u64 = 0x0000_0001_0000_0000;
-
 /// One past the last address `mmap` may hand out, 256 GiB.
 const MMAP_LIMIT: u64 = 0x0000_0040_0000_0000;
-
-/// Next address the bump allocator of anonymous mappings hands out.
-static NEXT_MAPPING: AtomicU64 = AtomicU64::new(MMAP_BASE);
-
-/// Current program break, set by the loader before the program starts.
-static PROGRAM_BREAK: AtomicU64 = AtomicU64::new(0);
 
 /// `MAP_FIXED`: map exactly at the requested address, replacing what is there.
 pub const MAP_FIXED: u64 = 1 << 4;
@@ -296,12 +285,14 @@ const fn page_up(address: u64) -> u64 {
 
 /// Remember the program break the loader handed over.
 pub fn set_break(address: u64) {
-    PROGRAM_BREAK.store(address, Ordering::Release);
+    space::current()
+        .program_break
+        .store(address, Ordering::Release);
 }
 
 /// Current program break.
 pub fn break_address() -> u64 {
-    PROGRAM_BREAK.load(Ordering::Acquire)
+    space::current().program_break.load(Ordering::Acquire)
 }
 
 /// `brk`: move the end of the image data segment.
@@ -353,7 +344,9 @@ pub fn sys_brk(requested: u64) -> u64 {
         gather.flush();
     }
 
-    PROGRAM_BREAK.store(requested, Ordering::Release);
+    space::current()
+        .program_break
+        .store(requested, Ordering::Release);
     requested
 }
 
@@ -528,7 +521,7 @@ fn map_file_tail(address: u64, protection: u64, source: u64, filled: u64) -> Res
 /// it is.
 fn allocate_address(length: u64, file_offset: Option<u64>) -> Result<u64, i64> {
     loop {
-        let current = NEXT_MAPPING.load(Ordering::Acquire);
+        let current = space::current().next_mapping.load(Ordering::Acquire);
         let skip = file_offset.map_or(0, |offset| {
             offset.wrapping_sub(current) & (LARGE_PAGE_SIZE - 1)
         });
@@ -537,7 +530,8 @@ fn allocate_address(length: u64, file_offset: Option<u64>) -> Result<u64, i64> {
         if end > MMAP_LIMIT {
             return Err(ENOMEM);
         }
-        if NEXT_MAPPING
+        if space::current()
+            .next_mapping
             .compare_exchange(current, end, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
