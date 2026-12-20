@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The server side of HTTP for the agent: read one request, route it, write the
+//! answer (issue 18, the streamable HTTP transport of the Model Context Protocol).
+//!
+//! It serves one connection at a time and one request on each: every answer says
+//! `Connection: close`. That is the smallest server that a client of the protocol
+//! can use, and it is what the kernel's stream sockets carry today. A client that
+//! stops sending in the middle of a request holds the server until it closes; there
+//! is no timeout yet, so the server is for a trusted client on a private address.
+//!
+//! [`read_request`] reads with the incremental reader of `rabbit-http`, which
+//! checks every length before it reads. [`route_mcp`] is a pure function of a
+//! [`Req`], so the rules of the transport are tested on the host.
+//!
+//! ## What the transport requires, and what this does
+//!
+//! From the revision 2026-07-28 of the specification (no sessions, no GET stream):
+//!
+//! | rule | answer |
+//! |---|---|
+//! | one endpoint, `/mcp` | another path is `404` |
+//! | only `POST` | `GET`, `DELETE` and the rest are `405` with `Allow: POST` |
+//! | an `Origin` that is present has to be this host or a loopback name | `403` |
+//! | `Accept` lists `application/json` and `text/event-stream` | `406` when it does not |
+//! | the body is JSON | `415` when the type is not, `400` when it does not parse |
+//! | a notification | `202`, no body |
+//! | a request | `200`, `application/json`, one object |
+//! | `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` repeat the body | `400` with `-32020` when they differ or are missing |
+//! | an unsupported version | `400` with `-32022` |
+//! | an unknown method | `404` with `-32601` |
+//!
+//! A message of an older revision (`initialize`, no `_meta` version) is accepted
+//! without the headers of the new one, and no session id is ever minted.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+
+use rabbit_http::{MessageReader, Method, Progress};
+
+use crate::mcp;
+
+/// Bytes of the head of a request the reader accepts.
+const HEAD_BYTES: usize = 16 * 1024;
+/// Bytes of the body of a request the reader accepts.
+const BODY_BYTES: usize = 1024 * 1024;
+
+/// One request, with the names of its headers in lower case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Req {
+    /// `GET`, `POST`, ...
+    pub method: String,
+    /// The path and the query.
+    pub target: String,
+    /// The headers.
+    pub headers: BTreeMap<String, String>,
+    /// The body, empty when there is none.
+    pub body: Vec<u8>,
+}
+
+impl Req {
+    /// A header by its lower case name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+
+    /// The path, without the query.
+    pub fn path(&self) -> &str {
+        self.target.split('?').next().unwrap_or("")
+    }
+}
+
+/// Why a request could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    /// The client closed before it sent a whole request.
+    Closed,
+    /// The bytes are not an HTTP request, or a length is over the limit.
+    Malformed,
+    /// The socket failed.
+    Io,
+}
+
+/// Read one request from `stream`.
+pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
+    let mut head = vec![0u8; HEAD_BYTES];
+    let mut body = vec![0u8; BODY_BYTES];
+    let mut reader = MessageReader::for_request(&mut head, &mut body);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let count = stream.read(&mut chunk).map_err(|_| ReadError::Io)?;
+        if count == 0 {
+            return Err(ReadError::Closed);
+        }
+        match reader
+            .feed(&chunk[..count])
+            .map_err(|_| ReadError::Malformed)?
+        {
+            Progress::Complete => break,
+            Progress::NeedMore => {}
+        }
+    }
+    let request = reader.request().map_err(|_| ReadError::Malformed)?;
+    let headers = request
+        .head
+        .headers
+        .iter()
+        .map(|header| {
+            (
+                String::from_utf8_lossy(header.name).into_owned(),
+                String::from_utf8_lossy(header.value).trim().to_string(),
+            )
+        })
+        .collect();
+    Ok(Req {
+        method: request.head.method.as_str().to_string(),
+        target: request.head.target.to_string(),
+        headers,
+        body: request.body.map(<[u8]>::to_vec).unwrap_or_default(),
+    })
+}
+
+/// An answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// The status code.
+    pub status: u16,
+    /// The `Content-Type`, when there is a body.
+    pub content_type: &'static str,
+    /// Headers besides the ones every answer has.
+    pub headers: Vec<(&'static str, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    /// An answer with a JSON body.
+    pub fn json(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            headers: Vec::new(),
+            body: body.into_bytes(),
+        }
+    }
+
+    /// An answer with no body.
+    pub fn empty(status: u16) -> Self {
+        Self {
+            status,
+            content_type: "",
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// An error with a JSON-RPC body, the shape the clients of the protocol read.
+    pub fn rpc_error(status: u16, code: i32, message: &str) -> Self {
+        Self::json(
+            status,
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":{code},\"message\":\"{message}\"}}}}"
+            ),
+        )
+    }
+
+    /// Add a header.
+    pub fn with(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.to_string()));
+        self
+    }
+}
+
+/// The reason phrase of the statuses this server writes.
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        500 => "Internal Server Error",
+        _ => "Status",
+    }
+}
+
+/// Write an answer: the head, then the body.
+pub fn write_reply<W: Write>(stream: &mut W, reply: &Reply) -> std::io::Result<()> {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status));
+    if !reply.content_type.is_empty() {
+        head.push_str(&format!("Content-Type: {}\r\n", reply.content_type));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+    head.push_str("Connection: close\r\n");
+    for (name, value) in &reply.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&reply.body)?;
+    stream.flush()
+}
+
+/// The answer to a request that could not be read.
+pub fn read_failure(error: ReadError) -> Option<Reply> {
+    match error {
+        ReadError::Malformed => Some(Reply::rpc_error(400, -32700, "Bad request")),
+        ReadError::Closed | ReadError::Io => None,
+    }
+}
+
+/// `true` when `origin` names this host or a loopback name.
+///
+/// A browser sends `Origin` on a request that a page made; a tool does not. A page
+/// of another site that makes the request is the attack the rule is for (DNS
+/// rebinding), so an origin that is neither this host nor loopback is refused.
+fn origin_is_local(origin: &str, host: Option<&str>) -> bool {
+    let Some((_, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if host.is_some_and(|host| host.eq_ignore_ascii_case(authority)) {
+        return true;
+    }
+    let name = match authority.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Route one request of the MCP endpoint.
+pub fn route_mcp(request: &Req) -> Reply {
+    if request.path() != "/mcp" {
+        return Reply::rpc_error(404, -32601, "Not found");
+    }
+    if request.method != "POST" {
+        return Reply::rpc_error(405, -32600, "The endpoint takes POST").with("Allow", "POST");
+    }
+    if let Some(origin) = request.header("origin") {
+        if !origin_is_local(origin, request.header("host")) {
+            return Reply::rpc_error(403, -32600, "Origin not allowed");
+        }
+    }
+    let accept = request.header("accept").unwrap_or("");
+    let accepts = |kind: &str| accept.contains(kind) || accept.contains("*/*");
+    if !(accepts("application/json") && accepts("text/event-stream")) {
+        return Reply::rpc_error(
+            406,
+            -32600,
+            "Accept must list application/json and text/event-stream",
+        );
+    }
+    let content_type = request.header("content-type").unwrap_or("");
+    if !content_type.starts_with("application/json") {
+        return Reply::rpc_error(415, -32600, "The body must be application/json");
+    }
+    let Ok(line) = std::str::from_utf8(&request.body) else {
+        return Reply::rpc_error(400, -32700, "Parse error");
+    };
+    let Some(peek) = mcp::peek(line) else {
+        return Reply::rpc_error(400, -32700, "Parse error");
+    };
+
+    // The headers of the revision without sessions repeat the body, and a mismatch
+    // is an error of the request, not of the method.
+    if let Some(version) = &peek.version {
+        let mismatch =
+            |what: &str| Reply::rpc_error(400, -32020, &format!("Header mismatch: {what}"));
+        if request.header("mcp-protocol-version") != Some(version.as_str()) {
+            return mismatch("MCP-Protocol-Version");
+        }
+        if request.header("mcp-method") != Some(peek.method.as_str()) {
+            return mismatch("Mcp-Method");
+        }
+        if peek.method == "tools/call" && request.header("mcp-name") != peek.name.as_deref() {
+            return mismatch("Mcp-Name");
+        }
+    }
+
+    if peek.notification {
+        return Reply::empty(202);
+    }
+    let Some(answer) = mcp::handle(line) else {
+        return Reply::empty(202);
+    };
+    let status = if answer.contains("\"code\":-32022") || answer.contains("\"code\":-32700") {
+        400
+    } else if answer.contains("\"code\":-32601") {
+        404
+    } else {
+        200
+    };
+    Reply::json(status, answer)
+}
+
+// A reference to `Method` keeps the dependency named where the method strings are
+// compared: the strings above are the ones of its `as_str`.
+const _: fn() = || {
+    let _ = Method::Post.as_str();
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(body: &str, extra: &[(&str, &str)]) -> Req {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "accept".into(),
+            "application/json, text/event-stream".into(),
+        );
+        headers.insert("content-type".into(), "application/json".into());
+        headers.insert("host".into(), "10.0.2.15:8080".into());
+        for (name, value) in extra {
+            headers.insert((*name).to_string(), (*value).to_string());
+        }
+        Req {
+            method: "POST".into(),
+            target: "/mcp".into(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    const LEGACY_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    const STATELESS_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+
+    #[test]
+    fn only_post_to_the_endpoint_is_served() {
+        let mut get = post("", &[]);
+        get.method = "GET".into();
+        let reply = route_mcp(&get);
+        assert_eq!(reply.status, 405);
+        assert!(reply.headers.contains(&("Allow", "POST".to_string())));
+        let mut elsewhere = post(LEGACY_LIST, &[]);
+        elsewhere.target = "/other".into();
+        assert_eq!(route_mcp(&elsewhere).status, 404);
+        let mut query = post(LEGACY_LIST, &[]);
+        query.target = "/mcp?x=1".into();
+        assert_eq!(route_mcp(&query).status, 200);
+    }
+
+    #[test]
+    fn a_foreign_origin_is_refused_and_a_local_one_is_not() {
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("origin", "https://evil.example")])).status,
+            403
+        );
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("origin", "http://localhost:3000")])).status,
+            200
+        );
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("origin", "http://127.0.0.1")])).status,
+            200
+        );
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("origin", "http://[::1]:9")])).status,
+            200
+        );
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("origin", "http://10.0.2.15:8080")])).status,
+            200
+        );
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("origin", "null")])).status,
+            403
+        );
+    }
+
+    #[test]
+    fn accept_and_content_type_are_checked() {
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("accept", "application/json")])).status,
+            406
+        );
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("accept", "*/*")])).status,
+            200
+        );
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("content-type", "text/plain")])).status,
+            415
+        );
+        assert_eq!(route_mcp(&post("{", &[])).status, 400);
+    }
+
+    #[test]
+    fn a_request_is_answered_and_a_notification_is_accepted() {
+        let reply = route_mcp(&post(LEGACY_LIST, &[]));
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.content_type, "application/json");
+        assert!(String::from_utf8_lossy(&reply.body).contains("read_file"));
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let reply = route_mcp(&post(note, &[]));
+        assert_eq!(reply.status, 202);
+        assert!(reply.body.is_empty());
+    }
+
+    #[test]
+    fn the_headers_of_the_new_revision_must_repeat_the_body() {
+        let good = [
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/list"),
+        ];
+        assert_eq!(route_mcp(&post(STATELESS_LIST, &good)).status, 200);
+        assert_eq!(route_mcp(&post(STATELESS_LIST, &[])).status, 400);
+        let wrong_method = [
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+        ];
+        let reply = route_mcp(&post(STATELESS_LIST, &wrong_method));
+        assert_eq!(reply.status, 400);
+        assert!(String::from_utf8_lossy(&reply.body).contains("-32020"));
+        let wrong_version = [
+            ("mcp-protocol-version", "2025-11-25"),
+            ("mcp-method", "tools/list"),
+        ];
+        assert_eq!(route_mcp(&post(STATELESS_LIST, &wrong_version)).status, 400);
+    }
+
+    #[test]
+    fn a_tool_call_must_name_its_tool_in_a_header() {
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"compute","arguments":{"expression":"1+1"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let base = [
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+        ];
+        assert_eq!(route_mcp(&post(call, &base)).status, 400);
+        let named = [
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+            ("mcp-name", "compute"),
+        ];
+        assert_eq!(route_mcp(&post(call, &named)).status, 200);
+    }
+
+    #[test]
+    fn an_unknown_method_is_404_and_an_unsupported_version_is_400() {
+        let unknown = r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#;
+        assert_eq!(route_mcp(&post(unknown, &[])).status, 404);
+        let old = STATELESS_LIST.replace("2026-07-28", "1999-01-01");
+        let headers = [
+            ("mcp-protocol-version", "1999-01-01"),
+            ("mcp-method", "tools/list"),
+        ];
+        let reply = route_mcp(&post(&old, &headers));
+        assert_eq!(reply.status, 400);
+        assert!(String::from_utf8_lossy(&reply.body).contains("-32022"));
+    }
+
+    #[test]
+    fn a_request_is_read_in_pieces_and_an_answer_is_written() {
+        struct Pieces(Vec<Vec<u8>>);
+        impl Read for Pieces {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let piece = self.0.remove(0);
+                buffer[..piece.len()].copy_from_slice(&piece);
+                Ok(piece.len())
+            }
+        }
+        let raw = b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Type: application/json\r\n\r\nhello";
+        let pieces = raw.chunks(7).map(<[u8]>::to_vec).collect();
+        let request = read_request(&mut Pieces(pieces)).unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path(), "/mcp");
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        assert_eq!(request.body, b"hello");
+        assert_eq!(read_request(&mut Pieces(vec![])), Err(ReadError::Closed));
+
+        let mut out = Vec::new();
+        write_reply(&mut out, &Reply::json(200, "{}".into())).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Length: 2\r\n"));
+        assert!(text.ends_with("\r\n\r\n{}"));
+    }
+}
