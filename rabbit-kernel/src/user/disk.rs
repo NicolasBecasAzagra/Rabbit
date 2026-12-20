@@ -63,7 +63,7 @@ fn extent() -> Option<(u64, u64)> {
 
 fn locate() -> Option<(u64, u64)> {
     let capacity = nvme::capacity()?;
-    match rabbit_gpt::find(PARTITION, |offset, buffer| nvme::read(offset, buffer)) {
+    match rabbit_gpt::find(PARTITION, nvme::read) {
         // No table: the disk is one archive from its first byte.
         Err(rabbit_gpt::FindError::Table(rabbit_gpt::Error::BadSignature)) => {
             crate::kprintln!("[disk] no partition table: the archive starts at byte 0");
