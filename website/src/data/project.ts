@@ -292,6 +292,42 @@ export const milestones: Milestone[] = [
     verification: 'The runtime against the reference, with the digest of the checkpoint.',
   },
   {
+    id: 'M24',
+    name: 'A model store and an image to boot',
+    delivers:
+      'A GUID partition table for the model disk, a store of models with their hashes checked, and the image of a stick that the firmware boots with the store on an NVMe disk. A hardware matrix lists every machine tried; today only virtual ones. QEMU only: no physical stick, no USB driver.',
+    state: 'done',
+    exit: 'A store with one good, one altered and one unsummed model is reported as such, and an updated image keeps the store byte for byte.',
+    verification: 'make run-store, make run-image and python3 bench/matrix/check.py in CI.',
+  },
+  {
+    id: 'M23',
+    name: 'The chat endpoint of OpenAI',
+    delivers:
+      'POST /v1/chat/completions with and without a stream, over the model of the guest. Sampling, tools, logprobs and other endpoints are refused by name. One connection at a time.',
+    state: 'done',
+    exit: 'The tokens of every answer equal those of the runtime called directly, and the published openai package works with only its base URL changed.',
+    verification: 'make run-serve-api in CI, with the library; docs/API.md.',
+  },
+  {
+    id: 'M22',
+    name: 'The Model Context Protocol over HTTP',
+    delivers:
+      'The streamable HTTP transport of the protocol, with its Origin check and its error codes, served by the agent under a policy that lists one port, on Rabbit and on Linux.',
+    state: 'done',
+    exit: 'The same client gets the same answers from both kernels, request after request.',
+    verification: 'make run-serve-mcp in CI, and the same client against the Linux build.',
+  },
+  {
+    id: 'M21',
+    name: 'Listening under a capability',
+    delivers:
+      'A program may bind, listen and accept (accept4) only with NetListen and a listed port; a listener forgets its peer after accept.',
+    state: 'done',
+    exit: 'A host client gets its line back on the listed port, and another port is refused.',
+    verification: 'make run-listen in CI.',
+  },
+  {
     id: 'M20',
     name: 'A disk through NVMe',
     delivers:
