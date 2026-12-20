@@ -265,6 +265,12 @@ the offset of its data; nothing is copied into RAM. Writing is refused with
 `EROFS`, and a disk file cannot be mapped (`mmap` answers `ENODEV`). What the
 driver does not implement is listed at the top of `nvme.rs`.
 
+A disk with a GUID partition table ([`rabbit-gpt`](../rabbit-gpt/src/lib.rs): the header and
+the array of entries, each checked against its CRC32) is mounted from the partition
+named `rabbit-models`; a table that fails a checksum, or has no such partition, leaves the
+mount empty, and a disk with no table is one archive from byte 0. `bench/mkgpt.py` writes
+such a disk with the standard library of Python alone (the image of a stick is one too).
+
 `bench/mkdisk.sh DIRECTORY` builds the image. `make run-nvme` boots QEMU with a
 random 3 MB file on a disk and compares the hash the guest prints with the one of
 `bench/fnv.py`; `make infer-disk` runs the inference runtime with its model on

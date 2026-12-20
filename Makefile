@@ -693,6 +693,10 @@ run-nvme: build
 	@rm -rf $(NVME_DIR) && mkdir -p $(NVME_DIR)/tree
 	@head -c $(NVME_BYTES) /dev/urandom > $(NVME_DIR)/tree/known.bin
 	@sh bench/mkdisk.sh $(NVME_DIR)/disk.img $(NVME_DIR)/tree
+	@if [ -n "$(NVME_GPT)" ]; then \
+		python3 bench/mkgpt.py $(NVME_DIR)/store.img rabbit-models:models:$(NVME_DIR)/disk.img && \
+		mv $(NVME_DIR)/store.img $(NVME_DIR)/disk.img; \
+	fi
 	@TMPDIR=$(NVME_DIR) sh bench/mkinitramfs.sh $(NVME_DIR)/initramfs.cpio $(USERLAND_ELF)
 	@$(QEMU) -M q35 -cpu Skylake-Client -m $(or $(QEMU_MEM),512M) \
 		-kernel $(KERNEL) -initrd $(NVME_DIR)/initramfs.cpio \

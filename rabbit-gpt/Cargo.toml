@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "rabbit-gpt"
+description = "GUID partition table reader for Rabbit: the header, the entries and the CRC32 that protects them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
