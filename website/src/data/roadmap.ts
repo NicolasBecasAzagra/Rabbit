@@ -73,7 +73,7 @@ export const roadmapSteps: RoadmapStep[] = [
     question: 'Can someone else use it?',
     proof: 'A downloadable image, the API their apps speak and a list of tested machines.',
     work: [
-      { text: 'An API compatible with OpenAI’s', issues: [36] },
+      { text: 'Done for chat: an API compatible with OpenAI’s, with streaming; the published client works with only the base URL changed (no sampling, no tools, one connection at a time)', issues: [36] },
       { text: 'Run ordinary software', issues: [16] },
       { text: 'An image to install, and the list of tested machines', issues: [37, 38] },
     ],

@@ -525,6 +525,21 @@ impl Server {
         self.generate_inner(prompt, count, grammar, false)
     }
 
+    /// Generate like [`Server::generate`], and tell `on_token` each token the moment
+    /// it is sampled, with the bytes it stands for, so a caller can stream the text
+    /// while the rest is still being computed. The end of sequence token is not
+    /// told: it is no text; [`Generation::eos_reached`] says it came. The bytes of a
+    /// token can be the half of a character, so a caller that writes text joins them.
+    pub fn generate_stream(
+        &mut self,
+        prompt: &[u32],
+        count: usize,
+        grammar: Option<&Grammar>,
+        on_token: &mut dyn FnMut(u32, &[u8]),
+    ) -> Result<Generation> {
+        self.generate_inner_with(prompt, count, grammar, false, on_token)
+    }
+
     /// The vocabulary of the model, for the caller that encodes prompts.
     pub fn vocab(&self) -> &Vocab {
         &self.vocab
@@ -578,6 +593,17 @@ impl Server {
         grammar: Option<&Grammar>,
         legacy: bool,
     ) -> Result<Generation> {
+        self.generate_inner_with(prompt, count, grammar, legacy, &mut |_, _| {})
+    }
+
+    fn generate_inner_with(
+        &mut self,
+        prompt: &[u32],
+        count: usize,
+        grammar: Option<&Grammar>,
+        legacy: bool,
+        on_token: &mut dyn FnMut(u32, &[u8]),
+    ) -> Result<Generation> {
         if count == 0 {
             return Err(Error::new("runtime: nothing to generate"));
         }
@@ -599,6 +625,7 @@ impl Server {
             &self.vocab,
             &self.model,
             start,
+            on_token,
         )?;
         if !legacy {
             println!(
@@ -649,7 +676,16 @@ fn generate_with_prompt(
         let pin_seconds = start.elapsed().as_secs_f64();
         print_pin(pinned, pin_seconds, file.large_blocks());
     }
-    generate_session(prompt, count, grammar, config, &vocab, &model, start)
+    generate_session(
+        prompt,
+        count,
+        grammar,
+        config,
+        &vocab,
+        &model,
+        start,
+        &mut |_, _| {},
+    )
 }
 
 /// Run the prompt and the sampled tokens through one session.
@@ -691,6 +727,7 @@ fn generate_session(
     vocab: &Vocab,
     model: &Model<'_>,
     start: Instant,
+    on_token: &mut dyn FnMut(u32, &[u8]),
 ) -> Result<Generation> {
     let capacity = prompt
         .len()
@@ -701,6 +738,12 @@ fn generate_session(
     session.prefill(prompt)?;
     print_profile("prefill", &mut session);
     let mut state = grammar.map(Grammar::start);
+    let mut told = Vec::new();
+    let mut tell = |token: u32, eos: bool, told: &mut Vec<u8>| {
+        if !eos && vocab.token_bytes_into(token, told) {
+            on_token(token, told);
+        }
+    };
     let mut grammar_stopped = false;
     let mut tokens = Vec::with_capacity(count);
     let mut eos_reached = false;
@@ -723,6 +766,7 @@ fn generate_session(
     if let Some(token) = first {
         eos_reached = config.is_eos(token);
         tokens.push(token);
+        tell(token, eos_reached, &mut told);
     }
     let first_token = start.elapsed();
 
@@ -757,6 +801,7 @@ fn generate_session(
         };
         eos_reached = config.is_eos(next);
         tokens.push(next);
+        tell(next, eos_reached, &mut told);
         step_ms.push(step_start.elapsed().as_secs_f64() * 1000.0);
     }
     let total = start.elapsed();

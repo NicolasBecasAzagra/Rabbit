@@ -651,6 +651,15 @@ jobs:
           test "$(grep -c '^CLIENT ok' client-linux.log)" -eq 9
           grep -q "^SERVE done requests=9" serve-linux.log
 
+      - name: Serve the model over the API of OpenAI
+        run: |
+          # The chat endpoint (issue 36): a client of the host asks the model of the
+          # guest, with and without a stream, and the published `openai` package does
+          # the same with only its base URL changed. The tokens of every answer are
+          # those of the runtime called directly in the same guest.
+          python3 -m pip install --quiet "openai>=1,<3"
+          make run-serve-api LIBRARY=--library
+
       - name: Same tokens on every code path
         timeout-minutes: 20
         run: |

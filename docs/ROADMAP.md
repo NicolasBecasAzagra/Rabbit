@@ -146,7 +146,7 @@ work.
 
 | work | issue |
 |---|---|
-| An API compatible with the one of OpenAI | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36) |
+| An API compatible with the one of OpenAI. Done for the chat endpoint, with a stream ([docs/API.md](API.md)): `make run-serve-api`, the tokens equal those of the runtime, and the published `openai` package works with only its base URL changed, in CI. Not supported, and said so by the server: sampling, tools in the request, `logprobs`, other endpoints. One connection at a time | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36) |
 | An image to boot, with a store of models | [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37) |
 | A list of tested machines, and only tested ones | [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) |
 | Processes, signals and dynamic linking, so ordinary software runs | [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16) |

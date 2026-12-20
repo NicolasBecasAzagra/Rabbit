@@ -1,0 +1,76 @@
+# The API of the model
+
+`rabbit-agent --serve` opens the model of the initramfs (or of `/disk`) and serves it
+over HTTP on one port, under a policy that lists that port (`NetListen`). It speaks two
+things, on the same port:
+
+| path | what it is |
+|---|---|
+| `POST /mcp` | the [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), the tools of the agent |
+| `GET /v1/models`, `POST /v1/chat/completions` | the Chat Completions API of OpenAI, so the clients that exist work against the model with only their base URL changed |
+
+`--serve-mcp` serves the first alone, with no model. `--http_port=N` chooses the port
+(8080 by default in the guest), and `--serve-requests=N` makes the server leave after N
+requests, which is what the gates use.
+
+## The chat endpoint
+
+```sh
+curl http://HOST:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "anything",
+  "messages": [{"role": "user", "content": "Say hi"}],
+  "max_tokens": 32,
+  "stream": true
+}'
+```
+
+* The answer without `stream` is a `chat.completion` object, with `usage`.
+* With `"stream": true` it is server sent events: a chunk with the role, a chunk
+  for each piece of text, a chunk with the `finish_reason` (`stop` or `length`) and
+  `data: [DONE]`. The tokens are joined into characters before they are written, so
+  a character that takes two tokens is never cut.
+* The prompt is written with the chat template of the model: `<|im_start|>role` blocks for
+  SmolLM2, and the same with the empty reasoning block for Qwen3. No system message is added
+  by itself.
+* The model always takes its most likely token (greedy), so the same request gives the same
+  answer. The tokens of an answer are the ones the runtime gives when it is called directly
+  (the gate compares them).
+
+### What is not supported
+
+The server says so at run time, with a `400` and the name of the field, and does not
+pretend:
+
+| not supported | what happens |
+|---|---|
+| sampling: `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` | read and ignored; the answer is greedy |
+| `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `n` other than 1 | `400`, `unsupported_parameter`, `param` names the field |
+| a message part that is not text (images, audio), the `tool` role | `400`, `unsupported_parameter` |
+| a prompt of more than 4096 tokens | `400`, `context_length_exceeded` |
+| more than 512 new tokens | `max_tokens` is cut to 512 |
+| `usage` inside a stream | the chunks carry none |
+| other endpoints (completions, embeddings, files, audio, images, the Responses API) | `404` (`/mcp` is the only other path) |
+| authentication | the `Authorization` header is not read |
+
+The `Origin` header, when a browser sends it, has to be this host or a loopback name,
+else `403` (the rule of the transport of the protocol against DNS rebinding).
+
+### Limits of this server
+
+One connection at a time, one request on it, no timeout: a client that stops in the
+middle of a request holds the server until it closes. It is for a trusted client on a
+private address. Generating a long answer holds the connection while the model runs;
+the speed is the one of the runtime on one thread.
+
+## The proof
+
+`make run-serve-api` boots the guest with the synthetic model, and a client of the host
+(`bench/serve/api_client.py`) makes six requests: the list of models, an answer, the
+same answer as a stream (the text is equal), a refused `tools`, a refused foreign
+origin and a refused `GET`. The tokens of both answers are those of the runtime called
+directly in the same guest. With `LIBRARY=--library` the published `openai` package makes
+three more requests with only its base URL changed. Both run in the CI. `make run-serve-mcp`
+does the same for the protocol, on Rabbit and on Linux (`bench/serve/client.py`).
+
+What the proof does not cover: a real model (the synthetic one repeats a token), a long
+answer, and more than one client.
