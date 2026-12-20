@@ -174,6 +174,10 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | M18 | The policy closed: bind, faulting copies answer `EFAULT`, sockets before the install refused, Landlock measured on ABI 4 and ABI 11 | done |
 | M19 | UEFI loader with an initramfs and a command line from the boot disk (QEMU and OVMF) | done |
 | M20 | NVMe driver and a read only disk at `/disk`; the runtime loads its model from it (QEMU) | done |
+| M21 | A program may listen and accept under a `NetListen` capability and a listed port; the agent serves under it (QEMU) | done |
+| M22 | The Model Context Protocol over HTTP, with the rules of the transport, on Rabbit and on Linux | done |
+| M23 | The chat endpoint of OpenAI with a stream, the tokens equal to the runtime's, the `openai` package unchanged but for its base URL | done |
+| M24 | A GUID partition table for the model disk, a model store with checked hashes, the image of a stick that the firmware boots, a hardware matrix (QEMU only) | done |
 
 </details>
 

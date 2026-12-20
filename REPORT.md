@@ -1,7 +1,7 @@
 # Rabbit: a Linux-ABI kernel in Rust, measured against mainline
 
 **Repository**: <https://github.com/NicolasBecasAzagra/Rabbit>
-**Status**: milestones M0 to M4c, M8, M9, M10 to M20, E1, E2, E2b, E3a, E3b, E4, E5 and E6 are implemented and
+**Status**: milestones M0 to M4c, M8, M9, M10 to M24, E1, E2, E2b, E3a, E3b, E4, E5 and E6 are implemented and
 asserted in CI (the list is in the [README](README.md#status); the chapters below cover the measurements up to M15, and the later ones are summarised in [the last chapter before the losses](#results-reading-from-an-nvme-disk)), and the rig has been run under KVM on a bare metal host (M15).
 The measurement below was produced by the rig in this repository, from the raw
 rows in `bench/results/`.
