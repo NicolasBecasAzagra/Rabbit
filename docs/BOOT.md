@@ -276,6 +276,32 @@ random 3 MB file on a disk and compares the hash the guest prints with the one o
 `bench/fnv.py`; `make infer-disk` runs the inference runtime with its model on
 the disk. The measurements are in [bench/results/nvme](../bench/results/nvme/README.md).
 
+## The image of a stick and the model store
+
+Two things are kept apart so that one can change without the other (issue 37):
+
+| | what it is | made by |
+|---|---|---|
+| the image | a disk with a GUID partition table and one EFI system partition (FAT) holding `EFI/BOOT/BOOTX64.EFI`, `initramfs.cpio` and `cmdline.txt`; a stick that firmware boots | `bench/mkimage.py`, with `mtools` |
+| the store | a disk with a partition table whose partition `rabbit-models` holds a `cpio` archive: `models/NAME/` for each model, with its files and a `SHA256` in the format of `sha256sum` | `bench/mkstore.py` |
+
+`rabbit-agent --models --root=/disk` lists the store and checks it, under a policy that
+reads `/disk` and nothing else: `MODEL name=… files=… bytes=… sha256=ok`, or `MISMATCH`
+(with both digests), `MISSING` (a listed file that is not there, or a file that is not
+listed) or `none` (no `SHA256`). `getdents64` lists a directory of the disk like one of
+the initramfs.
+
+`make run-store` makes a store of three models (one good, one with a wrong digest, one
+with no sums) and checks the three lines. `make run-image` boots the image from a USB disk
+under OVMF with the store on an NVMe disk, then writes a second image with another command
+line, boots it, and checks that the store is the same file byte for byte and the model
+still verifies: the update does not erase the models.
+
+What is not done: the kernel has no driver for USB, so the stick is read by the firmware
+and the models must be on a disk the kernel does read (NVMe); a store is built by a tool
+on another computer, and nothing on Rabbit copies a model onto the disk; and no physical
+stick has been booted.
+
 ## Debugging
 
 ```sh

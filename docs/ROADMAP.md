@@ -147,7 +147,7 @@ work.
 | work | issue |
 |---|---|
 | An API compatible with the one of OpenAI. Done for the chat endpoint, with a stream ([docs/API.md](API.md)): `make run-serve-api`, the tokens equal those of the runtime, and the published `openai` package works with only its base URL changed, in CI. Not supported, and said so by the server: sampling, tools in the request, `logprobs`, other endpoints. One connection at a time | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36) |
-| An image to boot, with a store of models | [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37) |
+| An image to boot, with a store of models. Done in QEMU: an image with a partition table and an EFI partition that the firmware boots from a USB disk, a store on an NVMe disk with the hashes checked, and an update that leaves the store untouched (`make run-image`, `make run-store`, in CI); not done: a physical stick, a driver for USB, and copying a model onto the disk from Rabbit | [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37) |
 | A list of tested machines, and only tested ones | [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) |
 | Processes, signals and dynamic linking, so ordinary software runs | [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16) |
 | AVX-512, an arm64 runner and scheduled runs of the real model files | [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39), [#41](https://github.com/NicolasBecasAzagra/Rabbit/issues/41), [#42](https://github.com/NicolasBecasAzagra/Rabbit/issues/42) |

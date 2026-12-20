@@ -127,6 +127,8 @@ mod scratch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod seccomp;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod store;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod tls;
 mod tools;
 
@@ -1026,6 +1028,40 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
     Ok(())
 }
 
+/// List the models of the store on the disk and check their hashes, under a policy
+/// that lets the program read `/disk` and nothing else (issue 37).
+#[cfg(target_os = "linux")]
+fn run_models(endpoint: &Endpoint) -> Result<(), String> {
+    let root = endpoint.root.as_str();
+    let scope = capability::Scope {
+        read_roots: &[root],
+        write_roots: &[],
+        endpoints: &[],
+    };
+    let policy = capability::manifest(&["read_file", "list_dir"], &scope)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let mut wire = [0; rabbit_policy::MAX_ENCODED_LEN];
+    let bytes = policy
+        .encode(&mut wire)
+        .map_err(|reason| format!("policy: {reason:?}"))?;
+    let answer = capability::install(&wire[..bytes]);
+    let settled = capability::settle(&policy, answer, bytes);
+    eprintln!("{}", settled.line);
+    let store = format!("{root}/models");
+    println!("STORE root={store} kernel={}", capability::kernel(answer));
+    let reports = store::scan(std::path::Path::new(&store))
+        .map_err(|error| format!("the store {store} cannot be read: {error}"))?;
+    let verified = reports
+        .iter()
+        .filter(|report| report.status == store::Status::Ok)
+        .count();
+    for report in &reports {
+        println!("{}", report.line());
+    }
+    println!("STORE done models={} verified={verified}", reports.len());
+    Ok(())
+}
+
 /// Serve the model context protocol on standard input and output, under the
 /// policy of the agent, until the client closes standard input. Nothing but the
 /// messages of the protocol is written to standard output.
@@ -1378,6 +1414,8 @@ fn main() {
             .find_map(|argument| argument.strip_prefix("--serve-requests="))
             .and_then(|count| count.parse().ok());
         run_serve_mcp(&endpoint, requests).map_err(Into::into)
+    } else if asked("--models") {
+        run_models(&endpoint).map_err(Into::into)
     } else if asked("--mcp") {
         run_mcp(&endpoint).map_err(Into::into)
     } else if endpoint.mcp_selftest || asked("--mcp-selftest") {

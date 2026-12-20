@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize
+.PHONY: all build uefi run run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -752,6 +752,77 @@ run-uefi-nvme: build
 	grep -q "DISK OK bytes=$(NVME_BYTES) fnv=$$want" $(UEFI_NVME_DIR)/out.log || \
 		{ echo "no DISK OK line with fnv=$$want"; exit 1; }; \
 	echo "disk OK through UEFI: hash $$want"
+
+# The model store (issue 37): a disk with a partition table whose partition
+# rabbit-models holds models/NAME/ directories with a SHA256 file each. The agent
+# lists them and checks the hashes, under a policy that reads /disk and nothing else.
+STORE_DIR := $(TARGET_DIR)/store
+
+run-store: agent build
+	@rm -rf $(STORE_DIR) && mkdir -p $(STORE_DIR)
+	@head -c 700000 /dev/urandom > $(STORE_DIR)/small.bin
+	@head -c 2500000 /dev/urandom > $(STORE_DIR)/large.bin
+	@head -c 5000 /dev/urandom > $(STORE_DIR)/other.bin
+	@python3 bench/mkstore.py $(STORE_DIR)/store.img good=$(STORE_DIR)/small.bin,$(STORE_DIR)/large.bin \
+		altered=$(STORE_DIR)/other.bin bare=$(STORE_DIR)/other.bin --tamper altered --no-sums bare
+	@sh bench/mkinitramfs.sh $(STORE_DIR)/initramfs.cpio $(AGENT_ELF)
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M \
+		-kernel $(KERNEL) -initrd $(STORE_DIR)/initramfs.cpio \
+		-append "-- --models --root=/disk" \
+		-drive file=$(STORE_DIR)/store.img,if=none,id=nvm,format=raw,readonly=on \
+		-device nvme,serial=rabbit,drive=nvm \
+		-display none -monitor none -no-reboot \
+		-serial file:$(STORE_DIR)/serial.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	tr -d '\r' < $(STORE_DIR)/serial.log > $(STORE_DIR)/clean.log; \
+	grep -E "^(STORE|MODEL|\[disk\])" $(STORE_DIR)/clean.log; \
+	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
+	grep -q "^STORE root=/disk/models kernel=rabbit" $(STORE_DIR)/clean.log && \
+	grep -q "^MODEL name=altered files=1 bytes=5000 sha256=MISMATCH file=other.bin" $(STORE_DIR)/clean.log && \
+	grep -q "^MODEL name=bare files=1 bytes=5000 sha256=none" $(STORE_DIR)/clean.log && \
+	grep -q "^MODEL name=good files=2 bytes=3200000 sha256=ok" $(STORE_DIR)/clean.log && \
+	grep -q "^STORE done models=3 verified=1" $(STORE_DIR)/clean.log && \
+	echo "model store OK: three models listed, one verified"
+
+# The image of a stick (issue 37): a GUID partition table with the EFI system
+# partition that holds the loader, the initramfs and the command line, started by the
+# firmware from a USB disk, with the model store on a separate NVMe disk. A second
+# image with another command line is the update: the store is not touched and the
+# same models are listed.
+IMAGE_DIR := $(TARGET_DIR)/image
+
+define boot-image
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 1G \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(IMAGE_DIR)/vars.fd \
+		-device qemu-xhci -drive if=none,id=stick,format=raw,file=$(1),readonly=on \
+		-device usb-storage,drive=stick,bootindex=1 \
+		-drive file=$(IMAGE_DIR)/store.img,if=none,id=nvm,format=raw,readonly=on \
+		-device nvme,serial=rabbit,drive=nvm \
+		-display none -monitor none -no-reboot \
+		-serial file:$(2) \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	tr -d '\r' < $(2) > $(2).clean; \
+	[ $$status -eq 33 ] || { cat $(2).clean; echo "unexpected QEMU exit status $$status"; exit 1; }
+endef
+
+run-image: uefi agent build
+	@test -n "$(OVMF_CODE)" -a -n "$(OVMF_VARS)" || { echo "no OVMF firmware found"; exit 1; }
+	@rm -rf $(IMAGE_DIR) && mkdir -p $(IMAGE_DIR)
+	@cp $(OVMF_VARS) $(IMAGE_DIR)/vars.fd
+	@head -c 800000 /dev/urandom > $(IMAGE_DIR)/model.bin
+	@python3 bench/mkstore.py $(IMAGE_DIR)/store.img tiny=$(IMAGE_DIR)/model.bin
+	@sh bench/mkinitramfs.sh $(IMAGE_DIR)/initramfs.cpio $(AGENT_ELF)
+	@python3 bench/mkimage.py $(IMAGE_DIR)/boot.img --efi $(UEFI_EFI) --initramfs $(IMAGE_DIR)/initramfs.cpio --cmdline "-- --models --root=/disk"
+	@store=$$(shasum -a 256 $(IMAGE_DIR)/store.img | cut -d' ' -f1); echo "$$store" > $(IMAGE_DIR)/store.sha
+	$(call boot-image,$(IMAGE_DIR)/boot.img,$(IMAGE_DIR)/first.log)
+	@grep -q "^MODEL name=tiny files=1 bytes=800000 sha256=ok" $(IMAGE_DIR)/first.log.clean || { cat $(IMAGE_DIR)/first.log.clean; echo "the model was not listed"; exit 1; }
+	@echo "image 1 booted from the stick: tiny model verified"
+	@python3 bench/mkimage.py $(IMAGE_DIR)/boot2.img --efi $(UEFI_EFI) --initramfs $(IMAGE_DIR)/initramfs.cpio --cmdline "-- --models --root=/disk update"
+	$(call boot-image,$(IMAGE_DIR)/boot2.img,$(IMAGE_DIR)/second.log)
+	@store=$$(shasum -a 256 $(IMAGE_DIR)/store.img | cut -d' ' -f1); [ "$$store" = "$$(cat $(IMAGE_DIR)/store.sha)" ] || { echo "the store changed"; exit 1; }
+	@grep -q "^MODEL name=tiny files=1 bytes=800000 sha256=ok" $(IMAGE_DIR)/second.log.clean || { echo "the model was lost after the update"; exit 1; }
+	@echo "update OK: a new image, the same store, the same model verified"
 
 # The multiprocessor boot. The kernel finds the processors in the ACPI table
 # and starts them, so this is the only way to exercise that path.

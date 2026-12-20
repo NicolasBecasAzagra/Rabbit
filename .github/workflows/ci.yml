@@ -664,6 +664,21 @@ jobs:
           python3 -m pip install --quiet "openai>=1,<3"
           make run-serve-api LIBRARY=--library
 
+      - name: The model store and the image of a stick
+        run: |
+          # Issue 37. The store: a disk with a partition table whose partition
+          # rabbit-models holds models/NAME/ directories with a SHA256 file each;
+          # the agent lists them through getdents64 and checks the hashes, so a model
+          # that was altered or has no sums is reported as such.
+          sudo apt-get install -y mtools
+          make run-store
+          # The image of a stick: a GUID partition table with the EFI system
+          # partition (loader, initramfs, command line), started by the firmware from
+          # a USB disk, with the store on an NVMe disk of its own. A second image is
+          # the update: the store is byte for byte the same and the model still
+          # verifies.
+          make run-image
+
       - name: Same tokens on every code path
         timeout-minutes: 20
         run: |
