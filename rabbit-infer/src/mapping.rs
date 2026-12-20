@@ -36,7 +36,6 @@
 //! its tests run unchanged there. On such a host [`Mapping::open`] reads the
 //! file into memory instead of mapping it.
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::fs::File;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::io::{Read, Seek, SeekFrom};
@@ -143,6 +142,23 @@ pub fn open_readonly_optional(path: &str) -> Result<Option<File>> {
             "open {path} failed with error {}",
             -error
         ))),
+    }
+}
+
+/// Open a path read only through the standard library, on every target that
+/// is not x86-64 Linux (the host tests of the macOS and arm64 machines).
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub fn open_readonly(path: &str) -> Result<File> {
+    File::open(path).map_err(|error| Error::new(format!("open {path} failed: {error}")))
+}
+
+/// As [`open_readonly`], reporting a missing file as `None`.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub fn open_readonly_optional(path: &str) -> Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::new(format!("open {path} failed: {error}"))),
     }
 }
 
