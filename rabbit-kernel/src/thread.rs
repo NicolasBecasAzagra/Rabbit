@@ -333,7 +333,7 @@ fn spawn_thread(
         rip: rabbit_thread_trampoline as *const () as usize as u64,
         gs_base: 0,
         kernel_gs_base,
-        cr3: 0,
+        cr3: crate::user::space::cr3(),
     };
 
     // SAFETY: the slot was free above and the lock excludes every other table

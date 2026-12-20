@@ -19,7 +19,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use rabbit_mm::mapping::MappingTable;
 use rabbit_mm::pin::PinTable;
 
+use rabbit_arch::cpu;
+use rabbit_mm::{phys_to_virt, FRAME_SIZE};
+
 use super::{mappings, pins};
+use crate::memory;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 /// First address handed out by `mmap`, 4 GiB.
@@ -49,6 +53,8 @@ pub struct AddressSpace {
     /// Virtual address of the top level page table of this space, through the
     /// direct map or the kernel image; zero means the table the boot code built.
     root: AtomicU64,
+    /// Physical address of the root above, or zero while it is the boot table.
+    root_physical: AtomicU64,
     /// Next address the bump allocator of anonymous mappings hands out.
     pub next_mapping: AtomicU64,
     /// Current program break, set by the loader before the program starts.
@@ -68,6 +74,7 @@ impl AddressSpace {
             mappings_lock: IrqSpinLock::new("user mappings"),
             pins_lock: IrqSpinLock::new("user pins"),
             root: AtomicU64::new(0),
+            root_physical: AtomicU64::new(0),
             next_mapping: AtomicU64::new(MMAP_BASE),
             program_break: AtomicU64::new(0),
         }
@@ -82,6 +89,12 @@ impl AddressSpace {
             0 => addr_of!(mm_pml4) as *mut u64,
             root => root as *mut u64,
         }
+    }
+
+    /// Physical address of the root this space's threads load into `CR3`, or
+    /// zero when they keep the one the boot code built.
+    pub(super) fn cr3(&self) -> u64 {
+        self.root_physical.load(Ordering::Acquire)
     }
 
     /// Take the lock of the whole space.
@@ -116,4 +129,47 @@ static INITIAL: AddressSpace = AddressSpace::new();
 /// The address space of the program that is running.
 pub fn current() -> &'static AddressSpace {
     &INITIAL
+}
+
+/// Give the current address space a top level page table of its own, a copy of
+/// the one the boot code built, and load it on this processor.
+///
+/// The copy holds the same entries, so the kernel half is complete and the user
+/// half points at the same lower tables: nothing a program can see changes. It
+/// is the first time the kernel loads a `CR3` of its own, and it is done once;
+/// later calls do nothing. Threads started afterwards carry the value in their
+/// context, so the switch loads it on the processor that runs them.
+///
+/// Returns `false` when there is no frame for the copy, and the space keeps the
+/// boot table.
+pub fn use_private_root() -> bool {
+    let space = current();
+    if space.cr3() != 0 {
+        return true;
+    }
+    let Some(frame) = memory::with(|manager| manager.alloc_frame()).flatten() else {
+        return false;
+    };
+    let copy = phys_to_virt(frame) as *mut u64;
+    let boot = space.root();
+    // SAFETY: `frame` is a frame the allocator just handed out and the direct
+    // map translates it; `boot` is the live root, 512 entries long. Entries
+    // are read one by one because the CPU updates accessed bits in them.
+    unsafe {
+        for index in 0..FRAME_SIZE / 8 {
+            copy.add(index).write(boot.add(index).read_volatile());
+        }
+    }
+    space.root.store(copy as u64, Ordering::Release);
+    space.root_physical.store(frame, Ordering::Release);
+    // SAFETY: the copy has every entry of the table that is loaded now, so the
+    // code, the stack and the direct map are mapped in it.
+    unsafe { cpu::write_cr3(frame) };
+    true
+}
+
+/// Physical address of the root that new threads of the current address space
+/// load, or zero to keep the one that is loaded.
+pub(crate) fn cr3() -> u64 {
+    current().cr3()
 }
