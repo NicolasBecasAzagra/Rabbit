@@ -617,6 +617,10 @@ jobs:
           grep -qF "[nvme] disk: 6144 blocks of 512 bytes" nvme.log
           make run-nvme NVME_FLAGS=,logical_block_size=4096,physical_block_size=4096 | tee nvme4k.log
           grep -qF "[nvme] disk: 768 blocks of 4096 bytes" nvme4k.log
+          # The same file on a disk with a GUID partition table, where the archive is
+          # the partition named rabbit-models (issue 37).
+          make run-nvme NVME_GPT=1 | tee nvme-gpt.log
+          grep -qE "^\[disk\] partition rabbit-models: byte 1048576," nvme-gpt.log
 
       - name: Read a file from an NVMe disk through UEFI
         run: |

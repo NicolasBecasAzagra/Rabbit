@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The disk as a read only file system, mounted at `/disk`.
 //!
+//! The archive starts at byte zero of the disk when the disk has no partition table,
+//! and at the start of the partition named `rabbit-models` when it has a GUID
+//! partition table ([`rabbit_gpt`]): a disk that also holds other things keeps them
+//! apart from the models. A table that fails its checksums, or has no such partition,
+//! leaves the mount empty: the kernel does not take a byte range from a table it
+//! cannot trust.
+//!
 //! The format on the disk is the one of the initramfs: a `newc` `cpio` archive
 //! that starts at byte zero of the first namespace. Using the same format
 //! means one tool builds both, and the parser of `rabbit_initramfs` is the one
@@ -16,7 +23,72 @@
 
 use rabbit_initramfs::{next_entry, parse_header, HEADER_SIZE, TRAILER_NAME};
 
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
 use crate::nvme;
+
+/// What is known about where the archive is on the disk.
+static EXTENT_STATE: AtomicU8 = AtomicU8::new(EXTENT_UNKNOWN);
+static EXTENT_START: AtomicU64 = AtomicU64::new(0);
+static EXTENT_LENGTH: AtomicU64 = AtomicU64::new(0);
+const EXTENT_UNKNOWN: u8 = 0;
+const EXTENT_READY: u8 = 1;
+const EXTENT_NONE: u8 = 2;
+
+/// The name of the partition that holds the archive.
+const PARTITION: &str = "rabbit-models";
+
+/// Where the archive is, as (first byte, bytes), found once.
+fn extent() -> Option<(u64, u64)> {
+    match EXTENT_STATE.load(Ordering::Acquire) {
+        EXTENT_READY => {
+            return Some((
+                EXTENT_START.load(Ordering::Relaxed),
+                EXTENT_LENGTH.load(Ordering::Relaxed),
+            ))
+        }
+        EXTENT_NONE => return None,
+        _ => {}
+    }
+    let found = locate();
+    if let Some((start, length)) = found {
+        EXTENT_START.store(start, Ordering::Relaxed);
+        EXTENT_LENGTH.store(length, Ordering::Relaxed);
+        EXTENT_STATE.store(EXTENT_READY, Ordering::Release);
+    } else {
+        EXTENT_STATE.store(EXTENT_NONE, Ordering::Release);
+    }
+    found
+}
+
+fn locate() -> Option<(u64, u64)> {
+    let capacity = nvme::capacity()?;
+    match rabbit_gpt::find(PARTITION, |offset, buffer| nvme::read(offset, buffer)) {
+        // No table: the disk is one archive from its first byte.
+        Err(rabbit_gpt::FindError::Table(rabbit_gpt::Error::BadSignature)) => {
+            crate::kprintln!("[disk] no partition table: the archive starts at byte 0");
+            Some((0, capacity))
+        }
+        Ok(Some(entry)) => {
+            let start = entry.start_bytes();
+            let length = entry.length_bytes().min(capacity.saturating_sub(start));
+            if length == 0 {
+                crate::kprintln!("[disk] the partition {PARTITION} is empty");
+                return None;
+            }
+            crate::kprintln!("[disk] partition {PARTITION}: byte {start}, {length} bytes");
+            Some((start, length))
+        }
+        Ok(None) => {
+            crate::kprintln!("[disk] the table has no partition named {PARTITION}");
+            None
+        }
+        Err(error) => {
+            crate::kprintln!("[disk] the partition table is not used: {error:?}");
+            None
+        }
+    }
+}
 
 /// The mount point.
 pub const MOUNT: &[u8] = b"/disk";
@@ -102,13 +174,17 @@ pub fn lookup(path: &[u8]) -> Result<DiskFile, Lookup> {
     if climbs(wanted) {
         return Err(Lookup::Escapes);
     }
-    if nvme::capacity().is_none() {
+    let Some((base, length)) = extent() else {
         return Err(Lookup::Missing);
-    }
+    };
     let mut offset = 0u64;
     for _ in 0..ENTRY_LIMIT {
+        // An entry that does not fit in the partition is the end of what can be read.
+        if offset + HEADER_SIZE as u64 > length {
+            return Err(Lookup::Missing);
+        }
         let mut fixed = [0u8; HEADER_SIZE];
-        nvme::read(offset, &mut fixed).map_err(|_| Lookup::Io)?;
+        nvme::read(base + offset, &mut fixed).map_err(|_| Lookup::Io)?;
         let Ok(header) = parse_header(&fixed, offset as usize) else {
             return Err(Lookup::Missing);
         };
@@ -121,15 +197,19 @@ pub fn lookup(path: &[u8]) -> Result<DiskFile, Lookup> {
         }
         if name_size <= NAME_LIMIT {
             let mut name = [0u8; NAME_LIMIT];
-            nvme::read(offset + HEADER_SIZE as u64, &mut name[..name_size])
+            nvme::read(base + offset + HEADER_SIZE as u64, &mut name[..name_size])
                 .map_err(|_| Lookup::Io)?;
             let name = &name[..name_size - 1];
             if name == TRAILER_NAME {
                 return Err(Lookup::Missing);
             }
             if header.mode & S_IFMT == S_IFREG && same_name(wanted, name) {
+                // The data has to be inside the partition.
+                if data_start + u64::from(header.file_size) > length {
+                    return Err(Lookup::Missing);
+                }
                 return Ok(DiskFile {
-                    start: data_start,
+                    start: base + data_start,
                     size: u64::from(header.file_size),
                     mode: header.mode,
                 });

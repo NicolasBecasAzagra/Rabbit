@@ -24,6 +24,7 @@ rabbit-arch = { path = "../rabbit-arch" }
 rabbit-bootinfo = { path = "../rabbit-bootinfo" }
 rabbit-drivers = { path = "../rabbit-drivers" }
 rabbit-elf = { path = "../rabbit-elf" }
+rabbit-gpt = { path = "../rabbit-gpt" }
 rabbit-initramfs = { path = "../rabbit-initramfs" }
 rabbit-mm = { path = "../rabbit-mm" }
 rabbit-net = { path = "../rabbit-net" }
