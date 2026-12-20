@@ -147,6 +147,14 @@ pub struct Context {
     pub gs_base: u64,
     /// `IA32_KERNEL_GS_BASE` at the moment of the switch.
     pub kernel_gs_base: u64,
+    /// Physical address of the top level page table this thread runs under, or
+    /// zero to keep whichever table is loaded.
+    ///
+    /// The switch writes `CR3` only when this is not zero and differs from the
+    /// value in the register, so a switch between threads of one address space
+    /// costs what it did before. A kernel thread leaves it zero: the kernel half
+    /// is the same in every table.
+    pub cr3: u64,
 }
 
 impl Context {
@@ -162,6 +170,7 @@ impl Context {
         rip: 0,
         gs_base: 0,
         kernel_gs_base: 0,
+        cr3: 0,
     };
 }
 
@@ -357,7 +366,8 @@ mod tests {
         assert_eq!(offset_of!(Context, rip), 0x38);
         assert_eq!(offset_of!(Context, gs_base), 0x40);
         assert_eq!(offset_of!(Context, kernel_gs_base), 0x48);
-        assert_eq!(size_of::<Context>(), 0x50);
+        assert_eq!(offset_of!(Context, cr3), 0x50);
+        assert_eq!(size_of::<Context>(), 0x58);
     }
 
     #[test]

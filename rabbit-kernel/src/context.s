@@ -61,6 +61,20 @@ rabbit_context_switch:
     movl %r8d, %edx
     wrmsr
 
+    /*
+     * Load the page table root of the thread that is about to run, but only
+     * when it has one and it is not the one in the register: a switch inside one
+     * address space must not flush the translations. Zero means "keep".
+     */
+    movq 0x50(%rsi), %rax
+    testq %rax, %rax
+    jz 1f
+    movq %cr3, %rcx
+    cmpq %rax, %rcx
+    je 1f
+    movq %rax, %cr3
+1:
+
     movq 0x00(%rsi), %rsp
     movq 0x08(%rsi), %rbx
     movq 0x10(%rsi), %rbp
