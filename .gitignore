@@ -8,6 +8,7 @@ target/
 *.log
 # The raw lines of the policy dataset are data, not build output.
 !bench/results/policy/*.log
+!bench/results/matrix/*.log
 bench/results/policy/._*
 rabbit-userland/rabbit-userland.elf
 rabbit-bench/rabbit-bench.elf
