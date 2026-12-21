@@ -1012,6 +1012,227 @@ extern "C" fn child_catching(_: usize) -> ! {
     }
 }
 
+std::arch::global_asm!(
+    r#"
+    .text
+/* i64 rabbit_probe_call(pid, signal, out): kill(pid, signal) with known values
+ * in the registers the program keeps, which the handler's return must give back.
+ * out[0..5] = rbx, r12, r13, r14, r15 after the call, out[5] = its result. */
+    .global rabbit_probe_call
+    .type rabbit_probe_call, @function
+rabbit_probe_call:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    pushq %rdx
+    movq $0x1111111111111111, %rbx
+    movq $0x2222222222222222, %r12
+    movq $0x3333333333333333, %r13
+    movq $0x4444444444444444, %r14
+    movq $0x5555555555555555, %r15
+    movl $62, %eax
+    syscall
+    .global rabbit_probe_after
+rabbit_probe_after:
+    popq %rdx
+    movq %rbx, 0(%rdx)
+    movq %r12, 8(%rdx)
+    movq %r13, 16(%rdx)
+    movq %r14, 24(%rdx)
+    movq %r15, 32(%rdx)
+    movq %rax, 40(%rdx)
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+"#,
+    options(att_syntax)
+);
+
+extern "C" {
+    fn rabbit_probe_call(pid: i64, signal: i64, out: *mut u64) -> i64;
+    fn rabbit_probe_after();
+}
+
+/// What the handler of the frame test saw.
+static FRAME_FACTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// The handler of the frame test: it reads the `siginfo` and the `ucontext`
+/// the kernel built and keeps what the layout of Linux fixes.
+extern "C" fn probe_handler(signal: usize, info: *const u8, context: *const u8) {
+    let word = |base: *const u8, offset: usize| -> u64 {
+        // SAFETY: the kernel gave pointers to a frame of 440 bytes.
+        unsafe { (base.add(offset) as *const u64).read_unaligned() }
+    };
+    let half = |base: *const u8, offset: usize| -> u32 {
+        // SAFETY: as above.
+        unsafe { (base.add(offset) as *const u32).read_unaligned() }
+    };
+    let frame = context as usize - 8;
+    // `mcontext` starts 40 bytes into the `ucontext`: r8..r15, rdi, rsi, rbp,
+    // rbx, rdx, rax, rcx, rsp, rip, eflags.
+    let saved_rsp = word(context, 40 + 8 * 15);
+    let saved_rip = word(context, 40 + 8 * 16);
+    let mut mask = 0u64;
+    // SAFETY: the old mask lives for the call.
+    unsafe {
+        syscall(
+            SYS_RT_SIGPROCMASK,
+            [0, 0, std::ptr::addr_of_mut!(mask) as usize, 8, 0, 0],
+        )
+    };
+    let facts = [
+        u64::from(half(info, 0)),                   // signo
+        u64::from(half(info, 8)),                   // code
+        u64::from(half(info, 16)),                  // pid
+        (info as usize - context as usize) as u64,  // info after the ucontext
+        (frame % 16) as u64,                        // entry alignment
+        u64::from(saved_rsp - frame as u64 >= 128), // below the red zone
+        u64::from(saved_rip == rabbit_probe_after as *const () as usize as u64),
+        mask,                                            // the mask in the handler
+        word(context, 40 + 8 * 18 + 8 + 4 * 8 + 64 + 8), // the mask to come back to
+        signal as u64,
+    ];
+    for (slot, value) in FRAME_FACTS.iter().zip(facts) {
+        slot.store(value, Ordering::SeqCst);
+    }
+}
+
+/// `rt_sigaction` with the flags given.
+fn catch_with(signal: usize, handler: usize, flags: u64, mask: u64) -> i64 {
+    let action = [
+        handler as u64,
+        flags,
+        rabbit_restore as *const () as usize as u64,
+        mask,
+    ];
+    // SAFETY: the action lives for the call.
+    unsafe {
+        syscall(
+            SYS_RT_SIGACTION,
+            [signal, action.as_ptr() as usize, 0, 8, 0, 0],
+        )
+    }
+}
+
+/// The facts of a handler's frame, the same lines on Linux and on Rabbit. A
+/// difference is a frame that Linux would not have built.
+fn signal_frame_facts() -> bool {
+    const SIGUSR1: usize = 10;
+    const SIGUSR2: usize = 12;
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    const SA_NODEFER: u64 = 0x4000_0000;
+    const SA_RESETHAND: u64 = 0x8000_0000;
+    // SAFETY: the call takes no pointer.
+    let me = unsafe { syscall(SYS_GETPID, [0; 6]) };
+    let handler = probe_handler as *const () as usize;
+
+    // One: a plain handler with a signal mask of its own.
+    let extra = 1u64 << (SIGUSR2 - 1);
+    if catch_with(SIGUSR1, handler, SA_RESTORER | SA_SIGINFO, extra) != 0 {
+        return false;
+    }
+    let mut out = [0u64; 6];
+    // SAFETY: `out` has six words.
+    unsafe { rabbit_probe_call(me, SIGUSR1 as i64, out.as_mut_ptr()) };
+    let facts: Vec<u64> = FRAME_FACTS
+        .iter()
+        .map(|f| f.load(Ordering::SeqCst))
+        .collect();
+    let kept = out[..5]
+        == [
+            0x1111_1111_1111_1111,
+            0x2222_2222_2222_2222,
+            0x3333_3333_3333_3333,
+            0x4444_4444_4444_4444,
+            0x5555_5555_5555_5555,
+        ];
+    println!(
+        "SIGFRAME plain signo={} code={} pid_is_self={} info_after_uc={} entry_mod16={} \
+         below_red_zone={} rip_is_next={} mask_in_handler={:#x} mask_to_restore={:#x} kept={} result={}",
+        facts[0],
+        facts[1],
+        u8::from(facts[2] == me as u64),
+        facts[3],
+        facts[4],
+        facts[5],
+        facts[6],
+        facts[7],
+        facts[8],
+        u8::from(kept),
+        out[5]
+    );
+    // After the handler the mask is the one before.
+    let mut after = 0u64;
+    // SAFETY: the old mask lives for the call.
+    unsafe {
+        syscall(
+            SYS_RT_SIGPROCMASK,
+            [0, 0, std::ptr::addr_of_mut!(after) as usize, 8, 0, 0],
+        )
+    };
+    println!("SIGFRAME plain mask_after={after:#x}");
+
+    // Two: SA_NODEFER lets the signal in during the handler, SA_RESETHAND puts
+    // the default back.
+    if catch_with(
+        SIGUSR2,
+        handler,
+        SA_RESTORER | SA_SIGINFO | SA_NODEFER | SA_RESETHAND,
+        0,
+    ) != 0
+    {
+        return false;
+    }
+    // SAFETY: `out` has six words.
+    unsafe { rabbit_probe_call(me, SIGUSR2 as i64, out.as_mut_ptr()) };
+    let mut old = [0u64; 4];
+    // SAFETY: the old action lives for the call.
+    unsafe {
+        syscall(
+            SYS_RT_SIGACTION,
+            [SIGUSR2, 0, old.as_mut_ptr() as usize, 8, 0, 0],
+        )
+    };
+    println!(
+        "SIGFRAME resethand mask_in_handler={:#x} handler_after={}",
+        FRAME_FACTS[7].load(Ordering::SeqCst),
+        old[0]
+    );
+
+    // Three: what no program may do, and what a mask and an action give back.
+    let kill_caught = catch_with(9, handler, SA_RESTORER, 0);
+    let stop_caught = catch_with(19, handler, SA_RESTORER, 0);
+    let bad_number = catch_with(65, handler, SA_RESTORER, 0);
+    let everything = u64::MAX;
+    // SAFETY: the masks live for the call.
+    let mut read_back = 0u64;
+    unsafe {
+        syscall(
+            SYS_RT_SIGPROCMASK,
+            [2, std::ptr::addr_of!(everything) as usize, 0, 8, 0, 0],
+        );
+        syscall(
+            SYS_RT_SIGPROCMASK,
+            [0, 0, std::ptr::addr_of_mut!(read_back) as usize, 8, 0, 0],
+        );
+        let none = 0u64;
+        syscall(
+            SYS_RT_SIGPROCMASK,
+            [2, std::ptr::addr_of!(none) as usize, 0, 8, 0, 0],
+        );
+    }
+    println!(
+        "SIGFRAME limits kill={kill_caught} stop={stop_caught} number={bad_number} blocked_all={read_back:#x}"
+    );
+    true
+}
+
 /// Handlers: a signal a process sends to itself runs its handler before the
 /// call returns and leaves the vector registers as they were; a blocked signal
 /// waits for the mask to open; a signal sent to a child that spins in ring 3
@@ -1504,6 +1725,9 @@ fn main() {
         println!("EXEC child ok {}", given[1..].join(" "));
         std::process::exit(5);
     }
+    if given.first().map(String::as_str) == Some("--signal-frame") {
+        std::process::exit(if signal_frame_facts() { 0 } else { 1 });
+    }
     println!("Hello from Rabbit userland");
     // Read before the policy, which does not let it be read. A boot without the
     // file exits from a thread while the first one is in a join.
@@ -1671,6 +1895,10 @@ fn main() {
         std::process::exit(1);
     }
     println!("SIGNAL handlers OK");
+    if !signal_frame_facts() {
+        println!("SIGFRAME FAIL");
+        std::process::exit(1);
+    }
     smp::run();
     if exit_mode == "unmapped" {
         unmap_under_a_call();

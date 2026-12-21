@@ -59,6 +59,8 @@ const ACTIONS: [[AtomicU64; ACTION_WORDS]; SIGNALS] = [ACTION; SIGNALS];
 
 /// The actions of every process, the signal `n` at index `n - 1`.
 static TABLE: [[[AtomicU64; ACTION_WORDS]; SIGNALS]; MAX_PROCESSES] = [ACTIONS; MAX_PROCESSES];
+/// The pid that sent each signal last, for the `si_pid` of its `siginfo`.
+static SENDER: [[AtomicU64; SIGNALS]; MAX_PROCESSES] = [const { [WORD; SIGNALS] }; MAX_PROCESSES];
 /// The signals sent to each process and not yet delivered.
 static PENDING: [AtomicU64; MAX_PROCESSES] = [WORD; MAX_PROCESSES];
 
@@ -171,6 +173,8 @@ pub fn send(slot: usize, signal: u64) -> Fate {
         SIG_DFL if bit(signal) & IGNORED_BY_DEFAULT != 0 => Fate::Nothing,
         SIG_DFL => Fate::Ends,
         _ => {
+            SENDER[slot][signal as usize - 1]
+                .store(super::process::current_pid() as u64, Ordering::Release);
             PENDING[slot].fetch_or(bit(signal), Ordering::AcqRel);
             Fate::Handled
         }
@@ -346,8 +350,11 @@ pub fn deliver(regs: &mut Regs) -> bool {
     put(&mut frame, MCONTEXT + 8 * 18, USER_CS | (USER_SS << 48));
     put(&mut frame, FPSTATE, area_at);
     put(&mut frame, SIGMASK, old_mask);
-    // `siginfo`: the number, no error, sent by `kill`.
+    // `siginfo`: the number, no error, `SI_USER` (zero) as `kill` sends it, the
+    // pid of the sender and its user, which is root.
     frame[SIGINFO..SIGINFO + 4].copy_from_slice(&(signal as u32).to_le_bytes());
+    let sender = SENDER[slot][signal as usize - 1].load(Ordering::Acquire) as u32;
+    frame[SIGINFO + 16..SIGINFO + 20].copy_from_slice(&sender.to_le_bytes());
     let mut area = vector::Area::clean();
     // SAFETY: the vector registers hold the state of the program that goes to
     // ring 3 and nothing else has used them since.
