@@ -158,9 +158,13 @@ fn exception_name(vector: u64) -> &'static str {
 }
 
 /// A thread of a program that is exiting does not return to ring 3.
-fn stop_if_exiting(frame: &InterruptFrame) {
+fn stop_if_exiting(frame: &mut InterruptFrame) {
     if frame.cs & 3 == 3 {
         crate::user::stop_if_exiting();
+        // A signal with a handler runs before the program goes on.
+        // SAFETY: the interrupt came from ring 3, so the frame has the stack
+        // pointer and the segment above the flags.
+        unsafe { crate::user::signal::deliver_in_interrupt(frame) };
     }
 }
 

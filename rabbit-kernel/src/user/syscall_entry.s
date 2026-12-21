@@ -243,3 +243,44 @@ rabbit_enter_user_thread:
     movq 120(%r11), %r10
 
     iretq
+
+/*
+ * void rabbit_signal_return(const struct Regs *regs) -> !
+ *
+ * Return to ring 3 with every register as the structure holds it, the ones the
+ * syscall instruction clobbers included (RCX and R11), so a program that a
+ * signal interrupted goes on as if nothing had happened. The structure is the
+ * fifteen registers in the order of the interrupt frame (R15 first, RAX last),
+ * then RIP, RFLAGS and RSP.
+ */
+    .global rabbit_signal_return
+    .type rabbit_signal_return, @function
+rabbit_signal_return:
+    cli
+    movq %rdi, %r11
+    movw $0x23, %cx
+    movw %cx, %ds
+    movw %cx, %es
+
+    pushq $0x23          /* SS: ring 3 data */
+    pushq 136(%r11)      /* RSP */
+    pushq 128(%r11)      /* RFLAGS */
+    pushq $0x1b          /* CS: ring 3 code */
+    pushq 120(%r11)      /* RIP */
+
+    movq 0(%r11), %r15
+    movq 8(%r11), %r14
+    movq 16(%r11), %r13
+    movq 24(%r11), %r12
+    movq 40(%r11), %r10
+    movq 48(%r11), %r9
+    movq 56(%r11), %r8
+    movq 64(%r11), %rbp
+    movq 72(%r11), %rdi
+    movq 80(%r11), %rsi
+    movq 88(%r11), %rdx
+    movq 96(%r11), %rcx
+    movq 104(%r11), %rbx
+    movq 112(%r11), %rax
+    movq 32(%r11), %r11
+    iretq

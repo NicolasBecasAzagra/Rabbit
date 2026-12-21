@@ -71,6 +71,9 @@ const SYS_EXIT: i64 = 60;
 const SYS_WAIT4: i64 = 61;
 const SYS_EXECVE: i64 = 59;
 const SYS_KILL: i64 = 62;
+const SYS_RT_SIGACTION: i64 = 13;
+const SYS_RT_SIGPROCMASK: i64 = 14;
+const SYS_NANOSLEEP_SIGNALS: i64 = 35;
 const SYS_GETPID: i64 = 39;
 const SYS_GETPPID: i64 = 110;
 const SYS_SCHED_YIELD: i64 = 24;
@@ -928,6 +931,158 @@ extern "C" fn child_exec(which: usize) -> ! {
     }
 }
 
+std::arch::global_asm!(
+    r#"
+    .text
+    .global rabbit_restore
+    .type rabbit_restore, @function
+rabbit_restore:
+    movl $15, %eax            /* rt_sigreturn */
+    syscall
+
+/* u64 rabbit_kill_with_xmm(pid, signal, value): kill(pid, signal) with `value`
+ * held in xmm1 across the call, and return what xmm1 holds after it. */
+    .global rabbit_kill_with_xmm
+    .type rabbit_kill_with_xmm, @function
+rabbit_kill_with_xmm:
+    movq %rdx, %xmm1
+    movl $62, %eax
+    syscall
+    movq %xmm1, %rax
+    ret
+"#,
+    options(att_syntax)
+);
+
+extern "C" {
+    fn rabbit_restore();
+    fn rabbit_kill_with_xmm(pid: i64, signal: i64, value: u64) -> u64;
+}
+
+/// The signals the handler of the parent saw, a bit for each.
+static HANDLED: AtomicU64 = AtomicU64::new(0);
+/// The same for the handler of a child, which shares the memory.
+static CHILD_HANDLED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn on_signal(signal: usize) {
+    HANDLED.fetch_or(1 << signal, Ordering::SeqCst);
+    // A handler is free to use the vector registers: the program that was
+    // interrupted must find its own back.
+    // SAFETY: the instruction only clears a register the compiler may not use.
+    unsafe { std::arch::asm!("xorps xmm1, xmm1", out("xmm1") _) };
+}
+
+extern "C" fn on_child_signal(signal: usize) {
+    CHILD_HANDLED.fetch_or(1 << signal, Ordering::SeqCst);
+}
+
+/// `rt_sigaction` with a handler and the restorer; the result of the call.
+fn catch(signal: usize, handler: extern "C" fn(usize)) -> i64 {
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let action = [
+        handler as usize as u64,
+        SA_RESTORER,
+        rabbit_restore as *const () as usize as u64,
+        0,
+    ];
+    // SAFETY: the action lives for the call, and so does nothing else.
+    unsafe {
+        syscall(
+            SYS_RT_SIGACTION,
+            [signal, action.as_ptr() as usize, 0, 8, 0, 0],
+        )
+    }
+}
+
+/// A child that catches `SIGUSR1`, spins in ring 3 until the handler has run,
+/// and ends with 42.
+extern "C" fn child_catching(_: usize) -> ! {
+    if catch(10, on_child_signal) != 0 {
+        loop {
+            // SAFETY: the call takes no pointer.
+            unsafe { syscall(SYS_EXIT, [98, 0, 0, 0, 0, 0]) };
+        }
+    }
+    while CHILD_HANDLED.load(Ordering::SeqCst) & (1 << 10) == 0 {
+        std::hint::spin_loop();
+    }
+    loop {
+        // SAFETY: the call takes no pointer.
+        unsafe { syscall(SYS_EXIT, [42, 0, 0, 0, 0, 0]) };
+    }
+}
+
+/// Handlers: a signal a process sends to itself runs its handler before the
+/// call returns and leaves the vector registers as they were; a blocked signal
+/// waits for the mask to open; a signal sent to a child that spins in ring 3
+/// reaches its handler by the timer interrupt; `SIGKILL` cannot be caught.
+fn signals() -> Option<()> {
+    const SIGUSR1: usize = 10;
+    const SIGUSR2: usize = 12;
+    if catch(SIGUSR1, on_signal) != 0 || catch(SIGUSR2, on_signal) != 0 {
+        println!("SIGNAL FAIL sigaction");
+        return None;
+    }
+    // SAFETY: the call takes no pointer.
+    let me = unsafe { syscall(SYS_GETPID, [0; 6]) };
+    let pattern = 0x0123_4567_89ab_cdef_u64;
+    // SAFETY: the function only reads its arguments.
+    let kept = unsafe { rabbit_kill_with_xmm(me, SIGUSR1 as i64, pattern) };
+    if HANDLED.load(Ordering::SeqCst) & (1 << SIGUSR1) == 0 || kept != pattern {
+        println!(
+            "SIGNAL FAIL self handled={:#x} xmm1={kept:#x}",
+            HANDLED.load(Ordering::SeqCst)
+        );
+        return None;
+    }
+    // Blocked: pending until the mask opens, then delivered at once.
+    let block = 1u64 << (SIGUSR2 - 1);
+    // SAFETY: the mask lives for the call.
+    unsafe {
+        syscall(
+            SYS_RT_SIGPROCMASK,
+            [0, std::ptr::addr_of!(block) as usize, 0, 8, 0, 0],
+        )
+    };
+    // SAFETY: the call takes no pointer.
+    unsafe { syscall(SYS_KILL, [me as usize, SIGUSR2, 0, 0, 0, 0]) };
+    let early = HANDLED.load(Ordering::SeqCst) & (1 << SIGUSR2);
+    // SAFETY: the mask lives for the call.
+    unsafe {
+        syscall(
+            SYS_RT_SIGPROCMASK,
+            [1, std::ptr::addr_of!(block) as usize, 0, 8, 0, 0],
+        )
+    };
+    let late = HANDLED.load(Ordering::SeqCst) & (1 << SIGUSR2);
+    if early != 0 || late == 0 {
+        println!("SIGNAL FAIL mask early={early:#x} late={late:#x}");
+        return None;
+    }
+    if catch(9, on_signal) != EINVAL {
+        println!("SIGNAL FAIL SIGKILL was caught");
+        return None;
+    }
+    // A child that spins is interrupted by the timer and runs its handler.
+    let child = start_process(0x0000_0100 | 17, child_catching, 0)?;
+    let request = [0u64, 50_000_000];
+    // SAFETY: the request lives for the call.
+    unsafe {
+        syscall(
+            SYS_NANOSLEEP_SIGNALS,
+            [request.as_ptr() as usize, 0, 0, 0, 0, 0],
+        )
+    };
+    // SAFETY: the call takes no pointer.
+    let sent = unsafe { syscall(SYS_KILL, [child as usize, SIGUSR1, 0, 0, 0, 0]) };
+    let (got, status) = wait_child(child);
+    if sent != 0 || got != child || status != 42 << 8 {
+        println!("SIGNAL FAIL child sent={sent} got={got} status={status:#x}");
+        return None;
+    }
+    Some(())
+}
+
 /// A child that never ends by itself.
 extern "C" fn child_spin(_: usize) -> ! {
     loop {
@@ -1511,6 +1666,11 @@ fn main() {
         std::process::exit(1);
     }
     println!("PROC spawn OK");
+    if signals().is_none() {
+        println!("SIGNAL FAIL");
+        std::process::exit(1);
+    }
+    println!("SIGNAL handlers OK");
     smp::run();
     if exit_mode == "unmapped" {
         unmap_under_a_call();

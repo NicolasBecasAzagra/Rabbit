@@ -109,6 +109,7 @@ const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 /// `rt_sigprocmask` system call number.
 const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_RT_SIGRETURN: u64 = 15;
 /// `ioctl` system call number.
 const SYS_IOCTL: u64 = 16;
 /// `sched_yield` system call number.
@@ -515,8 +516,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_MUNLOCK => result(vm::munlock(argument1, argument2)),
         SYS_MREMAP => sys_mremap(argument1, argument2, argument3, argument4, argument5),
         SYS_ARCH_PRCTL => sys_arch_prctl(argument1, argument2),
-        SYS_RT_SIGACTION => sys_rt_sigaction(argument1, argument3),
-        SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(argument3),
+        SYS_RT_SIGACTION => sys_rt_sigaction(argument1, argument2, argument3),
+        SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(argument1, argument2, argument3),
+        SYS_RT_SIGRETURN => super::signal::sigreturn(user_stack()),
         SYS_SIGALTSTACK => sys_sigaltstack(argument2),
         SYS_SET_TID_ADDRESS => current_tid(),
         SYS_SET_ROBUST_LIST => 0,
@@ -562,7 +564,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
             }
         }
         SYS_KILL => sys_kill(argument1, argument2),
-        SYS_TGKILL => sys_tgkill(argument1, argument2),
+        SYS_TGKILL => sys_tgkill(argument1, argument2, argument3),
         SYS_SOCKET => sys_socket(argument1, argument2, argument3),
         SYS_CONNECT => sys_connect(argument1, argument2, argument3),
         SYS_ACCEPT | SYS_ACCEPT4 => sys_accept(argument1, argument2, argument3),
@@ -588,7 +590,65 @@ pub extern "C" fn rabbit_syscall_dispatch(
         }
     };
     stop_if_exiting();
-    result
+    deliver_signal(result)
+}
+
+/// Run the handler of a pending signal before the thread goes back to ring 3.
+///
+/// The registers are the ones the stub saved; the handler gets its own, and the
+/// result of the call is kept in the frame the handler returns through.
+fn deliver_signal(result: i64) -> i64 {
+    if !super::signal::deliverable() {
+        return result;
+    }
+    let frame = current_frame().cast_mut();
+    // The slots of the frame, as `rabbit_syscall_entry` pushed them.
+    let slot = |index: usize| -> *mut u64 { frame.wrapping_add(index) };
+    // SAFETY: the stub wrote a pointer to its own frame on the current kernel
+    // stack, interrupts are masked, and every index below is one of the fifteen
+    // pushed words.
+    let read = |index: usize| unsafe { slot(index).read_volatile() };
+    let mut regs = super::signal::Regs {
+        r15: read(0),
+        r14: read(1),
+        r13: read(2),
+        r12: read(3),
+        r10: read(4),
+        r9: read(5),
+        r8: read(6),
+        rbp: read(7),
+        rdi: read(8),
+        rsi: read(9),
+        rdx: read(10),
+        rbx: read(11),
+        rax: result as u64,
+        r11: read(13),
+        rcx: read(14),
+        rip: read(14),
+        rflags: read(13),
+        rsp: user_stack(),
+    };
+    if !super::signal::deliver(&mut regs) {
+        return result;
+    }
+    // SAFETY: as above.
+    let write = |index: usize, value: u64| unsafe { slot(index).write_volatile(value) };
+    write(8, regs.rdi);
+    write(9, regs.rsi);
+    write(10, regs.rdx);
+    write(14, regs.rip);
+    write(13, regs.rflags);
+    install_user_stack(regs.rsp);
+    if let Some(id) = crate::sched::current_id() {
+        crate::thread::set_user_stack(id, regs.rsp);
+    }
+    0
+}
+
+/// `true` when the program is exiting or a signal waits for it: what ends a
+/// sleep early.
+pub(super) fn interrupted() -> bool {
+    exit_requested() || super::signal::deliverable()
 }
 
 /// Turn a `Result` that carries no value into the dispatcher return type.
@@ -1428,30 +1488,72 @@ fn sys_arch_prctl(operation: u64, address: u64) -> i64 {
     }
 }
 
-/// `rt_sigaction`: accept the handler, because no signal is ever delivered.
-fn sys_rt_sigaction(_signal: u64, old_action: u64) -> i64 {
-    if old_action == 0 {
-        return 0;
-    }
-    // `struct sigaction` on x86-64 is 32 bytes: handler, flags, restorer and
-    // the mask. Reporting a zeroed action means "default".
-    if write_user_bytes(old_action, &[0u8; 32]) {
-        0
+/// `rt_sigaction`: keep the action of a signal and report the one it had.
+///
+/// `struct sigaction` of the kernel is 32 bytes: the handler, the flags, the
+/// restorer and the mask. `SIGKILL` and `SIGSTOP` cannot be changed.
+fn sys_rt_sigaction(signal: u64, action: u64, old_action: u64) -> i64 {
+    let Some(old) = super::signal::get(signal) else {
+        return EINVAL;
+    };
+    let new = if action != 0 {
+        let mut bytes = [0u8; 32];
+        if !copy_in(action, &mut bytes) {
+            return EFAULT;
+        }
+        let word = |index: usize| {
+            let mut one = [0u8; 8];
+            one.copy_from_slice(&bytes[index * 8..index * 8 + 8]);
+            u64::from_le_bytes(one)
+        };
+        Some(super::signal::Action {
+            handler: word(0),
+            flags: word(1),
+            restorer: word(2),
+            mask: word(3),
+        })
     } else {
-        EFAULT
+        None
+    };
+    if old_action != 0 {
+        let mut bytes = [0u8; 32];
+        for (index, value) in [old.handler, old.flags, old.restorer, old.mask]
+            .iter()
+            .enumerate()
+        {
+            bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        if !write_user_bytes(old_action, &bytes) {
+            return EFAULT;
+        }
+    }
+    match new {
+        Some(action) => result(super::signal::set(signal, action)),
+        None => 0,
     }
 }
 
-/// `rt_sigprocmask`: report an empty mask, accept any new one.
-fn sys_rt_sigprocmask(old_mask: u64) -> i64 {
-    if old_mask == 0 {
+/// `rt_sigprocmask`: change the mask of the process and report the old one.
+fn sys_rt_sigprocmask(how: u64, set: u64, old_mask: u64) -> i64 {
+    let old = super::signal::mask();
+    if old_mask != 0 && !write_user_bytes(old_mask, &old.to_le_bytes()) {
+        return EFAULT;
+    }
+    if set == 0 {
         return 0;
     }
-    if write_user_bytes(old_mask, &0u64.to_le_bytes()) {
-        0
-    } else {
-        EFAULT
+    let mut bytes = [0u8; 8];
+    if !copy_in(set, &mut bytes) {
+        return EFAULT;
     }
+    let set = u64::from_le_bytes(bytes);
+    match how {
+        0 => super::signal::set_mask(old | set),
+        1 => super::signal::set_mask(old & !set),
+        2 => super::signal::set_mask(set),
+        _ => return EINVAL,
+    }
+    0
 }
 
 /// `sigaltstack`: report a disabled alternate stack, accept any new one.
@@ -1749,7 +1851,7 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
         Ok(id) => match child_slot {
             Some(slot) => {
                 if flags & CLONE_VFORK != 0 {
-                    while super::process::holds_parent(slot) && !exit_requested() {
+                    while super::process::holds_parent(slot) && !interrupted() {
                         sleep_nanoseconds(1_000_000);
                     }
                 }
@@ -1863,6 +1965,7 @@ fn sys_execve(path: u64, argv: u64) -> i64 {
             }
             load_fs_base(0);
             super::process::release_parent();
+            super::signal::reset_on_exec(super::process::current_slot());
             let before = super::process::set_owned_space(new as *const _ as usize);
             if before != 0 {
                 // SAFETY: made by an earlier `execve` of this process, which
@@ -1901,7 +2004,7 @@ fn sys_wait4(pid: u64, status: u64, options: u64) -> i64 {
                 if options & WNOHANG != 0 {
                     return 0;
                 }
-                if exit_requested() {
+                if interrupted() {
                     return EINTR;
                 }
                 sleep_nanoseconds(1_000_000);
@@ -2093,13 +2196,16 @@ fn signal_error(error: super::process::SignalError) -> i64 {
     }
 }
 
-/// `tgkill`: only thread one of process one exists.
-fn sys_tgkill(tgid: u64, tid: u64) -> i64 {
-    if tgid == 1 && tid == 1 {
-        0
-    } else {
-        ESRCH
+/// `tgkill`: a signal for a thread of the caller's own process. The mask and the
+/// pending set belong to the process, so it is sent to the process.
+fn sys_tgkill(tgid: u64, tid: u64, signal: u64) -> i64 {
+    if tgid as usize != super::process::current_pid() || tid == 0 {
+        return ESRCH;
     }
+    if crate::thread::process(tid as usize - 1) != Some(super::process::current_slot()) {
+        return ESRCH;
+    }
+    sys_kill(tgid, signal)
 }
 
 /// `nanosleep` and `clock_nanosleep`: wait for the requested duration.
@@ -2113,6 +2219,9 @@ fn sys_nanosleep(request: u64, remaining: u64) -> i64 {
         return EFAULT;
     }
     sleep_nanoseconds(requested);
+    if super::signal::deliverable() && !exit_requested() {
+        return EINTR;
+    }
     0
 }
 
@@ -2133,7 +2242,7 @@ fn sleep_nanoseconds(nanoseconds: u64) {
     }
     let target = pit::ticks() + ticks;
     cpu::enable_interrupts();
-    while pit::ticks() < target && !exit_requested() {
+    while pit::ticks() < target && !interrupted() {
         cpu::hlt();
     }
     cpu::disable_interrupts();
@@ -2355,6 +2464,6 @@ pub(super) fn read_user_u32(address: u64) -> Option<u32> {
 }
 
 /// Copy `bytes` into a user buffer, if the whole range is mapped.
-fn write_user_bytes(address: u64, bytes: &[u8]) -> bool {
+pub(super) fn write_user_bytes(address: u64, bytes: &[u8]) -> bool {
     copy_out(address, bytes)
 }
