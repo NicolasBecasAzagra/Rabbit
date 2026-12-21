@@ -148,15 +148,19 @@ Decisions the code shows, so they are not made twice:
 ## Not done in the signals
 
 No alternate signal stack (`sigaltstack` still only reports none), no queue of real time
-signals (a signal is pending or it is not), no `siginfo` beyond the number, a system call
+signals (a signal is pending or it is not), no `siginfo` beyond the number, the code (`SI_USER`) and the pid of the sender, a system call
 that a handler interrupts fails with `EINTR` and is not restarted, and a fault (a bad
 address, a division by zero) still ends the program and is not turned into `SIGSEGV` or
-`SIGFPE` for a handler. The frame was tested against what this kernel reads back, and not
-against mainline Linux yet.
+`SIGFPE` for a handler. The frame was compared with mainline Linux on 2026-12-21: the same
+program, run on the runner and in the guest, prints what its handler sees (the distance from
+the `ucontext` to the `siginfo`, the alignment, the red zone, the saved `RIP`, the masks, the
+callee saved registers, `SA_NODEFER`, `SA_RESETHAND`, and what no program may do with
+`SIGKILL` and `SIGSTOP`), and CI diffs the two outputs: they are identical. What the
+comparison does not cover is the layout of the saved vector registers, which is this
+kernel's own (the `fpstate` pointer points at it, but it is not the `XSAVE` format of Linux),
+and any field of the frame the program does not read.
 
 ## Next
 
 P5, `fork` proper, only if the software of the agent asks for it: the cost of copying an
-address space, measured, decides. Before that, the cheap items that step 3 of the roadmap
-and the site need: update the roadmap, the README, the report and the website with what is
-built, and test a handler against mainline with the same program.
+address space, measured, decides. Nothing else of P0 to P4 is open but the limits above.

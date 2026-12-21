@@ -1115,7 +1115,9 @@ thread now); a deadlock from reading the mask of the creator inside the lock of 
 table; a triple fault when the first space was left for a root that had not been made; and
 a release of a loaded program that kept 205 frames because `munmap` refuses a range of more than
 256 GiB. What is not built: `fork` with copy on write, dynamic linking, a handler for a
-fault, an alternate signal stack, and a test of the frame against mainline Linux.
+fault and an alternate signal stack. The frame of a handler was compared with mainline Linux: the
+same program run on both prints what its handler sees, and CI diffs the two outputs, which are
+identical (the layout of the saved vector registers is the kernel's own and is not compared).
 Plan and decisions: [docs/PROCESSES.md](docs/PROCESSES.md). All of it ran in QEMU only.
 
 ## Losses
