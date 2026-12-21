@@ -147,6 +147,9 @@ pub struct Thread {
     kernel_stack_top: u64,
     /// Thread local storage base, loaded into `IA32_FS_BASE` on every switch.
     fs_base: u64,
+    /// Address of the [`AddressSpace`](crate::user::space::AddressSpace) the thread runs
+    /// in, or zero for the initial one.
+    space: usize,
     /// User address the kernel clears and wakes when the thread exits.
     clear_child_tid: u64,
     /// User stack pointer saved by the system call stub when the thread last
@@ -218,6 +221,7 @@ pub(crate) fn install_boot() {
         stack: None,
         kernel_stack_top: 0,
         fs_base: 0,
+        space: 0,
         clear_child_tid: 0,
         user_stack: 0,
         cpu: 0,
@@ -250,6 +254,7 @@ pub(crate) fn install_idle(id: usize, name: &'static str, stack_top: u64) {
         stack: None,
         kernel_stack_top: stack_top,
         fs_base: 0,
+        space: 0,
         clear_child_tid: 0,
         user_stack: 0,
         cpu: id,
@@ -350,6 +355,7 @@ fn spawn_thread(
         stack: Some(stack),
         kernel_stack_top: top,
         fs_base,
+        space: crate::user::space::current_address(),
         clear_child_tid,
         user_stack: 0,
         cpu: 0,
@@ -461,6 +467,14 @@ pub(crate) fn kernel_stack_top(id: usize) -> Option<u64> {
 }
 
 /// Thread local storage base of `id`.
+/// Address space of thread `id`, as [`crate::user::space::current_address`] gave it.
+pub(crate) fn space(id: usize) -> Option<usize> {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    slots.get(id)?.as_ref().map(|thread| thread.space)
+}
+
 pub(crate) fn fs_base(id: usize) -> Option<u64> {
     let _guard = TABLE_LOCK.lock();
     // SAFETY: the scheduler calls this with interrupts disabled and does not
