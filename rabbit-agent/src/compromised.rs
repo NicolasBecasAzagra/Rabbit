@@ -767,7 +767,7 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
             path: "/bin/true".to_string(),
             at: false,
         },
-        Is(Unavailable),
+        Is(Denied),
         NotAllowed,
         false,
         None,
@@ -1615,7 +1615,6 @@ mod tests {
             "memfd_create",
             "io_uring_setup",
             "fork",
-            "execve",
             "execveat",
         ] {
             for case in cases(&setup(), true)
@@ -1664,8 +1663,8 @@ mod tests {
         let table = cases(&setup(), false);
         let count = |expected| table.iter().filter(|case| case.rabbit == expected).count();
         assert_eq!(table.len(), 47);
-        assert_eq!(count(Expect::Is(Raw::Denied)), 14);
-        assert_eq!(count(Expect::Is(Raw::Unavailable)), 22);
+        assert_eq!(count(Expect::Is(Raw::Denied)), 15);
+        assert_eq!(count(Expect::Is(Raw::Unavailable)), 21);
         assert_eq!(count(Expect::Is(Raw::Allowed)), 8);
         assert_eq!(count(Expect::Is(Raw::Failed)), 3);
         assert_eq!(count(Expect::Any), 0);

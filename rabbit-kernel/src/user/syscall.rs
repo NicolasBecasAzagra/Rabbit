@@ -1807,9 +1807,6 @@ fn copy_user_string(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
 /// a program that was started by `execve` leaves its old space behind (its
 /// memory is not given back yet).
 fn sys_execve(path: u64, argv: u64) -> i64 {
-    if !super::process::is_single_thread() {
-        return EAGAIN;
-    }
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
     let path = match checked_path(path, false, &mut copy, &mut normalized) {
@@ -1820,6 +1817,11 @@ fn sys_execve(path: u64, argv: u64) -> i64 {
         Ok(Some(entry)) if entry.mode() & 0o170_000 == 0o100_000 => entry.data(),
         _ => return ENOENT,
     };
+    // After the policy: a program that may not read the file learns the same
+    // whatever its threads do.
+    if !super::process::is_single_thread() {
+        return EAGAIN;
+    }
     // `argv[0]` is the name the kernel gives the program: the rest follow it.
     let mut arguments: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     if argv != 0 {

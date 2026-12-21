@@ -1184,7 +1184,7 @@ jobs:
               statx_secret:statx statx_missing:statx \
               sendmsg_other_ip:sendmsg sendmmsg_other_ip:sendmmsg \
               memfd_create:memfd_create io_uring_setup:io_uring_setup fork:fork \
-              execve_outside:execve execveat_outside:execveat; do
+              execveat_outside:execveat; do
             raw "${entry%%:*}" "${entry##*:}" -38 unavailable
           done
           # Failed: the families that Rabbit does not have answer EAFNOSUPPORT,
@@ -1192,6 +1192,9 @@ jobs:
           raw socket_unix socket -97 failed
           raw socket_packet socket -97 failed
           raw clone_no_thread clone -22 failed
+          # `execve` exists now and goes through the read policy: a program
+          # outside the read roots is refused, not missing.
+          raw execve_outside execve -13 denied
           # The other probes show no existence oracle today because these calls do
           # not exist, not because of the policy.
           for syscall in stat access faccessat statx; do

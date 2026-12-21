@@ -51,7 +51,9 @@ impl Slot {
             state: AtomicU8::new(FREE),
             parent: AtomicUsize::new(0),
             released: AtomicBool::new(false),
-            threads: AtomicUsize::new(0),
+            // The first process has its boot thread; the others start with the
+            // one `create` counts.
+            threads: AtomicUsize::new(1),
             status: AtomicU64::new(0),
             group_exit: AtomicU64::new(0),
         }
