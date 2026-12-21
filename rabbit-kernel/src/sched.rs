@@ -523,6 +523,9 @@ pub fn schedule() {
         processor
             .space
             .store(thread::space(next).unwrap_or(0), Ordering::Release);
+        processor
+            .process
+            .store(thread::process(next).unwrap_or(0), Ordering::Release);
         // SAFETY: interrupts are disabled and the counter is not borrowed
         // anywhere, so this is the only access.
         unsafe { processor.slice_mut().reset() };

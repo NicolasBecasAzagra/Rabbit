@@ -37,6 +37,7 @@ mod mappings;
 mod paging;
 mod pins;
 mod policy;
+pub(crate) mod process;
 mod ramfs;
 pub(crate) mod space;
 mod stack;

@@ -118,6 +118,8 @@ pub struct PerCpu {
     /// Address of the address space of the thread that runs here, zero for the
     /// initial one. Set by the switch, read by `user::space::current`.
     pub space: AtomicUsize,
+    /// Slot of the process table of the thread that runs here.
+    pub process: AtomicUsize,
 }
 
 // SAFETY: the immutable fields are written once before the processor starts
@@ -187,6 +189,7 @@ impl PerCpu {
             queue: UnsafeCell::new(RunQueue::new()),
             slice: UnsafeCell::new(Slice::new(crate::sched::SLICE_TICKS)),
             space: AtomicUsize::new(0),
+            process: AtomicUsize::new(0),
         }
     }
 
