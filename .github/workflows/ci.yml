@@ -848,6 +848,14 @@ jobs:
             # The threads of the program are spread over the processors.
             grep -qxF "SMP USER cpus={0,1,2,3}" smp-user-boot.log
             grep -qxF "SMP USER yield OK" smp-user-boot.log
+            # The frame of a signal handler against the one of mainline Linux:
+            # the same program, run here on the runner and in the guest, makes
+            # the same observations of its siginfo, its ucontext, its alignment,
+            # its masks and what the return gives back.
+            ./rabbit-userland/rabbit-userland.elf --signal-frame > linux-frame.log
+            grep '^SIGFRAME ' smp-user-boot.log > rabbit-frame.log
+            cat linux-frame.log
+            diff linux-frame.log rabbit-frame.log
             # Weak scaling: the sums are exact and there is one processor per
             # thread while there are enough. The times are of an emulator and
             # are not gated.
