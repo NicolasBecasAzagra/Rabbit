@@ -25,6 +25,10 @@ const RUNNING: u8 = 1;
 /// All its threads ended and its parent has not collected the status.
 const ZOMBIE: u8 = 2;
 
+/// Set with [`GROUP_EXITING`] when a signal ended the process: the low byte is
+/// the signal, not an exit code.
+pub const KILLED: u64 = 1 << 9;
+
 /// One slot. A pid is the slot index plus one; zero in `parent` means the slot
 /// is free or is the first process.
 struct Slot {
@@ -151,11 +155,13 @@ pub fn thread_ended(status: u64) -> bool {
     if slot.threads.fetch_sub(1, Ordering::AcqRel) != 1 || index == 0 {
         return false;
     }
-    let code = match slot.group_exit.load(Ordering::Acquire) {
-        0 => status & 0xff,
-        group => group & 0xff,
+    let wait_status = match slot.group_exit.load(Ordering::Acquire) {
+        0 => (status & 0xff) << 8,
+        // A signal: the status is the signal number, as `WIFSIGNALED` reads it.
+        group if group & KILLED != 0 => group & 0x7f,
+        group => (group & 0xff) << 8,
     };
-    slot.status.store(code << 8, Ordering::Release);
+    slot.status.store(wait_status, Ordering::Release);
     slot.state.store(ZOMBIE, Ordering::Release);
     true
 }
@@ -237,4 +243,40 @@ pub fn end_of_process() {
         // and that thread is the caller, which is leaving it for good.
         unsafe { super::space::release(&*(owned as *const super::space::AddressSpace)) };
     }
+}
+
+/// Why a signal could not be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalError {
+    /// No such process.
+    NoProcess,
+    /// The target is not the caller or one of its children.
+    NotAllowed,
+}
+
+/// End the process `pid` with `signal`, which no handler can catch yet: its
+/// threads stop at their next system call or interrupt. A process may signal
+/// itself and its children, and nothing else; the first process cannot be
+/// ended by a signal.
+pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
+    let me = current_pid();
+    let index = pid.checked_sub(1).ok_or(SignalError::NoProcess)?;
+    let slot = TABLE.get(index).ok_or(SignalError::NoProcess)?;
+    let is_first = index == 0;
+    if !is_first && slot.state.load(Ordering::Acquire) != RUNNING {
+        return Err(SignalError::NoProcess);
+    }
+    if pid != me && slot.parent.load(Ordering::Acquire) != me {
+        return Err(SignalError::NotAllowed);
+    }
+    if signal == 0 || is_first {
+        return Ok(());
+    }
+    let _ = slot.group_exit.compare_exchange(
+        0,
+        GROUP_EXITING | KILLED | (signal & 0x7f),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    Ok(())
 }

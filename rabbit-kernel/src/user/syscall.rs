@@ -561,7 +561,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
                 EINVAL
             }
         }
-        SYS_KILL => sys_kill(argument1),
+        SYS_KILL => sys_kill(argument1, argument2),
         SYS_TGKILL => sys_tgkill(argument1, argument2),
         SYS_SOCKET => sys_socket(argument1, argument2, argument3),
         SYS_CONNECT => sys_connect(argument1, argument2, argument3),
@@ -2049,12 +2049,47 @@ fn sys_pipe2(address: u64) -> i64 {
     }
 }
 
-/// `kill`: only the single process of this kernel exists.
-fn sys_kill(pid: u64) -> i64 {
-    if pid == 1 || pid == 0 {
-        0
-    } else {
-        ESRCH
+/// `kill`: end the process `pid` with `signal`.
+///
+/// No handler is run yet, so a signal either ends the process or does nothing:
+/// the ones whose default is to be ignored do nothing, and `SIGKILL` and the
+/// rest end it. The ones that stop a process are refused, because nothing can
+/// stop one. A process can signal itself and its children and no one else, and
+/// the first process, the one the kernel started, is not ended by a signal.
+fn sys_kill(pid: u64, signal: u64) -> i64 {
+    /// `SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH`: ignored by default.
+    const IGNORED: [u64; 4] = [17, 18, 23, 28];
+    /// `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`: stop by default.
+    const STOPPING: [u64; 4] = [19, 20, 21, 22];
+    if signal > 64 {
+        return EINVAL;
+    }
+    if STOPPING.contains(&signal) {
+        return EINVAL;
+    }
+    if pid == 0 {
+        return 0;
+    }
+    let Ok(pid) = usize::try_from(pid as i64) else {
+        return ESRCH;
+    };
+    if IGNORED.contains(&signal) {
+        return match super::process::kill(pid, 0) {
+            Ok(()) => 0,
+            Err(error) => signal_error(error),
+        };
+    }
+    match super::process::kill(pid, signal) {
+        Ok(()) => 0,
+        Err(error) => signal_error(error),
+    }
+}
+
+/// The error number of a refused signal.
+fn signal_error(error: super::process::SignalError) -> i64 {
+    match error {
+        super::process::SignalError::NoProcess => ESRCH,
+        super::process::SignalError::NotAllowed => EPERM,
     }
 }
 

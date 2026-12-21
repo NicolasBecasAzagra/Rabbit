@@ -70,6 +70,7 @@ const SYS_CLONE: i64 = 56;
 const SYS_EXIT: i64 = 60;
 const SYS_WAIT4: i64 = 61;
 const SYS_EXECVE: i64 = 59;
+const SYS_KILL: i64 = 62;
 const SYS_GETPID: i64 = 39;
 const SYS_GETPPID: i64 = 110;
 const SYS_SCHED_YIELD: i64 = 24;
@@ -927,6 +928,13 @@ extern "C" fn child_exec(which: usize) -> ! {
     }
 }
 
+/// A child that never ends by itself.
+extern "C" fn child_spin(_: usize) -> ! {
+    loop {
+        std::hint::spin_loop();
+    }
+}
+
 /// Start a process with `flags` (the exit signal included) on a fresh stack.
 fn start_process(flags: u64, entry: extern "C" fn(usize) -> !, argument: usize) -> Option<i64> {
     let stack = usize::try_from(map(0, THREAD_STACK, 0)).ok()?;
@@ -976,6 +984,22 @@ fn processes() -> Option<()> {
         println!("PROC FAIL second child={second} got={got} status={status:#x}");
         return None;
     }
+    // A child that loops in ring 3 is ended by `kill`, and `wait4` says by which
+    // signal. Another process is not for it to signal.
+    let looping = start_process(0x0000_0100 | 17, child_spin, 0)?;
+    // SAFETY: the call takes no pointer.
+    let outside = unsafe { syscall(SYS_KILL, [1, 9, 0, 0, 0, 0]) };
+    let missing = unsafe { syscall(SYS_KILL, [60_000, 9, 0, 0, 0, 0]) };
+    // SAFETY: the call takes no pointer.
+    let sent = unsafe { syscall(SYS_KILL, [looping as usize, 9, 0, 0, 0, 0]) };
+    let (got, status) = wait_child(looping);
+    if sent != 0 || got != looping || status != 9 || outside != 0 || missing != -3 {
+        println!(
+            "PROC FAIL kill sent={sent} got={got} status={status:#x} first={outside} missing={missing}"
+        );
+        return None;
+    }
+    println!("PROC kill OK");
     // The boots without an archive have no program to start.
     if std::fs::File::open("/data/child").is_ok() {
         let third = start_process(SPAWN, child_exec, 0)?;
