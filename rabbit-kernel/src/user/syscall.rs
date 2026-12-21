@@ -155,6 +155,7 @@ const SYS_GETPID: u64 = 39;
 /// `exit` system call number.
 const SYS_EXIT: u64 = 60;
 /// `kill` system call number.
+const SYS_EXECVE: u64 = 59;
 const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 /// `uname` system call number.
@@ -531,6 +532,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETRANDOM => sys_getrandom(argument1, argument2),
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
         SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4),
+        SYS_EXECVE => sys_execve(argument1, argument2),
         SYS_WAIT4 => sys_wait4(argument1, argument2, argument3),
         SYS_CLONE => sys_clone(argument1, argument2, argument3, argument4, argument5),
         SYS_EXIT => sys_exit(argument1),
@@ -1747,7 +1749,7 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
         Ok(id) => match child_slot {
             Some(slot) => {
                 if flags & CLONE_VFORK != 0 {
-                    while super::process::is_running(slot) && !exit_requested() {
+                    while super::process::holds_parent(slot) && !exit_requested() {
                         sleep_nanoseconds(1_000_000);
                     }
                 }
@@ -1768,6 +1770,93 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
                 let _ = write_user_bytes(parent_tid, &0u32.to_le_bytes());
             }
             EAGAIN
+        }
+    }
+}
+
+/// Longest argument `execve` passes on, in bytes.
+const EXEC_ARGUMENT_LEN: usize = 4096;
+
+/// Read the NUL terminated string at `address`.
+fn copy_user_string(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
+    let mut bytes = alloc::vec::Vec::new();
+    loop {
+        let Some(position) = address.checked_add(bytes.len() as u64) else {
+            return Err(EFAULT);
+        };
+        let mut one = [0u8; 1];
+        if !copy_in(position, &mut one) {
+            return Err(EFAULT);
+        }
+        if one[0] == 0 {
+            return Ok(bytes);
+        }
+        if bytes.len() >= EXEC_ARGUMENT_LEN {
+            return Err(E2BIG);
+        }
+        bytes.push(one[0]);
+    }
+}
+
+/// `execve`: replace the program of the process with a static one from the
+/// archive.
+///
+/// The new program is loaded into an address space of its own, so the old one,
+/// which a child made by `clone` shares with its parent, is left as it was. The
+/// environment is not passed on. Only a process with one thread can do it, and
+/// a program that was started by `execve` leaves its old space behind (its
+/// memory is not given back yet).
+fn sys_execve(path: u64, argv: u64) -> i64 {
+    if !super::process::is_single_thread() {
+        return EAGAIN;
+    }
+    let mut copy = [0u8; PATH_COPY_LEN];
+    let mut normalized = [0u8; PATH_COPY_LEN];
+    let path = match checked_path(path, false, &mut copy, &mut normalized) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let bytes = match super::initramfs::resolve(path) {
+        Ok(Some(entry)) if entry.mode() & 0o170_000 == 0o100_000 => entry.data(),
+        _ => return ENOENT,
+    };
+    // `argv[0]` is the name the kernel gives the program: the rest follow it.
+    let mut arguments: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    if argv != 0 {
+        for index in 1..=super::MAX_ARGUMENTS as u64 {
+            let Some(pointer) = read_user::<u64>(argv + index * 8) else {
+                return EFAULT;
+            };
+            if pointer == 0 {
+                break;
+            }
+            match copy_user_string(pointer) {
+                Ok(argument) => arguments.push(argument),
+                Err(error) => return error,
+            }
+        }
+    }
+    let views: alloc::vec::Vec<&[u8]> = arguments.iter().map(alloc::vec::Vec::as_slice).collect();
+
+    let old = super::space::current();
+    let Some(new) = super::space::AddressSpace::create() else {
+        return ENOMEM;
+    };
+    new.enter();
+    match super::exec_into(bytes, &views) {
+        Ok(start) => {
+            if let Some(id) = crate::sched::current_id() {
+                crate::thread::set_fs_base(id, 0);
+            }
+            load_fs_base(0);
+            super::process::release_parent();
+            super::enter_thread(start)
+        }
+        Err(_) => {
+            // The half built space is not given back: its leaves are not
+            // tracked yet. It is a one time loss on a refused program.
+            old.enter();
+            ENOEXEC
         }
     }
 }
