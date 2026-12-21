@@ -128,7 +128,7 @@ exists.
 | P2 | done: `execve` of a static program of the archive into a new space; a process gives its memory back when it ends or execs again (the test loads the program into a space, releases it and finds no frame lost) | PRs 141 and 142 |
 | P3 | done for what exists: the policy has a capability `exec` and a list of paths that may be started (wire format version 3); a path that is not listed is refused with `EACCES` whether the file exists or not, and the compromised table says `denied` for it | this branch |
 | P4a | done: `kill` ends a child that loops in ring 3 (its threads stop at the next interrupt or system call), `wait4` reports the signal (`WIFSIGNALED`); a process signals itself and its children only, never the first process; the signals that stop a process answer `EINVAL` | this branch |
-| P4b | handlers: not started (`rt_sigaction` with a handler, the frame of the signal, `rt_sigreturn`, the mask) | |
+| P4b | done: `rt_sigaction` keeps the action, a signal with a handler is delivered where a thread goes back to ring 3 (the end of a system call, or the timer interrupt that finds it in ring 3) with the `rt_sigframe` of x86-64 Linux on the user stack, `rt_sigreturn` brings every register back through an `iretq` (RCX and R11 too) with the vector registers the handler may have used; the mask belongs to the thread, the pending set to the process; a sleep ends with `EINTR` when a signal comes; `SIGKILL` and `SIGSTOP` cannot be caught | this branch |
 | P5 to P7 | not started; they wait for what the software of the agent asks for | |
 
 Decisions the code shows, so they are not made twice:
@@ -145,9 +145,18 @@ Decisions the code shows, so they are not made twice:
   environment.
 * The first process gives nothing back when it ends: the kernel stops there.
 
+## Not done in the signals
+
+No alternate signal stack (`sigaltstack` still only reports none), no queue of real time
+signals (a signal is pending or it is not), no `siginfo` beyond the number, a system call
+that a handler interrupts fails with `EINTR` and is not restarted, and a fault (a bad
+address, a division by zero) still ends the program and is not turned into `SIGSEGV` or
+`SIGFPE` for a handler. The frame was tested against what this kernel reads back, and not
+against mainline Linux yet.
+
 ## Next
 
-P4b, handlers: `rt_sigaction` that keeps a handler, the delivery of a signal to a thread
-with the `rt_sigframe` of x86-64 on its stack, `rt_sigreturn`, the mask and `SIGKILL` that
-cannot be caught. The frame is part of the ABI of Linux, so the first step is to read it
-and to test a handler against mainline.
+P5, `fork` proper, only if the software of the agent asks for it: the cost of copying an
+address space, measured, decides. Before that, the cheap items that step 3 of the roadmap
+and the site need: update the roadmap, the README, the report and the website with what is
+built, and test a handler against mainline with the same program.

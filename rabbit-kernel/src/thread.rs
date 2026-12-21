@@ -152,6 +152,8 @@ pub struct Thread {
     space: usize,
     /// Slot of the process table the thread belongs to.
     process: usize,
+    /// The signals the thread blocks, a bit for each.
+    sigmask: u64,
     /// User address the kernel clears and wakes when the thread exits.
     clear_child_tid: u64,
     /// User stack pointer saved by the system call stub when the thread last
@@ -225,6 +227,7 @@ pub(crate) fn install_boot() {
         fs_base: 0,
         space: 0,
         process: 0,
+        sigmask: 0,
         clear_child_tid: 0,
         user_stack: 0,
         cpu: 0,
@@ -259,6 +262,7 @@ pub(crate) fn install_idle(id: usize, name: &'static str, stack_top: u64) {
         fs_base: 0,
         space: 0,
         process: 0,
+        sigmask: 0,
         clear_child_tid: 0,
         user_stack: 0,
         cpu: id,
@@ -307,6 +311,8 @@ fn spawn_thread(
     kernel_gs_base: u64,
     priority: Priority,
 ) -> Result<usize, SpawnError> {
+    // Read before the lock: the mask is kept in the table the lock guards.
+    let inherited_mask = crate::user::signal::mask();
     // The slot stays reserved for the whole call: the lock is held while the
     // stack comes from the heap, so two processors cannot pick the same slot.
     let _guard = TABLE_LOCK.lock();
@@ -361,6 +367,7 @@ fn spawn_thread(
         fs_base,
         space: crate::user::space::current_address(),
         process: crate::user::process::current_slot(),
+        sigmask: inherited_mask,
         clear_child_tid,
         user_stack: 0,
         cpu: 0,
@@ -499,6 +506,27 @@ pub(crate) fn set_process(id: usize, slot: usize) {
     let slots = unsafe { table() };
     if let Some(Some(thread)) = slots.get_mut(id) {
         thread.process = slot;
+    }
+}
+
+/// The signal mask of thread `id`.
+pub(crate) fn sigmask(id: usize) -> u64 {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    slots
+        .get(id)
+        .and_then(Option::as_ref)
+        .map_or(0, |thread| thread.sigmask)
+}
+
+/// Set the signal mask of thread `id`.
+pub(crate) fn set_sigmask(id: usize, mask: u64) {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    if let Some(Some(thread)) = slots.get_mut(id) {
+        thread.sigmask = mask;
     }
 }
 

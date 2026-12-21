@@ -39,6 +39,7 @@ mod pins;
 mod policy;
 pub(crate) mod process;
 mod ramfs;
+pub(crate) mod signal;
 pub(crate) mod space;
 mod stack;
 mod syscall;

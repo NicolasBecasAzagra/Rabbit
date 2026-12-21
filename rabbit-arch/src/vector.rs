@@ -114,6 +114,11 @@ impl Area {
         Area(bytes)
     }
 
+    /// The bytes of the area, to fill from a copy that was saved elsewhere.
+    pub fn bytes_mut(&mut self) -> &mut [u8; AREA_SIZE] {
+        &mut self.0
+    }
+
     /// The bytes of the area, for tests and diagnostics.
     pub const fn bytes(&self) -> &[u8; AREA_SIZE] {
         &self.0

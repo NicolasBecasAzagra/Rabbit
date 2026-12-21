@@ -19,7 +19,7 @@ pub const EIO: i64 = -5;
 pub const EBADF: i64 = -9;
 /// Resource temporarily unavailable.
 pub const EAGAIN: i64 = -11;
-/// `EINTR`: the wait ended because the program is exiting.
+/// `EINTR`: the wait ended because the program is exiting or a signal came.
 pub const EINTR: i64 = -4;
 /// Cannot allocate memory.
 pub const ENOMEM: i64 = -12;

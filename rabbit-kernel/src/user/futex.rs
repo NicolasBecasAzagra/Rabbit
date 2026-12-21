@@ -30,7 +30,7 @@ use crate::pit;
 use crate::sched;
 use crate::sync::{self, IrqSpinLock};
 
-use super::errno::{EAGAIN, EFAULT, ETIMEDOUT};
+use super::errno::{EAGAIN, EFAULT, EINTR, ETIMEDOUT};
 use super::syscall;
 
 /// Maximum number of threads that can wait on a futex at the same time.
@@ -128,6 +128,8 @@ fn wait_inner(
         // A thread of a program that is exiting does not go to sleep.
         if syscall::exit_requested() {
             Some(0)
+        } else if super::signal::deliverable() {
+            Some(EINTR)
         } else if read_word(address).is_none() {
             Some(EFAULT)
         } else if read_word(address) != Some(expected) {
@@ -183,7 +185,8 @@ fn wait_inner(
                     // `FUTEX_WAKE` make progress.
                     let word = read_word(address);
                     let changed = word != Some(expected);
-                    if word.is_none() || expired || changed || syscall::exit_requested() {
+                    let signalled = super::signal::deliverable();
+                    if word.is_none() || expired || changed || syscall::interrupted() {
                         waiters[index] = EMPTY;
                         // The page went away under the wait (another thread
                         // unmapped it): the call fails, and the kernel lives.
@@ -191,6 +194,8 @@ fn wait_inner(
                             EFAULT
                         } else if expired {
                             ETIMEDOUT
+                        } else if signalled && !changed && !syscall::exit_requested() {
+                            EINTR
                         } else {
                             0
                         })

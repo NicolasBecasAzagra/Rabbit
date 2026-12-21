@@ -121,6 +121,7 @@ pub fn create() -> Option<usize> {
             slot.threads.store(1, Ordering::Release);
             slot.released.store(false, Ordering::Release);
             slot.owned_space.store(0, Ordering::Release);
+            super::signal::inherit(current_slot(), index);
             slot.parent.store(parent, Ordering::Release);
             return Some(index);
         }
@@ -269,14 +270,32 @@ pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
     if pid != me && slot.parent.load(Ordering::Acquire) != me {
         return Err(SignalError::NotAllowed);
     }
-    if signal == 0 || is_first {
+    if signal == 0 {
         return Ok(());
     }
+    // A handler makes the signal pending; the others end the process, except
+    // the first one, which no signal ends.
+    if super::signal::send(index, signal) == super::signal::Fate::Ends && !is_first {
+        end_slot(slot, signal);
+    }
+    Ok(())
+}
+
+fn end_slot(slot: &Slot, signal: u64) {
     let _ = slot.group_exit.compare_exchange(
         0,
         GROUP_EXITING | KILLED | (signal & 0x7f),
         Ordering::AcqRel,
         Ordering::Acquire,
     );
-    Ok(())
+}
+
+/// End the running process with `signal` whatever its handlers say: what
+/// happens to a program whose signal frame cannot be written.
+pub fn end_with(signal: u64) {
+    if current_slot() != 0 {
+        if let Some(slot) = TABLE.get(current_slot()) {
+            end_slot(slot, signal);
+        }
+    }
 }
