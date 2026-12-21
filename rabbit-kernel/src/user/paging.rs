@@ -118,6 +118,32 @@ pub fn for_each_leaf(mut visit: impl FnMut(u64, u64, bool)) {
     }
 }
 
+/// Give back every page table page below the user half of `root`, the
+/// leaves excluded: the caller has unmapped them. The root itself stays.
+///
+/// # Safety
+///
+/// No processor runs under `root`, and no leaf is left that still needs its
+/// memory given back.
+pub unsafe fn release_tables(root: *mut u64) {
+    let free = |physical: u64| {
+        let _ = memory::with(|manager| manager.free_frame(physical));
+    };
+    for (first, entry) in present_entries(root, paging::ENTRIES / 2) {
+        let pdpt = table_pointer(entry_address(entry));
+        for (_, entry) in present_entries(pdpt, paging::ENTRIES) {
+            let directory = table_pointer(entry_address(entry));
+            for (_, entry) in present_entries(directory, paging::ENTRIES) {
+                if entry & paging::LARGE_PAGE == 0 {
+                    free(entry_address(entry));
+                }
+            }
+            free(entry_address(entry));
+        }
+        free(entry_address(read_entry(root, first as usize)));
+    }
+}
+
 /// Pointer to the page directory entry that maps the 2 MiB span of `address`.
 fn directory_entry(address: u64) -> Option<*mut u64> {
     let indices = paging::Indices::of(address);

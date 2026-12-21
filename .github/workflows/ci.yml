@@ -839,7 +839,7 @@ jobs:
             for line in "SMP TLB shootdown OK cpu=1" "SMP TLB lock wait OK cpu=1" \
                 "SMP VM remap OK" "SMP VM first touch 4k OK" \
                 "SMP VM first touch 2m OK" "SMP VM race OK rounds=200" \
-                "SMP VM protect OK" "SMP VM memory OK"; do
+                "SMP VM protect OK" "SMP VM memory OK" "SMP SPACE OK"; do
               grep -qxF "$line" smp-user-boot.log
             done
             # The threads of the program are spread over the processors.

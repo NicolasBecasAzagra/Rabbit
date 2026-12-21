@@ -475,6 +475,18 @@ pub(crate) fn space(id: usize) -> Option<usize> {
     slots.get(id)?.as_ref().map(|thread| thread.space)
 }
 
+/// Make thread `id` run in the space at `space`, whose root is `cr3`. The switch
+/// loads the root the next time the thread is scheduled.
+pub(crate) fn set_space(id: usize, space: usize, cr3: u64) {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    if let Some(Some(thread)) = slots.get_mut(id) {
+        thread.space = space;
+        thread.context.cr3 = cr3;
+    }
+}
+
 pub(crate) fn fs_base(id: usize) -> Option<u64> {
     let _guard = TABLE_LOCK.lock();
     // SAFETY: the scheduler calls this with interrupts disabled and does not
