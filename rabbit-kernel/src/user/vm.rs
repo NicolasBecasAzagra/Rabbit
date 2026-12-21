@@ -182,7 +182,7 @@ enum Backing {
 const BREAK_LIMIT: u64 = 0x0000_0000_1000_0000;
 
 /// One past the last address `mmap` may hand out, 256 GiB.
-const MMAP_LIMIT: u64 = 0x0000_0040_0000_0000;
+pub(super) const MMAP_LIMIT: u64 = 0x0000_0040_0000_0000;
 
 /// `MAP_FIXED`: map exactly at the requested address, replacing what is there.
 pub const MAP_FIXED: u64 = 1 << 4;

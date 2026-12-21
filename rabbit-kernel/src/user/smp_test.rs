@@ -125,7 +125,60 @@ fn separate_spaces_test() -> bool {
         return false;
     }
     crate::kprintln!("SMP SPACE OK");
+    released_spaces_test()
+}
+
+/// A space that holds a loaded program, its stack and what it touched gives
+/// every frame back when it is released, and the second round shows no loss.
+fn released_spaces_test() -> bool {
+    let mut counts = [0u64; 2];
+    for count in &mut counts {
+        let before = free_memory();
+        let Some(space) = super::space::AddressSpace::create() else {
+            return false;
+        };
+        OTHER_SPACE.store(space as *const _ as u64, Ordering::Release);
+        let started = start(loaded);
+        let finished = started && reached(1) && retired();
+        let ran = SEEN[0].load(Ordering::Acquire) == 1;
+        // SAFETY: the partner left the space and retired.
+        unsafe { super::space::release(space) };
+        if !(finished && ran) {
+            crate::kprintln!("SMP SPACE FAILED: load finished={finished} ran={ran}");
+            return false;
+        }
+        *count = before.wrapping_sub(free_memory());
+    }
+    if counts[1] != 0 {
+        crate::kprintln!(
+            "SMP SPACE FAILED: a loaded program kept {} frames",
+            counts[1]
+        );
+        return false;
+    }
+    crate::kprintln!("SMP SPACE RELEASE OK");
     true
+}
+
+/// Load the embedded program into the space, as `execve` does, and touch its
+/// stack and a mapping of its own.
+fn loaded(_name: &'static str) {
+    // SAFETY: set by `released_spaces_test` before the thread starts.
+    let space =
+        unsafe { &*(OTHER_SPACE.load(Ordering::Acquire) as *const super::space::AddressSpace) };
+    space.enter();
+    tlb::enter_user();
+    let arguments: [&[u8]; 1] = [b"x"];
+    let ok = super::exec_into(super::embedded_bytes(), &arguments).is_ok()
+        && map_fixed(ISOLATED, PAGE_SIZE)
+        && {
+            write(ISOLATED, FIRST);
+            read(ISOLATED) == FIRST
+        };
+    tlb::leave_user();
+    super::space::leave();
+    SEEN[0].store(u64::from(ok), Ordering::Release);
+    STEP.store(1, Ordering::Release);
 }
 
 fn separate_spaces_round() -> bool {

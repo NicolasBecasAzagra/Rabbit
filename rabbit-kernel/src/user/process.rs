@@ -36,6 +36,9 @@ struct Slot {
     /// Set when the process started another program: a parent that waits for a
     /// `CLONE_VFORK` child goes on from here.
     released: AtomicBool,
+    /// Address of the space the process made with `execve`, or zero while it
+    /// runs in the one of its parent: the space it gives back when it ends.
+    owned_space: AtomicUsize,
     /// Threads of the process that have not ended.
     threads: AtomicUsize,
     /// Wait status of a zombie, as `wait4` reports it: the exit code shifted
@@ -51,6 +54,7 @@ impl Slot {
             state: AtomicU8::new(FREE),
             parent: AtomicUsize::new(0),
             released: AtomicBool::new(false),
+            owned_space: AtomicUsize::new(0),
             // The first process has its boot thread; the others start with the
             // one `create` counts.
             threads: AtomicUsize::new(1),
@@ -112,6 +116,7 @@ pub fn create() -> Option<usize> {
             slot.status.store(0, Ordering::Release);
             slot.threads.store(1, Ordering::Release);
             slot.released.store(false, Ordering::Release);
+            slot.owned_space.store(0, Ordering::Release);
             slot.parent.store(parent, Ordering::Release);
             return Some(index);
         }
@@ -135,14 +140,16 @@ pub fn thread_started() {
 }
 
 /// A thread of the running process ended with `status`. The last one turns the
-/// process into a zombie, with the status `exit_group` chose if it was called.
-pub fn thread_ended(status: u64) {
+/// process into a zombie, with the status `exit_group` chose if it was called,
+/// and the call says `true`: the process ended, and its own space is to be
+/// given back with [`end_of_process`].
+pub fn thread_ended(status: u64) -> bool {
     let index = current_slot();
     let Some(slot) = TABLE.get(index) else {
-        return;
+        return false;
     };
     if slot.threads.fetch_sub(1, Ordering::AcqRel) != 1 || index == 0 {
-        return;
+        return false;
     }
     let code = match slot.group_exit.load(Ordering::Acquire) {
         0 => status & 0xff,
@@ -150,6 +157,14 @@ pub fn thread_ended(status: u64) {
     };
     slot.status.store(code << 8, Ordering::Release);
     slot.state.store(ZOMBIE, Ordering::Release);
+    true
+}
+
+/// Note the space the running process made, and return the one it made before.
+pub fn set_owned_space(address: usize) -> usize {
+    TABLE
+        .get(current_slot())
+        .map_or(0, |slot| slot.owned_space.swap(address, Ordering::AcqRel))
 }
 
 /// `true` while the process in `slot` has neither ended nor started another
@@ -208,5 +223,18 @@ pub fn reap(pid: i64) -> Reaped {
         Reaped::Running
     } else {
         Reaped::None
+    }
+}
+
+/// The last thread of the running process calls this when it has nothing left
+/// to do in user memory: the space the process made is given back.
+pub fn end_of_process() {
+    let owned = TABLE
+        .get(current_slot())
+        .map_or(0, |slot| slot.owned_space.swap(0, Ordering::AcqRel));
+    if owned != 0 {
+        // SAFETY: the process made the space with `execve`, it had one thread
+        // and that thread is the caller, which is leaving it for good.
+        unsafe { super::space::release(&*(owned as *const super::space::AddressSpace)) };
     }
 }

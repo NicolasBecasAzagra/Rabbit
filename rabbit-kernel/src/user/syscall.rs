@@ -1763,7 +1763,9 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             crate::kprintln!("[user] clone refused: {error:?}");
             match child_slot {
                 Some(slot) => super::process::abandon(slot),
-                None => super::process::thread_ended(0),
+                None => {
+                    super::process::thread_ended(0);
+                }
             }
             // No thread has that identifier, so the word does not keep it.
             if set_parent_tid {
@@ -1803,9 +1805,9 @@ fn copy_user_string(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
 ///
 /// The new program is loaded into an address space of its own, so the old one,
 /// which a child made by `clone` shares with its parent, is left as it was. The
-/// environment is not passed on. Only a process with one thread can do it, and
-/// a program that was started by `execve` leaves its old space behind (its
-/// memory is not given back yet).
+/// environment is not passed on. Only a process with one thread can do it. The
+/// space a process made by an earlier `execve` is given back here, and the one
+/// it has when it ends is given back then.
 fn sys_execve(path: u64, argv: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
@@ -1852,12 +1854,20 @@ fn sys_execve(path: u64, argv: u64) -> i64 {
             }
             load_fs_base(0);
             super::process::release_parent();
+            let before = super::process::set_owned_space(new as *const _ as usize);
+            if before != 0 {
+                // SAFETY: made by an earlier `execve` of this process, which
+                // has one thread (this one) and now runs in the new space.
+                unsafe {
+                    super::space::release(&*(before as *const super::space::AddressSpace));
+                }
+            }
             super::enter_thread(start)
         }
         Err(_) => {
-            // The half built space is not given back: its leaves are not
-            // tracked yet. It is a one time loss on a refused program.
             old.enter();
+            // SAFETY: nobody runs in it and no thread keeps its address.
+            unsafe { super::space::release(new) };
             ENOEXEC
         }
     }
@@ -1921,9 +1931,12 @@ fn sys_exit(status: u64) -> ! {
             // Before the joiner wakes, so the thread it creates next sees this
             // processor as free.
             crate::sched::release_user_thread();
-            super::process::thread_ended(status);
+            let ended = super::process::thread_ended(status);
             if address != 0 && write_user_bytes(address, &0u32.to_le_bytes()) {
                 futex::wake(address, u64::MAX);
+            }
+            if ended {
+                super::process::end_of_process();
             }
             crate::sched::retire_current()
         }
@@ -1957,7 +1970,9 @@ pub(super) fn stop_if_exiting() {
         Some(0) | None => leave(0),
         Some(_) => {
             sched::release_user_thread();
-            super::process::thread_ended(0);
+            if super::process::thread_ended(0) {
+                super::process::end_of_process();
+            }
             sched::retire_current()
         }
     }

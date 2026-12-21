@@ -91,6 +91,11 @@ pub struct Program {
     stack: u64,
 }
 
+/// The embedded user program, for the tests that load it into a space.
+pub(crate) fn embedded_bytes() -> &'static [u8] {
+    EMBEDDED
+}
+
 /// Bytes of the embedded user program.
 pub fn embedded_size() -> usize {
     EMBEDDED.len()
