@@ -36,7 +36,6 @@
 //! needs directory enumeration or links.
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_elf::USER_SPACE_END;
@@ -332,11 +331,6 @@ const TIME_SIZE: usize = 16;
 /// Number of bytes `getrandom` writes per pseudo random draw.
 const RANDOM_CHUNK: usize = 16;
 
-/// Set by the first `exit_group`: [`GROUP_EXITING`] and the status of the
-/// program in the low byte.
-static GROUP_EXIT: AtomicU64 = AtomicU64::new(0);
-/// The bit of [`GROUP_EXIT`] that says the program is exiting.
-const GROUP_EXITING: u64 = 1 << 8;
 /// How long thread 0 waits for the other threads of an exiting program. It is
 /// longer than the longest wait inside a system call, the five seconds of the
 /// network calls.
@@ -533,9 +527,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_CLONE => sys_clone(argument1, argument2, argument3, argument4, argument5),
         SYS_EXIT => sys_exit(argument1),
         SYS_EXIT_GROUP => sys_exit_group(argument1),
-        SYS_GETPID => 1,
+        SYS_GETPID => super::process::current_pid() as i64,
         SYS_GETTID => current_tid(),
-        SYS_GETPPID => 0,
+        SYS_GETPPID => super::process::current_ppid() as i64,
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
         // No links: glibc asks for the name of its executable and goes on.
         SYS_READLINK | SYS_READLINKAT => ENOSYS,
@@ -1774,19 +1768,14 @@ fn sys_exit(status: u64) -> ! {
 /// The other threads stop at their next system call, at the next interrupt that
 /// finds them in ring 3 or in their wait. The first call decides the status.
 fn sys_exit_group(status: u64) -> ! {
-    let _ = GROUP_EXIT.compare_exchange(
-        0,
-        GROUP_EXITING | (status & 0xff),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+    super::process::request_exit(status);
     futex::wake_all();
     sys_exit(status)
 }
 
 /// `true` once a thread of the program called `exit_group`.
 pub(super) fn exit_requested() -> bool {
-    GROUP_EXIT.load(Ordering::Acquire) != 0
+    super::process::group_exit() != 0
 }
 
 /// Stop the calling user thread if the program is exiting.
@@ -1827,7 +1816,7 @@ fn leave(status: u64) -> ! {
         cpu::hlt();
         cpu::disable_interrupts();
     }
-    let status = match GROUP_EXIT.load(Ordering::Acquire) {
+    let status = match super::process::group_exit() {
         0 => status,
         group => group,
     };

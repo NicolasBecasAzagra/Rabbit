@@ -150,6 +150,8 @@ pub struct Thread {
     /// Address of the [`AddressSpace`](crate::user::space::AddressSpace) the thread runs
     /// in, or zero for the initial one.
     space: usize,
+    /// Slot of the process table the thread belongs to.
+    process: usize,
     /// User address the kernel clears and wakes when the thread exits.
     clear_child_tid: u64,
     /// User stack pointer saved by the system call stub when the thread last
@@ -222,6 +224,7 @@ pub(crate) fn install_boot() {
         kernel_stack_top: 0,
         fs_base: 0,
         space: 0,
+        process: 0,
         clear_child_tid: 0,
         user_stack: 0,
         cpu: 0,
@@ -255,6 +258,7 @@ pub(crate) fn install_idle(id: usize, name: &'static str, stack_top: u64) {
         kernel_stack_top: stack_top,
         fs_base: 0,
         space: 0,
+        process: 0,
         clear_child_tid: 0,
         user_stack: 0,
         cpu: id,
@@ -356,6 +360,7 @@ fn spawn_thread(
         kernel_stack_top: top,
         fs_base,
         space: crate::user::space::current_address(),
+        process: crate::user::process::current_slot(),
         clear_child_tid,
         user_stack: 0,
         cpu: 0,
@@ -485,6 +490,14 @@ pub(crate) fn set_space(id: usize, space: usize, cr3: u64) {
         thread.space = space;
         thread.context.cr3 = cr3;
     }
+}
+
+/// Slot of the process table of thread `id`.
+pub(crate) fn process(id: usize) -> Option<usize> {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    slots.get(id)?.as_ref().map(|thread| thread.process)
 }
 
 pub(crate) fn fs_base(id: usize) -> Option<u64> {
