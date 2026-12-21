@@ -969,11 +969,16 @@ fn processes() -> Option<()> {
         println!("PROC FAIL second child={second} got={got} status={status:#x}");
         return None;
     }
-    let third = start_process(SPAWN, child_exec, 0)?;
-    let (got, status) = wait_child(third);
-    if got != third || status != 5 << 8 {
-        println!("PROC FAIL exec child={third} got={got} status={status:#x}");
-        return None;
+    // The boots without an archive have no program to start.
+    if std::fs::File::open("/data/child").is_ok() {
+        let third = start_process(SPAWN, child_exec, 0)?;
+        let (got, status) = wait_child(third);
+        if got != third || status != 5 << 8 {
+            println!("PROC FAIL exec child={third} got={got} status={status:#x}");
+            return None;
+        }
+    } else {
+        println!("EXEC SKIP no archive");
     }
     let (got, _) = wait_child(-1);
     if got != -10 {
