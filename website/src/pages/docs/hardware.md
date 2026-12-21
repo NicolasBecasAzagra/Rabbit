@@ -2,7 +2,7 @@
 title: "The hardware matrix"
 description: "Only what was tested is listed, by what, when and at which commit, with the log of the boot in the repository. A new row needs a log: `bench/matrix/check.py` runs in the CI and fails when a row has no"
 source: "docs/HARDWARE.md"
-order: 7
+order: 9
 layout: ../../layouts/DocLayout.astro
 ---
 Only what was tested is listed, by what, when and at which commit, with the log of the

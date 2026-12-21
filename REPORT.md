@@ -1,7 +1,7 @@
 # Rabbit: a Linux-ABI kernel in Rust, measured against mainline
 
 **Repository**: <https://github.com/NicolasBecasAzagra/Rabbit>
-**Status**: milestones M0 to M4c, M8, M9, M10 to M24, E1, E2, E2b, E3a, E3b, E4, E5 and E6 are implemented and
+**Status**: milestones M0 to M4c, M8, M9, M10 to M25, E1, E2, E2b, E3a, E3b, E4, E5 and E6 are implemented and
 asserted in CI (the list is in the [README](README.md#status); the chapters below cover the measurements up to M15, and the later ones are summarised in [the last chapter before the losses](#results-reading-from-an-nvme-disk)), and the rig has been run under KVM on a bare metal host (M15).
 The measurement below was produced by the rig in this repository, from the raw
 rows in `bench/results/`.
@@ -1085,6 +1085,38 @@ of the initramfs. A real 1.8 GB model (SmolLM2-1.7B, Q8_0) loads from the disk i
 
 What this does not show: a physical drive, a model larger than memory (the disk
 file is read once, not mapped), more than one command in flight.
+
+## Processes, signals and what the policy does to them
+
+Until M25 the kernel ran one program, and the policy was written for one. M25 makes a
+process a thing the kernel can count: a table (`user/process.rs`) with a number, a
+parent, a status and the state `exit_group` sets, and an address space as a value
+(`user/space.rs`) with its own lock and its own page table root, loaded by the context
+switch only when it differs from the one that runs, so a switch between the threads of
+one program costs what it did. `clone` without `CLONE_THREAD` makes a process (and
+`CLONE_VFORK` makes the parent sleep until the child ends or starts a program, which is the
+`posix_spawn` of musl), `wait4` collects it, `execve` loads a static program of the archive
+into a new space, and the memory of a space is given back when its program ends: a kernel
+test loads the embedded program into a space, touches it, releases it and finds that the
+second round keeps no frame. `kill` ends a child that loops in ring 3, and `wait4` reports the signal.
+Handlers run with the `rt_sigframe` of x86-64 Linux, the saved vector registers and a
+return through `iretq` that restores `RCX` and `R11`.
+
+What the policy does: a capability `exec` and a list of paths (wire format version 3). A
+program that is not listed is refused with `EACCES` whether it exists or not, so a program
+learns nothing about the files it may not start, and the compromised-binary table, which
+had `execve` as `unavailable` because the call did not exist, now says `denied`: 15 of 47
+cases are refused by the policy, 21 are calls the kernel does not have. A child shares the
+one policy and cannot install another, so it cannot have more than its parent.
+
+What went wrong on the way, and was fixed: a first signal mask per process, which musl
+left blocked for ever after a thread of the standard library ended (the mask belongs to the
+thread now); a deadlock from reading the mask of the creator inside the lock of the thread
+table; a triple fault when the first space was left for a root that had not been made; and
+a release of a loaded program that kept 205 frames because `munmap` refuses a range of more than
+256 GiB. What is not built: `fork` with copy on write, dynamic linking, a handler for a
+fault, an alternate signal stack, and a test of the frame against mainline Linux.
+Plan and decisions: [docs/PROCESSES.md](docs/PROCESSES.md). All of it ran in QEMU only.
 
 ## Losses
 

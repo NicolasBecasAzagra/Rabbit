@@ -178,6 +178,7 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | M22 | The Model Context Protocol over HTTP, with the rules of the transport, on Rabbit and on Linux | done |
 | M23 | The chat endpoint of OpenAI with a stream, the tokens equal to the runtime's, the `openai` package unchanged but for its base URL | done |
 | M24 | A GUID partition table for the model disk, a model store with checked hashes, the image of a stick that the firmware boots, a hardware matrix (QEMU only) | done |
+| M25 | Processes: a table with `wait4`, `clone` of a process (`CLONE_VFORK`), an address space and a page table root for each program that is given back when it ends, `execve` under a policy that lists the programs, `kill`, and signal handlers with the Linux frame (QEMU) | done |
 
 </details>
 

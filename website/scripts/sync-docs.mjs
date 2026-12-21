@@ -27,7 +27,8 @@ const sources = [
   { slug: 'accelerator', file: 'docs/ACCELERATOR.md', order: 7 },
   { slug: 'api', file: 'docs/API.md', order: 8 },
   { slug: 'hardware', file: 'docs/HARDWARE.md', order: 9 },
-  { slug: 'report', file: 'REPORT.md', order: 10 },
+  { slug: 'processes', file: 'docs/PROCESSES.md', order: 10 },
+  { slug: 'report', file: 'REPORT.md', order: 11 },
 ];
 
 const LAYOUT = '../../layouts/DocLayout.astro';
