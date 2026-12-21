@@ -177,6 +177,26 @@ pub fn check_open<'a>(
     }
 }
 
+/// Ask whether the program may start the program at `path`, and return the path
+/// to start.
+///
+/// Without a policy the path is returned as it is. With one it is the
+/// normalized path the policy listed, and the program that was checked is the
+/// program that is started.
+pub fn check_exec<'a>(
+    path: &'a [u8],
+    normalized: &'a mut [u8; PATH_BUFFER_LEN],
+) -> Result<&'a [u8], i64> {
+    match with_installed(|policy| policy.check_exec_normalized(path, normalized)) {
+        None => Ok(path),
+        Some(Ok(length)) => Ok(&normalized[..length]),
+        Some(Err(reason)) => Err(deny(format_args!(
+            "exec reason={reason:?} path={}",
+            Sanitized(path)
+        ))),
+    }
+}
+
 /// Refuse a path that is too long to be copied, once a policy is installed.
 ///
 /// No path of that length can be under a root, so the answer does not depend

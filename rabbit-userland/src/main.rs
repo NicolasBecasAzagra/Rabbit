@@ -895,8 +895,13 @@ extern "C" fn child_three(_: usize) -> ! {
 
 /// The child of the `execve` test: replace itself with the program of the
 /// archive, told to report its arguments.
-extern "C" fn child_exec(_: usize) -> ! {
-    let path = b"/data/child\0";
+extern "C" fn child_exec(which: usize) -> ! {
+    // The program the policy lists, or one next to it that it does not.
+    let path: &[u8] = if which == 0 {
+        b"/data/child\0"
+    } else {
+        b"/data/other\0"
+    };
     let first = b"x\0";
     let second = b"--exec-child\0";
     let third = b"one\0";
@@ -908,15 +913,17 @@ extern "C" fn child_exec(_: usize) -> ! {
     ];
     // SAFETY: the strings and the vector live for the call, which does not
     // return unless it fails.
-    unsafe {
+    let refused = unsafe {
         syscall(
             SYS_EXECVE,
             [path.as_ptr() as usize, argv.as_ptr() as usize, 0, 0, 0, 0],
         )
     };
+    // The error number is the status, so the parent sees why it failed.
+    let code = refused.unsigned_abs() as usize & 0xff;
     loop {
         // SAFETY: the call takes no pointer.
-        unsafe { syscall(SYS_EXIT, [99, 0, 0, 0, 0, 0]) };
+        unsafe { syscall(SYS_EXIT, [code, 0, 0, 0, 0, 0]) };
     }
 }
 
@@ -977,6 +984,14 @@ fn processes() -> Option<()> {
             println!("PROC FAIL exec child={third} got={got} status={status:#x}");
             return None;
         }
+        // A program the policy does not list is refused, whether it exists or not.
+        let fourth = start_process(SPAWN, child_exec, 1)?;
+        let (got, status) = wait_child(fourth);
+        if got != fourth || status != 13 << 8 {
+            println!("PROC FAIL unlisted child={fourth} got={got} status={status:#x}");
+            return None;
+        }
+        println!("EXEC unlisted refused");
     } else {
         println!("EXEC SKIP no archive");
     }
@@ -1399,10 +1414,12 @@ fn main() {
     let mut granted = Capabilities::EMPTY;
     granted.insert(Capability::FsRead);
     granted.insert(Capability::NetUdp);
+    granted.insert(Capability::Exec);
     let mut policy = Policy::new(granted);
     let mut wire = [0; MAX_ENCODED_LEN];
     let length = policy
         .add_read_root(b"/data")
+        .and_then(|()| policy.add_exec_path(b"/data/child"))
         .and_then(|()| {
             policy.add_endpoint(Endpoint {
                 protocol: Protocol::Udp,
