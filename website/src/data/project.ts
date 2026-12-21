@@ -292,6 +292,15 @@ export const milestones: Milestone[] = [
     verification: 'The runtime against the reference, with the digest of the checkpoint.',
   },
   {
+    id: 'M25',
+    name: 'Processes and signals',
+    delivers:
+      'A table of processes with wait4, clone that makes a process (with CLONE_VFORK, the posix_spawn of musl), an address space and a page table root for each program that is given back when it ends, execve of a static program under a policy that lists the programs that may be started, kill, and signal handlers with the Linux frame. QEMU only. No fork, no dynamic linking, no handler for a fault.',
+    state: 'done',
+    exit: 'A child that loops is ended by kill and wait4 reports the signal; a child that catches a signal runs its handler through the timer and exits with its own status; a program that is not listed is refused with EACCES; a released space keeps no frame.',
+    verification: 'make run-smp-user in CI (lines SMP SPACE RELEASE OK, PROC spawn OK, EXEC unlisted refused, PROC kill OK, SIGNAL handlers OK); docs/PROCESSES.md.',
+  },
+  {
     id: 'M24',
     name: 'A model store and an image to boot',
     delivers:
