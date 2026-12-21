@@ -180,6 +180,45 @@ pub(crate) fn leave() {
     INITIAL.enter();
 }
 
+/// Give back the memory of a space and then the space: every page the program
+/// mapped, loaded or touched, the tables, the root and the value.
+///
+/// The calling thread goes into the space for the unmapping and comes back to
+/// the space it left (or the initial one when that is the space itself).
+///
+/// # Safety
+///
+/// No other thread runs in it and none keeps its address.
+pub(crate) unsafe fn release(space: &'static AddressSpace) {
+    let back = current_address();
+    space.enter();
+    // Every span the page tables map, found first and unmapped after: the walk
+    // must not run while the tables change under it.
+    let mut spans: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    super::paging::for_each_leaf(|address, size, _| match spans.last_mut() {
+        Some((start, length)) if *start + *length == address => *length += size,
+        _ => spans.push((address, size)),
+    });
+    for (start, length) in spans {
+        let mut done = 0;
+        while done < length {
+            let chunk = (length - done).min(super::vm::MMAP_LIMIT);
+            let _ = super::vm::munmap(start + done, chunk);
+            done += chunk;
+        }
+    }
+    let own = space as *const AddressSpace as usize;
+    if back == own || back == 0 {
+        INITIAL.enter();
+    } else {
+        // SAFETY: `back` is the address of a live space, the one the thread
+        // was in before.
+        unsafe { &*(back as *const AddressSpace) }.enter();
+    }
+    // SAFETY: the caller promises nobody runs in it.
+    unsafe { destroy(space) };
+}
+
 /// Give back a space made by [`AddressSpace::create`]: its page table pages and
 /// its root.
 ///
