@@ -803,6 +803,9 @@ jobs:
           # does while the first is in a join or in a loop in ring 3.
           for mode in join main spin; do
             echo "$mode" > "$RUNNER_TEMP/userland-extra/exit"
+            # The program the test of `execve` starts.
+            mkdir -p "$RUNNER_TEMP/userland-extra/data"
+            cp rabbit-userland/rabbit-userland.elf "$RUNNER_TEMP/userland-extra/data/child"
             EXTRA_DIR="$RUNNER_TEMP/userland-extra" \
             sh bench/mkinitramfs.sh "$RUNNER_TEMP/smp-user.cpio" \
               rabbit-userland/rabbit-userland.elf
