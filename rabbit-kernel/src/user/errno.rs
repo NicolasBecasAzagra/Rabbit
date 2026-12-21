@@ -15,6 +15,8 @@ pub const EIO: i64 = -5;
 pub const EBADF: i64 = -9;
 /// Resource temporarily unavailable.
 pub const EAGAIN: i64 = -11;
+/// `EINTR`: the wait ended because the program is exiting.
+pub const EINTR: i64 = -4;
 /// Cannot allocate memory.
 pub const ENOMEM: i64 = -12;
 /// Bad address.
@@ -47,6 +49,8 @@ pub const ENODEV: i64 = -19;
 pub const EMFILE: i64 = -24;
 /// No such process.
 pub const ESRCH: i64 = -3;
+/// `ECHILD`: the caller has no child to wait for.
+pub const ECHILD: i64 = -10;
 /// Socket operation on a non-socket.
 pub const ENOTSOCK: i64 = -88;
 /// Protocol not supported.

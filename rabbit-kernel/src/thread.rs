@@ -492,6 +492,16 @@ pub(crate) fn set_space(id: usize, space: usize, cr3: u64) {
     }
 }
 
+/// Make thread `id` belong to the process in `slot`.
+pub(crate) fn set_process(id: usize, slot: usize) {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    if let Some(Some(thread)) = slots.get_mut(id) {
+        thread.process = slot;
+    }
+}
+
 /// Slot of the process table of thread `id`.
 pub(crate) fn process(id: usize) -> Option<usize> {
     let _guard = TABLE_LOCK.lock();

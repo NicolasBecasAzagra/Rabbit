@@ -68,6 +68,9 @@ const SYS_BIND: i64 = 49;
 const SYS_NEWFSTATAT: i64 = 262;
 const SYS_CLONE: i64 = 56;
 const SYS_EXIT: i64 = 60;
+const SYS_WAIT4: i64 = 61;
+const SYS_GETPID: i64 = 39;
+const SYS_GETPPID: i64 = 110;
 const SYS_SCHED_YIELD: i64 = 24;
 const SYS_NANOSLEEP: i64 = 35;
 const SYS_FUTEX: i64 = 202;
@@ -864,6 +867,88 @@ fn join(done: &AtomicU32) {
     }
 }
 
+/// A child process: it checks who it is and who its parent is, and exits with
+/// 7 if both are right, 9 if not.
+extern "C" fn child_process(parent: usize) -> ! {
+    // SAFETY: the calls take no pointer.
+    let (pid, ppid) = unsafe { (syscall(SYS_GETPID, [0; 6]), syscall(SYS_GETPPID, [0; 6])) };
+    let code = if ppid == parent as i64 && pid != ppid {
+        7
+    } else {
+        9
+    };
+    loop {
+        // SAFETY: the call takes no pointer and ends the thread, and with it
+        // the process.
+        unsafe { syscall(SYS_EXIT, [code, 0, 0, 0, 0, 0]) };
+    }
+}
+
+/// A child that only exits with 3, for a parent that waits without `vfork`.
+extern "C" fn child_three(_: usize) -> ! {
+    loop {
+        // SAFETY: as above.
+        unsafe { syscall(SYS_EXIT, [3, 0, 0, 0, 0, 0]) };
+    }
+}
+
+/// Start a process with `flags` (the exit signal included) on a fresh stack.
+fn start_process(flags: u64, entry: extern "C" fn(usize) -> !, argument: usize) -> Option<i64> {
+    let stack = usize::try_from(map(0, THREAD_STACK, 0)).ok()?;
+    let top = (stack + THREAD_STACK) as u64;
+    // SAFETY: the stack is a fresh mapping that nothing else uses.
+    let child = unsafe { rabbit_clone(flags, top, entry, argument, std::ptr::null_mut()) };
+    (child > 0).then_some(child)
+}
+
+/// `wait4` of one child: its pid and wait status.
+fn wait_child(pid: i64) -> (i64, u32) {
+    let mut status = 0u32;
+    // SAFETY: `status` lives for the call.
+    let got = unsafe {
+        syscall(
+            SYS_WAIT4,
+            [
+                pid as usize,
+                std::ptr::addr_of_mut!(status) as usize,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    (got, status)
+}
+
+/// Processes: a child made with `CLONE_VM | CLONE_VFORK` has its own pid, its
+/// parent is the caller and its status reaches `wait4`; a second child made
+/// without `CLONE_VFORK` is waited for while it runs; with none left `wait4`
+/// says `ECHILD`.
+fn processes() -> Option<()> {
+    const SPAWN: u64 = 0x0000_0100 | 0x0000_4000 | 17;
+    // SAFETY: the call takes no pointer.
+    let me = unsafe { syscall(SYS_GETPID, [0; 6]) };
+    let first = start_process(SPAWN, child_process, me as usize)?;
+    let (got, status) = wait_child(first);
+    if first == me || got != first || status != 7 << 8 {
+        println!("PROC FAIL first child={first} got={got} status={status:#x}");
+        return None;
+    }
+    let second = start_process(0x0000_0100 | 17, child_three, 0)?;
+    let (got, status) = wait_child(-1);
+    if got != second || status != 3 << 8 {
+        println!("PROC FAIL second child={second} got={got} status={status:#x}");
+        return None;
+    }
+    let (got, _) = wait_child(-1);
+    if got != -10 {
+        println!("PROC FAIL wait without children gave {got}");
+        return None;
+    }
+    Some(())
+}
+
 /// What the thread of [`parent_settid`] found in its own word.
 static CHILD_SAW: AtomicU32 = AtomicU32::new(0);
 
@@ -1334,6 +1419,11 @@ fn main() {
         std::process::exit(1);
     }
     println!("SMP USER std-threads OK");
+    if processes().is_none() {
+        println!("PROC FAIL");
+        std::process::exit(1);
+    }
+    println!("PROC spawn OK");
     smp::run();
     if exit_mode == "unmapped" {
         unmap_under_a_call();
