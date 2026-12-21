@@ -127,7 +127,8 @@ exists.
 | P1 | done: `clone` without `CLONE_THREAD` makes a process with its own pid; `wait4` collects it; `CLONE_VFORK` makes the parent sleep until the child ends or starts a program | PR 140 |
 | P2 | done: `execve` of a static program of the archive into a new space; a process gives its memory back when it ends or execs again (the test loads the program into a space, releases it and finds no frame lost) | PRs 141 and 142 |
 | P3 | done for what exists: the policy has a capability `exec` and a list of paths that may be started (wire format version 3); a path that is not listed is refused with `EACCES` whether the file exists or not, and the compromised table says `denied` for it | this branch |
-| P4 | signals: not started | |
+| P4a | done: `kill` ends a child that loops in ring 3 (its threads stop at the next interrupt or system call), `wait4` reports the signal (`WIFSIGNALED`); a process signals itself and its children only, never the first process; the signals that stop a process answer `EINVAL` | this branch |
+| P4b | handlers: not started (`rt_sigaction` with a handler, the frame of the signal, `rt_sigreturn`, the mask) | |
 | P5 to P7 | not started; they wait for what the software of the agent asks for | |
 
 Decisions the code shows, so they are not made twice:
@@ -146,7 +147,7 @@ Decisions the code shows, so they are not made twice:
 
 ## Next
 
-P4, signals: delivery to a process, `rt_sigaction` with a handler, `rt_sigreturn`, the
-mask and `SIGKILL`, so that a parent can stop a child that runs too long (`kill` and
-`wait4`). The frame of a signal is part of the ABI of Linux, so the first step is to read
-the x86-64 `rt_sigframe` and to test a handler against mainline.
+P4b, handlers: `rt_sigaction` that keeps a handler, the delivery of a signal to a thread
+with the `rt_sigframe` of x86-64 on its stack, `rt_sigreturn`, the mask and `SIGKILL` that
+cannot be caught. The frame is part of the ABI of Linux, so the first step is to read it
+and to test a handler against mainline.
