@@ -155,6 +155,7 @@ const SYS_GETPID: u64 = 39;
 /// `exit` system call number.
 const SYS_EXIT: u64 = 60;
 /// `kill` system call number.
+const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 /// `uname` system call number.
 const SYS_UNAME: u64 = 63;
@@ -307,6 +308,11 @@ const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 /// Clear `child_tid` and wake its futex when the child exits.
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 
+/// The parent sleeps until the child ends.
+const CLONE_VFORK: u64 = 0x0000_4000;
+/// The exit signal of a child, the one `wait4` expects with it.
+const SIGCHLD: u64 = 17;
+
 /// A bit Linux ignores, which `pthread_create` of musl sets.
 const CLONE_DETACHED: u64 = 0x0040_0000;
 
@@ -320,7 +326,8 @@ const CLONE_SUPPORTED: u64 = CLONE_VM
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
-    | CLONE_DETACHED;
+    | CLONE_DETACHED
+    | CLONE_VFORK;
 
 /// Number of bytes in each `utsname` field, including the terminating NUL.
 const UTS_FIELD: usize = 65;
@@ -524,6 +531,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETRANDOM => sys_getrandom(argument1, argument2),
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
         SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4),
+        SYS_WAIT4 => sys_wait4(argument1, argument2, argument3),
         SYS_CLONE => sys_clone(argument1, argument2, argument3, argument4, argument5),
         SYS_EXIT => sys_exit(argument1),
         SYS_EXIT_GROUP => sys_exit_group(argument1),
@@ -1618,6 +1626,8 @@ fn user_timeout(address: u64) -> Result<Option<u64>, i64> {
 /// `syscall` return address of the parent with RAX zero, exactly like Linux, and
 /// the parent receives the child thread identifier.
 fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
+    let exit_signal = flags & 0xff;
+    let flags = flags & !0xff;
     if flags & !CLONE_SUPPORTED != 0 {
         crate::kprintln!(
             "syscall unimplemented: {} (clone flags {:#x})",
@@ -1626,7 +1636,15 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
         );
         return EINVAL;
     }
-    if flags & (CLONE_VM | CLONE_THREAD) != (CLONE_VM | CLONE_THREAD) {
+    // A thread joins the process of its creator. Without `CLONE_THREAD` the
+    // child is a process of its own; until `fork` exists it shares the memory
+    // of its parent, as `posix_spawn` asks.
+    let is_thread = flags & CLONE_THREAD != 0;
+    if is_thread {
+        if flags & CLONE_VM == 0 || exit_signal != 0 {
+            return EINVAL;
+        }
+    } else if flags & CLONE_VM == 0 || (exit_signal != 0 && exit_signal != SIGCHLD) {
         return EINVAL;
     }
     if child_stack == 0 || child_stack >= USER_SPACE_END {
@@ -1702,6 +1720,21 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             let _ = write_user_bytes(parent_tid, &(id as u32 + 1).to_le_bytes());
         }
     };
+    let child_slot = if is_thread {
+        super::process::thread_started();
+        None
+    } else {
+        match super::process::create() {
+            Some(slot) => Some(slot),
+            None => return EAGAIN,
+        }
+    };
+    let publish = |id: usize| {
+        if let Some(slot) = child_slot {
+            crate::thread::set_process(id, slot);
+        }
+        publish(id);
+    };
     let spawned = crate::sched::spawn_user(
         "user",
         start,
@@ -1711,16 +1744,58 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
         publish,
     );
     match spawned {
-        Ok(id) => i64::try_from(id + 1).unwrap_or(i64::MAX),
+        Ok(id) => match child_slot {
+            Some(slot) => {
+                if flags & CLONE_VFORK != 0 {
+                    while super::process::is_running(slot) && !exit_requested() {
+                        sleep_nanoseconds(1_000_000);
+                    }
+                }
+                (slot + 1) as i64
+            }
+            None => i64::try_from(id + 1).unwrap_or(i64::MAX),
+        },
         Err(error) => {
             // The reason belongs in the log: a bare EAGAIN sends the reader
             // looking for the problem in the program instead of in the kernel.
             crate::kprintln!("[user] clone refused: {error:?}");
+            match child_slot {
+                Some(slot) => super::process::abandon(slot),
+                None => super::process::thread_ended(0),
+            }
             // No thread has that identifier, so the word does not keep it.
             if set_parent_tid {
                 let _ = write_user_bytes(parent_tid, &0u32.to_le_bytes());
             }
             EAGAIN
+        }
+    }
+}
+
+/// `WNOHANG`: do not wait for a child that has not ended.
+const WNOHANG: u64 = 1;
+
+/// `wait4`: collect the status of a child that ended, and wait for one when
+/// none has.
+fn sys_wait4(pid: u64, status: u64, options: u64) -> i64 {
+    loop {
+        match super::process::reap(pid as i64) {
+            super::process::Reaped::Child(child, wait_status) => {
+                if status != 0 && !write_user_bytes(status, &(wait_status as u32).to_le_bytes()) {
+                    return EFAULT;
+                }
+                return child as i64;
+            }
+            super::process::Reaped::None => return ECHILD,
+            super::process::Reaped::Running => {
+                if options & WNOHANG != 0 {
+                    return 0;
+                }
+                if exit_requested() {
+                    return EINTR;
+                }
+                sleep_nanoseconds(1_000_000);
+            }
         }
     }
 }
@@ -1755,6 +1830,7 @@ fn sys_exit(status: u64) -> ! {
             // Before the joiner wakes, so the thread it creates next sees this
             // processor as free.
             crate::sched::release_user_thread();
+            super::process::thread_ended(status);
             if address != 0 && write_user_bytes(address, &0u32.to_le_bytes()) {
                 futex::wake(address, u64::MAX);
             }
@@ -1790,6 +1866,7 @@ pub(super) fn stop_if_exiting() {
         Some(0) | None => leave(0),
         Some(_) => {
             sched::release_user_thread();
+            super::process::thread_ended(0);
             sched::retire_current()
         }
     }

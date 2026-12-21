@@ -9,7 +9,7 @@
 //! the address space is). There is still only the first process, so nothing a
 //! program can see has changed.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Number of processes the table holds, the first one included.
 pub const MAX_PROCESSES: usize = 32;
@@ -18,11 +18,26 @@ pub const MAX_PROCESSES: usize = 32;
 /// the process in the low byte.
 pub const GROUP_EXITING: u64 = 1 << 8;
 
+/// The slot belongs to nobody.
+const FREE: u8 = 0;
+/// The process has threads that run.
+const RUNNING: u8 = 1;
+/// All its threads ended and its parent has not collected the status.
+const ZOMBIE: u8 = 2;
+
 /// One slot. A pid is the slot index plus one; zero in `parent` means the slot
 /// is free or is the first process.
 struct Slot {
+    /// [`FREE`], [`RUNNING`] or [`ZOMBIE`]. The first slot is never made or
+    /// reaped: it is the program the kernel started.
+    state: AtomicU8,
     /// Pid of the parent, zero for the first process.
     parent: AtomicUsize,
+    /// Threads of the process that have not ended.
+    threads: AtomicUsize,
+    /// Wait status of a zombie, as `wait4` reports it: the exit code shifted
+    /// left by eight bits.
+    status: AtomicU64,
     /// [`GROUP_EXITING`] and the status once the process is exiting, else zero.
     group_exit: AtomicU64,
 }
@@ -30,7 +45,10 @@ struct Slot {
 impl Slot {
     const fn new() -> Self {
         Self {
+            state: AtomicU8::new(FREE),
             parent: AtomicUsize::new(0),
+            threads: AtomicUsize::new(0),
+            status: AtomicU64::new(0),
             group_exit: AtomicU64::new(0),
         }
     }
@@ -72,4 +90,101 @@ pub fn group_exit() -> u64 {
     TABLE
         .get(current_slot())
         .map_or(0, |slot| slot.group_exit.load(Ordering::Acquire))
+}
+
+/// Make a process whose parent is the running one, with one thread to come.
+/// Returns its slot, or `None` when the table is full.
+pub fn create() -> Option<usize> {
+    let parent = current_pid();
+    for (index, slot) in TABLE.iter().enumerate().skip(1) {
+        if slot
+            .state
+            .compare_exchange(FREE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.group_exit.store(0, Ordering::Release);
+            slot.status.store(0, Ordering::Release);
+            slot.threads.store(1, Ordering::Release);
+            slot.parent.store(parent, Ordering::Release);
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Undo [`create`] for a process whose thread could not be made.
+pub fn abandon(slot: usize) {
+    if let Some(slot) = TABLE.get(slot) {
+        slot.parent.store(0, Ordering::Release);
+        slot.state.store(FREE, Ordering::Release);
+    }
+}
+
+/// A thread was added to the running process.
+pub fn thread_started() {
+    if let Some(slot) = TABLE.get(current_slot()) {
+        slot.threads.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// A thread of the running process ended with `status`. The last one turns the
+/// process into a zombie, with the status `exit_group` chose if it was called.
+pub fn thread_ended(status: u64) {
+    let index = current_slot();
+    let Some(slot) = TABLE.get(index) else {
+        return;
+    };
+    if slot.threads.fetch_sub(1, Ordering::AcqRel) != 1 || index == 0 {
+        return;
+    }
+    let code = match slot.group_exit.load(Ordering::Acquire) {
+        0 => status & 0xff,
+        group => group & 0xff,
+    };
+    slot.status.store(code << 8, Ordering::Release);
+    slot.state.store(ZOMBIE, Ordering::Release);
+}
+
+/// `true` while the process in `slot` has not become a zombie.
+pub fn is_running(slot: usize) -> bool {
+    TABLE
+        .get(slot)
+        .is_some_and(|slot| slot.state.load(Ordering::Acquire) == RUNNING)
+}
+
+/// What a `wait4` found among the children of the running process.
+pub enum Reaped {
+    /// A zombie was collected: its pid and its wait status.
+    Child(usize, u64),
+    /// Children exist and none has ended.
+    Running,
+    /// No child matches.
+    None,
+}
+
+/// Collect a zombie child: the one numbered `pid` when it is positive, any
+/// child otherwise.
+pub fn reap(pid: i64) -> Reaped {
+    let me = current_pid();
+    let mut running = false;
+    for (index, slot) in TABLE.iter().enumerate().skip(1) {
+        if slot.parent.load(Ordering::Acquire) != me || (pid > 0 && index + 1 != pid as usize) {
+            continue;
+        }
+        match slot.state.load(Ordering::Acquire) {
+            ZOMBIE => {
+                let status = slot.status.load(Ordering::Acquire);
+                slot.parent.store(0, Ordering::Release);
+                slot.state.store(FREE, Ordering::Release);
+                return Reaped::Child(index + 1, status);
+            }
+            RUNNING => running = true,
+            _ => {}
+        }
+    }
+    if running {
+        Reaped::Running
+    } else {
+        Reaped::None
+    }
 }
