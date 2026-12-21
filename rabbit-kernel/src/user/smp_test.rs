@@ -94,7 +94,85 @@ pub fn run() -> bool {
         return false;
     }
     crate::kprintln!("SMP VM memory OK");
+    separate_spaces_test()
+}
+
+/// An address of the isolation test, in no range of the other tests.
+const ISOLATED: u64 = 0x0000_0050_0000_0000;
+
+/// The space the partner of the isolation test runs in.
+static OTHER_SPACE: AtomicU64 = AtomicU64::new(0);
+
+/// Two spaces map the same address to different memory, each sees only its own
+/// write, and the second one gives all its memory back when it is destroyed.
+fn separate_spaces_test() -> bool {
+    // The first round builds what stays (heap blocks, the table pages of the
+    // initial space); the second one is the one whose memory is counted.
+    if !super::space::use_private_root() {
+        crate::kprintln!("SMP SPACE FAILED: no memory for a root");
+        return false;
+    }
+    let mut counts = [0u64; 2];
+    for count in &mut counts {
+        let before = free_memory();
+        if !separate_spaces_round() {
+            return false;
+        }
+        *count = before.wrapping_sub(free_memory());
+    }
+    if counts[1] != 0 {
+        crate::kprintln!("SMP SPACE FAILED: the round kept {} frames", counts[1]);
+        return false;
+    }
+    crate::kprintln!("SMP SPACE OK");
     true
+}
+
+fn separate_spaces_round() -> bool {
+    let Some(space) = super::space::AddressSpace::create() else {
+        crate::kprintln!("SMP SPACE FAILED: no memory for a space");
+        return false;
+    };
+    OTHER_SPACE.store(space as *const _ as u64, Ordering::Release);
+    let mapped = map_fixed(ISOLATED, PAGE_SIZE);
+    write(ISOLATED, FIRST);
+    let started = mapped && start(isolated);
+    let met = started && reached(1);
+    let mine = read(ISOLATED);
+    STEP.store(2, Ordering::Release);
+    let finished = met && reached(3) && retired();
+    let mine_after = read(ISOLATED);
+    let unmapped = vm::munmap(ISOLATED, PAGE_SIZE).is_ok();
+    let kept = SEEN[0].load(Ordering::Acquire) == 1;
+    if !(finished && unmapped && kept && mine == FIRST && mine_after == FIRST) {
+        crate::kprintln!(
+            "SMP SPACE FAILED: met={met} mine={mine:#x} after={mine_after:#x} unmapped={unmapped}"
+        );
+        return false;
+    }
+    // SAFETY: the partner left the space and retired, and unmapped what it
+    // mapped.
+    unsafe { super::space::destroy(space) };
+    true
+}
+
+/// Run in a space of its own, map the same address as the first one and write
+/// something else there.
+fn isolated(_name: &'static str) {
+    // SAFETY: set by `separate_spaces_round` before the thread starts.
+    let space =
+        unsafe { &*(OTHER_SPACE.load(Ordering::Acquire) as *const super::space::AddressSpace) };
+    space.enter();
+    tlb::enter_user();
+    let fresh = map_fixed(ISOLATED, PAGE_SIZE) && read(ISOLATED) == 0;
+    write(ISOLATED, SECOND);
+    STEP.store(1, Ordering::Release);
+    spin_until(2);
+    let kept = fresh && read(ISOLATED) == SECOND && vm::munmap(ISOLATED, PAGE_SIZE).is_ok();
+    tlb::leave_user();
+    super::space::leave();
+    SEEN[0].store(u64::from(kept), Ordering::Release);
+    STEP.store(3, Ordering::Release);
 }
 
 /// Free frames, with the ones the processors hold in their caches.

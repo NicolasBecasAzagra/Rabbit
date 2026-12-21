@@ -123,6 +123,79 @@ impl AddressSpace {
     }
 }
 
+impl AddressSpace {
+    /// A space with a page table root of its own: the kernel half of the boot
+    /// table and an empty user half. `None` when there is no memory for it.
+    ///
+    /// The value lives on the heap and is never moved, so threads may hold its
+    /// address. [`destroy`] gives it back.
+    pub(crate) fn create() -> Option<&'static AddressSpace> {
+        // A constant, so the block is copied from static memory and the 16 KiB
+        // stack of a thread never holds the tables.
+        #[allow(clippy::declare_interior_mutable_const, clippy::large_const_arrays)]
+        const EMPTY: AddressSpace = AddressSpace::new();
+        let frame = memory::with(|manager| manager.alloc_zeroed_frame()).flatten()?;
+        let root = phys_to_virt(frame) as *mut u64;
+        let boot = INITIAL.root();
+        // SAFETY: `frame` just came out of the allocator and the direct map
+        // translates it; `boot` is the live root, 512 entries long. The upper
+        // half is the kernel's and is complete (the plan fills it at boot); the
+        // lower half stays empty.
+        unsafe {
+            for index in FRAME_SIZE / 16..FRAME_SIZE / 8 {
+                root.add(index).write(boot.add(index).read_volatile());
+            }
+        }
+        let mut space = alloc::boxed::Box::<AddressSpace>::new_uninit();
+        // SAFETY: the constant is copied from static memory into the new block.
+        let space = unsafe {
+            space.as_mut_ptr().write(EMPTY);
+            space.assume_init()
+        };
+        space.root.store(root as u64, Ordering::Release);
+        space.root_physical.store(frame, Ordering::Release);
+        Some(alloc::boxed::Box::leak(space))
+    }
+
+    /// Make the calling thread run in this space from now on.
+    ///
+    /// Interrupts stay off between the three writes, so a switch never sees the
+    /// thread half moved.
+    pub(crate) fn enter(&'static self) {
+        let flags = crate::sync::interrupt_save_disable();
+        if let Some(id) = crate::sched::current_id() {
+            crate::thread::set_space(id, self as *const Self as usize, self.cr3());
+        }
+        crate::percpu::this()
+            .space
+            .store(self as *const Self as usize, Ordering::Release);
+        // SAFETY: the root has the kernel half of the one that is loaded.
+        unsafe { cpu::write_cr3(self.cr3()) };
+        crate::sync::interrupt_restore(flags);
+    }
+}
+
+/// Make the calling thread run in the initial space again.
+pub(crate) fn leave() {
+    INITIAL.enter();
+}
+
+/// Give back a space made by [`AddressSpace::create`]: its page table pages and
+/// its root.
+///
+/// # Safety
+///
+/// No thread runs in it and no thread keeps its address, and every mapping of
+/// it was removed, so no leaf is left holding memory.
+pub(crate) unsafe fn destroy(space: &'static AddressSpace) {
+    let root = space.root();
+    // SAFETY: the caller promises nobody runs under this root.
+    unsafe { super::paging::release_tables(root) };
+    let _ = memory::with(|manager| manager.free_frame(space.cr3()));
+    // SAFETY: made by `create` as a leaked box, and nothing refers to it.
+    drop(unsafe { alloc::boxed::Box::from_raw(space as *const AddressSpace as *mut AddressSpace) });
+}
+
 /// The only address space there is for now.
 static INITIAL: AddressSpace = AddressSpace::new();
 
@@ -141,7 +214,7 @@ pub(crate) fn current_address() -> usize {
     crate::percpu::this().space.load(Ordering::Acquire)
 }
 
-/// Give the current address space a top level page table of its own, a copy of
+/// Give the initial address space a top level page table of its own, a copy of
 /// the one the boot code built, and load it on this processor.
 ///
 /// The copy holds the same entries, so the kernel half is complete and the user
@@ -153,7 +226,7 @@ pub(crate) fn current_address() -> usize {
 /// Returns `false` when there is no frame for the copy, and the space keeps the
 /// boot table.
 pub fn use_private_root() -> bool {
-    let space = current();
+    let space = &INITIAL;
     if space.cr3() != 0 {
         return true;
     }
