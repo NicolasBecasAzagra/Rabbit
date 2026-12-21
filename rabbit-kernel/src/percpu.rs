@@ -115,6 +115,9 @@ pub struct PerCpu {
     queue: UnsafeCell<RunQueue>,
     /// Slice counter of the thread that is running here.
     slice: UnsafeCell<Slice>,
+    /// Address of the address space of the thread that runs here, zero for the
+    /// initial one. Set by the switch, read by `user::space::current`.
+    pub space: AtomicUsize,
 }
 
 // SAFETY: the immutable fields are written once before the processor starts
@@ -183,6 +186,7 @@ impl PerCpu {
             queue_lock: IrqSpinLock::new("run queue"),
             queue: UnsafeCell::new(RunQueue::new()),
             slice: UnsafeCell::new(Slice::new(crate::sched::SLICE_TICKS)),
+            space: AtomicUsize::new(0),
         }
     }
 

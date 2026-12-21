@@ -128,7 +128,17 @@ static INITIAL: AddressSpace = AddressSpace::new();
 
 /// The address space of the program that is running.
 pub fn current() -> &'static AddressSpace {
-    &INITIAL
+    match crate::percpu::this().space.load(Ordering::Acquire) {
+        0 => &INITIAL,
+        // SAFETY: only `current_address` of a live space writes a non zero
+        // value, and a space outlives every thread that runs in it.
+        address => unsafe { &*(address as *const AddressSpace) },
+    }
+}
+
+/// The value a new thread stores to run in the space of its creator.
+pub(crate) fn current_address() -> usize {
+    crate::percpu::this().space.load(Ordering::Acquire)
 }
 
 /// Give the current address space a top level page table of its own, a copy of
