@@ -69,6 +69,7 @@ const SYS_NEWFSTATAT: i64 = 262;
 const SYS_CLONE: i64 = 56;
 const SYS_EXIT: i64 = 60;
 const SYS_WAIT4: i64 = 61;
+const SYS_EXECVE: i64 = 59;
 const SYS_GETPID: i64 = 39;
 const SYS_GETPPID: i64 = 110;
 const SYS_SCHED_YIELD: i64 = 24;
@@ -892,6 +893,33 @@ extern "C" fn child_three(_: usize) -> ! {
     }
 }
 
+/// The child of the `execve` test: replace itself with the program of the
+/// archive, told to report its arguments.
+extern "C" fn child_exec(_: usize) -> ! {
+    let path = b"/data/child\0";
+    let first = b"x\0";
+    let second = b"--exec-child\0";
+    let third = b"one\0";
+    let argv = [
+        first.as_ptr() as usize,
+        second.as_ptr() as usize,
+        third.as_ptr() as usize,
+        0,
+    ];
+    // SAFETY: the strings and the vector live for the call, which does not
+    // return unless it fails.
+    unsafe {
+        syscall(
+            SYS_EXECVE,
+            [path.as_ptr() as usize, argv.as_ptr() as usize, 0, 0, 0, 0],
+        )
+    };
+    loop {
+        // SAFETY: the call takes no pointer.
+        unsafe { syscall(SYS_EXIT, [99, 0, 0, 0, 0, 0]) };
+    }
+}
+
 /// Start a process with `flags` (the exit signal included) on a fresh stack.
 fn start_process(flags: u64, entry: extern "C" fn(usize) -> !, argument: usize) -> Option<i64> {
     let stack = usize::try_from(map(0, THREAD_STACK, 0)).ok()?;
@@ -939,6 +967,12 @@ fn processes() -> Option<()> {
     let (got, status) = wait_child(-1);
     if got != second || status != 3 << 8 {
         println!("PROC FAIL second child={second} got={got} status={status:#x}");
+        return None;
+    }
+    let third = start_process(SPAWN, child_exec, 0)?;
+    let (got, status) = wait_child(third);
+    if got != third || status != 5 << 8 {
+        println!("PROC FAIL exec child={third} got={got} status={status:#x}");
         return None;
     }
     let (got, _) = wait_child(-1);
@@ -1264,6 +1298,13 @@ fn exit_with_threads(mode: &str) -> ! {
 }
 
 fn main() {
+    // The program a test started with `execve`: it says what it was given and
+    // ends with 5.
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    if given.first().map(String::as_str) == Some("--exec-child") {
+        println!("EXEC child ok {}", given[1..].join(" "));
+        std::process::exit(5);
+    }
     println!("Hello from Rabbit userland");
     // Read before the policy, which does not let it be read. A boot without the
     // file exits from a thread while the first one is in a join.

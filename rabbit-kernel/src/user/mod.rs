@@ -110,6 +110,31 @@ pub fn load_program(bytes: &[u8], arguments: &[&[u8]]) -> Result<Program, UserEr
     Ok(Program { image, stack })
 }
 
+/// Load `bytes` into the address space the calling thread runs in and return
+/// the register state that starts it: the entry, the new stack and nothing else.
+pub(crate) fn exec_into(bytes: &[u8], arguments: &[&[u8]]) -> Result<UserStart, UserError> {
+    let program = load_program(bytes, arguments)?;
+    syscall::set_break(program.image.break_address());
+    Ok(UserStart {
+        rip: program.image.entry(),
+        rsp: program.stack,
+        rflags: 0x202,
+        rax: 0,
+        rbx: 0,
+        rbp: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        rdi: 0,
+        rsi: 0,
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        r10: 0,
+    })
+}
+
 /// Entry point of a loaded program, with the load base applied.
 pub fn entry(program: &Program) -> u64 {
     program.image.entry()

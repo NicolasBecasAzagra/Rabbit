@@ -9,7 +9,7 @@
 //! the address space is). There is still only the first process, so nothing a
 //! program can see has changed.
 
-use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Number of processes the table holds, the first one included.
 pub const MAX_PROCESSES: usize = 32;
@@ -33,6 +33,9 @@ struct Slot {
     state: AtomicU8,
     /// Pid of the parent, zero for the first process.
     parent: AtomicUsize,
+    /// Set when the process started another program: a parent that waits for a
+    /// `CLONE_VFORK` child goes on from here.
+    released: AtomicBool,
     /// Threads of the process that have not ended.
     threads: AtomicUsize,
     /// Wait status of a zombie, as `wait4` reports it: the exit code shifted
@@ -47,6 +50,7 @@ impl Slot {
         Self {
             state: AtomicU8::new(FREE),
             parent: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
             threads: AtomicUsize::new(0),
             status: AtomicU64::new(0),
             group_exit: AtomicU64::new(0),
@@ -105,6 +109,7 @@ pub fn create() -> Option<usize> {
             slot.group_exit.store(0, Ordering::Release);
             slot.status.store(0, Ordering::Release);
             slot.threads.store(1, Ordering::Release);
+            slot.released.store(false, Ordering::Release);
             slot.parent.store(parent, Ordering::Release);
             return Some(index);
         }
@@ -145,11 +150,26 @@ pub fn thread_ended(status: u64) {
     slot.state.store(ZOMBIE, Ordering::Release);
 }
 
-/// `true` while the process in `slot` has not become a zombie.
-pub fn is_running(slot: usize) -> bool {
+/// `true` while the process in `slot` has neither ended nor started another
+/// program: what a parent made with `CLONE_VFORK` waits for.
+pub fn holds_parent(slot: usize) -> bool {
+    TABLE.get(slot).is_some_and(|slot| {
+        slot.state.load(Ordering::Acquire) == RUNNING && !slot.released.load(Ordering::Acquire)
+    })
+}
+
+/// The running process started another program: its parent may go on.
+pub fn release_parent() {
+    if let Some(slot) = TABLE.get(current_slot()) {
+        slot.released.store(true, Ordering::Release);
+    }
+}
+
+/// `true` when the running process has exactly one thread.
+pub fn is_single_thread() -> bool {
     TABLE
-        .get(slot)
-        .is_some_and(|slot| slot.state.load(Ordering::Acquire) == RUNNING)
+        .get(current_slot())
+        .is_some_and(|slot| slot.threads.load(Ordering::Acquire) == 1)
 }
 
 /// What a `wait4` found among the children of the running process.

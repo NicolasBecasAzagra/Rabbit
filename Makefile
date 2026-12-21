@@ -851,6 +851,7 @@ SMP_USER_FAULT := SMP USER unmap under a call EFAULT
 run-smp-user: build
 	@rm -rf $(SMP_USER_DIR) && mkdir -p $(SMP_USER_DIR)/extra
 	@head -c 8388608 /dev/urandom > $(SMP_USER_DIR)/extra/large
+	@mkdir -p $(SMP_USER_DIR)/extra/data && cp $(USERLAND_ELF) $(SMP_USER_DIR)/extra/data/child
 	@for mode in join main spin unmapped; do \
 		echo "$$mode" > $(SMP_USER_DIR)/extra/exit; \
 		TMPDIR=$(SMP_USER_DIR) EXTRA_DIR=$(SMP_USER_DIR)/extra \

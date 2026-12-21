@@ -9,6 +9,10 @@
 pub const EPERM: i64 = -1;
 /// No such file or directory.
 pub const ENOENT: i64 = -2;
+/// `E2BIG`: an argument is longer than the kernel passes on.
+pub const E2BIG: i64 = -7;
+/// `ENOEXEC`: the file is not a program the loader can run.
+pub const ENOEXEC: i64 = -8;
 /// Input/output error: the disk failed.
 pub const EIO: i64 = -5;
 /// Bad file descriptor.
