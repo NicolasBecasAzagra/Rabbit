@@ -119,6 +119,34 @@ It is tried first with a second PML4 that is a copy of the first and a program t
 under it, so that every test that exists still has to pass before a real second program
 exists.
 
+## What is built (2026-12-21)
+
+| step | state | where |
+|---|---|---|
+| P0 | done: an `AddressSpace` value with its own lock and its own root (`user/space.rs`), the root loaded by the context switch, the space of the running thread read from the processor block, a second space made and given back whole, and a table of processes (`user/process.rs`) | PRs 136 to 139 |
+| P1 | done: `clone` without `CLONE_THREAD` makes a process with its own pid; `wait4` collects it; `CLONE_VFORK` makes the parent sleep until the child ends or starts a program | PR 140 |
+| P2 | done: `execve` of a static program of the archive into a new space; a process gives its memory back when it ends or execs again (the test loads the program into a space, releases it and finds no frame lost) | PRs 141 and 142 |
+| P3 | done for what exists: the policy has a capability `exec` and a list of paths that may be started (wire format version 3); a path that is not listed is refused with `EACCES` whether the file exists or not, and the compromised table says `denied` for it | this branch |
+| P4 | signals: not started | |
+| P5 to P7 | not started; they wait for what the software of the agent asks for | |
+
+Decisions the code shows, so they are not made twice:
+
+* **The digest of the plan is not needed yet.** The list holds paths and not digests
+  because `execve` reads only the archive, which is read only: a file the program wrote
+  (in the store of `ramfs.rs`) can never be started, so a path names one set of bytes. The
+  day `execve` reads writable files, the list needs the digest too.
+* **A child cannot have more than its parent** because the policy is the kernel's and is
+  installed once: a second install answers `EPERM`, and a child shares the table of
+  descriptors and the policy with its parent. Narrowing for a child alone would need a
+  policy for each process, which no test asks for yet.
+* **`execve` needs a process with one thread** (`EAGAIN` otherwise), and passes no
+  environment.
+* The first process gives nothing back when it ends: the kernel stops there.
+
 ## Next
 
-P0 as the four steps above, starting with the first, which changes no behaviour.
+P4, signals: delivery to a process, `rt_sigaction` with a handler, `rt_sigreturn`, the
+mask and `SIGKILL`, so that a parent can stop a child that runs too long (`kill` and
+`wait4`). The frame of a signal is part of the ABI of Linux, so the first step is to read
+the x86-64 `rt_sigframe` and to test a handler against mainline.

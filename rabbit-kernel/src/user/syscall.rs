@@ -1811,9 +1811,18 @@ fn copy_user_string(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
 fn sys_execve(path: u64, argv: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    let path = match checked_path(path, false, &mut copy, &mut normalized) {
-        Ok(path) => path,
-        Err(error) => return error,
+    let path = match copy_user_path(path, &mut copy) {
+        UserPath::Unreadable => return EFAULT,
+        UserPath::TooLong => {
+            if let Err(error) = policy::check_long_path() {
+                return error;
+            }
+            return ENOENT;
+        }
+        UserPath::Copied(length) => match policy::check_exec(&copy[..length], &mut normalized) {
+            Ok(path) => path,
+            Err(error) => return error,
+        },
     };
     let bytes = match super::initramfs::resolve(path) {
         Ok(Some(entry)) if entry.mode() & 0o170_000 == 0o100_000 => entry.data(),
