@@ -394,6 +394,15 @@ unsafe extern "C" fn _start(
     // interrupt controller too. A machine without one boots as before.
     nvme::init();
 
+    // A device that no driver has claimed gets nothing from the IOMMU: the entries still left as
+    // pass-through become blocked ones. The network card below attaches from that state.
+    if iommu::enabled() {
+        match iommu::deny_unattached() {
+            Ok(count) => kprintln!("IOMMU default deny devices={}", count),
+            Err(reason) => kprintln!("[iommu] default deny failed: {}", reason),
+        }
+    }
+
     // Take the network card when the machine carries one. The legacy window
     // is polled, so this stays before the interrupt controller is programmed
     // too; a card that does not answer leaves the rest of the boot alone.

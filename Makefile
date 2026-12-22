@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-iommu run-nvme-iommu run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
+.PHONY: all build uefi run run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -893,6 +893,20 @@ IOMMU_DEVICE = -device amd-iommu$(shell $(QEMU) -device amd-iommu,help 2>&1 | gr
 
 # The NVMe boot with the IOMMU limiting the controller (issue 34, G3): the disk is read through the
 # memory it was given, and a read into a page it was not given must be refused and logged.
+print-iommu-device:
+	@echo "$(IOMMU_DEVICE)"
+
+# The gate of the capability to listen again, with the IOMMU limiting the network card too (issue
+# 34, G4): a client of the host still gets its line back, and the log shows the card attached
+# after the default turned to deny.
+run-listen-iommu: export QEMU_EXTRA = $(IOMMU_DEVICE)
+run-listen-iommu: run-listen
+	@grep -q "^IOMMU default deny devices=" $(LISTEN_DIR)/serial.log || \
+		{ echo "the default did not turn to deny"; exit 1; }
+	@grep -q "^\[virtio\] rx queue=0 buffers=" $(LISTEN_DIR)/serial.log || \
+		{ echo "the card did not come up behind the IOMMU"; exit 1; }
+	@echo "IOMMU network OK: the card works behind a domain of its own"
+
 run-nvme-iommu: NVME_EXTRA = $(IOMMU_DEVICE)
 run-nvme-iommu: run-nvme
 	@grep -q "^IOMMU fault OK device=00:03.0" $(NVME_DIR)/serial.log || \

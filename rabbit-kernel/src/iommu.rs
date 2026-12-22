@@ -14,9 +14,10 @@
 //!
 //! ## Not done here
 //!
-//! - A device is limited only when a driver asks for it: [`attach`] gives it a domain whose page
-//!   table maps nothing, and [`map`] adds the memory the driver hands it. Every other device keeps
-//!   the pass-through entry until its driver does the same.
+//! - A driver limits its device with [`attach`], which gives it a domain whose page table maps
+//!   nothing, and [`map`] and [`unmap`], which add and take away the memory the driver hands it.
+//!   After the drivers of the kernel have attached, [`deny_unattached`] turns every other entry
+//!   into a blocked one, so a device nobody claimed cannot read or write anything.
 //! - The unity map ranges (`IVMD`) of the IVRS table are not read. They matter once an entry stops
 //!   being pass-through, because the firmware of a real board uses them for the memory a device
 //!   keeps using after boot.
@@ -91,6 +92,8 @@ const BASE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const DTE_PASS_THROUGH: u64 = 1 | (1 << 1) | (1 << 61) | (1 << 62);
 /// Domain identifier of the pass-through domain; zero is not used.
 const DOMAIN_PASS_THROUGH: u64 = 1;
+/// Domain identifier of the blocked entries, which all share one page table with nothing in it.
+const DOMAIN_BLOCKED: u64 = 2;
 
 /// Command types (bits 31:28 of the second word) and the completion wait store flag.
 const COMMAND_COMPLETION_WAIT: u32 = 0x01;
@@ -289,7 +292,9 @@ pub fn attach(device: u16) -> Result<(), &'static str> {
     let entry = state.entry(device);
     // SAFETY: `entry` is inside the device table block, which the kernel owns.
     let first = unsafe { entry.read_volatile() };
-    if (first >> 9) & 7 == PAGE_TABLE_MODE {
+    // SAFETY: as above.
+    let domain_of = unsafe { entry.add(1).read_volatile() } & 0xffff;
+    if (first >> 9) & 7 == PAGE_TABLE_MODE && domain_of != DOMAIN_BLOCKED {
         return Ok(());
     }
     let root = alloc(0)?;
@@ -314,8 +319,11 @@ pub fn map(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
     // SAFETY: `LOCK` is held.
     let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
     // SAFETY: the entry is inside the device table block.
-    let first = unsafe { state.entry(device).read_volatile() };
-    if (first >> 9) & 7 != PAGE_TABLE_MODE || first & 2 == 0 {
+    let (first, domain_of) = unsafe {
+        let entry = state.entry(device);
+        (entry.read_volatile(), entry.add(1).read_volatile() & 0xffff)
+    };
+    if (first >> 9) & 7 != PAGE_TABLE_MODE || first & 2 == 0 || domain_of == DOMAIN_BLOCKED {
         return Err("the device has no domain");
     }
     let root = first & PTE_ADDRESS;
@@ -359,6 +367,75 @@ pub fn map(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
         page += 4096;
     }
     state.flush_all()
+}
+
+/// Take `bytes` bytes from `phys` away from `device`: the pages stop being reachable for it.
+pub fn unmap(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
+    // SAFETY: the entry is inside the device table block.
+    let (first, domain_of) = unsafe {
+        let entry = state.entry(device);
+        (entry.read_volatile(), entry.add(1).read_volatile() & 0xffff)
+    };
+    if (first >> 9) & 7 != PAGE_TABLE_MODE || first & 2 == 0 || domain_of == DOMAIN_BLOCKED {
+        return Err("the device has no domain");
+    }
+    let root = first & PTE_ADDRESS;
+    let start = phys & !0xfff;
+    let end = (phys + bytes as u64).div_ceil(4096) * 4096;
+    let mut page = start;
+    while page < end {
+        let mut table = root;
+        for level in [3u64, 2, 1] {
+            let index = (page >> (12 + 9 * (level - 1))) & 0x1ff;
+            // SAFETY: `table` is a page of this domain, `index` is below 512.
+            let slot = unsafe { (phys_to_virt(table) as *mut u64).add(index as usize) };
+            // SAFETY: as above.
+            let entry = unsafe { slot.read_volatile() };
+            if entry & PTE_PRESENT == 0 {
+                break;
+            }
+            if level == 1 {
+                // SAFETY: as above.
+                unsafe { slot.write_volatile(0) };
+            } else {
+                table = entry & PTE_ADDRESS;
+            }
+        }
+        page += 4096;
+    }
+    state.flush_all()
+}
+
+/// Turn every entry that is still pass-through into a blocked one: valid, with a page table of
+/// three levels that all share one empty top table, so a device that no driver attached reaches
+/// nothing. Call it after the drivers of the kernel have attached their devices.
+///
+/// On a real board the firmware may keep a device working through memory the IVRS table lists as a
+/// unity map (`IVMD`); this kernel does not read those yet, so the call is the place to honour
+/// them before it is used on one.
+pub fn deny_unattached() -> Result<usize, &'static str> {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
+    let empty = alloc(0)?;
+    let blocked = 1 | (1 << 1) | (PAGE_TABLE_MODE << 9) | (empty & PTE_ADDRESS) | PTE_READ_WRITE;
+    let mut changed = 0;
+    for device in 0..=u16::MAX {
+        let entry = state.entry(device);
+        // SAFETY: the entry is inside the device table block.
+        unsafe {
+            if (entry.read_volatile() >> 9) & 7 == 0 {
+                entry.add(1).write_volatile(DOMAIN_BLOCKED);
+                entry.write_volatile(blocked);
+                changed += 1;
+            }
+        }
+    }
+    state.flush_all()?;
+    Ok(changed)
 }
 
 /// One entry of the event log.
@@ -470,7 +547,7 @@ fn enable(found: &Found) -> Result<(), &'static str> {
         semaphore,
         token: 0x5261_6262_6974_0000,
         events,
-        next_domain: 2,
+        next_domain: 3,
     };
     state.flush_all()?;
 

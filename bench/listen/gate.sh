@@ -28,6 +28,7 @@ qemu-system-x86_64 -M q35 -cpu Skylake-Client -m 512M \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$hostport-:8080" \
     -display none -monitor none -no-reboot \
     -serial "file:$log" \
+    ${QEMU_EXTRA:-} \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 &
 qemu=$!
 trap 'kill $qemu 2>/dev/null || true' EXIT
