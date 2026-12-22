@@ -918,7 +918,7 @@ run-device: build
 	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
 	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
 		-append "-- --device-test $(DEVICE_ID)" \
-		-device edu,addr=5 $(IOMMU_DEVICE) \
+		-device edu,addr=5,dma_mask=0xffffffff $(IOMMU_DEVICE) \
 		-display none -monitor none -no-reboot \
 		-serial file:$(DEVICE_DIR)/serial.log \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \

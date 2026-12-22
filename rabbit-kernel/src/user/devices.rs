@@ -15,7 +15,11 @@
 //!   board is not assumed, and a region the firmware placed is kept.
 //! - It turns on memory decoding and bus mastering.
 //! - It gives the device a domain of the IOMMU that maps nothing, so the device reaches no memory
-//!   until a later call maps some for it.
+//!   until the program asks for some: [`OP_DMA_ALLOC`] takes pinned, contiguous memory, maps it for
+//!   that device and no other, and answers the address the device must use (the same as the
+//!   physical one: the IOMMU maps one to one for now). The program copies to and from it with
+//!   [`OP_DMA_WRITE`] and [`OP_DMA_READ`], and [`OP_FAULTS`] says how many accesses of the device
+//!   the IOMMU refused.
 //! - It maps the region uncached in the direct map. The program never sees an address: it passes a
 //!   register number and an offset, and the kernel checks both. This costs a system call per
 //!   access, which is fine for the setup of a device; a mapping of the region into the program is
@@ -26,20 +30,20 @@
 //! - Regions larger than 64 MiB, or that need an address above the 4 GiB the placement window
 //!   covers, when the firmware did not place them. A graphics card places its large regions
 //!   through the firmware, and the mapping of the kernel stops at what the direct map covers.
-//! - Interrupts, DMA memory, and any width but 32 bits.
+//! - Interrupts, and any width but 32 bits.
 //! - More than [`MAX_OPEN`] devices open at once, shared across the programs.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use rabbit_mm::DIRECT_MAP_SPAN;
+use rabbit_mm::{phys_to_virt, DIRECT_MAP_SPAN, FRAME_SIZE};
 
 use crate::iommu;
 use crate::memory;
 use crate::pci::{read_register, write_register};
 use crate::sync::IrqSpinLock;
 
-use super::errno::{EACCES, EBADF, EINVAL, ENODEV, ENOMEM, ENOSPC};
+use super::errno::{EACCES, EBADF, EFAULT, EINVAL, ENODEV, ENOMEM, ENOSPC};
 
 /// Operations of the call.
 const OP_OPEN: u64 = 1;
@@ -47,6 +51,16 @@ const OP_BAR_SIZE: u64 = 2;
 const OP_READ32: u64 = 3;
 const OP_WRITE32: u64 = 4;
 const OP_CLOSE: u64 = 5;
+const OP_DMA_ALLOC: u64 = 6;
+const OP_DMA_ADDR: u64 = 7;
+const OP_DMA_WRITE: u64 = 8;
+const OP_DMA_READ: u64 = 9;
+const OP_DMA_FREE: u64 = 10;
+const OP_FAULTS: u64 = 11;
+
+/// Buffers one open device can hold, and the largest one (1 MiB, so an order of at most 8).
+const MAX_BUFFERS: usize = 8;
+const MAX_BUFFER: u64 = 1 << 20;
 
 /// Devices open at once.
 pub const MAX_OPEN: usize = 4;
@@ -83,6 +97,14 @@ struct Region {
     size: u64,
 }
 
+/// Memory the device may reach: a block of `1 << order` pages.
+#[derive(Clone, Copy)]
+struct Buffer {
+    physical: u64,
+    order: u8,
+    bytes: u64,
+}
+
 /// A device a program has open.
 #[derive(Clone, Copy)]
 struct Open {
@@ -91,6 +113,9 @@ struct Open {
     /// Process that opened it.
     owner: usize,
     regions: [Option<Region>; BARS],
+    buffers: [Option<Buffer>; MAX_BUFFERS],
+    /// I/O page faults of this device the kernel has taken from the log.
+    faults: u64,
 }
 
 struct Table(UnsafeCell<[Option<Open>; MAX_OPEN]>);
@@ -102,13 +127,19 @@ static TABLE: Table = Table(UnsafeCell::new([None; MAX_OPEN]));
 static LOCK: IrqSpinLock = IrqSpinLock::new("devices");
 
 /// The call itself: `op` and up to four arguments.
-pub fn call(op: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+pub fn call(op: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
     match op {
         OP_OPEN => open(a),
         OP_BAR_SIZE => bar_size(a, b),
         OP_READ32 => read32(a, b, c),
         OP_WRITE32 => write32(a, b, c, d),
         OP_CLOSE => close(a),
+        OP_DMA_ALLOC => dma_alloc(a, b),
+        OP_DMA_ADDR => buffer_of(a, b).map_or_else(|error| error, |buffer| buffer.physical as i64),
+        OP_DMA_WRITE => dma_copy(a, b, c, d, e, true),
+        OP_DMA_READ => dma_copy(a, b, c, d, e, false),
+        OP_DMA_FREE => dma_free(a, b),
+        OP_FAULTS => faults(a),
         _ => EINVAL,
     }
 }
@@ -283,7 +314,13 @@ fn open(id: u64) -> i64 {
             );
         }
     }
-    table[slot] = Some(Open { id, owner, regions });
+    table[slot] = Some(Open {
+        id,
+        owner,
+        regions,
+        buffers: [None; MAX_BUFFERS],
+        faults: 0,
+    });
     slot as i64
 }
 
@@ -351,8 +388,10 @@ fn close(handle: u64) -> i64 {
     match table.get_mut(slot) {
         Some(entry) if entry.is_some_and(|open| open.owner == owner) => {
             // The device keeps its domain, which maps nothing it was given, and the decode stays
-            // on: closing is not a reset.
-            *entry = None;
+            // on: closing is not a reset. What it could reach is taken away and returned.
+            if let Some(open) = entry.take() {
+                free_buffers(&open);
+            }
             0
         }
         _ => EBADF,
@@ -366,7 +405,156 @@ pub fn release_all(owner: usize) {
     let table = unsafe { &mut *TABLE.0.get() };
     for entry in table.iter_mut() {
         if entry.is_some_and(|open| open.owner == owner) {
-            *entry = None;
+            if let Some(open) = entry.take() {
+                free_buffers(&open);
+            }
         }
+    }
+}
+
+/// Take every buffer of `open` away from the device and give the memory back.
+fn free_buffers(open: &Open) {
+    for buffer in open.buffers.iter().flatten() {
+        let _ = iommu::unmap(open.id, buffer.physical, FRAME_SIZE << buffer.order);
+        let _ = memory::with(|manager| manager.free_block(buffer.physical, buffer.order));
+    }
+}
+
+/// The buffer `index` of the device `handle`, when the calling process opened it.
+fn buffer_of(handle: u64, index: u64) -> Result<Buffer, i64> {
+    let slot = usize::try_from(handle).map_err(|_| EBADF)?;
+    let index = usize::try_from(index).map_err(|_| EINVAL)?;
+    let owner = super::process::current_pid();
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let table = unsafe { &*TABLE.0.get() };
+    let open = table.get(slot).copied().flatten().ok_or(EBADF)?;
+    if open.owner != owner {
+        return Err(EBADF);
+    }
+    open.buffers.get(index).copied().flatten().ok_or(EINVAL)
+}
+
+/// Take `bytes` bytes of pinned memory and map it for the device, and nothing else.
+fn dma_alloc(handle: u64, bytes: u64) -> i64 {
+    if bytes == 0 || bytes > MAX_BUFFER {
+        return EINVAL;
+    }
+    let Ok(slot) = usize::try_from(handle) else {
+        return EBADF;
+    };
+    let owner = super::process::current_pid();
+    let pages = bytes.div_ceil(FRAME_SIZE as u64).next_power_of_two();
+    let order = pages.trailing_zeros() as u8;
+
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let table = unsafe { &mut *TABLE.0.get() };
+    let Some(Some(open)) = table.get_mut(slot) else {
+        return EBADF;
+    };
+    if open.owner != owner {
+        return EBADF;
+    }
+    let Some(index) = open.buffers.iter().position(Option::is_none) else {
+        return ENOSPC;
+    };
+    let Some(physical) = memory::with(|manager| manager.alloc_zeroed_block(order)).flatten() else {
+        return ENOMEM;
+    };
+    if iommu::enabled() && iommu::map(open.id, physical, FRAME_SIZE << order).is_err() {
+        let _ = memory::with(|manager| manager.free_block(physical, order));
+        return ENOMEM;
+    }
+    open.buffers[index] = Some(Buffer {
+        physical,
+        order,
+        bytes,
+    });
+    index as i64
+}
+
+/// Copy between the program and a buffer of the device, `into` the buffer or out of it.
+fn dma_copy(handle: u64, index: u64, offset: u64, address: u64, length: u64, into: bool) -> i64 {
+    let buffer = match buffer_of(handle, index) {
+        Ok(buffer) => buffer,
+        Err(error) => return error,
+    };
+    if offset
+        .checked_add(length)
+        .is_none_or(|end| end > buffer.bytes)
+        || length == 0
+    {
+        return EINVAL;
+    }
+    let Some(length) = super::syscall::user_range_faulted(address, length) else {
+        return EFAULT;
+    };
+    // SAFETY: the range is inside a block this module allocated and keeps until the buffer is
+    // freed, which only the process that owns it can do, and the direct map translates it.
+    let kernel = unsafe {
+        core::slice::from_raw_parts_mut((phys_to_virt(buffer.physical) + offset) as *mut u8, length)
+    };
+    let done = if into {
+        super::syscall::copy_in(address, kernel)
+    } else {
+        super::syscall::copy_out(address, kernel)
+    };
+    if done {
+        length as i64
+    } else {
+        EFAULT
+    }
+}
+
+fn dma_free(handle: u64, index: u64) -> i64 {
+    let (Ok(slot), Ok(index)) = (usize::try_from(handle), usize::try_from(index)) else {
+        return EBADF;
+    };
+    let owner = super::process::current_pid();
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let table = unsafe { &mut *TABLE.0.get() };
+    let Some(Some(open)) = table.get_mut(slot) else {
+        return EBADF;
+    };
+    if open.owner != owner {
+        return EBADF;
+    }
+    let Some(buffer) = open.buffers.get_mut(index).and_then(Option::take) else {
+        return EINVAL;
+    };
+    let _ = iommu::unmap(open.id, buffer.physical, FRAME_SIZE << buffer.order);
+    let _ = memory::with(|manager| manager.free_block(buffer.physical, buffer.order));
+    0
+}
+
+/// How many accesses of this device the IOMMU has refused since it was opened.
+///
+/// The kernel takes the entries of the event log into the count of the device they name, so one
+/// program does not see another's. An entry of a device nobody has open is dropped.
+fn faults(handle: u64) -> i64 {
+    let Ok(slot) = usize::try_from(handle) else {
+        return EBADF;
+    };
+    let owner = super::process::current_pid();
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let table = unsafe { &mut *TABLE.0.get() };
+    while let Some(event) = iommu::take_event() {
+        if event.kind != iommu::EVENT_IO_PAGE_FAULT {
+            continue;
+        }
+        if let Some(open) = table
+            .iter_mut()
+            .flatten()
+            .find(|open| open.id == event.device)
+        {
+            open.faults += 1;
+        }
+    }
+    match table.get(slot) {
+        Some(Some(open)) if open.owner == owner => open.faults as i64,
+        _ => EBADF,
     }
 }

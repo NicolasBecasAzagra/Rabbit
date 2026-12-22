@@ -618,6 +618,11 @@ jobs:
           grep -qF "POLICY deny device reason=DeviceNotListed id=0030" device.log
           grep -qF "DEVICE edu id=0x010000ed" device.log
           grep -qF "DEVICE factorial 10!=3628800" device.log
+          # DMA: the program gets memory the IOMMU maps for this device only, the DMA engine of
+          # `edu` copies a pattern in and out, and a copy from memory that was never mapped is
+          # refused and counted.
+          grep -qF "DEVICE dma roundtrip OK bytes=4096" device.log
+          grep -qE "^DEVICE dma unmapped refused faults=[1-9][0-9]*" device.log
           grep -qxF "DEVICE OK" device.log
 
       - name: Find the IOMMU of AMD
