@@ -14,22 +14,28 @@
 //!
 //! ## Not done here
 //!
-//! - No page tables: a device cannot be limited yet.
+//! - A device is limited only when a driver asks for it: [`attach`] gives it a domain whose page
+//!   table maps nothing, and [`map`] adds the memory the driver hands it. Every other device keeps
+//!   the pass-through entry until its driver does the same.
 //! - The unity map ranges (`IVMD`) of the IVRS table are not read. They matter once an entry stops
 //!   being pass-through, because the firmware of a real board uses them for the memory a device
 //!   keeps using after boot.
 //! - Interrupt remapping, the I/O page fault log and the peripheral page request log.
-//! - The event log is allocated and enabled but its entries are not decoded yet.
+//! - Only the I/O page fault entry of the event log is looked at ([`take_event`]); the others are
+//!   returned raw.
 //!
 //! The register offsets are the ones of the AMD I/O Virtualization Technology (IOMMU)
 //! specification, section "MMIO registers": the device table base at `0x00`, the command
 //! buffer base at `0x08`, the event log base at `0x10`, the control register at `0x18`, the
 //! extended feature register at `0x30` and the status register at `0x2020`.
 
+use core::cell::UnsafeCell;
+
 use rabbit_mm::phys_to_virt;
 
 use crate::acpi;
 use crate::memory;
+use crate::sync::IrqSpinLock;
 
 /// Device table base address register.
 const REG_DEVICE_TABLE: u64 = 0x00;
@@ -88,6 +94,7 @@ const DOMAIN_PASS_THROUGH: u64 = 1;
 
 /// Command types (bits 31:28 of the second word) and the completion wait store flag.
 const COMMAND_COMPLETION_WAIT: u32 = 0x01;
+const COMMAND_INVALIDATE_DEVICE: u32 = 0x02;
 const COMMAND_INVALIDATE_ALL: u32 = 0x08;
 const COMPLETION_STORE: u32 = 1;
 
@@ -172,18 +179,231 @@ fn alloc(order: u8) -> Result<u64, &'static str> {
         .ok_or("out of memory")
 }
 
-/// Append one command to the buffer and tell the unit.
-fn submit(base: u64, buffer: u64, tail: &mut u64, words: [u32; 4]) {
-    // SAFETY: `buffer` is the zeroed block this module allocated for the command buffer; `tail`
-    // is a multiple of 16 below its 8 KiB length.
-    unsafe {
-        let slot = (phys_to_virt(buffer) + *tail) as *mut u32;
-        for (index, word) in words.iter().enumerate() {
-            slot.add(index).write_volatile(*word);
+/// What the kernel keeps of the unit it turned on.
+struct State {
+    /// Physical address of the registers.
+    base: u64,
+    /// Physical address of the device table.
+    table: u64,
+    /// Physical address of the command buffer, and the next byte offset to write.
+    commands: u64,
+    tail: u64,
+    /// Physical address of the word the unit writes when a completion wait finishes, and the last
+    /// value it was asked to write.
+    semaphore: u64,
+    token: u64,
+    /// Physical address of the event log, and the next byte offset to read.
+    events: u64,
+    /// Domain identifier the next [`attach`] hands out.
+    next_domain: u16,
+}
+
+struct Cell(UnsafeCell<Option<State>>);
+
+// SAFETY: written once while the boot is single threaded and afterwards only reached with `LOCK`.
+unsafe impl Sync for Cell {}
+
+static STATE: Cell = Cell(UnsafeCell::new(None));
+static LOCK: IrqSpinLock = IrqSpinLock::new("iommu");
+
+impl State {
+    /// Append one command to the buffer and tell the unit.
+    fn submit(&mut self, words: [u32; 4]) {
+        // SAFETY: `commands` is the zeroed block this module allocated for the command buffer;
+        // `tail` is a multiple of 16 below its 8 KiB length.
+        unsafe {
+            let slot = (phys_to_virt(self.commands) + self.tail) as *mut u32;
+            for (index, word) in words.iter().enumerate() {
+                slot.add(index).write_volatile(*word);
+            }
         }
+        self.tail = (self.tail + 16) % QUEUE_BYTES;
+        write64(self.base, REG_COMMAND_TAIL, self.tail);
     }
-    *tail = (*tail + 16) % QUEUE_BYTES;
-    write64(base, REG_COMMAND_TAIL, *tail);
+
+    /// Drop everything the unit cached and wait until it says it is done: the completion wait
+    /// writes a value to the semaphore word when every command before it has finished.
+    fn flush_all(&mut self) -> Result<(), &'static str> {
+        self.submit([0, COMMAND_INVALIDATE_ALL << 28, 0, 0]);
+        self.wait()
+    }
+
+    /// Tell the unit that the entry of `device` changed, then wait. Without it the unit may keep
+    /// using the old entry (the Linux driver sends the same command after every change).
+    fn flush_device(&mut self, device: u16) -> Result<(), &'static str> {
+        self.submit([u32::from(device), COMMAND_INVALIDATE_DEVICE << 28, 0, 0]);
+        self.submit([0, COMMAND_INVALIDATE_ALL << 28, 0, 0]);
+        self.wait()
+    }
+
+    /// A completion wait: the unit writes a token to the semaphore once every command before it
+    /// has finished.
+    fn wait(&mut self) -> Result<(), &'static str> {
+        self.token += 1;
+        let token = self.token;
+        self.submit([
+            (self.semaphore as u32 & !7) | COMPLETION_STORE,
+            ((self.semaphore >> 32) as u32) | (COMMAND_COMPLETION_WAIT << 28),
+            token as u32,
+            (token >> 32) as u32,
+        ]);
+        let mut spins = 0;
+        // SAFETY: `semaphore` is a frame this module allocated, read through the direct map.
+        while unsafe { (phys_to_virt(self.semaphore) as *const u64).read_volatile() } != token {
+            spins += 1;
+            if spins > WAIT_SPINS {
+                return Err("the unit did not finish the invalidation");
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    /// The four words of the device table entry of `device`.
+    fn entry(&self, device: u16) -> *mut u64 {
+        (phys_to_virt(self.table) + u64::from(device) * 32) as *mut u64
+    }
+}
+
+/// Whether the unit is on and the device table is the kernel's.
+pub fn enabled() -> bool {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    unsafe { (*STATE.0.get()).is_some() }
+}
+
+/// Page table of three levels: 9 bits each over a 4 KiB page, so 39 bits of address.
+const PAGE_TABLE_MODE: u64 = 3;
+const IOVA_LIMIT: u64 = 1 << 39;
+/// Page table entry bits: present, next level in bits 11:9, read and write allowed.
+const PTE_PRESENT: u64 = 1;
+const PTE_READ_WRITE: u64 = (1 << 61) | (1 << 62);
+const PTE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+/// Give a device a domain of its own whose page table maps nothing, so every DMA it does faults
+/// until [`map`] says otherwise.
+pub fn attach(device: u16) -> Result<(), &'static str> {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
+    let entry = state.entry(device);
+    // SAFETY: `entry` is inside the device table block, which the kernel owns.
+    let first = unsafe { entry.read_volatile() };
+    if (first >> 9) & 7 == PAGE_TABLE_MODE {
+        return Ok(());
+    }
+    let root = alloc(0)?;
+    let domain = state.next_domain;
+    state.next_domain += 1;
+    // The second word first, the word with the valid bits last, so the unit never reads an entry
+    // that is valid and half written.
+    // SAFETY: as above.
+    unsafe {
+        entry.add(1).write_volatile(u64::from(domain));
+        entry.write_volatile(
+            1 | (1 << 1) | (PAGE_TABLE_MODE << 9) | (root & PTE_ADDRESS) | PTE_READ_WRITE,
+        );
+    }
+    state.flush_device(device)
+}
+
+/// Let `device` reach `bytes` bytes of memory from `phys`, at the same address (the address the
+/// device uses is the physical one). `attach` has to come first.
+pub fn map(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
+    // SAFETY: the entry is inside the device table block.
+    let first = unsafe { state.entry(device).read_volatile() };
+    if (first >> 9) & 7 != PAGE_TABLE_MODE || first & 2 == 0 {
+        return Err("the device has no domain");
+    }
+    let root = first & PTE_ADDRESS;
+    let start = phys & !0xfff;
+    let end = (phys + bytes as u64).div_ceil(4096) * 4096;
+    if end > IOVA_LIMIT {
+        return Err("address beyond the 39 bits of the page table");
+    }
+    let mut page = start;
+    while page < end {
+        let mut table = root;
+        for level in [3u64, 2, 1] {
+            let shift = 12 + 9 * (level - 1);
+            let index = (page >> shift) & 0x1ff;
+            // SAFETY: `table` is a zeroed page this module allocated, `index` is below 512.
+            let slot = unsafe { (phys_to_virt(table) as *mut u64).add(index as usize) };
+            if level == 1 {
+                // SAFETY: as above.
+                unsafe { slot.write_volatile((page & PTE_ADDRESS) | PTE_PRESENT | PTE_READ_WRITE) };
+            } else {
+                // SAFETY: as above.
+                let entry = unsafe { slot.read_volatile() };
+                table = if entry & PTE_PRESENT != 0 {
+                    entry & PTE_ADDRESS
+                } else {
+                    let next = alloc(0)?;
+                    // The next level goes in bits 11:9 of the entry that points at the table.
+                    // SAFETY: as above.
+                    unsafe {
+                        slot.write_volatile(
+                            (next & PTE_ADDRESS)
+                                | PTE_PRESENT
+                                | ((level - 1) << 9)
+                                | PTE_READ_WRITE,
+                        )
+                    };
+                    next
+                };
+            }
+        }
+        page += 4096;
+    }
+    state.flush_all()
+}
+
+/// One entry of the event log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Event {
+    /// Event type: 2 is an I/O page fault.
+    pub kind: u8,
+    /// PCI identifier of the device that caused it.
+    pub device: u16,
+    /// Address the device used.
+    pub address: u64,
+    /// The four words of the entry as the unit wrote them.
+    pub raw: [u32; 4],
+}
+
+/// Event type of an I/O page fault.
+pub const EVENT_IO_PAGE_FAULT: u8 = 2;
+
+/// Take the oldest entry of the event log, if there is one.
+pub fn take_event() -> Option<Event> {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let state = unsafe { (*STATE.0.get()).as_mut() }?;
+    let head = read64(state.base, REG_EVENT_HEAD);
+    let tail = read64(state.base, REG_EVENT_TAIL);
+    if head == tail {
+        return None;
+    }
+    // SAFETY: `head` is a multiple of 16 below the 8 KiB of the log the unit keeps in range.
+    let words = unsafe {
+        let slot = (phys_to_virt(state.events) + head) as *const u32;
+        [
+            slot.read_volatile(),
+            slot.add(1).read_volatile(),
+            slot.add(2).read_volatile(),
+            slot.add(3).read_volatile(),
+        ]
+    };
+    write64(state.base, REG_EVENT_HEAD, (head + 16) % QUEUE_BYTES);
+    Some(Event {
+        kind: ((words[1] >> 28) & 0xf) as u8,
+        device: words[0] as u16,
+        address: (u64::from(words[3]) << 32) | u64::from(words[2]),
+        raw: words,
+    })
 }
 
 /// Build the structures, point the unit at them and turn translation on with every device
@@ -242,36 +462,17 @@ fn enable(found: &Found) -> Result<(), &'static str> {
         control | CONTROL_COMMAND_BUFFER_EN | CONTROL_EVENT_LOG_EN | CONTROL_IOMMU_EN,
     );
 
-    // Drop whatever the unit cached, then wait until it says it is done: the completion wait
-    // writes a value to the semaphore word when every command before it has finished.
-    let mut tail = 0u64;
-    submit(
+    let mut state = State {
         base,
+        table,
         commands,
-        &mut tail,
-        [0, COMMAND_INVALIDATE_ALL << 28, 0, 0],
-    );
-    let token = 0x5261_6262_6974_0001u64;
-    submit(
-        base,
-        commands,
-        &mut tail,
-        [
-            (semaphore as u32 & !7) | COMPLETION_STORE,
-            ((semaphore >> 32) as u32) | (COMMAND_COMPLETION_WAIT << 28),
-            token as u32,
-            (token >> 32) as u32,
-        ],
-    );
-    let mut spins = 0;
-    // SAFETY: `semaphore` is the frame allocated above, read through the direct map.
-    while unsafe { (phys_to_virt(semaphore) as *const u64).read_volatile() } != token {
-        spins += 1;
-        if spins > WAIT_SPINS {
-            return Err("the unit did not finish the invalidation");
-        }
-        core::hint::spin_loop();
-    }
+        tail: 0,
+        semaphore,
+        token: 0x5261_6262_6974_0000,
+        events,
+        next_domain: 2,
+    };
+    state.flush_all()?;
 
     let status = read64(base, REG_STATUS);
     let head = read64(base, REG_EVENT_HEAD);
@@ -287,6 +488,8 @@ fn enable(found: &Found) -> Result<(), &'static str> {
     if head != event_tail {
         return Err("the unit logged an event while it was being enabled");
     }
+    // SAFETY: boot is single threaded and nothing reads the cell yet.
+    unsafe { *STATE.0.get() = Some(state) };
     crate::kprintln!(
         "IOMMU translation on devices={} pass-through",
         TABLE_ENTRIES

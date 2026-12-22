@@ -136,9 +136,15 @@ built and tested before any GPU exists. Progress, in order:
 |---|---|---|
 | G1 | the kernel finds the IOMMU through the IVRS table and reads its registers (`make run-iommu`, in CI) | done 2026-12-22: `[iommu] AMD-Vi block=0x10 device=00:03.0 registers=0xfed80000`, translation off |
 | G2 | device table (2 MiB, all 65536 entries pass-through), command buffer and event log; translation turned on; an invalidate-all and a completion wait that the unit answers; the NVMe read with its DMA going through the unit (`make run-nvme NVME_EXTRA="-device amd-iommu"`, in CI) | done 2026-12-22. Limit: QEMU treats mode 0 as pass-through whatever the read and write bits say, so this step shows the unit is on and the commands work, not that it blocks. G3 shows that |
-| G3 | a domain per device and an API that maps pinned memory for one device only; a test where the NVMe controller reads a page it was given and faults on one it was not | not started |
+| G3 | a domain per device (a page table of three levels, `iommu::attach`) and `iommu::map` for the memory a driver hands it; the NVMe driver maps every block it allocates; a probe reads a block into a page it was not given | done 2026-12-22 (`make run-nvme-iommu`, in CI): the disk reads through its pages with the same hash, and the probe is refused: `IOMMU fault OK device=00:03.0 page=0x38b000 faults=129 the data did not arrive`. Only the NVMe controller is limited; every other device keeps pass-through until its driver maps what it uses (the network card next), then the default turns to deny |
 | G4 | interrupts of a device (MSI-X) | not started |
 | G5 | a `Device` capability in `rabbit-policy`: a program touches a device only if it declared it | not started |
+
+Two facts about QEMU found on the way, for whoever repeats this: QEMU 10 and later translate the DMA
+of an emulated device only with `-device amd-iommu,dma-remap=on` and only after the guest sends
+`INVALIDATE_DEVTAB_ENTRY` for that device (the Makefile adds the property when the QEMU has it); and
+the I/O page fault entry QEMU writes has an empty address field, so the probe asks for a fault of the
+device and for a page that stayed zero, not for the address.
 
 What this does not show: that the firmware of a real board leaves the IOMMU in a state the kernel
 can take over, or that a GPU works behind it. Those need the machine.
