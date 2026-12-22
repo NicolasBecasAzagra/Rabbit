@@ -136,8 +136,13 @@ fn table_length(physical: u64, signature: &[u8; 4]) -> Result<usize, Error> {
     Ok(length)
 }
 
-/// Validate a RSDP at `physical`.
+/// Validate a RSDP at `physical` and parse the MADT its tables lead to.
 fn rsdp(physical: u64) -> Result<Info, Error> {
+    root_table(rsdp_root(physical)?)
+}
+
+/// Validate a RSDP at `physical` and return the address of its RSDT or XSDT.
+fn rsdp_root(physical: u64) -> Result<u64, Error> {
     let base = bytes(physical, 24)?;
     if &base[0..8] != b"RSD PTR " || !checksum(&base[..20]) {
         return Err(Error::BadRsdp);
@@ -161,7 +166,117 @@ fn rsdp(physical: u64) -> Result<Info, Error> {
     } else {
         u64::from(u32_at(base, 16).ok_or(Error::BadRsdp)?)
     };
-    root_table(root)
+    Ok(root)
+}
+
+/// The RSDP of the machine: the one of the handover, or the one a legacy scan finds.
+fn locate_rsdp(rsdp_paddr: u64) -> Result<u64, Error> {
+    if rsdp_paddr != 0 {
+        return Ok(rsdp_paddr);
+    }
+    let from_ebda = bytes(EBDA_POINTER, 2).ok().and_then(|pointer| {
+        let base = u64::from(u16::from_le_bytes([pointer[0], pointer[1]])) << 4;
+        if base == 0 {
+            None
+        } else {
+            find_rsdp(base, EBDA_SCAN_SIZE)
+        }
+    });
+    from_ebda
+        .or_else(|| find_rsdp(BIOS_ROM_START, BIOS_ROM_END - BIOS_ROM_START))
+        .ok_or(Error::NoRsdp)
+}
+
+/// Find the first table with `signature` under the RSDT or XSDT at `root`.
+fn find_table(root: u64, signature: &[u8; 4]) -> Result<Option<u64>, Error> {
+    if root == 0 {
+        return Err(Error::BadRootTable);
+    }
+    let header = bytes(root, HEADER_SIZE)?;
+    let xsdt = &header[0..4] == b"XSDT";
+    if !xsdt && &header[0..4] != b"RSDT" {
+        return Err(Error::BadRootTable);
+    }
+    let kind: &[u8; 4] = if xsdt { b"XSDT" } else { b"RSDT" };
+    let length = table_length(root, kind)?;
+    let table = bytes(root, length)?;
+    let entry_size = if xsdt { 8 } else { 4 };
+    for index in 0..(length - HEADER_SIZE) / entry_size {
+        let offset = HEADER_SIZE + index * entry_size;
+        let child = if xsdt {
+            u64_at(table, offset).ok_or(Error::Truncated)?
+        } else {
+            u64::from(u32_at(table, offset).ok_or(Error::Truncated)?)
+        };
+        if child != 0 && &bytes(child, HEADER_SIZE)?[0..4] == signature {
+            return Ok(Some(child));
+        }
+    }
+    Ok(None)
+}
+
+/// Offset of the first block of the IVRS table (the header, `IVinfo` and eight reserved bytes).
+const IVRS_BLOCKS: usize = 48;
+
+/// One AMD IOMMU, as the first `IVHD` block of the IVRS table describes it.
+///
+/// The layout is the one the AMD I/O Virtualization Technology specification gives the
+/// table and the Linux driver reads (`struct ivhd_header`): type, flags, length, the PCI
+/// identifier of the IOMMU, its capability offset, the physical address of its registers,
+/// the PCI segment, `IOMMU info`, and, for the types `0x11` and `0x40`, the image of the
+/// extended feature register at offset 24.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IommuUnit {
+    /// Block type: `0x10`, `0x11` or `0x40`.
+    pub block_type: u8,
+    /// Flags of the block (coherent, IOTLB support, and so on).
+    pub flags: u8,
+    /// PCI bus, device and function of the IOMMU itself.
+    pub device_id: u16,
+    /// Offset of its capability in its configuration space.
+    pub capability_offset: u16,
+    /// Physical address of its register window.
+    pub mmio_base: u64,
+    /// PCI segment group.
+    pub segment: u16,
+    /// Image of the extended feature register the table carries (zero for type `0x10`).
+    pub efr: u64,
+}
+
+/// Find the IVRS table and the first IOMMU it describes. `Ok(None)` is a machine without one.
+pub fn iommu(rsdp_paddr: u64) -> Result<Option<IommuUnit>, Error> {
+    let root = rsdp_root(locate_rsdp(rsdp_paddr)?)?;
+    let Some(physical) = find_table(root, b"IVRS")? else {
+        return Ok(None);
+    };
+    let length = table_length(physical, b"IVRS")?;
+    let table = bytes(physical, length)?;
+    let mut offset = IVRS_BLOCKS;
+    while offset + 4 <= length {
+        let kind = table[offset];
+        let block = u16_at(table, offset + 2).ok_or(Error::Truncated)? as usize;
+        if block < 24 || offset + block > length {
+            return Err(Error::Truncated);
+        }
+        if matches!(kind, 0x10 | 0x11 | 0x40) {
+            let entry = &table[offset..offset + block];
+            return Ok(Some(IommuUnit {
+                block_type: kind,
+                flags: entry[1],
+                device_id: u16_at(entry, 4).ok_or(Error::Truncated)?,
+                capability_offset: u16_at(entry, 6).ok_or(Error::Truncated)?,
+                mmio_base: u64_at(entry, 8).ok_or(Error::Truncated)?,
+                segment: u16_at(entry, 16).ok_or(Error::Truncated)?,
+                efr: if kind == 0x10 {
+                    0
+                } else {
+                    u64_at(entry, 24).unwrap_or(0)
+                },
+            }));
+        }
+        offset += block;
+    }
+    Ok(None)
 }
 
 /// Walk the RSDT or XSDT and parse its MADT.

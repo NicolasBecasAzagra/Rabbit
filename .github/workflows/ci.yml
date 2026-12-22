@@ -607,6 +607,13 @@ jobs:
           grep -qF "USER OK exit=0" uefi-user-clean.log
           grep -qF "boot OK through UEFI (QEMU exit status 33)" uefi-user-clean.log
 
+      - name: Find the IOMMU of AMD
+        run: |
+          # QEMU emulates AMD-Vi. The kernel has to find it through the IVRS table of
+          # the firmware and read its registers (issue 34, groundwork for the accelerator).
+          make run-iommu | tee iommu.log
+          grep -qF "[iommu] AMD-Vi block=0x10 device=00:03.0 registers=0xfed80000" iommu.log
+
       - name: Read a file from an NVMe disk
         run: |
           # A controller of QEMU holds a cpio archive with a random file of 3 MB

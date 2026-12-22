@@ -161,7 +161,9 @@ pub fn init(rsdp_paddr: u64) -> usize {
     } else {
         info.lapic_address
     };
-    if !memory::map_mmio(lapic_address) || !memory::map_mmio(ioapic_info.address) {
+    // The IOAPIC window (0xfec00000) is the same 2 MiB page as the registers of an AMD
+    // IOMMU (0xfed80000 on QEMU), so it is mapped uncached like every device register.
+    if !memory::map_mmio(lapic_address) || !memory::map_mmio_uncached(ioapic_info.address) {
         crate::kprintln!("SMP processors=1 boot=0: the APIC windows are outside the direct map");
         return 1;
     }
