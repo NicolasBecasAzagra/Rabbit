@@ -616,9 +616,12 @@ jobs:
           grep -qF "IOMMU translation on devices=65536 pass-through" iommu.log
           # The disk of the next step again, with every DMA of the controller going through
           # the unit: the file must come back with the same hash.
-          make run-nvme NVME_EXTRA="-device amd-iommu" | tee nvme-iommu.log
+          make run-nvme-iommu | tee nvme-iommu.log
           grep -qF "IOMMU translation on devices=65536 pass-through" nvme-iommu.log
           grep -qF "[nvme] disk: 6144 blocks of 512 bytes" nvme-iommu.log
+          # The controller got a domain of its own: the disk read worked through the pages it was
+          # given, and a read into a page it was not given was refused, logged, and left it zero.
+          grep -qE "^IOMMU fault OK device=00:03.0 page=0x[0-9a-f]+ faults=[0-9]+ the data did not arrive" nvme-iommu.log
 
       - name: Read a file from an NVMe disk
         run: |

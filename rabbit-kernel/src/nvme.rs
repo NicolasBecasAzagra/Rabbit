@@ -39,11 +39,12 @@
 //! gives the controller its own window at [`BAR_BASE`] and maps it uncached.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 use rabbit_arch::pci;
 use rabbit_mm::{phys_to_virt, FRAME_SIZE};
 
+use crate::iommu;
 use crate::memory;
 use crate::pci::{read_register, write_register};
 use crate::sync::IrqSpinLock;
@@ -250,6 +251,10 @@ pub fn init() -> bool {
                 controller.block_size,
                 controller.blocks * u64::from(controller.block_size) / (1024 * 1024)
             );
+            let mut controller = controller;
+            if DMA_DEVICE.load(Ordering::Relaxed) != u32::MAX {
+                controller.dma_probe();
+            }
             // SAFETY: boot is single threaded and nothing reads the cell yet.
             unsafe { *DISK.0.get() = Some(controller) };
             true
@@ -345,6 +350,14 @@ fn setup(device: u8, function: u8) -> Result<Controller, Error> {
     // 1. Disable and wait for the controller to stop.
     write32(registers, REG_CC, read32(registers, REG_CC) & !CC_ENABLE);
     wait_ready(registers, false, "disable")?;
+
+    // The IOMMU, when the machine has one, limits the controller to the memory the driver gives
+    // it below: it gets a domain that maps nothing, and every block allocated next is mapped.
+    let device_id = (u16::from(BUS) << 8) | (u16::from(device) << 3) | u16::from(function);
+    if iommu::enabled() {
+        iommu::attach(device_id).map_err(Error::Unsupported)?;
+        DMA_DEVICE.store(u32::from(device_id), Ordering::Relaxed);
+    }
 
     // 2. The admin queues and the memory the driver needs for the commands.
     let admin_sq = alloc_block(0)?;
@@ -504,6 +517,56 @@ impl Controller {
         Ok(count)
     }
 
+    /// Ask the controller to read the first block into a page the IOMMU was not told about. The
+    /// data must not arrive (the page stays zero, and block zero is not zero) and the unit must
+    /// log I/O page faults naming this device.
+    ///
+    /// The address of the fault is not required: the unit that QEMU emulates writes the entry
+    /// with the address field empty, while the specification has it. When it is there, it has to
+    /// be this page.
+    fn dma_probe(&mut self) {
+        let device = DMA_DEVICE.load(Ordering::Relaxed) as u16;
+        let Some(stray) = memory::with(|manager| manager.alloc_zeroed_block(0)).flatten() else {
+            crate::kprintln!("[nvme] IOMMU probe skipped: no memory");
+            return;
+        };
+        // Entries from the setup are not the answer to this command.
+        while iommu::take_event().is_some() {}
+        let id = self.take_id();
+        let command = entry(IO_READ, id, 1, stray, 0, [0, 0, 0, 0, 0, 0]);
+        let registers = self.registers;
+        submit(registers, &mut self.io, &command);
+        let outcome = complete(registers, &mut self.io, id);
+        let mut faults = 0u32;
+        while let Some(event) = iommu::take_event() {
+            let here = event.address == 0 || event.address & !0xfff == stray;
+            if event.kind == iommu::EVENT_IO_PAGE_FAULT && event.device == device && here {
+                faults += 1;
+            }
+        }
+        let page = phys_to_virt(stray) as *const u8;
+        // SAFETY: `stray` is a frame allocated above and read through the direct map.
+        let arrived = (0..self.block_size as usize)
+            .any(|index| unsafe { page.add(index).read_volatile() } != 0);
+        if faults > 0 && !arrived {
+            crate::kprintln!(
+                "IOMMU fault OK device={:02x}:{:02x}.{} page=0x{:x} faults={} the data did not arrive",
+                device >> 8,
+                (device >> 3) & 0x1f,
+                device & 7,
+                stray,
+                faults
+            );
+        } else {
+            crate::kprintln!(
+                "IOMMU fault MISSING outcome={:?} faults={} arrived={}",
+                outcome,
+                faults,
+                arrived
+            );
+        }
+    }
+
     /// Read `count` blocks from block `first` into the buffer.
     fn read_blocks(&mut self, first: u64, count: u32) -> Result<(), Error> {
         // The cache is lost whatever the outcome: the buffer is about to change.
@@ -623,11 +686,21 @@ fn wait_ready(registers: u64, ready: bool, step: &'static str) -> Result<(), Err
     Err(Error::Timeout(step))
 }
 
-/// A zeroed block of `1 << order` pages, as a physical address.
+/// PCI identifier of the controller when the IOMMU limits it, or `u32::MAX`. Set once, during setup.
+static DMA_DEVICE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// A zeroed block of `1 << order` pages, as a physical address. When the IOMMU limits the
+/// controller, the block is also mapped for it: the controller reaches no other memory.
 fn alloc_block(order: u8) -> Result<u64, Error> {
-    memory::with(|manager| manager.alloc_zeroed_block(order))
+    let physical = memory::with(|manager| manager.alloc_zeroed_block(order))
         .flatten()
-        .ok_or(Error::OutOfMemory)
+        .ok_or(Error::OutOfMemory)?;
+    let device = DMA_DEVICE.load(Ordering::Relaxed);
+    if device != u32::MAX {
+        iommu::map(device as u16, physical, (1usize << order) * FRAME_SIZE)
+            .map_err(Error::Unsupported)?;
+    }
+    Ok(physical)
 }
 
 fn read32(registers: u64, offset: usize) -> u32 {
