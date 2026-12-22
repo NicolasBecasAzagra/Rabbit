@@ -1,8 +1,8 @@
 # The film of the website
 
-`website/public/video/rabbit.mp4`, 42.5 seconds, 1920x1080 at 60 frames a second, **without a
+`website/public/video/rabbit.mp4`, 45.5 seconds, 1920x1080 at 60 frames a second, **without a
 voice**: the words are on the screen, one short line at a time, and the sound is designed for
-it. Made on 2026-12-22 (version 9, "a world in 3D"). The page lists what each scene shows, for whoever cannot see
+it. Made on 2026-12-22 (version 10, "a camera that follows"). The page lists what each scene shows, for whoever cannot see
 it. The first scene builds the cover and holds it, and that same image is the poster of the film,
 the head of the README (`website/public/cover.png`) and, in a 2:1 shape, `website/public/social.png`
 for the social preview of the repository (uploaded by hand in *Settings*, *Social preview*).
@@ -12,10 +12,10 @@ It is built outside the repository, in a folder with [HyperFrames](https://githu
 
 | file | what it does |
 |---|---|
-| `build_v9.py` | writes the HyperFrames composition and `events.json`, the list of every sound with the time it sits at, so the picture and the sound come from one source |
-| `mix_v9.py` | makes every sound with numpy (formulas, no recording, no sample) and mixes it: a send to a reverb, a bed ducked by the effects, a soft ceiling, then `ffmpeg` sets the loudness (-16 LUFS target) |
+| `build_v10.py` | writes the HyperFrames composition and `events.json`, the list of every sound with the time it sits at, so the picture and the sound come from one source |
+| `mix_v10.py` | makes every sound with numpy (formulas, no recording, no sample) and mixes it: a send to a reverb, a bed ducked by the effects, a soft ceiling, then `ffmpeg` sets the loudness (-16 LUFS target) |
 
-How: `python3 build_v9.py`, `npx hyperframes render --quality delivery --fps 60`, `python3 mix_v9.py mix.wav`,
+How: `python3 build_v10.py`, `npx hyperframes render --quality delivery --fps 60`, `python3 mix_v10.py mix.wav`,
 and `ffmpeg` joins the two (`-c:v libx264 -crf 24 -c:a aac`, 6.9 MB).
 
 ## The look is the brand
@@ -26,6 +26,16 @@ slabs for the terminals, cobalt for the ears and the actions, teal for what is a
 orange for what is refused; Bricolage Grotesque at weight 750 for the lines, Inter for prose,
 JetBrains Mono for logs and figures; flat, with no shadows; and a state is a word and a sign (a cross,
 a check, an up triangle, a hollow square), never a colour alone. There is no dark scene.
+
+## A camera that follows (version 10)
+
+The owner asked for a dynamic zoom: the camera follows the text as it is written, goes to the data and zooms out to
+show the whole. Every scene has a list of camera shots (`FOCUS` in `build_v10.py`): a push onto the headline that
+pans along it letter by letter, a shot on each panel or log while it fills, and a return to the open frame before
+the cut. Rules that came from watching it: a headline is whole in the frame or out of it, never cut in half; a
+terminal is shown whole (the zoom is nearly none there) so its lines can be read; the speed scene lasts 9 s and the
+boot 7.5 s so that the two panels, the line of `GOLDEN` and the answer have time on the screen. Each large zoom has a
+soft breath of air on the sound track. The cover returns to the open frame before 5.3 s, so the poster stays clean.
 
 ## A world in 3D (version 9)
 
@@ -111,11 +121,11 @@ timestamp, no doubled frame, no local flash, no error.
 |---|---|---|
 | 0 to 6 | the cover builds: ears, "Rabbit", the tagline note by note, three claims | pixel tiles |
 | 6 to 13 | the rules: a trace to the log, a slab in perspective, a soft knock for each refusal | a whip |
-| 13 to 20 | the speed: bars that fill, each its own note, numbers that count up, a tie marked at 1.0x; the line of `GOLDEN` | a zoom-through |
-| 20 to 26.5 | a task of four verbs on a rail with a packet; the last line `ok=true` | vertical slats |
-| 26.5 to 33 | the boot, a scan across the log, and the model types its answer | a push up |
-| 33 to 38 | "Not yet.", and three things said once each | an iris with a ring |
-| 38 to 42.5 | the name and the address | |
+| 13 to 22 | the speed: bars that rise as boxes, each its own note, numbers that count up, a tie marked at 1.0x, time to read both panels; then the line of `GOLDEN` | a zoom-through |
+| 22 to 28.5 | a task of four verbs on a rail with a packet; the last line `ok=true` | vertical slats |
+| 28.5 to 36 | the boot, a scan across the log, and the model types its answer | a push up |
+| 36 to 41 | "Not yet.", and three things said once each | an iris with a ring |
+| 41 to 45.5 | the name and the address | |
 
 ## What on the screen is real
 
@@ -136,4 +146,4 @@ The film says "in QEMU" where it matters: no physical machine has booted Rabbit.
 `narration-text.json`, `build_v4.py` and `mix_v4.py` made the film of 2026-12-20 with a voice (the `say`
 command of macOS, voice Daniel). `build_v6.py` and `mix_v6.py` made the dark, silent version of 2026-12-22, with a few
 ffmpeg sounds and a drone; `build_v7.py` and `mix_v7.py` made the version in the brand with the first
-designed sound. They stay for the record; the film on the site is version 9 (`build_v8.py` and `mix_v8.py` made the flat one).
+designed sound. They stay for the record; the film on the site is version 10 (`build_v9.py` and `mix_v9.py` made the one without the camera that follows).

@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4"><img src="website/public/cover.png" alt="Rabbit: a computer you own, for AI agents. Up to 1.52x writing against llama.cpp, refuses what a tool did not declare, boots by UEFI and reads NVMe. Click to watch the 42-second film." width="100%"></a><br>
-  <a href="https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4">&#9654; Watch the 42-second film</a> (no voice; turn the sound on)
+  <a href="https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4"><img src="website/public/cover.png" alt="Rabbit: a computer you own, for AI agents. Up to 1.52x writing against llama.cpp, refuses what a tool did not declare, boots by UEFI and reads NVMe. Click to watch the 45-second film." width="100%"></a><br>
+  <a href="https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4">&#9654; Watch the 45-second film</a> (no voice; turn the sound on)
 </p>
 
 # Rabbit
