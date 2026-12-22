@@ -537,9 +537,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETTIMEOFDAY => sys_gettimeofday(argument1, argument2),
         SYS_GETRANDOM => sys_getrandom(argument1, argument2),
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
-        SYS_RABBIT_DEVICE => {
-            super::devices::call(argument1, argument2, argument3, argument4, argument5)
-        }
+        SYS_RABBIT_DEVICE => super::devices::call(
+            argument1, argument2, argument3, argument4, argument5, argument6,
+        ),
         SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4),
         SYS_EXECVE => sys_execve(argument1, argument2),
         SYS_WAIT4 => sys_wait4(argument1, argument2, argument3),

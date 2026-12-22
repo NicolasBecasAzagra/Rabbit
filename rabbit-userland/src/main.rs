@@ -1724,11 +1724,39 @@ fn device_call(operation: usize, a: usize, b: usize, c: usize, d: usize) -> i64 
     unsafe { syscall(SYS_RABBIT_DEVICE, [operation, a, b, c, d, 0]) }
 }
 
+/// The same with a fifth argument, for the copies that carry an address and a length.
+///
+/// # Safety
+///
+/// For the copies, `c` must be an address of this program that is valid for `d` bytes.
+unsafe fn device_copy(
+    operation: usize,
+    a: usize,
+    b: usize,
+    offset: usize,
+    address: usize,
+    length: usize,
+) -> i64 {
+    // SAFETY: the caller upholds the contract above.
+    unsafe {
+        syscall(
+            SYS_RABBIT_DEVICE,
+            [operation, a, b, offset, address, length],
+        )
+    }
+}
+
 const DEVICE_OPEN: usize = 1;
 const DEVICE_BAR_SIZE: usize = 2;
 const DEVICE_READ32: usize = 3;
 const DEVICE_WRITE32: usize = 4;
 const DEVICE_CLOSE: usize = 5;
+const DEVICE_DMA_ALLOC: usize = 6;
+const DEVICE_DMA_ADDR: usize = 7;
+const DEVICE_DMA_WRITE: usize = 8;
+const DEVICE_DMA_READ: usize = 9;
+const DEVICE_DMA_FREE: usize = 10;
+const DEVICE_FAULTS: usize = 11;
 const EBADF: i64 = -9;
 
 /// What a program can do with a device through the kernel, on the `edu` device of QEMU (a toy
@@ -1820,6 +1848,101 @@ fn device_facts(id: u16) -> bool {
         return false;
     }
     println!("DEVICE bounds refused");
+
+    // DMA. Two buffers of the kernel, mapped for this device only; a pattern goes into the first,
+    // the DMA engine of `edu` copies it into the memory of the device and out again into the
+    // second, and the program compares them. Addresses go to the device through registers.
+    let first = device_call(DEVICE_DMA_ALLOC, handle, 4096, 0, 0);
+    let second = device_call(DEVICE_DMA_ALLOC, handle, 4096, 0, 0);
+    if first < 0 || second < 0 || device_call(DEVICE_DMA_ALLOC, handle, 0, 0, 0) != EINVAL {
+        println!("DEVICE FAIL dma-alloc {first} {second}");
+        return false;
+    }
+    let (first, second) = (first as usize, second as usize);
+    let at_first = device_call(DEVICE_DMA_ADDR, handle, first, 0, 0);
+    let at_second = device_call(DEVICE_DMA_ADDR, handle, second, 0, 0);
+    println!("DEVICE dma buffers at 0x{at_first:x} and 0x{at_second:x}");
+    let pattern: Vec<u8> = (0..4096usize).map(|index| (index * 7 + 3) as u8).collect();
+    // SAFETY: `pattern` is valid for 4096 bytes.
+    let copied = unsafe {
+        device_copy(
+            DEVICE_DMA_WRITE,
+            handle,
+            first,
+            0,
+            pattern.as_ptr() as usize,
+            4096,
+        )
+    };
+    if copied != 4096 {
+        println!("DEVICE FAIL dma-write {copied}");
+        return false;
+    }
+    // The device starts a copy and the bit 0 of the command register stays set until it is done.
+    let dma = |source: i64, destination: i64, count: u32, command: u32| -> bool {
+        if write(0x80, source as u32) != 0
+            || write(0x88, destination as u32) != 0
+            || write(0x90, count) != 0
+            || write(0x98, command) != 0
+        {
+            return false;
+        }
+        let mut waited = 0;
+        while read(0x98) & 1 != 0 {
+            waited += 1;
+            if waited > 1_000_000 {
+                return false;
+            }
+        }
+        true
+    };
+    // The memory of the device that DMA reaches starts at 0x40000. Bit 0 starts, bit 1 turns the
+    // direction from "RAM to the device" into "the device to RAM".
+    if !dma(at_first, 0x40000, 4096, 1) || !dma(0x40000, at_second, 4096, 3) {
+        println!("DEVICE FAIL dma-run");
+        return false;
+    }
+    let mut back = vec![0u8; 4096];
+    // SAFETY: `back` is valid for 4096 bytes.
+    let copied = unsafe {
+        device_copy(
+            DEVICE_DMA_READ,
+            handle,
+            second,
+            0,
+            back.as_mut_ptr() as usize,
+            4096,
+        )
+    };
+    if copied != 4096 || back != pattern {
+        println!("DEVICE FAIL dma-compare");
+        return false;
+    }
+    println!("DEVICE dma roundtrip OK bytes=4096");
+    let clean = device_call(DEVICE_FAULTS, handle, 0, 0, 0);
+    if clean != 0 {
+        println!("DEVICE FAIL faults before {clean}");
+        return false;
+    }
+    // Memory that was never mapped for the device: a copy from address 0x1000 must be refused by
+    // the IOMMU, so the unit counts a fault and the memory of the device keeps what it had.
+    if !dma(0x1000, 0x40000, 64, 1) {
+        println!("DEVICE FAIL dma-unmapped-run");
+        return false;
+    }
+    let refused = device_call(DEVICE_FAULTS, handle, 0, 0, 0);
+    println!("DEVICE dma unmapped refused faults={refused}");
+    if refused <= 0 {
+        return false;
+    }
+    if device_call(DEVICE_DMA_FREE, handle, first, 0, 0) != 0
+        || device_call(DEVICE_DMA_FREE, handle, first, 0, 0) != EINVAL
+    {
+        println!("DEVICE FAIL dma-free");
+        return false;
+    }
+    println!("DEVICE dma freed");
+
     if device_call(DEVICE_CLOSE, handle, 0, 0, 0) != 0 || read(0) != EBADF {
         println!("DEVICE FAIL close");
         return false;
