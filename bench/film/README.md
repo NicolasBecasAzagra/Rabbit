@@ -2,7 +2,7 @@
 
 `website/public/video/rabbit.mp4`, 42.5 seconds, 1920x1080 at 60 frames a second, **without a
 voice**: the words are on the screen, one short line at a time, and the sound is designed for
-it. Made on 2026-12-22 (version 8, "fine tech"). The page lists what each scene shows, for whoever cannot see
+it. Made on 2026-12-22 (version 9, "a world in 3D"). The page lists what each scene shows, for whoever cannot see
 it. The first scene builds the cover and holds it, and that same image is the poster of the film,
 the head of the README (`website/public/cover.png`) and, in a 2:1 shape, `website/public/social.png`
 for the social preview of the repository (uploaded by hand in *Settings*, *Social preview*).
@@ -12,10 +12,10 @@ It is built outside the repository, in a folder with [HyperFrames](https://githu
 
 | file | what it does |
 |---|---|
-| `build_v8.py` | writes the HyperFrames composition and `events.json`, the list of every sound with the time it sits at, so the picture and the sound come from one source |
-| `mix_v8.py` | makes every sound with numpy (formulas, no recording, no sample) and mixes it: a send to a reverb, a bed ducked by the effects, a soft ceiling, then `ffmpeg` sets the loudness (-16 LUFS target) |
+| `build_v9.py` | writes the HyperFrames composition and `events.json`, the list of every sound with the time it sits at, so the picture and the sound come from one source |
+| `mix_v9.py` | makes every sound with numpy (formulas, no recording, no sample) and mixes it: a send to a reverb, a bed ducked by the effects, a soft ceiling, then `ffmpeg` sets the loudness (-16 LUFS target) |
 
-How: `python3 build_v8.py`, `npx hyperframes render --quality delivery --fps 60`, `python3 mix_v8.py mix.wav`,
+How: `python3 build_v9.py`, `npx hyperframes render --quality delivery --fps 60`, `python3 mix_v9.py mix.wav`,
 and `ffmpeg` joins the two (`-c:v libx264 -crf 24 -c:a aac`, 6.9 MB).
 
 ## The look is the brand
@@ -26,6 +26,30 @@ slabs for the terminals, cobalt for the ears and the actions, teal for what is a
 orange for what is refused; Bricolage Grotesque at weight 750 for the lines, Inter for prose,
 JetBrains Mono for logs and figures; flat, with no shadows; and a state is a word and a sign (a cross,
 a check, an up triangle, a hollow square), never a colour alone. There is no dark scene.
+
+## A world in 3D (version 9)
+
+The owner asked for depth: a background, zooms, a camera, as in the launch film of a funded startup. A first
+try with floating cubes was rejected ("cubes with no meaning"), so the 3D is the product itself. Research
+(agency work on infrastructure launch films, the isometric "stack" components of SaaS sites) agrees on two
+devices, **layers pulled apart in isometric view** and **cards with a real thickness**, and the film uses both
+with CSS 3D (`perspective`, `preserve-3d`, `translateZ`), which GSAP can seek frame by frame:
+
+* **The stack of Rabbit** on the cover and the close: four slabs that build from the bottom in isometric view,
+  one per layer of the repository (NVMe disk with UEFI boot, `rabbit-kernel`, `rabbit-infer`, the agent). The
+  kernel, the core, has the cobalt edge.
+* **The name and the ears extruded**: a stack of layers in depth, cobalt at the back and ink in front, that turns
+  into place while the name arrives.
+* **Cards with thickness**: the rules, the terminals, the two chart panels and the answer are slabs with a side
+  that the orbit of the camera shows.
+* **A chart in 3D**: each bar is a box with a top and a right face; the camera looks from above to show them.
+* **Four cubes on the rail of the task**: each step turns its cube and it takes the cobalt.
+* **Hollow wire boxes** in the orange of "refused" for what is not done yet, turning slowly.
+* **The camera**: an orbit and a dolly in every scene, a fly-through at every cut (the scene flies out toward the
+  viewer and the next one flies in from afar), a small impact on each big hit, and a floor in perspective with
+  beams of light that run toward the viewer along its lines.
+
+Version 8 (below) is what this builds on.
 
 ## Fine tech (version 8)
 
@@ -112,4 +136,4 @@ The film says "in QEMU" where it matters: no physical machine has booted Rabbit.
 `narration-text.json`, `build_v4.py` and `mix_v4.py` made the film of 2026-12-20 with a voice (the `say`
 command of macOS, voice Daniel). `build_v6.py` and `mix_v6.py` made the dark, silent version of 2026-12-22, with a few
 ffmpeg sounds and a drone; `build_v7.py` and `mix_v7.py` made the version in the brand with the first
-designed sound. They stay for the record; the film on the site is version 8.
+designed sound. They stay for the record; the film on the site is version 9 (`build_v8.py` and `mix_v8.py` made the flat one).
