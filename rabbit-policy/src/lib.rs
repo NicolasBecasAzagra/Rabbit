@@ -40,11 +40,14 @@ pub const MAX_ENDPOINTS: usize = 4;
 /// Binds a policy lists.
 pub const MAX_BINDS: usize = 4;
 
+/// Devices a policy lists.
+pub const MAX_DEVICES: usize = 4;
+
 /// Magic bytes at the start of an encoded policy.
 const MAGIC: [u8; 4] = *b"RBPL";
 
 /// Version of the wire format.
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 /// Bytes of one encoded endpoint: protocol, address and port.
 const ENDPOINT_WIRE_LEN: usize = 1 + 4 + 2;
@@ -65,7 +68,9 @@ pub const MAX_ENCODED_LEN: usize = MAGIC.len()
     + 1
     + MAX_BINDS * BIND_WIRE_LEN
     + 1
-    + MAX_ROOTS * (1 + MAX_ROOT_LEN);
+    + MAX_ROOTS * (1 + MAX_ROOT_LEN)
+    + 1
+    + MAX_DEVICES * 2;
 
 /// Why a request or a policy was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +85,8 @@ pub enum Reason {
     EndpointNotListed,
     /// No bind of the policy matches the protocol and port.
     BindNotListed,
+    /// The device is not one of the identifiers the policy lists.
+    DeviceNotListed,
     /// The bytes or the values are not what the format allows.
     Malformed,
     /// A fixed capacity was exceeded: a list, or the buffer of an encoding.
@@ -113,6 +120,10 @@ pub enum Capability {
     /// Start a program with `execve`. The capability alone grants nothing: the
     /// program has to be one of the paths the policy lists to be run.
     Exec,
+    /// Use a PCI device through the kernel: map its registers and give it memory. The
+    /// capability alone grants nothing: the device has to be one of the identifiers the policy
+    /// lists.
+    Device,
 }
 
 impl Capability {
@@ -124,6 +135,7 @@ impl Capability {
             Self::NetTcp => 8,
             Self::NetListen => 16,
             Self::Exec => 32,
+            Self::Device => 64,
         }
     }
 }
@@ -137,7 +149,7 @@ impl Capabilities {
     pub const EMPTY: Self = Self(0);
 
     /// Every bit that names a capability.
-    const KNOWN: u8 = 0b11_1111;
+    const KNOWN: u8 = 0b111_1111;
 
     /// Whether `capability` is in the set.
     pub const fn contains(self, capability: Capability) -> bool {
@@ -367,6 +379,8 @@ pub struct Policy {
     binds: [Bind; MAX_BINDS],
     bind_count: u8,
     exec: Roots,
+    devices: [u16; MAX_DEVICES],
+    device_count: u8,
 }
 
 impl Policy {
@@ -381,6 +395,8 @@ impl Policy {
             binds: [Bind::EMPTY; MAX_BINDS],
             bind_count: 0,
             exec: Roots::EMPTY,
+            devices: [0; MAX_DEVICES],
+            device_count: 0,
         }
     }
 
@@ -409,6 +425,22 @@ impl Policy {
     /// normalized absolute path. It needs [`Capability::Exec`] too.
     pub fn add_exec_path(&mut self, path: &[u8]) -> Result<(), Reason> {
         self.exec.push(path)
+    }
+
+    /// Allow the PCI device `id` (bus in the high byte, device and function in the low byte, as
+    /// the hardware numbers them). It needs [`Capability::Device`] too. A device already listed
+    /// is not added twice.
+    pub fn add_device(&mut self, id: u16) -> Result<(), Reason> {
+        if self.devices().contains(&id) {
+            return Ok(());
+        }
+        let slot = self
+            .devices
+            .get_mut(usize::from(self.device_count))
+            .ok_or(Reason::Capacity)?;
+        *slot = id;
+        self.device_count += 1;
+        Ok(())
     }
 
     /// Allow the server `endpoint`. Port zero names no server and is refused.
@@ -454,6 +486,24 @@ impl Policy {
     /// The paths a program may start, in the order they were added.
     pub fn exec_paths(&self) -> &[PathRule] {
         self.exec.as_slice()
+    }
+
+    /// The devices, in the order they were added.
+    pub fn devices(&self) -> &[u16] {
+        &self.devices[..usize::from(self.device_count)]
+    }
+
+    /// Decide whether the program may use the PCI device `id`: it needs
+    /// [`Capability::Device`] and the device has to be listed.
+    pub fn check_device(&self, id: u16) -> Verdict {
+        if !self.granted.contains(Capability::Device) {
+            return Verdict::Deny(Reason::NotGranted);
+        }
+        if self.devices().contains(&id) {
+            Verdict::Allow
+        } else {
+            Verdict::Deny(Reason::DeviceNotListed)
+        }
     }
 
     /// The endpoints, in the order they were added.
@@ -585,10 +635,11 @@ impl Policy {
     /// Write the policy into `out` and return the bytes used.
     ///
     /// The layout is the magic, the version, the capability byte, then the
-    /// read roots, the write roots, the endpoints, the binds and the paths that may be started, each list as
+    /// read roots, the write roots, the endpoints, the binds, the paths that may be started and the devices, each list as
     /// a count followed by its entries; a root is a length byte and its bytes,
     /// an endpoint is the protocol, the four bytes of the address and the port
-    /// in big endian, and a bind is the protocol and the port in big endian.
+    /// in big endian, a bind is the protocol and the port in big endian, and a device is its PCI
+    /// identifier in big endian.
     /// [`MAX_ENCODED_LEN`] bytes always suffice.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Reason> {
         let mut writer = Writer { out, len: 0 };
@@ -616,6 +667,10 @@ impl Policy {
         for rule in self.exec.as_slice() {
             writer.put(&[rule.len])?;
             writer.put(rule.as_bytes())?;
+        }
+        writer.put(&[self.device_count])?;
+        for device in self.devices() {
+            writer.put(&device.to_be_bytes())?;
         }
         Ok(writer.len)
     }
@@ -677,6 +732,14 @@ impl Policy {
                 return Err(Reason::Malformed);
             }
             policy.exec.push(reader.take(len)?)?;
+        }
+        let count = usize::from(reader.byte()?);
+        if count > MAX_DEVICES {
+            return Err(Reason::Malformed);
+        }
+        for _ in 0..count {
+            let id = u16::from_be_bytes(reader.take(2)?.try_into().map_err(|_| Reason::Malformed)?);
+            policy.add_device(id)?;
         }
         if !reader.bytes.is_empty() {
             return Err(Reason::Malformed);
@@ -774,7 +837,7 @@ mod tests {
         assert!(set.contains(Capability::NetUdp));
         assert!(!set.contains(Capability::NetTcp));
         assert_eq!(Capabilities::from_bits(set.bits()), Some(set));
-        assert_eq!(Capabilities::from_bits(0b100_0000), None);
+        assert_eq!(Capabilities::from_bits(0b1000_0000), None);
     }
 
     #[test]
@@ -1167,6 +1230,9 @@ mod tests {
         for _ in 0..MAX_ROOTS {
             policy.add_exec_path(&root).unwrap();
         }
+        for id in 0..MAX_DEVICES as u16 {
+            policy.add_device(id).unwrap();
+        }
         assert_eq!(encoded(&policy).len(), MAX_ENCODED_LEN);
         assert_eq!(Policy::decode(&encoded(&policy)), Ok(policy));
     }
@@ -1202,7 +1268,7 @@ mod tests {
         assert_eq!(Policy::decode(&wrong), Err(Reason::Malformed));
 
         let mut wrong = bytes;
-        wrong[5] |= 0b100_0000;
+        wrong[5] |= 0b1000_0000;
         assert_eq!(Policy::decode(&wrong), Err(Reason::Malformed));
     }
 
@@ -1216,7 +1282,7 @@ mod tests {
     #[test]
     fn decode_refuses_lengths_over_the_capacity() {
         let empty = encoded(&Policy::new(Capabilities::EMPTY));
-        assert_eq!(empty.len(), 6 + 5);
+        assert_eq!(empty.len(), 6 + 6);
 
         for index in [6, 7, 8] {
             let mut wrong = empty.clone();
@@ -1285,7 +1351,7 @@ mod tests {
         assert_eq!(Policy::decode(&wrong), Err(Reason::Malformed));
 
         let mut right = header;
-        right.extend_from_slice(&[0, 0, 0, 1, 1, 0, 0, 0]);
+        right.extend_from_slice(&[0, 0, 0, 1, 1, 0, 0, 0, 0]);
         let policy = Policy::decode(&right).unwrap();
         assert_eq!(
             policy.binds(),
@@ -1445,10 +1511,10 @@ mod tests {
 
     #[test]
     fn the_wire_format_is_these_exact_bytes() {
-        const GOLDEN: [u8; 38] = [
-            b'R', b'B', b'P', b'L',      // magic
-            3,         // version
-            0b10_1011, // FsRead, FsWrite, NetTcp, Exec
+        const GOLDEN: [u8; 41] = [
+            b'R', b'B', b'P', b'L',       // magic
+            4,          // version
+            0b110_1011, // FsRead, FsWrite, NetTcp, Exec, Device
             1, 3, b'/', b'i', b'n', // one read root
             1, 4, b'/', b'o', b'u', b't', // one write root
             1,    // one endpoint
@@ -1457,12 +1523,14 @@ mod tests {
             0, 0, 0, // UDP, any ephemeral port
             1, 0x1f, 0x90, // TCP 8080, port in big endian
             1, 4, b'/', b'b', b'i', b'n', // one program that may be started
+            1, 0x0b, 0x18, // one device: 0b:03.0, the identifier in big endian
         ];
         let mut granted = Capabilities::EMPTY;
         granted.insert(Capability::FsRead);
         granted.insert(Capability::FsWrite);
         granted.insert(Capability::NetTcp);
         granted.insert(Capability::Exec);
+        granted.insert(Capability::Device);
         let mut expected = Policy::new(granted);
         expected.add_read_root(b"/in").unwrap();
         expected.add_write_root(b"/out").unwrap();
@@ -1476,17 +1544,65 @@ mod tests {
         expected.add_bind(Protocol::Udp, 0).unwrap();
         expected.add_bind(Protocol::Tcp, 8080).unwrap();
         expected.add_exec_path(b"/bin").unwrap();
+        expected.add_device(0x0b18).unwrap();
         assert_eq!(encoded(&expected), GOLDEN);
         assert_eq!(Policy::decode(&GOLDEN), Ok(expected));
     }
 
     #[test]
+    fn a_device_needs_the_capability_and_a_listed_identifier() {
+        let mut policy = Policy::new(Capabilities::EMPTY);
+        policy.add_device(0x0b18).unwrap();
+        // Listed but not granted: nothing.
+        assert_eq!(
+            policy.check_device(0x0b18),
+            Verdict::Deny(Reason::NotGranted)
+        );
+        policy.grant(Capability::Device);
+        assert_eq!(policy.check_device(0x0b18), Verdict::Allow);
+        // Granted but another device: refused, and for the reason that it is not listed.
+        assert_eq!(
+            policy.check_device(0x0b19),
+            Verdict::Deny(Reason::DeviceNotListed)
+        );
+        assert_eq!(
+            policy.check_device(0x0000),
+            Verdict::Deny(Reason::DeviceNotListed)
+        );
+    }
+
+    #[test]
+    fn the_device_list_has_a_capacity_and_ignores_repeats() {
+        let mut policy = Policy::new(Capabilities::EMPTY);
+        for id in 0..MAX_DEVICES as u16 {
+            policy.add_device(0x100 + id).unwrap();
+        }
+        let full = policy;
+        assert_eq!(policy.add_device(0x999), Err(Reason::Capacity));
+        assert_eq!(policy.add_device(0x100), Ok(()));
+        assert_eq!(policy, full);
+        assert_eq!(policy.devices().len(), MAX_DEVICES);
+    }
+
+    #[test]
+    fn a_device_list_longer_than_the_capacity_is_malformed() {
+        let mut bytes = encoded(&Policy::new(Capabilities::EMPTY));
+        let last = bytes.len() - 1;
+        bytes[last] = MAX_DEVICES as u8 + 1;
+        for _ in 0..=MAX_DEVICES {
+            bytes.extend_from_slice(&[0, 1]);
+        }
+        assert_eq!(Policy::decode(&bytes), Err(Reason::Malformed));
+    }
+
+    #[test]
     fn the_port_is_big_endian_on_the_wire() {
-        const GOLDEN: [u8; 18] = [
-            b'R', b'B', b'P', b'L', 3, 0b1000, 0, 0, // no roots
+        const GOLDEN: [u8; 19] = [
+            b'R', b'B', b'P', b'L', 4, 0b1000, 0, 0, // no roots
             1, 1, 10, 0, 2, 2, 0x12, 0x34, // TCP 10.0.2.2:0x1234
             0,    // no binds
             0,    // no programs
+            0,    // no devices
         ];
         let policy = Policy::decode(&GOLDEN).unwrap();
         assert_eq!(
