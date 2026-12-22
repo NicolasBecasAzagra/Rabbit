@@ -28,7 +28,8 @@ W, H = 1920, 1080
 PAD = 120
 
 IDS = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"]
-LENGTH = {"s1": 6.0, "s2": 9.5, "s3": 12.5, "s4": 11.5, "s5": 10.5, "s6": 6.5, "s7": 7.0}
+KINETIC = 3.2   # the kinetic card that opens the speed scene and the boot scene
+LENGTH = {"s1": 6.0, "s2": 9.5, "s3": 12.5 + KINETIC, "s4": 11.5, "s5": 10.5 + KINETIC, "s6": 6.5, "s7": 7.0}
 starts, t = {}, 0.0
 for sid in IDS:
     starts[sid] = t
@@ -93,7 +94,14 @@ sections["s2"] = f"""<div class="card" id="c2"><h2 class="chapter">{h2w}</h2></d
     ("RAW case=bind_tcp_ephemeral syscall=bind ret=0 verdict=allowed reached=na", "ok"),
 ], "right")}</div><div class="stamp" id="stamp">REFUSED</div>"""
 
-sections["s3"] = f"""<header class="top" id="t3"><h2>Faster than llama.cpp, on one thread</h2>
+def kcard(cid, color, lines, number_id, label):
+    rows = "".join(f'<div class="kl" id="{cid}l{i}">{l}</div>' for i, l in enumerate(lines))
+    return (f'<div class="kcard" id="{cid}" style="background:{color}">'
+            f'<div class="kwords" id="{cid}w">{rows}</div>'
+            f'<div class="knum" id="{cid}n"><span id="{number_id}">0</span><small>{label}</small></div></div>')
+
+
+sections["s3"] = kcard("k3", BLUE, ["Same files.", "One thread."], "k3v", "at best, writing, against llama.cpp") + f"""<header class="top" id="t3"><h2>Faster than llama.cpp, on one thread</h2>
 <p>The same files, one host, Q8_0. Rabbit over llama.cpp on Linux: 1.0x is a tie.</p></header>
 <div class="bars"><div class="grp" id="gw"><h3>Writing</h3>
 {bar("bw0", "SmolLM2 135M", 1.390)}{bar("bw1", "SmolLM2 360M", 1.524)}{bar("bw2", "Qwen3 0.6B", 1.293)}{bar("bw3", "SmolLM2 1.7B", 1.495)}</div>
@@ -117,7 +125,7 @@ sections["s4"] = f"""<header class="top" id="t4"><h2>A task, start to finish</h2
 <p class="note" id="n4">TLS 1.3 with the certificate, its dates and its name checked. A wrong name and an expired certificate are refused.</p>
 <div class="ring" id="ring4"></div>"""
 
-sections["s5"] = f"""<header class="top light" id="t5"><h2>It starts and reads like a computer</h2>
+sections["s5"] = kcard("k5", TEAL, ["A 1.8 GB model.", "From a disk."], "k5v", "to load it, in QEMU") + f"""<header class="top light" id="t5"><h2>It starts and reads like a computer</h2>
 <p>UEFI, an initramfs, an NVMe disk with the model on it.</p></header>
 {term("m5", [
     ("rabbit-uefi: initramfs 1434776 bytes at 0x3d937000", "dim"),
@@ -220,9 +228,12 @@ js(f"at('#stamp', {{ opacity: 0, scale: 2.4, rotation: -14 }}, {{ opacity: 1, sc
 js(f"tl.to('#stamp', {{ opacity: 0, duration: 0.25 }}, {s + 9.1:.2f});")
 sound(s + 8.8, "boom", -10)
 
-# --- s3: the speed
-s = scene("s3")
-sound(s - 0.4, "whoosh", -12, dur=0.5)
+# --- s3: the speed. A kinetic card first: two short lines slam in on the beat, and the
+# number they stand for counts up and lands (3 to 7 words, a count of about 1.4 s, a hold).
+s0 = scene("s3")
+card = [("k3", s0, [0.05, 0.45], 1.2, 1.0, 1.524, 2, "x", "k3v")]
+s = s0 + KINETIC
+sound(s0 - 0.4, "whoosh", -12, dur=0.5)
 js(f"show('#t3', {s + 0.4:.2f}); show('#gw', {s + 1.1:.2f}, {{ y: 60, opacity: 0 }});")
 sound(s + 0.4, "click", -22)
 sound(s + 1.7, "riser", -22, dur=1.6)
@@ -268,9 +279,11 @@ sound(s + 8.7, "ding", -10)
 sound(s + 8.95, "chime", -20)
 js(f"show('#n4', {s + 9.8:.2f});")
 
-# --- s5: the boot
-s = scene("s5")
-sound(s - 0.2, "flashsound", -12)
+# --- s5: the boot, opened by a kinetic card too
+s0 = scene("s5")
+card.append(("k5", s0, [0.05, 0.5], 1.2, 0.0, 2.131, 1, "s", "k5v"))
+s = s0 + KINETIC
+sound(s0 - 0.2, "flashsound", -12)
 js(f"show('#t5', {s + 0.4:.2f}); show('#m5', {s + 0.8:.2f}, {{ y: 70, opacity: 0 }}, 'expo.out', 0.7);")
 sound(s + 0.4, "click", -22)
 rows5 = [1.2, 2.0, 2.9, 3.7, 4.5, 5.4]
@@ -308,6 +321,21 @@ sound(s + 0.9, "boom", -5)
 js(f"show('#tg', {s + 2.0:.2f}); show('#rp', {s + 2.9:.2f}, {{ y: 40, opacity: 0 }});")
 sound(s + 2.0, "chime", -22)
 sound(s + 2.9, "click", -20)
+
+# --- the kinetic cards
+for cid, c0, beats, count_at, v_from, v_to, digits, unit, number_id in card:
+    for i, when in enumerate(beats):
+        js(f"slam('#{cid}l{i}', {c0 + when:.2f});")
+        sound(c0 + when, "thud", -9)
+        sound(c0 + when + 0.02, "click", -16)
+    js(f"tl.to('#{cid}w', {{ opacity: 0, scale: .92, duration: 0.22, ease: 'power2.in' }}, {c0 + count_at - 0.1:.2f});")
+    js(f"at('#{cid}n', {{ opacity: 0, y: 60 }}, {{ opacity: 1, y: 0, duration: 0.3, ease: 'expo.out' }}, {c0 + count_at:.2f});")
+    js(f"countFmt('#{number_id}', {v_from}, {v_to}, {c0 + count_at:.2f}, 1.4, {digits}, '{unit}');")
+    sound(c0 + count_at, "riser", -18, dur=1.4)
+    sound(c0 + count_at + 1.4, "boom", -6)
+    sound(c0 + count_at + 1.42, "ding", -12)
+    js(f"tl.to('#{cid}', {{ yPercent: -100, duration: 0.35, ease: 'power3.in' }}, {c0 + KINETIC - 0.35:.2f});")
+    sound(c0 + KINETIC - 0.35, "whip", -16)
 
 # --- the transitions
 b = [starts[sid] for sid in IDS[1:]]
@@ -378,6 +406,11 @@ h1,h2,h3{{font-family:D;font-weight:800;letter-spacing:-.02em}}
 .not h3{{font-size:46px}} .not p{{font-size:28px;margin-top:8px;color:{SOFT}}}
 .name{{font-size:300px;line-height:1}} .tag{{font-size:46px;line-height:1.5;margin-top:30px}}
 .repo{{margin-top:54px;background:{NAVY};border-radius:99px;padding:28px 56px;font:38px M}}
+.kcard{{position:absolute;inset:0;z-index:20;display:flex;flex-direction:column;justify-content:center;padding:0 {PAD}px;color:{WHITE};overflow:hidden}}
+.kwords{{position:absolute;left:{PAD}px;right:{PAD}px;top:50%;transform:translateY(-50%)}}
+.kl{{font:800 250px/1.0 D;letter-spacing:-.03em;white-space:nowrap;opacity:0}}
+.knum{{position:absolute;left:{PAD}px;right:{PAD}px;top:50%;transform:translateY(-50%);opacity:0}}
+.knum span{{font:800 430px/0.95 D;letter-spacing:-.04em;display:block}} .knum small{{font:600 56px T;display:block;margin-top:10px;color:rgba(255,255,255,.85)}}
 .shut{{position:absolute;left:0;width:{W}px;height:{H // 2}px;z-index:50;transform:translateY(0)}}
 .shut.a{{top:0;transform:translateY(-{H // 2}px)}} .shut.b{{top:{H // 2}px;transform:translateY({H // 2}px)}}
 .whip{{position:absolute;left:0;top:0;width:{W + 400}px;height:{H}px;z-index:50;transform:translateX(-{W + 900}px) skewX(-14deg);display:flex;flex-direction:column;justify-content:space-around}}
@@ -405,6 +438,11 @@ const count = (sel, target, when, dur) => {{
   const box = {{ v: 0.9 }};
   tl.to(box, {{ v: target, duration: dur, ease: 'expo.out', onUpdate: () => {{ document.querySelector(sel).textContent = box.v.toFixed(3) + 'x'; }} }}, when);
 }};
+const countFmt = (sel, from, to, when, dur, digits, unit) => {{
+  const box = {{ v: from }};
+  tl.to(box, {{ v: to, duration: dur, ease: 'power3.out', onUpdate: () => {{ document.querySelector(sel).textContent = box.v.toFixed(digits) + unit; }} }}, when);
+}};
+const slam = (sel, when) => at(sel, {{ opacity: 0, scale: 1.7, y: 40, filter: 'blur(18px)' }}, {{ opacity: 1, scale: 1, y: 0, filter: 'blur(0px)', duration: 0.38, ease: 'power4.out' }}, when);
 const typeText = (sel, text, when, dur) => {{
   const box = {{ n: 0 }};
   tl.to(box, {{ n: text.length, duration: dur, ease: 'none', onUpdate: () => {{ document.querySelector(sel).textContent = text.slice(0, Math.round(box.n)); }} }}, when);

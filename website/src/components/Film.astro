@@ -1,5 +1,5 @@
 ---
-// The 63 second film that says what Rabbit is on the day it was made. Nobody speaks in
+// The 70 second film that says what Rabbit is on the day it was made. Nobody speaks in
 // it: the words are on the screen, and the sound is effects made for it. It starts
 // muted when it comes on screen, because a browser does not let a page start sound
 // by itself; the visitor turns the sound on to hear the effects. What it shows is
@@ -9,9 +9,9 @@ import { url } from '../lib/paths';
 const scenes = [
   'The title: a computer you own, for AI agents, and its kernel keeps them to their rules.',
   'The rules: a tool declares what it may do (one folder, one server) and the kernel refuses the rest. Real log lines show a port that was not listed being refused, and an ephemeral one allowed.',
-  'The speed: on one thread, on the same files, Rabbit’s runtime writes 1.29 to 1.52 times as fast as llama.cpp and reads a prompt of 512 tokens 1.05 to 1.09 times as fast, with the same logits bit for bit.',
+  'The speed, first as big moving type: “Same files. One thread.” and a number that counts up to 1.52x. Then the bars: on one thread, on the same files, Rabbit’s runtime writes 1.29 to 1.52 times as fast as llama.cpp and reads a prompt of 512 tokens 1.05 to 1.09 times as fast, with the same logits bit for bit.',
   'A task: the agent fetches a page over HTTPS with the certificate checked, keeps it in a file, reads it back and lists the folder, as real lines of the run show.',
-  'The boot: UEFI, an NVMe disk and a 1.8 GB model loaded in 2.1 s, in QEMU, and the answer “The capital of France is Paris.”',
+  'The boot, first as big moving type: “A 1.8 GB model. From a disk.” and a count up to 2.1 s. Then UEFI, an NVMe disk and the model loaded, in QEMU, and the answer “The capital of France is Paris.”',
   'What it has not done: boot on a physical machine, use an accelerator, fork a process or link a program dynamically. The plan is in the repository.',
   'The close: Rabbit, and the address of the repository.',
 ];
@@ -19,7 +19,7 @@ const scenes = [
 
 <section class="film on-paper" aria-labelledby="film-title">
   <div class="wrapper">
-    <h2 id="film-title" class="sr-only">Rabbit in 63 seconds, without a voice</h2>
+    <h2 id="film-title" class="sr-only">Rabbit in 70 seconds, without a voice</h2>
     <video
       class="film-player"
       controls
@@ -30,7 +30,7 @@ const scenes = [
       width="1920"
       height="1080"
       poster={url('/video/rabbit-poster.jpg')}
-      aria-label="Rabbit in 63 seconds: what it is, how its kernel limits an agent, how it compares with llama.cpp, a task finished, a disk, and what it has not done. Nobody speaks; the words are on the screen and the sound is effects."
+      aria-label="Rabbit in 70 seconds: what it is, how its kernel limits an agent, how it compares with llama.cpp, a task finished, a disk, and what it has not done. Nobody speaks; the words are on the screen and the sound is effects."
     >
       <source src={url('/video/rabbit.mp4')} type="video/mp4" />
       <a href={url('/video/rabbit.mp4')}>Download the film</a>
