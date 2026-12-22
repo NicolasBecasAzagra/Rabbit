@@ -722,7 +722,7 @@ run-nvme: build
 		-append "-- one two" \
 		-drive file=$(NVME_DIR)/disk.img,if=none,id=nvm,format=raw,readonly=on \
 		-device nvme,serial=rabbit,drive=nvm$(NVME_FLAGS) \
-		-display none -monitor none -no-reboot \
+		$(NVME_EXTRA) -display none -monitor none -no-reboot \
 		-serial file:$(NVME_DIR)/serial.log \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
 	cat $(NVME_DIR)/serial.log; \
@@ -893,7 +893,9 @@ run-iommu: build
 	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
 	grep -q "^IOMMU found registers=0xfed80000 enabled=0" $(TARGET_DIR)/iommu.log || \
 		{ echo "no IOMMU line in the boot log"; exit 1; }; \
-	echo "IOMMU OK: found through the IVRS table"
+	grep -q "^IOMMU translation on devices=65536 pass-through" $(TARGET_DIR)/iommu.log || \
+		{ echo "translation was not turned on"; exit 1; }; \
+	echo "IOMMU OK: found through the IVRS table and turned on"
 
 test:
 	$(CARGO) test --workspace --target $(HOST_TARGET) --target-dir $(TARGET_DIR) $(HOST_ONLY)

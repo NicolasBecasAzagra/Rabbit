@@ -135,7 +135,7 @@ built and tested before any GPU exists. Progress, in order:
 | step | what | state |
 |---|---|---|
 | G1 | the kernel finds the IOMMU through the IVRS table and reads its registers (`make run-iommu`, in CI) | done 2026-12-22: `[iommu] AMD-Vi block=0x10 device=00:03.0 registers=0xfed80000`, translation off |
-| G2 | device table, command buffer and event log; translation turned on with the devices of the machine mapped one to one | not started |
+| G2 | device table (2 MiB, all 65536 entries pass-through), command buffer and event log; translation turned on; an invalidate-all and a completion wait that the unit answers; the NVMe read with its DMA going through the unit (`make run-nvme NVME_EXTRA="-device amd-iommu"`, in CI) | done 2026-12-22. Limit: QEMU treats mode 0 as pass-through whatever the read and write bits say, so this step shows the unit is on and the commands work, not that it blocks. G3 shows that |
 | G3 | a domain per device and an API that maps pinned memory for one device only; a test where the NVMe controller reads a page it was given and faults on one it was not | not started |
 | G4 | interrupts of a device (MSI-X) | not started |
 | G5 | a `Device` capability in `rabbit-policy`: a program touches a device only if it declared it | not started |
