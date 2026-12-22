@@ -162,6 +162,8 @@ pub fn thread_ended(status: u64) -> bool {
         group if group & KILLED != 0 => group & 0x7f,
         group => (group & 0xff) << 8,
     };
+    // The devices the process had open go with it.
+    super::devices::release_all(index + 1);
     slot.status.store(wait_status, Ordering::Release);
     slot.state.store(ZOMBIE, Ordering::Release);
     true

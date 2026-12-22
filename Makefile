@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
+.PHONY: all build uefi run run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -906,6 +906,25 @@ run-listen-iommu: run-listen
 	@grep -q "^\[virtio\] rx queue=0 buffers=" $(LISTEN_DIR)/serial.log || \
 		{ echo "the card did not come up behind the IOMMU"; exit 1; }
 	@echo "IOMMU network OK: the card works behind a domain of its own"
+
+# A program that drives a PCI device through the kernel (issue 34, G5b), on the `edu` device of QEMU
+# at 00:05.0 (the identifier 0x28), with the IOMMU limiting it.
+DEVICE_ID ?= 0x28
+
+DEVICE_DIR := $(TARGET_DIR)/device
+
+run-device: build
+	@mkdir -p $(DEVICE_DIR)
+	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
+		-append "-- --device-test $(DEVICE_ID)" \
+		-device edu,addr=5 $(IOMMU_DEVICE) \
+		-display none -monitor none -no-reboot \
+		-serial file:$(DEVICE_DIR)/serial.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(DEVICE_DIR)/serial.log; \
+	grep -q "^DEVICE OK" $(DEVICE_DIR)/serial.log || { echo "the device test did not finish"; exit 1; }; \
+	echo "device OK: a program drove a PCI device through the kernel (QEMU exit status $$status)"
 
 run-nvme-iommu: NVME_EXTRA = $(IOMMU_DEVICE)
 run-nvme-iommu: run-nvme

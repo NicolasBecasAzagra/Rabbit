@@ -255,6 +255,10 @@ const SYS_CLONE3: u64 = 435;
 /// here.
 const SYS_RABBIT_POLICY: u64 = 500;
 
+/// Rabbit's call for the devices of the machine (issue 34): open one, size and read and write its
+/// registers. The operations and the rules are in `devices`.
+const SYS_RABBIT_DEVICE: u64 = 501;
+
 /// `RLIMIT_STACK` resource number.
 const RLIMIT_STACK: u64 = 3;
 /// `RLIMIT_NOFILE` resource number.
@@ -533,6 +537,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETTIMEOFDAY => sys_gettimeofday(argument1, argument2),
         SYS_GETRANDOM => sys_getrandom(argument1, argument2),
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
+        SYS_RABBIT_DEVICE => {
+            super::devices::call(argument1, argument2, argument3, argument4, argument5)
+        }
         SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4),
         SYS_EXECVE => sys_execve(argument1, argument2),
         SYS_WAIT4 => sys_wait4(argument1, argument2, argument3),

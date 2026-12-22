@@ -607,6 +607,19 @@ jobs:
           grep -qF "USER OK exit=0" uefi-user-clean.log
           grep -qF "boot OK through UEFI (QEMU exit status 33)" uefi-user-clean.log
 
+      - name: Drive a PCI device from a program
+        run: |
+          # A program under a policy that grants Device and lists one identifier opens the
+          # `edu` device of QEMU (a toy PCI device) through the kernel and uses its registers
+          # (issue 34, G5b). Without a policy, or with another identifier, it is refused. The
+          # IOMMU limits the device from the moment it is opened.
+          make run-device | tee device.log
+          grep -qF "POLICY deny device reason=NoPolicy id=0028" device.log
+          grep -qF "POLICY deny device reason=DeviceNotListed id=0030" device.log
+          grep -qF "DEVICE edu id=0x010000ed" device.log
+          grep -qF "DEVICE factorial 10!=3628800" device.log
+          grep -qxF "DEVICE OK" device.log
+
       - name: Find the IOMMU of AMD
         run: |
           # QEMU emulates AMD-Vi. The kernel has to find it through the IVRS table of
