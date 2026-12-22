@@ -57,6 +57,7 @@ use rabbit_policy::{Capabilities, Capability, Endpoint, Policy, Protocol, MAX_EN
 
 /// The private system call of Rabbit that installs the policy.
 const SYS_RABBIT_POLICY: i64 = 500;
+const SYS_RABBIT_DEVICE: i64 = 501;
 const SYS_READ: i64 = 0;
 const SYS_OPENAT: i64 = 257;
 const SYS_SYNC: i64 = 162;
@@ -1717,6 +1718,116 @@ fn exit_with_threads(mode: &str) -> ! {
     std::process::exit(1);
 }
 
+/// One call of the device system call.
+fn device_call(operation: usize, a: usize, b: usize, c: usize, d: usize) -> i64 {
+    // SAFETY: the call takes numbers only, no pointer.
+    unsafe { syscall(SYS_RABBIT_DEVICE, [operation, a, b, c, d, 0]) }
+}
+
+const DEVICE_OPEN: usize = 1;
+const DEVICE_BAR_SIZE: usize = 2;
+const DEVICE_READ32: usize = 3;
+const DEVICE_WRITE32: usize = 4;
+const DEVICE_CLOSE: usize = 5;
+const EBADF: i64 = -9;
+
+/// What a program can do with a device through the kernel, on the `edu` device of QEMU (a toy
+/// PCI device: an identification register, a liveness register and a factorial unit). It prints
+/// one line per fact and ends with `DEVICE OK`.
+fn device_facts(id: u16) -> bool {
+    // No policy: nothing, even for a device that exists.
+    if device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0) != EACCES {
+        println!("DEVICE FAIL no-policy");
+        return false;
+    }
+    println!("DEVICE no policy refused");
+
+    let mut granted = Capabilities::EMPTY;
+    granted.insert(Capability::Device);
+    let mut policy = Policy::new(granted);
+    if policy.add_device(id).is_err() {
+        return false;
+    }
+    let mut bytes = [0u8; MAX_ENCODED_LEN];
+    let Ok(length) = policy.encode(&mut bytes) else {
+        return false;
+    };
+    if install(&bytes[..length]) != 0 {
+        println!("DEVICE FAIL install");
+        return false;
+    }
+
+    // A device the policy does not list.
+    if device_call(DEVICE_OPEN, usize::from(id) + 8, 0, 0, 0) != EACCES {
+        println!("DEVICE FAIL unlisted");
+        return false;
+    }
+    println!("DEVICE unlisted refused");
+
+    let handle = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
+    if handle < 0 {
+        println!("DEVICE FAIL open {handle}");
+        return false;
+    }
+    let handle = handle as usize;
+    let size = device_call(DEVICE_BAR_SIZE, handle, 0, 0, 0);
+    println!("DEVICE bar0 size={size}");
+    if size != 1 << 20 {
+        return false;
+    }
+    let read = |offset: usize| device_call(DEVICE_READ32, handle, 0, offset, 0);
+    let write =
+        |offset: usize, value: u32| device_call(DEVICE_WRITE32, handle, 0, offset, value as usize);
+
+    // The identification register of `edu`: the low byte is 0xed, the high half the version.
+    let identification = read(0);
+    println!("DEVICE edu id=0x{identification:08x}");
+    if identification != 0x0100_00ed {
+        return false;
+    }
+    // The liveness register answers the complement of what was written.
+    if write(4, 0x1234_5678) != 0 || read(4) != i64::from(!0x1234_5678u32) {
+        println!("DEVICE FAIL liveness");
+        return false;
+    }
+    println!("DEVICE liveness OK");
+    // The factorial unit: write n, wait until the busy bit of the status register clears, read it.
+    if write(8, 10) != 0 {
+        return false;
+    }
+    let mut waited = 0;
+    while read(0x20) & 1 != 0 {
+        waited += 1;
+        if waited > 1_000_000 {
+            println!("DEVICE FAIL busy");
+            return false;
+        }
+    }
+    let factorial = read(8);
+    println!("DEVICE factorial 10!={factorial}");
+    if factorial != 3_628_800 {
+        return false;
+    }
+    // Offsets and handles the kernel must refuse.
+    if read(1 << 20) != EINVAL || read(2) != EINVAL {
+        println!("DEVICE FAIL bounds");
+        return false;
+    }
+    if device_call(DEVICE_READ32, handle + 1, 0, 0, 0) != EBADF
+        || device_call(DEVICE_READ32, handle, 3, 0, 0) != EINVAL
+    {
+        println!("DEVICE FAIL handles");
+        return false;
+    }
+    println!("DEVICE bounds refused");
+    if device_call(DEVICE_CLOSE, handle, 0, 0, 0) != 0 || read(0) != EBADF {
+        println!("DEVICE FAIL close");
+        return false;
+    }
+    println!("DEVICE OK");
+    true
+}
+
 fn main() {
     // The program a test started with `execve`: it says what it was given and
     // ends with 5.
@@ -1724,6 +1835,15 @@ fn main() {
     if given.first().map(String::as_str) == Some("--exec-child") {
         println!("EXEC child ok {}", given[1..].join(" "));
         std::process::exit(5);
+    }
+    if given.first().map(String::as_str) == Some("--device-test") {
+        let id = given
+            .get(1)
+            .and_then(|text| u16::from_str_radix(text.trim_start_matches("0x"), 16).ok());
+        std::process::exit(match id {
+            Some(id) if device_facts(id) => 0,
+            _ => 1,
+        });
     }
     if given.first().map(String::as_str) == Some("--signal-frame") {
         std::process::exit(if signal_frame_facts() { 0 } else { 1 });

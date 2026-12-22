@@ -197,6 +197,20 @@ pub fn check_exec<'a>(
     }
 }
 
+/// Ask whether the program may use the PCI device `id`.
+///
+/// Unlike the other capabilities, a program without a policy gets nothing here: a device that
+/// reads memory by itself is not handed to a program nobody described.
+pub fn check_device(id: u16) -> Result<(), i64> {
+    match with_installed(|policy| policy.check_device(id)) {
+        None => Err(deny(format_args!("device reason=NoPolicy id={id:04x}"))),
+        Some(Verdict::Allow) => Ok(()),
+        Some(Verdict::Deny(reason)) => {
+            Err(deny(format_args!("device reason={reason:?} id={id:04x}")))
+        }
+    }
+}
+
 /// Refuse a path that is too long to be copied, once a policy is installed.
 ///
 /// No path of that length can be under a root, so the answer does not depend
