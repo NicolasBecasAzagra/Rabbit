@@ -126,6 +126,23 @@ document is updated with the reason. The claim of speed does not depend on an
 accelerator: step 1 stands on the CPU. A failed accelerator costs this step, not
 the others.
 
+## Groundwork that needs no device
+
+M2 asks for memory that a device can reach and that only the right device can reach. The IOMMU is
+the hardware for the second half, and QEMU emulates one (`-device amd-iommu`), so that half can be
+built and tested before any GPU exists. Progress, in order:
+
+| step | what | state |
+|---|---|---|
+| G1 | the kernel finds the IOMMU through the IVRS table and reads its registers (`make run-iommu`, in CI) | done 2026-12-22: `[iommu] AMD-Vi block=0x10 device=00:03.0 registers=0xfed80000`, translation off |
+| G2 | device table, command buffer and event log; translation turned on with the devices of the machine mapped one to one | not started |
+| G3 | a domain per device and an API that maps pinned memory for one device only; a test where the NVMe controller reads a page it was given and faults on one it was not | not started |
+| G4 | interrupts of a device (MSI-X) | not started |
+| G5 | a `Device` capability in `rabbit-policy`: a program touches a device only if it declared it | not started |
+
+What this does not show: that the firmware of a real board leaves the IOMMU in a state the kernel
+can take over, or that a GPU works behind it. Those need the machine.
+
 ## Next
 
 1. The owner gets a machine with a part of the family (also needed by #28 and

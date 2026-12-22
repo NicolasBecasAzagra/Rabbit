@@ -41,6 +41,7 @@ mod fault;
 mod gdt;
 mod idt;
 mod ioapic;
+mod iommu;
 mod lapic;
 mod memory;
 mod net;
@@ -385,6 +386,9 @@ unsafe extern "C" fn _start(
     // interrupt, so the bus is enumerated before the interrupt controller is
     // reprogrammed.
     pci::enumerate();
+
+    // Find the IOMMU the firmware describes, if any. It only reads its registers for now.
+    let _iommu = iommu::init(start.rsdp_paddr);
 
     // The disk is polled like the network card, so it comes up before the
     // interrupt controller too. A machine without one boots as before.
