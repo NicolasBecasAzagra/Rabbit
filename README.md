@@ -1,6 +1,6 @@
 # Rabbit
 
-[![Watch Rabbit in 54 seconds](website/public/video/rabbit-poster.jpg)](https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4)
+[![Watch Rabbit in 63 seconds](website/public/video/rabbit-poster.jpg)](https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4)
 
 [![CI](https://github.com/NicolasBecasAzagra/Rabbit/actions/workflows/ci.yml/badge.svg)](https://github.com/NicolasBecasAzagra/Rabbit/actions/workflows/ci.yml)
 

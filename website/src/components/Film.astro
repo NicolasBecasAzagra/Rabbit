@@ -1,24 +1,25 @@
 ---
-// The 78 second film that says what Rabbit is on the day it was made. It starts
+// The 63 second film that says what Rabbit is on the day it was made. Nobody speaks in
+// it: the words are on the screen, and the sound is effects made for it. It starts
 // muted when it comes on screen, because a browser does not let a page start sound
-// by itself; the visitor turns the sound on to hear the voice. The same words are
-// in the captions and in the transcript below it.
+// by itself; the visitor turns the sound on to hear the effects. What it shows is
+// written under it, for whoever cannot see it.
 import { url } from '../lib/paths';
 
-const transcript = [
-  'This is Rabbit. A computer you own, that runs AI agents fast, and whose kernel keeps them to their rules.',
-  'An agent runs tools because a model told it to. In Rabbit, the kernel lets each tool do what it declared, and nothing else. A port that was not listed is refused, before any code runs.',
-  "On one thread, on the same files, Rabbit's runtime writes up to one and a half times as fast as llama.cpp, and reads a long prompt up to nine percent faster. And it computes the same numbers, bit for bit.",
-  'It finishes real work. The agent fetches a page over HTTPS, checking the certificate, keeps it in a file, reads it back, and lists the folder. On Rabbit, and on Linux.',
-  'It starts through UEFI, and reads its model from an NVMe disk: one point eight gigabytes in two seconds. Then it answers: the capital of France is Paris.',
-  'What it has not done yet: boot on a physical machine, or use an accelerator. Those are the next steps, and the plan is public.',
-  'Rabbit. Open source. A kernel for agents you can trust.',
+const scenes = [
+  'The title: a computer you own, for AI agents, and its kernel keeps them to their rules.',
+  'The rules: a tool declares what it may do (one folder, one server) and the kernel refuses the rest. Real log lines show a port that was not listed being refused, and an ephemeral one allowed.',
+  'The speed: on one thread, on the same files, Rabbit’s runtime writes 1.29 to 1.52 times as fast as llama.cpp and reads a prompt of 512 tokens 1.05 to 1.09 times as fast, with the same logits bit for bit.',
+  'A task: the agent fetches a page over HTTPS with the certificate checked, keeps it in a file, reads it back and lists the folder, as real lines of the run show.',
+  'The boot: UEFI, an NVMe disk and a 1.8 GB model loaded in 2.1 s, in QEMU, and the answer “The capital of France is Paris.”',
+  'What it has not done: boot on a physical machine, use an accelerator, fork a process or link a program dynamically. The plan is in the repository.',
+  'The close: Rabbit, and the address of the repository.',
 ];
 ---
 
 <section class="film on-paper" aria-labelledby="film-title">
   <div class="wrapper">
-    <h2 id="film-title" class="sr-only">Rabbit in 78 seconds, with a voice</h2>
+    <h2 id="film-title" class="sr-only">Rabbit in 63 seconds, without a voice</h2>
     <video
       class="film-player"
       controls
@@ -29,20 +30,19 @@ const transcript = [
       width="1920"
       height="1080"
       poster={url('/video/rabbit-poster.jpg')}
-      aria-label="Rabbit in 78 seconds: what it is, how its kernel limits an agent, how it compares with llama.cpp, a task finished, a disk, and what it has not done. It has a voice and captions."
+      aria-label="Rabbit in 63 seconds: what it is, how its kernel limits an agent, how it compares with llama.cpp, a task finished, a disk, and what it has not done. Nobody speaks; the words are on the screen and the sound is effects."
     >
       <source src={url('/video/rabbit.mp4')} type="video/mp4" />
-      <track kind="captions" srclang="en" label="English" src={url('/video/rabbit.vtt')} default />
       <a href={url('/video/rabbit.mp4')}>Download the film</a>
     </video>
     <p class="film-note">
-      It starts without sound. Turn the sound on in the player to hear the voice. The terminal lines
-      in it are real lines of the repository and of a boot of it; the voice is the one of the system
-      that made the film, and the effects are generated.
+      Nobody speaks in it. It starts without sound; turn the sound on in the player to hear the
+      effects, which are generated and are no one’s recording. The terminal lines in it are real
+      lines of the repository and of a boot of it.
     </p>
     <details class="film-transcript">
-      <summary>Read what the voice says</summary>
-      {transcript.map((paragraph) => <p>{paragraph}</p>)}
+      <summary>Read what the film shows</summary>
+      {scenes.map((paragraph) => <p>{paragraph}</p>)}
     </details>
   </div>
 </section>
