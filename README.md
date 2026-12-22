@@ -1,8 +1,9 @@
-<p align="center"><a href="https://nicolasbecasazagra.github.io/Rabbit/"><img src="website/public/cover.png" alt="Rabbit: a computer you own, for AI agents. Up to 1.52x writing against llama.cpp, refuses what a tool did not declare, boots by UEFI and reads NVMe. A Rust kernel with the Linux ABI, measured in QEMU and under KVM." width="100%"></a></p>
+<p align="center">
+  <a href="https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4"><img src="website/public/cover.png" alt="Rabbit: a computer you own, for AI agents. Up to 1.52x writing against llama.cpp, refuses what a tool did not declare, boots by UEFI and reads NVMe. Click to watch the 42-second film." width="100%"></a><br>
+  <a href="https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4">&#9654; Watch the 42-second film</a> (no voice; turn the sound on)
+</p>
 
 # Rabbit
-
-[![Watch Rabbit in 41 seconds](website/public/video/rabbit-poster.jpg)](https://nicolasbecasazagra.github.io/Rabbit/video/rabbit.mp4)
 
 [![CI](https://github.com/NicolasBecasAzagra/Rabbit/actions/workflows/ci.yml/badge.svg)](https://github.com/NicolasBecasAzagra/Rabbit/actions/workflows/ci.yml)
 
