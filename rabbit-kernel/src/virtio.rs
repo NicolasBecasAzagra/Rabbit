@@ -41,12 +41,13 @@
 //! four pages. The control queue only exists when the feature that asks for it
 //! is agreed, and it is not.
 
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 use rabbit_arch::pci;
 use rabbit_arch::port::{inb, inl, inw, outb, outl, outw};
 use rabbit_mm::{phys_to_virt, FRAME_SIZE};
 
+use crate::iommu;
 use crate::memory;
 use crate::pci::{read_register, write_register, Error as ConfigError};
 
@@ -302,6 +303,13 @@ pub fn probe() -> Result<Option<Device>, Error> {
         u32::from(BAR_BASE) | BAR_IO,
     );
 
+    // The IOMMU, when the machine has one, limits the card before it can do any DMA.
+    if iommu::enabled() {
+        let device_id = (u16::from(BUS) << 8) | (u16::from(device) << 3) | u16::from(function);
+        iommu::attach(device_id).map_err(|_| Error::OutOfMemory)?;
+        DMA_DEVICE.store(u32::from(device_id), Ordering::Relaxed);
+    }
+
     enable(device, function)?;
 
     // The card answers through its window only after the command register
@@ -415,9 +423,7 @@ fn setup_queue(index: u16) -> Result<Queue, Error> {
     // The ring lives in one contiguous block of physical memory: the device
     // reaches it by itself, and the descriptors hold physical addresses.
     let order = block_order(ring_bytes(allowed));
-    let base = memory::with(|manager| manager.alloc_zeroed_block(order))
-        .flatten()
-        .ok_or(Error::OutOfMemory)?;
+    let base = dma_block(order)?;
 
     let page =
         u32::try_from(base / FRAME_SIZE as u64).map_err(|_| Error::QueueAddressOutOfRange)?;
@@ -517,9 +523,7 @@ impl Device {
         // The buffer is a whole frame of physical memory. It is zeroed, so the
         // ten bytes in front of the frame are already the header of a frame
         // with no segmentation and no checksum.
-        let buffer = memory::with(|manager| manager.alloc_zeroed_frame())
-            .flatten()
-            .ok_or(Error::OutOfMemory)?;
+        let buffer = dma_block(0)?;
 
         // SAFETY: the buffer is a page the driver owns for the rest of this
         // call, and the frame area starts after the header of the device and
@@ -632,9 +636,35 @@ impl Device {
     }
 }
 
-/// Give one frame back to the memory manager.
+/// Give one frame back to the memory manager, and take it away from the card first.
 fn free_frame(physical: u64) {
+    dma_unmap(physical, FRAME_SIZE);
     let _ = memory::with(|manager| manager.free_frame(physical));
+}
+
+/// PCI identifier of the card when the IOMMU limits it, or `u32::MAX`. Set once, during the probe.
+static DMA_DEVICE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// A zeroed block of `1 << order` pages. When the IOMMU limits the card, the block is also mapped
+/// for it: the card reaches the rings and the buffers the driver gives it, and no other memory.
+fn dma_block(order: u8) -> Result<u64, Error> {
+    let physical = memory::with(|manager| manager.alloc_zeroed_block(order))
+        .flatten()
+        .ok_or(Error::OutOfMemory)?;
+    let device = DMA_DEVICE.load(Ordering::Relaxed);
+    if device != u32::MAX && iommu::map(device as u16, physical, FRAME_SIZE << order).is_err() {
+        free(physical, order);
+        return Err(Error::OutOfMemory);
+    }
+    Ok(physical)
+}
+
+/// Take memory away from the card.
+fn dma_unmap(physical: u64, bytes: usize) {
+    let device = DMA_DEVICE.load(Ordering::Relaxed);
+    if device != u32::MAX {
+        let _ = iommu::unmap(device as u16, physical, bytes);
+    }
 }
 
 /// Post empty buffers into the receive queue and tell the device.
@@ -653,9 +683,7 @@ fn post_receive_buffers(queue: &Queue) -> Result<usize, Error> {
 
     let avail = avail_offset(queue.descriptors);
     for index in 0..count {
-        let buffer = memory::with(|manager| manager.alloc_zeroed_frame())
-            .flatten()
-            .ok_or(Error::OutOfMemory)?;
+        let buffer = dma_block(0)?;
 
         // The device writes into the buffer, so the descriptor carries the
         // flag that marks it for writing, and no chain follows it.
@@ -834,6 +862,7 @@ unsafe fn slot<T>(base: u64, offset: usize) -> *mut T {
 
 /// Give a ring block back to the memory manager.
 fn free(base: u64, order: u8) {
+    dma_unmap(base, FRAME_SIZE << order);
     let _ = memory::with(|manager| manager.free_block(base, order));
 }
 

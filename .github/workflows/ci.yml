@@ -651,6 +651,9 @@ jobs:
           # NetListen and one listed bind, QEMU forwards a port of the host to it,
           # and a client of the host gets its line back. Another port is refused.
           make run-listen
+          # The same, with the IOMMU limiting the network card (issue 34): the card has a
+          # domain of its own and every device nobody claimed is blocked.
+          make run-listen-iommu
 
       - name: Serve the Model Context Protocol over HTTP, on Rabbit and on Linux
         run: |
