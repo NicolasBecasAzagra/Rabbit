@@ -88,10 +88,13 @@ static ASSIGNED: [AtomicUsize; percpu::MAX_CPUS] =
 pub fn init() {
     let processor = percpu::this();
     thread::install_boot();
-    thread::set_kernel_stack_top(
-        BOOT_THREAD,
-        crate::gdt::interrupt_stack_top(processor.index),
-    );
+    match thread::kernel_stack_top(BOOT_THREAD) {
+        Some(top) if top != 0 => crate::gdt::set_kernel_stack(top),
+        _ => thread::set_kernel_stack_top(
+            BOOT_THREAD,
+            crate::gdt::interrupt_stack_top(processor.index),
+        ),
+    }
     thread::set_cpu(BOOT_THREAD, processor.index);
     thread::set_on_cpu(BOOT_THREAD, Some(processor.index));
     processor.current.store(BOOT_THREAD, Ordering::Release);
@@ -481,6 +484,12 @@ pub fn schedule() {
     let Some(current) = current_id() else {
         return;
     };
+    // A stack that overflowed has already written over its neighbours: stop
+    // here, with a name for it, and not at whatever breaks later.
+    assert!(
+        thread::stack_intact(current),
+        "kernel stack overflow in thread {current}"
+    );
     let processor = percpu::this();
     let current_state = thread::state(current);
     // A thread that can run again is only displaced by an entry of at least its
