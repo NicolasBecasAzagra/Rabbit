@@ -53,6 +53,8 @@ pub const ENOTTY: i64 = -25;
 pub const ENODEV: i64 = -19;
 /// Too many open files.
 pub const EMFILE: i64 = -24;
+/// `ENFILE`: the table of open files of the system is full.
+pub const ENFILE: i64 = -23;
 /// No such process.
 pub const ESRCH: i64 = -3;
 /// `ECHILD`: the caller has no child to wait for.

@@ -18,16 +18,26 @@
 //! program share one address space, the destination is the user buffer itself.
 //! The archive is read only, so an attempt to open for writing returns `EROFS`.
 //!
-//! A pipe is a fixed 4096-byte buffer. A read from an empty pipe and a write
-//! to a full one return `EAGAIN` instead of blocking, because no program
-//! reached through the acceptance boot waits on one; blocking pipe waits would
-//! need a second wait queue next to the futex one.
+//! A pipe is a 64 KiB buffer on the heap, as large as the default of Linux. A
+//! read from an empty pipe waits for a writer to put something in it, or gives
+//! zero once no descriptor writes to it; a write to a full one waits for room.
+//! With `O_NONBLOCK` both answer `EAGAIN`. The wait is a sleep of a
+//! millisecond at a time, as in `wait4`: there is no wait queue of its own.
+//!
+//! ## Descriptors and open files
+//!
+//! As in Linux, each process has its own table of descriptors, and a descriptor
+//! names an open file: the thing opened, its offset and its status flags. `dup`,
+//! and the copy a new process gets of the table of its parent, name the same
+//! open file, so they share the offset. An open file goes away with the last
+//! descriptor that names it.
 //!
 //! The table is behind one spinlock, shared by every processor: every operation
 //! is a few array writes or one copy, and no operation blocks while it holds it.
 
 use core::cell::UnsafeCell;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use rabbit_initramfs::Entry;
@@ -38,19 +48,41 @@ use crate::net;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
-    EAGAIN, EBADF, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOSYS, ENOTDIR,
-    ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EROFS, ESPIPE,
+    EAGAIN, EBADF, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENFILE, ENODEV, ENOENT,
+    ENOSYS, ENOTDIR, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS, ESPIPE,
 };
+use super::process::MAX_PROCESSES;
 use super::ramfs;
 
-/// Number of descriptors in the table.
+/// Number of descriptors of a process.
 const MAX_DESCRIPTORS: usize = 64;
 
-/// Number of pipes the table can create.
-const MAX_PIPES: usize = 4;
+/// Number of open files of all the processes together.
+const MAX_FILES: usize = 128;
+
+/// Number of pipes at once.
+const MAX_PIPES: usize = 16;
 
 /// Capacity of one pipe buffer.
-const PIPE_CAPACITY: usize = 4096;
+const PIPE_CAPACITY: usize = 64 * 1024;
+
+/// A write of at most this many bytes to a pipe is never split.
+pub(super) const PIPE_BUF: usize = 4096;
+
+/// Bytes of a console write between two answers to a shootdown.
+const CONSOLE_CHUNK: usize = 4096;
+
+/// Time a blocked read or write of a pipe sleeps before it looks again.
+const PIPE_WAIT_NS: u64 = 1_000_000;
+
+/// `O_NONBLOCK`.
+pub(super) const O_NONBLOCK: u64 = 0o4000;
+/// `O_CLOEXEC`.
+pub(super) const O_CLOEXEC: u64 = 0o2000000;
+/// `FD_CLOEXEC`, the descriptor flag of `fcntl`.
+const FD_CLOEXEC: u64 = 1;
+/// `SIGPIPE`.
+const SIGPIPE: u64 = 13;
 
 /// Bytes of a file `read` copies at a time.
 const FILE_CHUNK: usize = 1 << 20;
@@ -172,42 +204,161 @@ enum Kind {
     Socket(usize),
 }
 
-/// One anonymous pipe.
+/// One anonymous pipe. Each end is one open file, however many descriptors
+/// name it.
 struct Pipe {
-    buffer: [u8; PIPE_CAPACITY],
+    buffer: Box<[u8]>,
     read: usize,
     length: usize,
+    read_open: bool,
+    write_open: bool,
 }
 
-impl Pipe {
-    const EMPTY: Self = Self {
-        buffer: [0; PIPE_CAPACITY],
-        read: 0,
-        length: 0,
-    };
+/// An open file: what descriptors name.
+#[derive(Clone, Copy)]
+struct OpenFile {
+    kind: Kind,
+    /// Descriptors that name it, in every process.
+    references: u16,
+    /// `O_NONBLOCK` is set.
+    nonblocking: bool,
 }
 
 struct Table {
-    descriptors: [Option<Kind>; MAX_DESCRIPTORS],
-    pipes: [Pipe; MAX_PIPES],
+    files: [Option<OpenFile>; MAX_FILES],
+    /// For each process, the open file of each descriptor: its index plus one,
+    /// zero for a free descriptor.
+    descriptors: [[u8; MAX_DESCRIPTORS]; MAX_PROCESSES],
+    /// For each process, a bit for each descriptor that `execve` closes.
+    close_on_exec: [u64; MAX_PROCESSES],
+    pipes: [Option<Pipe>; MAX_PIPES],
+}
+
+/// What is left to do, outside the lock, when an open file goes away.
+#[must_use]
+struct Release(Option<usize>);
+
+impl Release {
+    const NOTHING: Self = Self(None);
+
+    fn finish(self) {
+        if let Some(socket) = self.0 {
+            net::socket_close(socket);
+        }
+    }
 }
 
 impl Table {
-    /// A table with the three standard streams open.
+    /// A table where the first process has the three standard streams open.
     const fn new() -> Self {
-        let mut descriptors = [None; MAX_DESCRIPTORS];
-        descriptors[0] = Some(Kind::Console(S_IFCHR | 0o666));
-        descriptors[1] = Some(Kind::Console(S_IFCHR | 0o666));
-        descriptors[2] = Some(Kind::Console(S_IFCHR | 0o666));
+        let mut files = [None; MAX_FILES];
+        files[0] = Some(OpenFile {
+            kind: Kind::Console(S_IFCHR | 0o666),
+            references: 3,
+            nonblocking: false,
+        });
+        let mut descriptors = [[0; MAX_DESCRIPTORS]; MAX_PROCESSES];
+        descriptors[0][0] = 1;
+        descriptors[0][1] = 1;
+        descriptors[0][2] = 1;
         Self {
+            files,
             descriptors,
-            pipes: [Pipe::EMPTY, Pipe::EMPTY, Pipe::EMPTY, Pipe::EMPTY],
+            close_on_exec: [0; MAX_PROCESSES],
+            pipes: [const { None }; MAX_PIPES],
         }
     }
 
-    /// First free descriptor at or above `minimum`.
+    /// The open file behind a descriptor of the running process.
+    fn file_index(&self, descriptor: u64) -> Option<usize> {
+        let descriptor = usize::try_from(descriptor).ok()?;
+        let entry = *self.descriptors[super::process::current_slot()].get(descriptor)?;
+        usize::from(entry).checked_sub(1)
+    }
+
+    fn file(&self, descriptor: u64) -> Option<OpenFile> {
+        self.files[self.file_index(descriptor)?]
+    }
+
+    fn kind(&self, descriptor: u64) -> Option<Kind> {
+        Some(self.file(descriptor)?.kind)
+    }
+
+    /// Store what a read or a write changed, the offset.
+    fn update(&mut self, descriptor: u64, kind: Kind) {
+        if let Some(index) = self.file_index(descriptor) {
+            if let Some(file) = &mut self.files[index] {
+                file.kind = kind;
+            }
+        }
+    }
+
+    /// First free descriptor of the running process at or above `minimum`.
     fn free_from(&self, minimum: usize) -> Option<usize> {
-        (minimum..MAX_DESCRIPTORS).find(|&index| self.descriptors[index].is_none())
+        let table = &self.descriptors[super::process::current_slot()];
+        (minimum..MAX_DESCRIPTORS).find(|&index| table[index] == 0)
+    }
+
+    /// Point a free descriptor of the running process at an open file.
+    fn attach(&mut self, descriptor: usize, file: usize, close_on_exec: bool) {
+        let slot = super::process::current_slot();
+        self.descriptors[slot][descriptor] = file as u8 + 1;
+        self.close_on_exec[slot] &= !(1 << descriptor);
+        self.close_on_exec[slot] |= u64::from(close_on_exec) << descriptor;
+        if let Some(open) = &mut self.files[file] {
+            open.references += 1;
+        }
+    }
+
+    /// Open `kind` on the lowest free descriptor of the running process.
+    fn open(&mut self, kind: Kind, flags: u64) -> Result<usize, i64> {
+        let descriptor = self.free_from(0).ok_or(EMFILE)?;
+        let file = self.files.iter().position(Option::is_none).ok_or(ENFILE)?;
+        self.files[file] = Some(OpenFile {
+            kind,
+            references: 0,
+            nonblocking: flags & O_NONBLOCK != 0,
+        });
+        self.attach(descriptor, file, flags & O_CLOEXEC != 0);
+        Ok(descriptor)
+    }
+
+    /// Drop one reference to an open file.
+    fn drop_reference(&mut self, index: usize) -> Release {
+        let Some(file) = &mut self.files[index] else {
+            return Release::NOTHING;
+        };
+        file.references -= 1;
+        if file.references != 0 {
+            return Release::NOTHING;
+        }
+        let kind = file.kind;
+        self.files[index] = None;
+        match kind {
+            Kind::Socket(socket) => return Release(Some(socket)),
+            Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => {
+                if let Some(state) = &mut self.pipes[pipe] {
+                    if matches!(kind, Kind::PipeRead(_)) {
+                        state.read_open = false;
+                    } else {
+                        state.write_open = false;
+                    }
+                    if !state.read_open && !state.write_open {
+                        self.pipes[pipe] = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Release::NOTHING
+    }
+
+    /// Close a descriptor of the process in `slot`, if it is open.
+    fn detach(&mut self, slot: usize, descriptor: usize) -> Option<Release> {
+        let entry = core::mem::take(&mut self.descriptors[slot][descriptor]);
+        self.close_on_exec[slot] &= !(1 << descriptor);
+        let file = usize::from(entry).checked_sub(1)?;
+        Some(self.drop_reference(file))
     }
 }
 
@@ -235,6 +386,37 @@ fn lock() -> Guard<'static> {
     // guard is dropped.
     let table = unsafe { &mut *TABLE.0.get() };
     Guard { table, _held: held }
+}
+
+/// A new process gets a copy of the descriptors of its parent.
+pub fn inherit(parent: usize, child: usize) {
+    let guard = lock();
+    guard.table.descriptors[child] = guard.table.descriptors[parent];
+    guard.table.close_on_exec[child] = guard.table.close_on_exec[parent];
+    for entry in guard.table.descriptors[child] {
+        if let Some(index) = usize::from(entry).checked_sub(1) {
+            if let Some(file) = &mut guard.table.files[index] {
+                file.references += 1;
+            }
+        }
+    }
+}
+
+/// Close every descriptor of the process in `slot`, or with `only_on_exec` the
+/// ones marked close-on-exec.
+pub fn close_all(slot: usize, only_on_exec: bool) {
+    for descriptor in 0..MAX_DESCRIPTORS {
+        let release = {
+            let guard = lock();
+            if only_on_exec && guard.table.close_on_exec[slot] & (1 << descriptor) == 0 {
+                continue;
+            }
+            guard.table.detach(slot, descriptor)
+        };
+        if let Some(release) = release {
+            release.finish();
+        }
+    }
 }
 
 /// `openat`: open a read only file of the initramfs.
@@ -275,7 +457,7 @@ pub fn open(path: &[u8], flags: u64) -> i64 {
         if key.len() > MAX_DIR_PATH {
             return ENAMETOOLONG;
         }
-        return open_directory(&key);
+        return open_directory(&key, flags);
     } else {
         match super::initramfs::resolve(path) {
             Ok(Some(entry)) => {
@@ -283,7 +465,7 @@ pub fn open(path: &[u8], flags: u64) -> i64 {
                     if write {
                         return EISDIR;
                     }
-                    return open_directory(&key);
+                    return open_directory(&key, flags);
                 }
                 if write {
                     return EROFS;
@@ -306,7 +488,7 @@ pub fn open(path: &[u8], flags: u64) -> i64 {
             Ok(None) | Err(_) => {
                 if !write && ramfs::is_directory(&key) {
                     // A directory that only exists because a file lives under it.
-                    return open_directory(&key);
+                    return open_directory(&key, flags);
                 }
                 if !(write && flags & O_CREAT != 0) {
                     return ENOENT;
@@ -332,7 +514,7 @@ pub fn open(path: &[u8], flags: u64) -> i64 {
             }
         }
     };
-    install_descriptor(kind)
+    install_descriptor(kind, flags)
 }
 
 /// Open a file of the disk. The mount is read only, so a request to write
@@ -350,7 +532,7 @@ fn open_disk(path: &[u8], write: bool, flags: u64) -> i64 {
             .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest));
         if let Some(relative) = relative {
             if super::disk::is_directory(relative) {
-                return open_directory(&key);
+                return open_directory(&key, flags);
             }
         }
     }
@@ -359,35 +541,37 @@ fn open_disk(path: &[u8], write: bool, flags: u64) -> i64 {
             if flags & O_DIRECTORY != 0 {
                 return ENOTDIR;
             }
-            install_descriptor(Kind::Disk(DiskHandle { file, offset: 0 }))
+            install_descriptor(Kind::Disk(DiskHandle { file, offset: 0 }), flags)
         }
         Err(Lookup::Io) => EIO,
         Err(_) => ENOENT,
     }
 }
 
-/// Store `kind` in the lowest free descriptor.
-fn install_descriptor(kind: Kind) -> i64 {
+/// Open `kind` on the lowest free descriptor, with the status flags of `flags`.
+fn install_descriptor(kind: Kind, flags: u64) -> i64 {
     let guard = lock();
-    let Some(index) = guard.table.free_from(0) else {
-        return EMFILE;
-    };
-    guard.table.descriptors[index] = Some(kind);
-    i64::try_from(index).unwrap_or(i64::MAX)
+    match guard.table.open(kind, flags) {
+        Ok(descriptor) => i64::try_from(descriptor).unwrap_or(i64::MAX),
+        Err(error) => error,
+    }
 }
 
 /// Open the directory named `key` for `getdents64`.
-fn open_directory(key: &[u8]) -> i64 {
+fn open_directory(key: &[u8], flags: u64) -> i64 {
     if key.len() > MAX_DIR_PATH {
         return ENAMETOOLONG;
     }
     let mut prefix = [0u8; MAX_DIR_PATH];
     prefix[..key.len()].copy_from_slice(key);
-    install_descriptor(Kind::Dir(DirHandle {
-        prefix,
-        length: key.len(),
-        next: 0,
-    }))
+    install_descriptor(
+        Kind::Dir(DirHandle {
+            prefix,
+            length: key.len(),
+            next: 0,
+        }),
+        flags,
+    )
 }
 
 /// `getdents64`: write the next entries of a directory into `out` as
@@ -396,10 +580,7 @@ fn open_directory(key: &[u8]) -> i64 {
 /// first. Returns the bytes written, and zero at the end.
 pub fn getdents(descriptor: u64, out: &mut [u8]) -> i64 {
     let guard = lock();
-    let Ok(index) = usize::try_from(descriptor) else {
-        return EBADF;
-    };
-    let Some(kind) = guard.table.descriptors.get(index).copied().flatten() else {
+    let Some(kind) = guard.table.kind(descriptor) else {
         return EBADF;
     };
     let Kind::Dir(mut handle) = kind else {
@@ -436,88 +617,108 @@ pub fn getdents(descriptor: u64, out: &mut [u8]) -> i64 {
         written += record;
         handle.next += 1;
     }
-    guard.table.descriptors[index] = Some(Kind::Dir(handle));
+    guard.table.update(descriptor, Kind::Dir(handle));
     i64::try_from(written).unwrap_or(i64::MAX)
 }
 
 /// `write`: send bytes to the console, discard them for `/dev/null`, or fill the
-/// write end of a pipe.
+/// write end of a pipe, waiting for room unless the end is non blocking.
 pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
-    let guard = lock();
-    let Some(kind) = descriptor_kind(&guard.table.descriptors, descriptor) else {
-        return EBADF;
-    };
-    match kind {
-        Kind::Console(_) => {
-            // The serial line is slow and interrupts are off, so a shootdown is
-            // answered between the chunks.
-            for chunk in bytes.chunks(PIPE_CAPACITY) {
-                console().write_bytes(chunk);
-                crate::tlb::service_pending();
-            }
-            i64::try_from(bytes.len()).unwrap_or(i64::MAX)
-        }
-        Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-        Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) => EBADF,
-        Kind::Ram(mut handle) => {
-            if !handle.write {
-                return EBADF;
-            }
-            let at = if handle.append {
-                ramfs::size(handle.slot)
-            } else {
-                handle.offset
-            };
-            match ramfs::write_at(handle.slot, at, bytes) {
-                Ok(count) => {
-                    handle.offset = at + count;
-                    guard.table.descriptors[usize::try_from(descriptor).unwrap_or(0)] =
-                        Some(Kind::Ram(handle));
-                    i64::try_from(count).unwrap_or(i64::MAX)
+    loop {
+        let guard = lock();
+        let Some(file) = guard.table.file(descriptor) else {
+            return EBADF;
+        };
+        let kind = file.kind;
+        return match kind {
+            Kind::Console(_) => {
+                // The serial line is slow and interrupts are off, so a shootdown
+                // is answered between the chunks.
+                for chunk in bytes.chunks(CONSOLE_CHUNK) {
+                    console().write_bytes(chunk);
+                    crate::tlb::service_pending();
                 }
-                Err(error) => error,
+                i64::try_from(bytes.len()).unwrap_or(i64::MAX)
             }
-        }
-        Kind::Socket(index) => {
-            // The socket path polls the card and can wait, so the table lock
-            // must be gone before it runs.
-            drop(guard);
-            if let Err(error) = super::policy::check_socket_use(index, "write") {
-                return error;
+            Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+            Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) => EBADF,
+            Kind::Ram(mut handle) => {
+                if !handle.write {
+                    return EBADF;
+                }
+                let at = if handle.append {
+                    ramfs::size(handle.slot)
+                } else {
+                    handle.offset
+                };
+                match ramfs::write_at(handle.slot, at, bytes) {
+                    Ok(count) => {
+                        handle.offset = at + count;
+                        guard.table.update(descriptor, Kind::Ram(handle));
+                        i64::try_from(count).unwrap_or(i64::MAX)
+                    }
+                    Err(error) => error,
+                }
             }
-            match net::socket_type(index) {
-                Ok(net::SocketType::Stream) => match net::socket_send_stream(index, bytes) {
-                    Ok(count) => i64::try_from(count).unwrap_or(i64::MAX),
+            Kind::Socket(index) => {
+                // The socket path polls the card and can wait, so the table lock
+                // must be gone before it runs.
+                drop(guard);
+                if let Err(error) = super::policy::check_socket_use(index, "write") {
+                    return error;
+                }
+                match net::socket_type(index) {
+                    Ok(net::SocketType::Stream) => match net::socket_send_stream(index, bytes) {
+                        Ok(count) => i64::try_from(count).unwrap_or(i64::MAX),
+                        Err(error) => super::syscall::socket_errno(error),
+                    },
+                    // A datagram socket is driven by `sendto`, not by `write`.
+                    Ok(net::SocketType::Datagram) => EOPNOTSUPP,
                     Err(error) => super::syscall::socket_errno(error),
-                },
-                // A datagram socket is driven by `sendto`, not by `write`.
-                Ok(net::SocketType::Datagram) => EOPNOTSUPP,
-                Err(error) => super::syscall::socket_errno(error),
+                }
             }
-        }
-        Kind::PipeWrite(index) => {
-            if bytes.is_empty() {
-                return 0;
+            Kind::PipeWrite(index) => {
+                if bytes.is_empty() {
+                    return 0;
+                }
+                let Some(pipe) = &mut guard.table.pipes[index] else {
+                    return EBADF;
+                };
+                if !pipe.read_open {
+                    drop(guard);
+                    // A signal that ends the process or runs a handler, and
+                    // the error for a program that ignores it.
+                    let _ = super::process::kill(super::process::current_pid(), SIGPIPE);
+                    return EPIPE;
+                }
+                let room = PIPE_CAPACITY - pipe.length;
+                // A short write goes in whole or waits.
+                if room == 0 || (bytes.len() <= PIPE_BUF && room < bytes.len()) {
+                    drop(guard);
+                    if file.nonblocking {
+                        return EAGAIN;
+                    }
+                    if super::syscall::interrupted() {
+                        return EINTR;
+                    }
+                    super::syscall::sleep_nanoseconds(PIPE_WAIT_NS);
+                    continue;
+                }
+                let count = room.min(bytes.len());
+                let mut written = 0;
+                while written < count {
+                    // `pipe.length` already counts the bytes copied so far, so
+                    // the write position is its sum with the read position.
+                    let position = (pipe.read + pipe.length) % PIPE_CAPACITY;
+                    let chunk = (PIPE_CAPACITY - position).min(count - written);
+                    pipe.buffer[position..position + chunk]
+                        .copy_from_slice(&bytes[written..written + chunk]);
+                    pipe.length += chunk;
+                    written += chunk;
+                }
+                i64::try_from(count).unwrap_or(i64::MAX)
             }
-            let pipe = &mut guard.table.pipes[index];
-            let room = PIPE_CAPACITY - pipe.length;
-            let count = room.min(bytes.len());
-            if count == 0 {
-                return EAGAIN;
-            }
-            let mut written = 0;
-            while written < count {
-                // `pipe.length` already counts the bytes copied so far, so the
-                // write position is its sum with the read position.
-                let position = (pipe.read + pipe.length) % PIPE_CAPACITY;
-                let chunk = (PIPE_CAPACITY - position).min(count - written);
-                pipe.buffer[position..position + chunk]
-                    .copy_from_slice(&bytes[written..written + chunk]);
-                pipe.length += chunk;
-                written += chunk;
-            }
-            i64::try_from(count).unwrap_or(i64::MAX)
-        }
+        };
     }
 }
 
@@ -525,94 +726,113 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
 ///
 /// A file read copies from the archive entry at the current offset and advances
 /// it; reading at or past the end reports zero. The standard input is an empty
-/// console and `/dev/null` has no data, so both report end of file.
+/// console and `/dev/null` has no data, so both report end of file. A read of an
+/// empty pipe that something can still write to waits.
 pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
-    let guard = lock();
-    let Ok(index) = usize::try_from(descriptor) else {
-        return EBADF;
-    };
-    let Some(kind) = guard.table.descriptors.get(index).copied().flatten() else {
-        return EBADF;
-    };
-    match kind {
-        Kind::Console(_) | Kind::Null(_) => 0,
-        Kind::PipeWrite(_) => EBADF,
-        Kind::Dir(_) => EISDIR,
-        Kind::Ram(mut handle) => {
-            if !handle.read {
-                return EBADF;
-            }
-            let count = ramfs::read_at(handle.slot, handle.offset, buffer);
-            handle.offset += count;
-            guard.table.descriptors[index] = Some(Kind::Ram(handle));
-            i64::try_from(count).unwrap_or(i64::MAX)
-        }
-        Kind::Socket(index) => {
-            // The socket path polls the card and can wait, so the table lock
-            // must be gone before it runs.
-            drop(guard);
-            if let Err(error) = super::policy::check_socket_use(index, "read") {
-                return error;
-            }
-            match net::socket_type(index) {
-                Ok(net::SocketType::Stream) => match net::socket_receive_stream(index, buffer) {
-                    Ok(Some(count)) => i64::try_from(count).unwrap_or(i64::MAX),
-                    Ok(None) => EAGAIN,
-                    Err(error) => super::syscall::socket_errno(error),
-                },
-                // A datagram socket is read with `recvfrom`, not with `read`.
-                Ok(net::SocketType::Datagram) => EOPNOTSUPP,
-                Err(error) => super::syscall::socket_errno(error),
-            }
-        }
-        Kind::PipeRead(pipe_index) => {
-            let pipe = &mut guard.table.pipes[pipe_index];
-            if pipe.length == 0 {
-                return EAGAIN;
-            }
-            let count = pipe.length.min(buffer.len());
-            let mut taken = 0;
-            while taken < count {
-                let position = (pipe.read + taken) % PIPE_CAPACITY;
-                let chunk = (PIPE_CAPACITY - position).min(count - taken);
-                buffer[taken..taken + chunk]
-                    .copy_from_slice(&pipe.buffer[position..position + chunk]);
-                taken += chunk;
-            }
-            pipe.read = (pipe.read + count) % PIPE_CAPACITY;
-            pipe.length -= count;
-            i64::try_from(count).unwrap_or(i64::MAX)
-        }
-        Kind::Disk(handle) => {
-            // The read waits for the controller, so the table lock goes first.
-            drop(guard);
-            match super::disk::read_at(&handle.file, handle.offset, buffer) {
-                Ok(count) => {
-                    let guard = lock();
-                    if let Some(Some(Kind::Disk(current))) = guard.table.descriptors.get_mut(index)
-                    {
-                        current.offset = handle.offset + count as u64;
-                    }
-                    i64::try_from(count).unwrap_or(i64::MAX)
+    loop {
+        let guard = lock();
+        let Some(file) = guard.table.file(descriptor) else {
+            return EBADF;
+        };
+        let kind = file.kind;
+        return match kind {
+            Kind::Console(_) | Kind::Null(_) => 0,
+            Kind::PipeWrite(_) => EBADF,
+            Kind::Dir(_) => EISDIR,
+            Kind::Ram(mut handle) => {
+                if !handle.read {
+                    return EBADF;
                 }
-                Err(_) => EIO,
+                let count = ramfs::read_at(handle.slot, handle.offset, buffer);
+                handle.offset += count;
+                guard.table.update(descriptor, Kind::Ram(handle));
+                i64::try_from(count).unwrap_or(i64::MAX)
             }
-        }
-        Kind::File(mut file) => {
-            let remaining = file.entry.data().get(file.offset..).unwrap_or(&[]);
-            let count = remaining.len().min(buffer.len());
-            // As for the console: a large file is a long copy.
-            for (to, from) in buffer[..count]
-                .chunks_mut(FILE_CHUNK)
-                .zip(remaining.chunks(FILE_CHUNK))
-            {
-                to.copy_from_slice(&from[..to.len()]);
-                crate::tlb::service_pending();
+            Kind::Socket(index) => {
+                // The socket path polls the card and can wait, so the table lock
+                // must be gone before it runs.
+                drop(guard);
+                if let Err(error) = super::policy::check_socket_use(index, "read") {
+                    return error;
+                }
+                match net::socket_type(index) {
+                    Ok(net::SocketType::Stream) => {
+                        match net::socket_receive_stream(index, buffer) {
+                            Ok(Some(count)) => i64::try_from(count).unwrap_or(i64::MAX),
+                            Ok(None) => EAGAIN,
+                            Err(error) => super::syscall::socket_errno(error),
+                        }
+                    }
+                    // A datagram socket is read with `recvfrom`, not with `read`.
+                    Ok(net::SocketType::Datagram) => EOPNOTSUPP,
+                    Err(error) => super::syscall::socket_errno(error),
+                }
             }
-            file.offset += count;
-            guard.table.descriptors[index] = Some(Kind::File(file));
-            i64::try_from(count).unwrap_or(i64::MAX)
-        }
+            Kind::PipeRead(pipe_index) => {
+                let Some(pipe) = &mut guard.table.pipes[pipe_index] else {
+                    return EBADF;
+                };
+                if buffer.is_empty() {
+                    return 0;
+                }
+                if pipe.length == 0 {
+                    if !pipe.write_open {
+                        return 0;
+                    }
+                    drop(guard);
+                    if file.nonblocking {
+                        return EAGAIN;
+                    }
+                    if super::syscall::interrupted() {
+                        return EINTR;
+                    }
+                    super::syscall::sleep_nanoseconds(PIPE_WAIT_NS);
+                    continue;
+                }
+                let count = pipe.length.min(buffer.len());
+                let mut taken = 0;
+                while taken < count {
+                    let position = (pipe.read + taken) % PIPE_CAPACITY;
+                    let chunk = (PIPE_CAPACITY - position).min(count - taken);
+                    buffer[taken..taken + chunk]
+                        .copy_from_slice(&pipe.buffer[position..position + chunk]);
+                    taken += chunk;
+                }
+                pipe.read = (pipe.read + count) % PIPE_CAPACITY;
+                pipe.length -= count;
+                i64::try_from(count).unwrap_or(i64::MAX)
+            }
+            Kind::Disk(handle) => {
+                // The read waits for the controller, so the table lock goes first.
+                drop(guard);
+                match super::disk::read_at(&handle.file, handle.offset, buffer) {
+                    Ok(count) => {
+                        let guard = lock();
+                        if let Some(Kind::Disk(mut current)) = guard.table.kind(descriptor) {
+                            current.offset = handle.offset + count as u64;
+                            guard.table.update(descriptor, Kind::Disk(current));
+                        }
+                        i64::try_from(count).unwrap_or(i64::MAX)
+                    }
+                    Err(_) => EIO,
+                }
+            }
+            Kind::File(mut file) => {
+                let remaining = file.entry.data().get(file.offset..).unwrap_or(&[]);
+                let count = remaining.len().min(buffer.len());
+                // As for the console: a large file is a long copy.
+                for (to, from) in buffer[..count]
+                    .chunks_mut(FILE_CHUNK)
+                    .zip(remaining.chunks(FILE_CHUNK))
+                {
+                    to.copy_from_slice(&from[..to.len()]);
+                    crate::tlb::service_pending();
+                }
+                file.offset += count;
+                guard.table.update(descriptor, Kind::File(file));
+                i64::try_from(count).unwrap_or(i64::MAX)
+            }
+        };
     }
 }
 
@@ -624,10 +844,7 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
 /// past the end is allowed, like Linux, and the next read reports zero.
 pub fn seek(descriptor: u64, offset: i64, whence: u64) -> i64 {
     let guard = lock();
-    let Ok(index) = usize::try_from(descriptor) else {
-        return EBADF;
-    };
-    let Some(kind) = guard.table.descriptors.get(index).copied().flatten() else {
+    let Some(kind) = guard.table.kind(descriptor) else {
         return EBADF;
     };
     if let Kind::Ram(mut handle) = kind {
@@ -642,7 +859,7 @@ pub fn seek(descriptor: u64, offset: i64, whence: u64) -> i64 {
             return EINVAL;
         };
         handle.offset = target;
-        guard.table.descriptors[index] = Some(Kind::Ram(handle));
+        guard.table.update(descriptor, Kind::Ram(handle));
         return i64::try_from(target).unwrap_or(i64::MAX);
     }
     if let Kind::Disk(mut handle) = kind {
@@ -657,7 +874,7 @@ pub fn seek(descriptor: u64, offset: i64, whence: u64) -> i64 {
             return EINVAL;
         };
         handle.offset = target;
-        guard.table.descriptors[index] = Some(Kind::Disk(handle));
+        guard.table.update(descriptor, Kind::Disk(handle));
         return i64::try_from(target).unwrap_or(i64::MAX);
     }
     let Kind::File(mut file) = kind else {
@@ -677,7 +894,7 @@ pub fn seek(descriptor: u64, offset: i64, whence: u64) -> i64 {
         return EINVAL;
     };
     file.offset = target;
-    guard.table.descriptors[index] = Some(Kind::File(file));
+    guard.table.update(descriptor, Kind::File(file));
     i64::try_from(target).unwrap_or(i64::MAX)
 }
 
@@ -689,7 +906,7 @@ pub fn seek(descriptor: u64, offset: i64, whence: u64) -> i64 {
 /// regular file reports `ENODEV`.
 pub fn file_backing(descriptor: u64) -> Result<(u64, u64), i64> {
     let guard = lock();
-    let Some(kind) = descriptor_kind(&guard.table.descriptors, descriptor) else {
+    let Some(kind) = guard.table.kind(descriptor) else {
         return Err(EBADF);
     };
     let Kind::File(file) = kind else {
@@ -704,155 +921,184 @@ pub fn file_backing(descriptor: u64) -> Result<(u64, u64), i64> {
 
 /// `close`: release one descriptor.
 ///
-/// A socket is released only when the last descriptor that names it goes away,
-/// because `dup` copies the slot number and both descriptors keep the same
-/// socket alive, like Linux.
+/// What it named is released only when no descriptor of any process names it
+/// any more.
 pub fn close(descriptor: u64) -> i64 {
-    let mut released = None;
-    {
+    let release = {
         let guard = lock();
-        let Ok(index) = usize::try_from(descriptor) else {
-            return EBADF;
-        };
-        let Some(slot) = guard.table.descriptors.get_mut(index) else {
-            return EBADF;
-        };
-        let Some(kind) = *slot else {
-            return EBADF;
-        };
-        *slot = None;
-        if let Kind::Socket(socket) = kind {
-            let shared = guard
-                .table
-                .descriptors
-                .iter()
-                .flatten()
-                .any(|kind| matches!(kind, Kind::Socket(other) if *other == socket));
-            if !shared {
-                released = Some(socket);
+        match usize::try_from(descriptor) {
+            Ok(index) if index < MAX_DESCRIPTORS => {
+                guard.table.detach(super::process::current_slot(), index)
             }
+            _ => None,
         }
+    };
+    match release {
+        Some(release) => {
+            release.finish();
+            0
+        }
+        None => EBADF,
     }
-    if let Some(socket) = released {
-        net::socket_close(socket);
-    }
-    0
 }
 
-/// `dup`: duplicate a descriptor at the lowest free number.
-pub fn dup(descriptor: u64, minimum: u64) -> i64 {
+/// `dup` and `F_DUPFD`: duplicate a descriptor at the lowest free number from
+/// `minimum`.
+pub fn dup(descriptor: u64, minimum: u64, close_on_exec: bool) -> i64 {
     let Ok(minimum) = usize::try_from(minimum) else {
         return EINVAL;
     };
     if minimum >= MAX_DESCRIPTORS {
-        return EMFILE;
+        return EINVAL;
     }
-    duplicate(descriptor, None, minimum)
+    let guard = lock();
+    let Some(file) = guard.table.file_index(descriptor) else {
+        return EBADF;
+    };
+    let Some(index) = guard.table.free_from(minimum) else {
+        return EMFILE;
+    };
+    guard.table.attach(index, file, close_on_exec);
+    i64::try_from(index).unwrap_or(i64::MAX)
 }
 
-/// `dup2` and `dup3`: duplicate a descriptor at an exact number.
-pub fn dup_to(descriptor: u64, target: u64) -> i64 {
+/// `dup2` and `dup3`: duplicate a descriptor at an exact number, closing what
+/// was there. With `dup2` the same number is left as it is.
+pub fn dup_to(descriptor: u64, target: u64, close_on_exec: bool) -> i64 {
     let Ok(target) = usize::try_from(target) else {
         return EBADF;
     };
     if target >= MAX_DESCRIPTORS {
         return EBADF;
     }
-    duplicate(descriptor, Some(target), target)
-}
-
-/// Shared implementation of the three duplication calls.
-fn duplicate(descriptor: u64, exact: Option<usize>, minimum: usize) -> i64 {
-    let guard = lock();
-    let Some(kind) = descriptor_kind(&guard.table.descriptors, descriptor) else {
-        return EBADF;
-    };
-    let index = match exact {
-        Some(index) => {
-            if usize::try_from(descriptor).ok() == Some(index) {
-                return i64::try_from(index).unwrap_or(i64::MAX);
-            }
-            index
+    let release = {
+        let guard = lock();
+        let Some(file) = guard.table.file_index(descriptor) else {
+            return EBADF;
+        };
+        if usize::try_from(descriptor).ok() == Some(target) {
+            return i64::try_from(target).unwrap_or(i64::MAX);
         }
-        None => match guard.table.free_from(minimum) {
-            Some(index) => index,
-            None => return EMFILE,
-        },
+        // Held while the target goes, which can name the same open file.
+        if let Some(open) = &mut guard.table.files[file] {
+            open.references += 1;
+        }
+        let release = guard.table.detach(super::process::current_slot(), target);
+        guard.table.attach(target, file, close_on_exec);
+        // The attach counted the descriptor; the hold goes.
+        let _ = guard.table.drop_reference(file);
+        release
     };
-    guard.table.descriptors[index] = Some(kind);
-    i64::try_from(index).unwrap_or(i64::MAX)
+    if let Some(release) = release {
+        release.finish();
+    }
+    i64::try_from(target).unwrap_or(i64::MAX)
 }
 
-/// `pipe2`: create a pipe and store the two descriptors at `address`.
-///
-/// Returns the descriptor numbers packed the way the caller expects: the
-/// function returns zero and writes two `int` values into the user array.
-pub fn create_pipe() -> Result<(u64, u64), i64> {
+/// `pipe2`: create a pipe and return its read and write descriptors.
+pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
+    // The buffer is allocated outside the lock, which the allocator is not to
+    // be taken under.
+    let buffer = alloc::vec![0u8; PIPE_CAPACITY].into_boxed_slice();
     let guard = lock();
-    let Some(pipe) = (0..MAX_PIPES).find(|&index| {
-        !guard
-            .table
-            .descriptors
-            .iter()
-            .flatten()
-            .any(|kind| matches!(kind, Kind::PipeRead(i) | Kind::PipeWrite(i) if *i == index))
-    }) else {
-        return Err(EMFILE);
+    let pipe = guard
+        .table
+        .pipes
+        .iter()
+        .position(Option::is_none)
+        .ok_or(ENFILE)?;
+    guard.table.pipes[pipe] = Some(Pipe {
+        buffer,
+        read: 0,
+        length: 0,
+        read_open: true,
+        write_open: true,
+    });
+    let read = match guard.table.open(Kind::PipeRead(pipe), flags) {
+        Ok(read) => read,
+        Err(error) => {
+            guard.table.pipes[pipe] = None;
+            return Err(error);
+        }
     };
-    let Some(read) = guard.table.free_from(0) else {
-        return Err(EMFILE);
+    let write = match guard.table.open(Kind::PipeWrite(pipe), flags) {
+        Ok(write) => write,
+        Err(error) => {
+            // A pipe is not a socket, so nothing is left to do outside.
+            let _ = guard.table.detach(super::process::current_slot(), read);
+            guard.table.pipes[pipe] = None;
+            return Err(error);
+        }
     };
-    guard.table.descriptors[read] = Some(Kind::PipeRead(pipe));
-    let Some(write) = guard.table.free_from(0) else {
-        guard.table.descriptors[read] = None;
-        return Err(EMFILE);
-    };
-    guard.table.descriptors[write] = Some(Kind::PipeWrite(pipe));
-    guard.table.pipes[pipe] = Pipe::EMPTY;
-    Ok((
-        u64::try_from(read).unwrap_or(0),
-        u64::try_from(write).unwrap_or(0),
-    ))
+    Ok((read as u64, write as u64))
 }
 
 /// `fcntl`: descriptor and status flags, duplication, and nothing else.
 pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
     match command {
-        F_DUPFD => dup(descriptor, argument),
-        F_DUPFD_CLOEXEC => dup(descriptor, argument),
-        F_GETFD | F_SETFD | F_SETFL => {
+        F_DUPFD => dup(descriptor, argument, false),
+        F_DUPFD_CLOEXEC => dup(descriptor, argument, true),
+        _ => {
             let guard = lock();
-            if descriptor_kind(&guard.table.descriptors, descriptor).is_some() {
-                0
-            } else {
-                EBADF
+            let Some(index) = guard.table.file_index(descriptor) else {
+                return EBADF;
+            };
+            let slot = super::process::current_slot();
+            // `file_index` took it, so the number is in the table.
+            let bit = 1u64 << descriptor;
+            match command {
+                F_GETFD => i64::from(guard.table.close_on_exec[slot] & bit != 0),
+                F_SETFD => {
+                    guard.table.close_on_exec[slot] &= !bit;
+                    if argument & FD_CLOEXEC != 0 {
+                        guard.table.close_on_exec[slot] |= bit;
+                    }
+                    0
+                }
+                F_SETFL => {
+                    if let Some(file) = &mut guard.table.files[index] {
+                        file.nonblocking = argument & O_NONBLOCK != 0;
+                        if let Kind::Ram(handle) = &mut file.kind {
+                            handle.append = argument & O_APPEND != 0;
+                        }
+                    }
+                    0
+                }
+                F_GETFL => {
+                    let Some(file) = guard.table.files[index] else {
+                        return EBADF;
+                    };
+                    let status = match file.kind {
+                        Kind::Ram(handle) => {
+                            let access = match (handle.read, handle.write) {
+                                (true, true) => 2,
+                                (false, true) => O_WRONLY,
+                                _ => 0,
+                            };
+                            access | if handle.append { O_APPEND } else { 0 }
+                        }
+                        Kind::PipeWrite(_) => O_WRONLY,
+                        Kind::Socket(_) => 2,
+                        Kind::Console(_)
+                        | Kind::Null(_)
+                        | Kind::File(_)
+                        | Kind::Disk(_)
+                        | Kind::Dir(_)
+                        | Kind::PipeRead(_) => 0,
+                    };
+                    let nonblocking = if file.nonblocking { O_NONBLOCK } else { 0 };
+                    (status | nonblocking) as i64
+                }
+                _ => EINVAL,
             }
         }
-        F_GETFL => {
-            let guard = lock();
-            match descriptor_kind(&guard.table.descriptors, descriptor) {
-                Some(
-                    Kind::Console(_) | Kind::Null(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_),
-                ) => 0,
-                Some(Kind::Ram(handle)) => match (handle.read, handle.write) {
-                    (true, true) => 2,
-                    (false, true) => O_WRONLY as i64,
-                    _ => 0,
-                },
-                Some(Kind::PipeWrite(_)) => O_WRONLY as i64,
-                Some(Kind::PipeRead(_)) => 0,
-                Some(Kind::Socket(_)) => 2,
-                None => EBADF,
-            }
-        }
-        _ => EINVAL,
     }
 }
 
 /// `fstat`: describe one descriptor.
 pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
     let guard = lock();
-    let Some(kind) = descriptor_kind(&guard.table.descriptors, descriptor) else {
+    let Some(kind) = guard.table.kind(descriptor) else {
         return Err(EBADF);
     };
     let (mode, size) = match kind {
@@ -921,7 +1167,7 @@ fn stat_block(mode: u32, links: u64, size: u64) -> [u8; STAT_SIZE] {
 pub fn readable(descriptor: u64) -> bool {
     let kind = {
         let guard = lock();
-        descriptor_kind(&guard.table.descriptors, descriptor)
+        guard.table.kind(descriptor)
     };
     match kind {
         Some(
@@ -934,7 +1180,10 @@ pub fn readable(descriptor: u64) -> bool {
         ) => true,
         Some(Kind::PipeRead(index)) => {
             let guard = lock();
-            guard.table.pipes[index].length > 0
+            // Data, or the end of it.
+            guard.table.pipes[index]
+                .as_ref()
+                .is_none_or(|pipe| pipe.length > 0 || !pipe.write_open)
         }
         Some(Kind::PipeWrite(_)) => false,
         Some(Kind::Socket(index)) => net::socket_readable(index),
@@ -946,13 +1195,15 @@ pub fn readable(descriptor: u64) -> bool {
 pub fn writable(descriptor: u64) -> bool {
     let kind = {
         let guard = lock();
-        descriptor_kind(&guard.table.descriptors, descriptor)
+        guard.table.kind(descriptor)
     };
     match kind {
         Some(Kind::Console(_) | Kind::Null(_)) => true,
         Some(Kind::PipeWrite(index)) => {
             let guard = lock();
-            guard.table.pipes[index].length < PIPE_CAPACITY
+            guard.table.pipes[index]
+                .as_ref()
+                .is_none_or(|pipe| pipe.length < PIPE_CAPACITY || !pipe.read_open)
         }
         Some(Kind::Ram(handle)) => handle.write,
         Some(Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_)) => false,
@@ -964,31 +1215,33 @@ pub fn writable(descriptor: u64) -> bool {
 /// `true` when `descriptor` names an open descriptor.
 pub fn is_open(descriptor: u64) -> bool {
     let guard = lock();
-    descriptor_kind(&guard.table.descriptors, descriptor).is_some()
+    guard.table.kind(descriptor).is_some()
 }
 
 /// `socket`: create a socket of `kind` and store it in a free descriptor.
-pub fn socket(kind: net::SocketType) -> i64 {
+pub fn socket(kind: net::SocketType, flags: u64) -> i64 {
     let index = match net::socket_open(kind) {
         Ok(index) => index,
         Err(net::SocketError::NoBuffer) => return EMFILE,
         Err(_) => return ENOSYS,
     };
-    adopt(index)
+    adopt(index, flags)
 }
 
 /// Store an existing socket slot in the next free descriptor.
 ///
 /// `accept` creates the socket in the table of [`crate::net`] before this call,
 /// so a table with no room gives the slot back instead of leaking it.
-pub fn adopt(index: usize) -> i64 {
+pub fn adopt(index: usize, flags: u64) -> i64 {
     let guard = lock();
-    let Some(descriptor) = guard.table.free_from(0) else {
-        drop(guard);
-        net::socket_close(index);
-        return EMFILE;
+    let descriptor = match guard.table.open(Kind::Socket(index), flags) {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            drop(guard);
+            net::socket_close(index);
+            return error;
+        }
     };
-    guard.table.descriptors[descriptor] = Some(Kind::Socket(index));
     super::policy::socket_made(index);
     i64::try_from(descriptor).unwrap_or(i64::MAX)
 }
@@ -1000,19 +1253,13 @@ pub fn adopt(index: usize) -> i64 {
 pub fn socket_index(descriptor: u64) -> Result<usize, i64> {
     let kind = {
         let guard = lock();
-        descriptor_kind(&guard.table.descriptors, descriptor)
+        guard.table.kind(descriptor)
     };
     match kind {
         Some(Kind::Socket(index)) => Ok(index),
         Some(_) => Err(ENOTSOCK),
         None => Err(EBADF),
     }
-}
-
-/// Resolve a descriptor number, rejecting numbers outside the table.
-fn descriptor_kind(descriptors: &[Option<Kind>; MAX_DESCRIPTORS], descriptor: u64) -> Option<Kind> {
-    let index = usize::try_from(descriptor).ok()?;
-    *descriptors.get(index)?
 }
 
 /// `ioctl`: no device control operation is supported.

@@ -131,9 +131,8 @@ const SYS_CONNECT: u64 = 42;
 /// `accept` system call number.
 const SYS_ACCEPT: u64 = 43;
 
-/// `accept4` system call number: `accept` with flags, which the standard library
-/// uses. The flags (`SOCK_NONBLOCK`, `SOCK_CLOEXEC`) change nothing here: a
-/// descriptor of this kernel is not inherited, and a socket waits for the wire.
+/// `accept4` system call number: `accept` with flags (`SOCK_NONBLOCK`,
+/// `SOCK_CLOEXEC`), which the standard library uses.
 const SYS_ACCEPT4: u64 = 288;
 /// `sendto` system call number.
 const SYS_SENDTO: u64 = 44;
@@ -233,6 +232,8 @@ const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_DUP3: u64 = 292;
 /// `pipe2` system call number.
 const SYS_PIPE2: u64 = 293;
+/// `pipe` system call number.
+const SYS_PIPE: u64 = 22;
 /// `prlimit64` system call number.
 const SYS_PRLIMIT64: u64 = 302;
 /// `getcpu` system call number.
@@ -562,14 +563,15 @@ pub extern "C" fn rabbit_syscall_dispatch(
         // and then exits, which is what keeps its status.
         SYS_REBOOT => EPERM,
         SYS_GETCWD => sys_getcwd(argument1, argument2),
-        SYS_PIPE2 => sys_pipe2(argument1),
-        SYS_DUP => fd::dup(argument1, argument2),
-        SYS_DUP2 => fd::dup_to(argument1, argument2),
+        SYS_PIPE => sys_pipe2(argument1, 0),
+        SYS_PIPE2 => sys_pipe2(argument1, argument2),
+        SYS_DUP => fd::dup(argument1, 0, false),
+        SYS_DUP2 => fd::dup_to(argument1, argument2, false),
         SYS_DUP3 => {
-            if argument3 == 0 {
-                fd::dup_to(argument1, argument2)
-            } else {
+            if argument3 & !fd::O_CLOEXEC != 0 || argument1 == argument2 {
                 EINVAL
+            } else {
+                fd::dup_to(argument1, argument2, argument3 != 0)
             }
         }
         SYS_KILL => sys_kill(argument1, argument2),
@@ -577,7 +579,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_TKILL => sys_tkill(argument1, argument2),
         SYS_SOCKET => sys_socket(argument1, argument2, argument3),
         SYS_CONNECT => sys_connect(argument1, argument2, argument3),
-        SYS_ACCEPT | SYS_ACCEPT4 => sys_accept(argument1, argument2, argument3),
+        SYS_ACCEPT => sys_accept(argument1, argument2, argument3, 0),
+        SYS_ACCEPT4 => sys_accept(argument1, argument2, argument3, argument4),
         SYS_BIND => sys_bind(argument1, argument2, argument3),
         SYS_LISTEN => sys_listen(argument1, argument2),
         SYS_SENDTO => sys_sendto(
@@ -671,15 +674,34 @@ fn result(operation: Result<(), i64>) -> i64 {
 
 /// `write`: send `length` bytes from the user buffer to a descriptor.
 fn sys_write(descriptor: u64, buffer: u64, length: u64) -> i64 {
-    let mut bounce = [0u8; BOUNCE];
-    let count = usize::try_from(length).unwrap_or(usize::MAX).min(BOUNCE);
-    if !copy_in(buffer, &mut bounce[..count]) {
-        return EFAULT;
+    // As large as `PIPE_BUF`, so a write a pipe must not split goes in one.
+    let mut bounce = [0u8; fd::PIPE_BUF];
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    let mut written = 0;
+    loop {
+        let count = (length - written).min(bounce.len());
+        let Some(source) = buffer.checked_add(written as u64) else {
+            return EFAULT;
+        };
+        let result = if copy_in(source, &mut bounce[..count]) {
+            fd::write(descriptor, &bounce[..count])
+        } else {
+            EFAULT
+        };
+        // What went in stays written: an error after it is for the next call.
+        if result < 0 {
+            return if written == 0 { result } else { written as i64 };
+        }
+        written += result as usize;
+        // A socket takes what it takes in one call.
+        if written >= length || result == 0 || fd::socket_index(descriptor).is_ok() || interrupted()
+        {
+            return written as i64;
+        }
     }
-    fd::write(descriptor, &bounce[..count])
 }
 
-/// The most `struct iovec` a `readv` or `writev` reads: with 2048 bytes moved per
+/// The most `struct iovec` a `readv` or `writev` reads: with 4096 bytes moved per
 /// call, the rest could not be used anyway.
 const MAX_IOVEC: u64 = 64;
 
@@ -689,7 +711,7 @@ fn sys_writev(descriptor: u64, vector: u64, count: u64) -> i64 {
     if count > MAX_IOVEC {
         return EINVAL;
     }
-    let mut bounce = [0u8; BOUNCE];
+    let mut bounce = [0u8; fd::PIPE_BUF];
     let mut filled = 0;
     for index in 0..count {
         let Some([base, length]) = read_user::<[u64; 2]>(vector + index * 16) else {
@@ -697,12 +719,12 @@ fn sys_writev(descriptor: u64, vector: u64, count: u64) -> i64 {
         };
         let take = usize::try_from(length)
             .unwrap_or(usize::MAX)
-            .min(BOUNCE - filled);
+            .min(fd::PIPE_BUF - filled);
         if !copy_in(base, &mut bounce[filled..filled + take]) {
             return EFAULT;
         }
         filled += take;
-        if filled == BOUNCE {
+        if filled == fd::PIPE_BUF {
             break;
         }
     }
@@ -962,7 +984,8 @@ fn sys_socket(domain: u64, socket_type: u64, protocol: u64) -> i64 {
     if let Err(error) = policy::check_socket(kind) {
         return error;
     }
-    fd::socket(kind)
+    // `SOCK_NONBLOCK` and `SOCK_CLOEXEC` are the flags of `open`.
+    fd::socket(kind, socket_type & (fd::O_NONBLOCK | fd::O_CLOEXEC))
 }
 
 /// `bind`: give a socket its local address and port.
@@ -1217,7 +1240,10 @@ fn sys_listen(descriptor: u64, _backlog: u64) -> i64 {
 ///
 /// The accepted socket gets a descriptor of its own, and the listening socket
 /// keeps waiting for the next connection.
-fn sys_accept(descriptor: u64, address: u64, length: u64) -> i64 {
+fn sys_accept(descriptor: u64, address: u64, length: u64, flags: u64) -> i64 {
+    if flags & !(fd::O_NONBLOCK | fd::O_CLOEXEC) != 0 {
+        return EINVAL;
+    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
@@ -1241,7 +1267,7 @@ fn sys_accept(descriptor: u64, address: u64, length: u64) -> i64 {
         Ok(new_index) => new_index,
         Err(error) => return socket_errno(error),
     };
-    let descriptor = fd::adopt(new_index);
+    let descriptor = fd::adopt(new_index, flags);
     if descriptor < 0 {
         return descriptor;
     }
@@ -1960,6 +1986,7 @@ fn sys_execve(path: u64, argv: u64) -> i64 {
             }
             load_fs_base(0);
             super::process::release_parent();
+            fd::close_all(super::process::current_slot(), true);
             super::signal::reset_on_exec(super::process::current_slot());
             if let Some(id) = crate::sched::current_id() {
                 crate::thread::set_altstack(id, (0, 0));
@@ -2132,11 +2159,14 @@ fn sys_getcwd(buffer: u64, size: u64) -> i64 {
 }
 
 /// `pipe2`: create an anonymous pipe and store the two descriptors.
-fn sys_pipe2(address: u64) -> i64 {
+fn sys_pipe2(address: u64, flags: u64) -> i64 {
+    if flags & !(fd::O_CLOEXEC | fd::O_NONBLOCK) != 0 {
+        return EINVAL;
+    }
     if user_range(address, 8).is_none() {
         return EFAULT;
     }
-    match fd::create_pipe() {
+    match fd::create_pipe(flags) {
         Ok((read, write)) => {
             let mut block = [0u8; 8];
             block[0..4].copy_from_slice(&(read as u32).to_le_bytes());
@@ -2227,7 +2257,7 @@ fn sys_nanosleep(request: u64, remaining: u64) -> i64 {
 /// interrupts for this to finish, so the flag is set for the wait and cleared
 /// again before the dispatcher returns. The interrupt frame is pushed on the
 /// current kernel stack, which is the stack the call already runs on.
-fn sleep_nanoseconds(nanoseconds: u64) {
+pub(super) fn sleep_nanoseconds(nanoseconds: u64) {
     if nanoseconds == 0 {
         return;
     }

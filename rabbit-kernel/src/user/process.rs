@@ -122,6 +122,7 @@ pub fn create() -> Option<usize> {
             slot.released.store(false, Ordering::Release);
             slot.owned_space.store(0, Ordering::Release);
             super::signal::inherit(current_slot(), index);
+            super::fd::inherit(current_slot(), index);
             slot.parent.store(parent, Ordering::Release);
             return Some(index);
         }
@@ -131,6 +132,7 @@ pub fn create() -> Option<usize> {
 
 /// Undo [`create`] for a process whose thread could not be made.
 pub fn abandon(slot: usize) {
+    super::fd::close_all(slot, false);
     if let Some(slot) = TABLE.get(slot) {
         slot.parent.store(0, Ordering::Release);
         slot.state.store(FREE, Ordering::Release);
@@ -162,6 +164,8 @@ pub fn thread_ended(status: u64) -> bool {
         group if group & KILLED != 0 => group & 0x7f,
         group => (group & 0xff) << 8,
     };
+    // Its descriptors first, so that whoever reads a pipe it wrote sees the end.
+    super::fd::close_all(index, false);
     // The devices the process had open go with it.
     super::devices::release_all(index + 1);
     slot.status.store(wait_status, Ordering::Release);
