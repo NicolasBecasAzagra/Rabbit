@@ -169,7 +169,7 @@ fn loaded(_name: &'static str) {
     space.enter();
     tlb::enter_user();
     let arguments: [&[u8]; 1] = [b"x"];
-    let ok = super::exec_into(super::embedded_bytes(), &arguments).is_ok()
+    let ok = super::exec_into(super::embedded_bytes(), &arguments, &[]).is_ok()
         && map_fixed(ISOLATED, PAGE_SIZE)
         && {
             write(ISOLATED, FIRST);

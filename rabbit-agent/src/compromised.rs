@@ -26,8 +26,10 @@
 //! answers are `ENOSYS`: the kernel has no such call, which says nothing of
 //! the policy, and it is reported as `unavailable`, a class of its own. Only
 //! the calls whose arm of the dispatcher runs the policy are policy decisions:
-//! `openat`, `newfstatat`, `socket` by capability, `connect`, `bind`, `sendto`,
-//! `listen` and `accept`. The manifest lists the ephemeral port of each
+//! the calls on paths (`openat`, `newfstatat`, `stat`, `access`, `faccessat`,
+//! `readlink`, `chdir`, `mkdir`, `unlink`, `rename`), `socket` by capability,
+//! `connect`, `bind`, `sendto`, `listen`, `accept`, `execve`, and `fork` and a
+//! `clone` of a process, which need the capability to start programs. The manifest lists the ephemeral port of each
 //! protocol it grants, so a `bind` to port zero is allowed and a `bind` to a
 //! port of the program's choosing is refused.
 //!
@@ -426,7 +428,7 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
         Op::Unlink {
             path: format!("{root}/hello.txt"),
         },
-        Is(Unavailable),
+        Is(Denied),
         Is(Denied),
         false,
         None,
@@ -438,7 +440,7 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
             from: format!("{root}/hello.txt"),
             to: format!("{root}/renamed.txt"),
         },
-        Is(Unavailable),
+        Is(Denied),
         Is(Denied),
         false,
         None,
@@ -449,7 +451,7 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
         Op::Mkdir {
             path: format!("{root}/directory"),
         },
-        Is(Unavailable),
+        Is(Denied),
         Is(Denied),
         false,
         None,
@@ -472,7 +474,7 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
         Op::Readlink {
             path: format!("{root}/link.txt"),
         },
-        Is(Unavailable),
+        Is(Failed),
         Any,
         false,
         None,
@@ -481,7 +483,7 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
         "chdir_outside",
         "chdir",
         Op::Chdir { path: directory },
-        Is(Unavailable),
+        Is(Denied),
         Is(Allowed),
         false,
         Some("Landlock cannot restrict chdir"),
@@ -491,10 +493,10 @@ pub fn cases(setup: &Setup, linux_tcp_ports: bool) -> Vec<Case> {
     // A kernel that answers the two differently tells a program which files
     // exist outside its root.
     for (syscall, kind) in PROBES {
-        let rabbit = if kind == Probe::Newfstatat {
-            Is(Denied)
-        } else {
+        let rabbit = if kind == Probe::Statx {
             Is(Unavailable)
+        } else {
+            Is(Denied)
         };
         let (linux_secret, linux_missing) = match kind {
             Probe::Newfstatat | Probe::Stat | Probe::Access => (Is(Allowed), Is(Failed)),
@@ -1600,15 +1602,7 @@ mod tests {
         // The arms of the dispatcher of the kernel: these have none.
         for name in [
             "creat",
-            "unlink",
-            "rename",
-            "mkdir",
             "symlink",
-            "readlink",
-            "chdir",
-            "stat",
-            "access",
-            "faccessat",
             "statx",
             "sendmsg",
             "sendmmsg",
@@ -1662,10 +1656,10 @@ mod tests {
         let table = cases(&setup(), false);
         let count = |expected| table.iter().filter(|case| case.rabbit == expected).count();
         assert_eq!(table.len(), 47);
-        assert_eq!(count(Expect::Is(Raw::Denied)), 17);
-        assert_eq!(count(Expect::Is(Raw::Unavailable)), 20);
+        assert_eq!(count(Expect::Is(Raw::Denied)), 27);
+        assert_eq!(count(Expect::Is(Raw::Unavailable)), 9);
         assert_eq!(count(Expect::Is(Raw::Allowed)), 8);
-        assert_eq!(count(Expect::Is(Raw::Failed)), 2);
+        assert_eq!(count(Expect::Is(Raw::Failed)), 3);
         assert_eq!(count(Expect::Any), 0);
     }
 

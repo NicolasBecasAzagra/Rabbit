@@ -384,6 +384,19 @@ impl<'a> Elf<'a> {
         (0..usize::from(self.phnum)).filter_map(|index| self.program_header(index))
     }
 
+    /// The interpreter a dynamically linked program names (`PT_INTERP`),
+    /// without its NUL, or `None` for a static one.
+    pub fn interpreter(&self) -> Option<&'a [u8]> {
+        const PT_INTERP: u32 = 3;
+        let header = self
+            .program_headers()
+            .find(|header| header.kind == PT_INTERP)?;
+        let start = usize::try_from(header.offset).ok()?;
+        let end = start.checked_add(usize::try_from(header.filesz).ok()?)?;
+        let path = self.bytes.get(start..end)?;
+        path.split(|byte| *byte == 0).next()
+    }
+
     /// Virtual address at which the program header table is mapped.
     ///
     /// The loader needs the address for the `AT_PHDR` auxiliary vector entry.

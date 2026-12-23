@@ -40,6 +40,10 @@ pub const TRAILER_NAME: &[u8] = b"TRAILER!!!";
 const ALIGN: usize = 4;
 
 /// Mask that selects the file type bits of the mode field.
+/// `S_IFLNK`: symbolic link.
+const S_IFLNK: u32 = 0o120000;
+/// Links one path may go through, as `ELOOP` of Linux.
+const MAX_LINKS: usize = 8;
 const S_IFMT: u32 = 0o170000;
 /// Regular file.
 const S_IFREG: u32 = 0o100000;
@@ -133,6 +137,11 @@ impl<'a> Entry<'a> {
     /// `true` when this entry is a directory.
     pub const fn is_directory(&self) -> bool {
         self.mode & S_IFMT == S_IFDIR
+    }
+
+    /// `true` when this entry is a symbolic link; its data is the target.
+    pub const fn is_symlink(&self) -> bool {
+        self.mode & S_IFMT == S_IFLNK
     }
 
     /// `true` when this entry is a character device.
@@ -229,6 +238,56 @@ impl<'a> Archive<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// The entry whose components are exactly `parts`.
+    fn named(&self, parts: &[&[u8]]) -> Option<Entry<'a>> {
+        self.entries()
+            .find(|entry| entry_components(entry).is_some_and(|name| name.parts() == parts))
+    }
+
+    /// Like [`Archive::resolve`], following the symbolic links on the way and
+    /// at the end. A relative target starts at the directory of the link, and
+    /// more than [`MAX_LINKS`] links report [`PathError::TooDeep`].
+    pub fn resolve_following(&self, path: &[u8]) -> Result<Option<Entry<'a>>, PathError> {
+        let requested = path_components(path)?;
+        let mut todo = [&b""[..]; MAX_PATH_COMPONENTS];
+        let mut count = requested.parts().len();
+        todo[..count].copy_from_slice(requested.parts());
+        for _ in 0..=MAX_LINKS {
+            // The first prefix that is a link, if any.
+            let link = (1..=count).find_map(|length| {
+                let entry = self.named(&todo[..length])?;
+                entry.is_symlink().then_some((length, entry))
+            });
+            let Some((length, entry)) = link else {
+                return Ok(self.named(&todo[..count]));
+            };
+            let target = entry.data();
+            let mut next = [&b""[..]; MAX_PATH_COMPONENTS];
+            let mut filled = 0;
+            if target.first() != Some(&b'/') {
+                filled = length - 1;
+                next[..filled].copy_from_slice(&todo[..filled]);
+            }
+            for part in target.split(|byte| *byte == b'/') {
+                match part {
+                    b"" | b"." => {}
+                    b".." => filled = filled.checked_sub(1).ok_or(PathError::EscapesRoot)?,
+                    _ => {
+                        *next.get_mut(filled).ok_or(PathError::TooDeep)? = part;
+                        filled += 1;
+                    }
+                }
+            }
+            for part in &todo[length..count] {
+                *next.get_mut(filled).ok_or(PathError::TooDeep)? = part;
+                filled += 1;
+            }
+            todo = next;
+            count = filled;
+        }
+        Err(PathError::TooDeep)
     }
 
     /// Find the program a benchmark run should start.
@@ -782,5 +841,31 @@ mod tests {
         let archive = Archive::parse(&bytes).expect("valid archive");
         assert_eq!(archive.entry_count(), 7);
         assert_eq!(archive.file_count(), 3);
+    }
+
+    #[test]
+    fn links_are_followed_only_when_asked() {
+        let bytes = archive(&[
+            ("busybox", 0o100755, b"program"),
+            ("bin", 0o040755, b""),
+            ("bin/sh", 0o120777, b"../busybox"),
+            ("lib", 0o120777, b"/usr/lib"),
+            ("usr/lib/ld.so", 0o100755, b"loader"),
+            ("loop", 0o120777, b"loop"),
+            ("out", 0o120777, b"../../etc"),
+        ]);
+        let archive = Archive::parse(&bytes).expect("archive");
+        let data = |path: &[u8]| {
+            archive
+                .resolve_following(path)
+                .map(|entry| entry.map(|entry| entry.data().to_vec()))
+        };
+        assert_eq!(data(b"/bin/sh"), Ok(Some(b"program".to_vec())));
+        assert_eq!(data(b"/lib/ld.so"), Ok(Some(b"loader".to_vec())));
+        assert_eq!(data(b"/bin/missing"), Ok(None));
+        assert_eq!(data(b"/loop"), Err(PathError::TooDeep));
+        assert_eq!(data(b"/out"), Err(PathError::EscapesRoot));
+        let link = archive.resolve(b"/bin/sh").expect("path").expect("entry");
+        assert!(link.is_symlink());
     }
 }

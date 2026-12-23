@@ -13,8 +13,10 @@
 
 use core::ptr::{copy_nonoverlapping, write_volatile};
 
+use rabbit_mm::mapping::{Mapping, PROT_READ, PROT_WRITE};
+
 use super::loader::Image;
-use super::paging;
+use super::{mappings, paging};
 
 /// Address one past the last byte of the user stack.
 pub const STACK_TOP: u64 = 0x0000_0000_8000_0000;
@@ -25,6 +27,10 @@ pub const STACK_TOP: u64 = 0x0000_0000_8000_0000;
 /// buffers on this stack, so the four pages of the freestanding milestone are
 /// not enough: the first `println!` would run off the bottom of the mapping.
 pub const STACK_PAGES: u64 = 64;
+
+/// Bytes the stack can grow to, the default of Linux. The pages below the ones
+/// mapped at the start come when they are touched.
+pub const STACK_LIMIT: u64 = 8 << 20;
 
 /// Number of bytes of random data `AT_RANDOM` points at.
 const RANDOM_SIZE: usize = 16;
@@ -61,11 +67,11 @@ const AT_NULL: u64 = 0;
 /// Clock ticks per second reported to the program.
 const CLOCK_TICKS_PER_SECOND: u64 = 100;
 
-/// Name the program sees as `argv[0]`.
-const PROGRAM_NAME: &[u8] = b"rabbit-userland";
+/// Name the first program sees as `argv[0]`.
+pub const PROGRAM_NAME: &[u8] = b"rabbit-userland";
 
-/// Most arguments a program can be given after its name.
-pub const MAX_ARGUMENTS: usize = 32;
+/// Most arguments, and most environment strings, a program can be given.
+pub const MAX_ARGUMENTS: usize = 128;
 
 /// Reason why the stack could not be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,42 +80,65 @@ pub enum StackError {
     OutOfMemory,
 }
 
-/// Build the initial stack for `image` and return the stack pointer.
+/// What the auxiliary vector says about the images of a program.
+pub struct Loaded<'a> {
+    /// The program.
+    pub program: &'a Image,
+    /// The base of its interpreter, zero for a static program.
+    pub interpreter_base: u64,
+}
+
+/// Build the initial stack and return the stack pointer.
 ///
-/// `arguments` follow the program name in `argv`; only the first
-/// [`MAX_ARGUMENTS`] are passed.
+/// `arguments` is `argv`, the name included, and `environment` is `envp`; only
+/// the first [`MAX_ARGUMENTS`] of each are passed.
 pub fn build(
-    image: &Image,
+    loaded: &Loaded<'_>,
     random: [u8; RANDOM_SIZE],
     arguments: &[&[u8]],
+    environment: &[&[u8]],
 ) -> Result<u64, StackError> {
     paging::map_range(STACK_TOP, STACK_PAGES).ok_or(StackError::OutOfMemory)?;
+    mappings::record(Mapping::anonymous(
+        STACK_TOP - STACK_LIMIT,
+        STACK_LIMIT,
+        PROT_READ | PROT_WRITE,
+    ))
+    .map_err(|_| StackError::OutOfMemory)?;
     let arguments = &arguments[..arguments.len().min(MAX_ARGUMENTS)];
-    Ok(write_block(image, random, arguments))
+    let environment = &environment[..environment.len().min(MAX_ARGUMENTS)];
+    Ok(write_block(loaded, random, arguments, environment))
 }
 
 /// Fill the mapped stack pages with the argument block and return the pointer.
-fn write_block(image: &Image, random: [u8; RANDOM_SIZE], arguments: &[&[u8]]) -> u64 {
+fn write_block(
+    loaded: &Loaded<'_>,
+    random: [u8; RANDOM_SIZE],
+    arguments: &[&[u8]],
+    environment: &[&[u8]],
+) -> u64 {
+    let image = loaded.program;
     let mut cursor = STACK_TOP - RANDOM_SIZE as u64;
 
     // The random bytes first: they stay at a fixed, 16 byte aligned address.
     write_bytes(cursor, &random);
     let random_address = cursor;
 
-    // The strings of argv, NUL terminated: the program name and the arguments.
-    let name_address = push_string(&mut cursor, PROGRAM_NAME);
-    let mut addresses = [0u64; MAX_ARGUMENTS];
-    for (slot, argument) in addresses.iter_mut().zip(arguments) {
-        *slot = push_string(&mut cursor, argument);
+    // The strings of argv and envp, NUL terminated.
+    let mut pointers = [[0u64; MAX_ARGUMENTS]; 2];
+    for (list, strings) in pointers.iter_mut().zip([arguments, environment]) {
+        for (slot, string) in list.iter_mut().zip(strings) {
+            *slot = push_string(&mut cursor, string);
+        }
     }
 
     // The auxiliary vector starts on a 16 byte boundary.
     cursor &= !0xf;
 
-    // Below it go one word per argument, the name, two terminators and argc.
-    // The vector is an even number of words, so an odd rest needs one more word
-    // here for the final pointer to stay 16 byte aligned.
-    if (arguments.len() + 4) % 2 != 0 {
+    // Below it go the two lists, their terminators and argc. The vector is an
+    // even number of words, so an odd rest needs one more word here for the
+    // final pointer to stay 16 byte aligned.
+    if (arguments.len() + environment.len() + 3) % 2 != 0 {
         push(&mut cursor, 0);
     }
 
@@ -118,7 +147,7 @@ fn write_block(image: &Image, random: [u8; RANDOM_SIZE], arguments: &[&[u8]]) ->
         (AT_PHENT, u64::from(image.program_header_size())),
         (AT_PHNUM, u64::from(image.program_header_entries())),
         (AT_ENTRY, image.entry()),
-        (AT_BASE, 0),
+        (AT_BASE, loaded.interpreter_base),
         (AT_PAGESZ, rabbit_mm::paging::PAGE_SIZE),
         (AT_UID, 0),
         (AT_EUID, 0),
@@ -135,17 +164,14 @@ fn write_block(image: &Image, random: [u8; RANDOM_SIZE], arguments: &[&[u8]]) ->
     }
 
     // Like the Linux layout: argc, argv, NULL, envp, NULL, auxv.
-
-    // envp: no environment variables.
-    push(&mut cursor, 0);
-    // argv: the name, the arguments, then the terminator.
-    push(&mut cursor, 0);
-    for address in addresses[..arguments.len()].iter().rev() {
-        push(&mut cursor, *address);
+    for (list, strings) in pointers.iter().zip([arguments, environment]).rev() {
+        push(&mut cursor, 0);
+        for address in list[..strings.len()].iter().rev() {
+            push(&mut cursor, *address);
+        }
     }
-    push(&mut cursor, name_address);
     // argc.
-    push(&mut cursor, arguments.len() as u64 + 1);
+    push(&mut cursor, arguments.len() as u64);
 
     cursor
 }

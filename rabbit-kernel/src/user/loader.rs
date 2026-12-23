@@ -42,6 +42,10 @@ pub const LOAD_BASE: u64 = 0x0040_0000;
 /// table of a position independent image is mapped by its first segment.
 const PROGRAM_HEADER_PAGE: u64 = 0x0000_0000_6000_0000;
 
+/// Address the interpreter of a dynamically linked program is loaded at, above
+/// the break and the copied program headers and below the stack.
+pub const INTERPRETER_BASE: u64 = 0x0000_0000_4000_0000;
+
 /// A loaded program, ready to be entered.
 pub struct Image {
     load_base: u64,
@@ -102,9 +106,14 @@ pub enum LoadError {
 
 /// Load every `PT_LOAD` segment of `bytes` into the user half.
 pub fn load(bytes: &[u8]) -> Result<Image, LoadError> {
+    load_at(bytes, LOAD_BASE)
+}
+
+/// [`load`] with the base a position independent image goes to.
+pub fn load_at(bytes: &[u8], independent: u64) -> Result<Image, LoadError> {
     let elf = Elf::parse(bytes).map_err(LoadError::Elf)?;
     let base = if elf.is_position_independent() {
-        LOAD_BASE
+        independent
     } else {
         0
     };
@@ -137,7 +146,12 @@ pub fn load(bytes: &[u8]) -> Result<Image, LoadError> {
             None => return Err(LoadError::Elf(ElfError::ProgramHeadersNotMapped)),
         }
     } else {
-        copy_program_headers(bytes, &elf)?
+        // Where a segment maps the table, a dynamic loader works out the base
+        // from this address, so the address of the copy would not do.
+        match elf.program_header_address() {
+            Some(address) => address,
+            None => copy_program_headers(bytes, &elf)?,
+        }
     };
 
     let entry =

@@ -28,6 +28,7 @@
 //! threads; once they have all stopped, thread 0 returns to the kernel frame
 //! saved by the assembly entry and [`run`] reports the exit status.
 
+mod cwd;
 mod devices;
 mod disk;
 mod errno;
@@ -94,11 +95,15 @@ pub enum UserError {
     Load(LoadError),
     /// The initial stack could not be built.
     Stack(StackError),
+    /// The interpreter the program names is not in the archive.
+    NoInterpreter,
 }
 
 /// A loaded user program with its initial stack.
 pub struct Program {
     image: loader::Image,
+    /// Where it starts: its entry, or the one of its interpreter.
+    start: u64,
     stack: u64,
 }
 
@@ -120,19 +125,57 @@ pub fn load() -> Result<Program, UserError> {
 /// Load `bytes` into the user half and build the program's initial stack, with
 /// `arguments` after the program name in `argv`.
 pub fn load_program(bytes: &[u8], arguments: &[&[u8]]) -> Result<Program, UserError> {
+    let mut all = alloc::vec![stack::PROGRAM_NAME];
+    all.extend_from_slice(arguments);
+    load_with(bytes, &all, &[])
+}
+
+/// Load a program, and its interpreter when it names one, with the whole of
+/// `argv` and `envp`.
+fn load_with(
+    bytes: &[u8],
+    arguments: &[&[u8]],
+    environment: &[&[u8]],
+) -> Result<Program, UserError> {
     let image = loader::load(bytes).map_err(UserError::Load)?;
-    let stack =
-        stack::build(&image, syscall::random_bytes(), arguments).map_err(UserError::Stack)?;
-    Ok(Program { image, stack })
+    let interpreter = match rabbit_elf::Elf::parse(bytes)
+        .ok()
+        .and_then(|elf| elf.interpreter())
+    {
+        Some(path) => {
+            let bytes = initramfs::resolve_program(path).ok_or(UserError::NoInterpreter)?;
+            Some(loader::load_at(bytes, loader::INTERPRETER_BASE).map_err(UserError::Load)?)
+        }
+        None => None,
+    };
+    let loaded = stack::Loaded {
+        program: &image,
+        interpreter_base: interpreter.as_ref().map_or(0, loader::Image::load_base),
+    };
+    let stack = stack::build(&loaded, syscall::random_bytes(), arguments, environment)
+        .map_err(UserError::Stack)?;
+    // A dynamically linked program starts in its interpreter.
+    let start = interpreter
+        .as_ref()
+        .map_or(image.entry(), loader::Image::entry);
+    Ok(Program {
+        image,
+        start,
+        stack,
+    })
 }
 
 /// Load `bytes` into the address space the calling thread runs in and return
 /// the register state that starts it: the entry, the new stack and nothing else.
-pub(crate) fn exec_into(bytes: &[u8], arguments: &[&[u8]]) -> Result<UserStart, UserError> {
-    let program = load_program(bytes, arguments)?;
+pub(crate) fn exec_into(
+    bytes: &[u8],
+    arguments: &[&[u8]],
+    environment: &[&[u8]],
+) -> Result<UserStart, UserError> {
+    let program = load_with(bytes, arguments, environment)?;
     syscall::set_break(program.image.break_address());
     Ok(UserStart {
-        rip: program.image.entry(),
+        rip: program.start,
         rsp: program.stack,
         rflags: 0x202,
         rax: 0,
@@ -153,7 +196,7 @@ pub(crate) fn exec_into(bytes: &[u8], arguments: &[&[u8]]) -> Result<UserStart, 
 
 /// Entry point of a loaded program, with the load base applied.
 pub fn entry(program: &Program) -> u64 {
-    program.image.entry()
+    program.start
 }
 
 /// Address the program image was loaded at.
@@ -236,7 +279,7 @@ pub fn run(program: &Program) -> u64 {
     // SAFETY: `load` mapped the entry point and the stack in the user half, the
     // IDT is installed, and the boot path enabled the system call model. The program
     // owns the transition: it returns only through the exit system call.
-    let status = unsafe { syscall::enter(program.image.entry(), program.stack) };
+    let status = unsafe { syscall::enter(program.start, program.stack) };
 
     cpu::enable_interrupts();
     policy::report_denials();

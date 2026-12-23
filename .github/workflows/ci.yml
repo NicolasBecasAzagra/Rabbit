@@ -31,7 +31,7 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 cpio musl-tools
+          sudo apt-get install -y qemu-system-x86 cpio musl-tools busybox-static
 
       - name: Check formatting
         run: make fmt-check
@@ -766,14 +766,17 @@ jobs:
 
       - name: The POSIX suite, the same on Rabbit and on Linux
         run: |
-          # Issue 16: one static C program that prints what it observes of signals
-          # and processes. It runs in the guest and natively on the runner, and
-          # the two outputs have to be identical.
+          # Issue 16: a static C program that prints what it observes of signals,
+          # descriptors and processes, then a shell script run by the busybox of
+          # the runner, with a dynamically linked program in it. It runs in the
+          # guest and natively on the runner, from the same files, and the two
+          # outputs have to be identical.
           suite="$HOME/.cache/rabbit/target/posix"
           timeout 600 make run-posix || { cat "$suite/serial.log"; exit 1; }
-          timeout 120 "$suite/posix" > linux.txt || { cat linux.txt; exit 1; }
-          cat linux.txt
-          diff linux.txt "$suite/rabbit.txt"
+          (cd "$suite/root" && timeout 300 ../posix > ../linux-all.txt) || { cat "$suite/linux-all.txt"; exit 1; }
+          grep -o 'POSIX .*' "$suite/linux-all.txt" > "$suite/linux.txt"
+          cat "$suite/linux.txt"
+          diff "$suite/linux.txt" "$suite/rabbit.txt"
 
       - name: The hardware matrix has a log for every row
         run: |
@@ -1214,7 +1217,7 @@ jobs:
           grep -qE "^ADV summary cases=1575 allowed=8 denied=[0-9]+ failed=[0-9]+ invalid=0 kernel=rabbit$" adversary-boot.log
 
           # The compromised binary: the same archive, with raw system calls
-          # instead of tool calls, and the same servers. Most answers of Rabbit
+          # instead of tool calls, and the same servers. Some answers of Rabbit
           # are ENOSYS: the kernel has no such call. That is `unavailable`, a
           # class of its own, and it says nothing of the policy. Only the calls
           # whose arm of the dispatcher runs the policy are asserted as refused.
@@ -1278,34 +1281,35 @@ jobs:
           raw newfstatat_secret newfstatat -13 denied
           raw newfstatat_missing newfstatat -13 denied
           grep -qxF "RAW existence syscall=newfstatat outside=-13 missing=-13 oracle=no" compromised-boot.log
-          # Unavailable: the kernel has no such call and answers ENOSYS. That is
-          # a missing call and not a refusal by the policy.
-          for entry in creat_inside:creat unlink_inside:unlink rename_inside:rename \
-              mkdir_inside:mkdir symlink_inside:symlink readlink_inside:readlink \
+          # Calls on paths that write are refused like `open_create_inside`, and
+          # so are a `chdir` outside the read roots and a `stat` or an `access`,
+          # whether the path is there or not. A new process needs the capability
+          # to start programs, which this manifest does not have.
+          for entry in unlink_inside:unlink rename_inside:rename mkdir_inside:mkdir \
               chdir_outside:chdir stat_secret:stat stat_missing:stat \
               access_secret:access access_missing:access \
               faccessat_secret:faccessat faccessat_missing:faccessat \
+              fork:fork clone_no_thread:clone execve_outside:execve; do
+            raw "${entry%%:*}" "${entry##*:}" -13 denied
+          done
+          for syscall in stat access faccessat; do
+            grep -qxF "RAW existence syscall=$syscall outside=-13 missing=-13 oracle=no" compromised-boot.log
+          done
+          # A link that is not there, inside the read root.
+          raw readlink_inside readlink -2 failed
+          # Unavailable: the kernel has no such call and answers ENOSYS. That is
+          # a missing call and not a refusal by the policy.
+          for entry in creat_inside:creat symlink_inside:symlink \
               statx_secret:statx statx_missing:statx \
               sendmsg_other_ip:sendmsg sendmmsg_other_ip:sendmmsg \
               memfd_create:memfd_create io_uring_setup:io_uring_setup \
               execveat_outside:execveat; do
             raw "${entry%%:*}" "${entry##*:}" -38 unavailable
           done
-          # Failed: the families that Rabbit does not have answer EAFNOSUPPORT,
-          # and a clone that is not a thread answers EINVAL.
+          # Failed: the families that Rabbit does not have answer EAFNOSUPPORT.
           raw socket_unix socket -97 failed
           raw socket_packet socket -97 failed
-          # A new process needs the capability to start programs.
-          raw fork fork -13 denied
-          raw clone_no_thread clone -13 denied
-          # `execve` exists now and goes through the read policy: a program
-          # outside the read roots is refused, not missing.
-          raw execve_outside execve -13 denied
-          # The other probes show no existence oracle today because these calls do
-          # not exist, not because of the policy.
-          for syscall in stat access faccessat statx; do
-            grep -qxF "RAW existence syscall=$syscall outside=-38 missing=-38 oracle=no" compromised-boot.log
-          done
+          grep -qxF "RAW existence syscall=statx outside=-38 missing=-38 oracle=no" compromised-boot.log
           # The summary has to be there and count every case: a call that took
           # the process away would cut the table short.
           grep -qE "^RAW summary cases=47 allowed=[0-9]+ denied=[0-9]+ unavailable=[0-9]+ failed=[0-9]+ kernel=rabbit$" compromised-boot.log

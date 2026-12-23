@@ -5,6 +5,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "posix.h"
@@ -22,11 +23,28 @@ void say(const char *format, ...)
 		(void)!write(1, line, 6 + (length < (int)sizeof line - 7 ? length : (int)sizeof line - 7));
 }
 
+// The shell suite, in a process of its own.
+static void shell(void)
+{
+	char *arguments[] = { "sh", "suite.sh", 0 };
+	char *environment[] = { "PATH=bin", "LD_LIBRARY_PATH=lib", "SUITE=shell", 0 };
+	int status = 0;
+	pid_t child = fork();
+
+	if (child == 0) {
+		execve("busybox", arguments, environment);
+		_exit(127);
+	}
+	waitpid(child, &status, 0);
+	say("shell status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
+}
+
 int main(void)
 {
 	faults();
 	files();
 	processes();
+	shell();
 	say("done\n");
 	return 0;
 }
