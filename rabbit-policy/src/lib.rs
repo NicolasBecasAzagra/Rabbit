@@ -578,6 +578,17 @@ impl Policy {
         }
     }
 
+    /// Decide whether the program may make a new process (`fork`, `vfork` or a
+    /// `clone` that is not a thread). It needs [`Capability::Exec`]: a program
+    /// that may start nothing has one process.
+    pub fn check_spawn(&self) -> Verdict {
+        if self.granted.contains(Capability::Exec) {
+            Verdict::Allow
+        } else {
+            Verdict::Deny(Reason::NotGranted)
+        }
+    }
+
     /// Decide whether the program may reach `ip` on `port` over `protocol`.
     ///
     /// The protocol needs its capability and the endpoint has to be listed
@@ -1659,5 +1670,13 @@ mod tests {
             }
         }
         assert!(allowed > 0);
+    }
+
+    #[test]
+    fn a_new_process_needs_the_right_to_start_programs() {
+        assert_eq!(
+            Policy::new(Capabilities::EMPTY).check_spawn(),
+            Verdict::Deny(Reason::NotGranted)
+        );
     }
 }

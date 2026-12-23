@@ -177,6 +177,16 @@ pub fn check_open<'a>(
     }
 }
 
+/// Ask whether the program may make a new process.
+pub fn check_spawn() -> Result<(), i64> {
+    match with_installed(|policy| policy.check_spawn()) {
+        None | Some(rabbit_policy::Verdict::Allow) => Ok(()),
+        Some(rabbit_policy::Verdict::Deny(reason)) => {
+            Err(deny(format_args!("spawn reason={reason:?}")))
+        }
+    }
+}
+
 /// Ask whether the program may start the program at `path`, and return the path
 /// to start.
 ///

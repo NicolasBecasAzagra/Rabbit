@@ -151,13 +151,13 @@ system calls, and most of what a compromised program could try, such as
 `creat`, `unlink`, `rename`, `mkdir`, `symlink`, `chdir`, `stat`,
 `fork`, `sendmsg`, `memfd_create` and `io_uring_setup`, fails because the kernel
 has no such call, whatever the policy says. The table of raw calls of the agent
-(`--compromised`) has 47 cases. On Rabbit 15 of them are refused by the policy
+(`--compromised`) has 47 cases. On Rabbit 17 of them are refused by the policy (`fork` and a `clone` of a process among them)
 (the secret and the writes outside the manifest, `newfstatat` by path, the
 other address and the other ports, a `bind` to a port that is not zero,
 `listen` and `accept`, and the `sendto` on a socket that was open before the
-install, whose descriptor the kernel refuses to use afterwards, and an `execve` of a program outside the read roots), 21 are calls the
-kernel does not have and are reported as `unavailable`, 3 fail with another
-error (two socket families Rabbit lacks and a `clone` that is not a thread), and
+install, whose descriptor the kernel refuses to use afterwards, and an `execve` of a program outside the read roots), 20 are calls the
+kernel does not have and are reported as `unavailable`, 2 fail with another
+error (two socket families Rabbit lacks), and
 8 are allowed, among them the `bind` to port zero of each protocol. Only the first group says anything about enforcement. The
 second group will turn into refusals or into working calls the day the kernel
 implements them, and each of those calls then needs its own check.

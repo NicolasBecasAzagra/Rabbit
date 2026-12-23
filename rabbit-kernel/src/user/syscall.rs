@@ -1790,6 +1790,11 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
         return EINVAL;
     }
     let is_thread = flags & CLONE_THREAD != 0;
+    if !is_thread {
+        if let Err(error) = policy::check_spawn() {
+            return error;
+        }
+    }
     if is_thread {
         if flags & CLONE_VM == 0 || exit_signal != 0 {
             return EINVAL;
