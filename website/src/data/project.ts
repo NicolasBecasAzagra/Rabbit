@@ -292,10 +292,28 @@ export const milestones: Milestone[] = [
     verification: 'The runtime against the reference, with the digest of the checkpoint.',
   },
   {
+    id: 'M27',
+    name: 'Groundwork for real hardware',
+    delivers:
+      'PCI behind bridges, the unity maps of the IVRS table, interrupt remapping, a modern virtio-net driver that the IOMMU limits, and the console on the screen of a UEFI boot. QEMU only: no physical machine has booted Rabbit.',
+    state: 'done',
+    exit: 'Each part has a boot test in QEMU: a device behind a bridge is driven and limited, the network card’s memory accesses appear in the trace of the IOMMU, and the last lines of the boot are read back from a picture of the screen.',
+    verification: 'make run-device-bridge, run-nvme-bridge, run-device-unity, run-listen-iommu and run-uefi-screen in CI; docs/ACCELERATOR.md and docs/BOOT.md.',
+  },
+  {
+    id: 'M26',
+    name: 'Ordinary software',
+    delivers:
+      'fork with copy on write, a descriptor table for each process and pipes that block, faults turned into signals, sigaltstack, and dynamic linking with the loader of musl. QEMU only; glibc and a distribution userland have not been tried.',
+    state: 'done',
+    exit: 'A static C program and a busybox shell script print the same in the guest and on Linux.',
+    verification: 'make run-posix in CI, then diff with the output of the same files on the runner; docs/PROCESSES.md.',
+  },
+  {
     id: 'M25',
     name: 'Processes and signals',
     delivers:
-      'A table of processes with wait4, clone that makes a process (with CLONE_VFORK, the posix_spawn of musl), an address space and a page table root for each program that is given back when it ends, execve of a static program under a policy that lists the programs that may be started, kill, and signal handlers with the Linux frame. QEMU only. No fork, no dynamic linking, no handler for a fault.',
+      'A table of processes with wait4, clone that makes a process (with CLONE_VFORK, the posix_spawn of musl), an address space and a page table root for each program that is given back when it ends, execve of a static program under a policy that lists the programs that may be started, kill, and signal handlers with the Linux frame. QEMU only.',
     state: 'done',
     exit: 'A child that loops is ended by kill and wait4 reports the signal; a child that catches a signal runs its handler through the timer and exits with its own status; a program that is not listed is refused with EACCES; a released space keeps no frame.',
     verification: 'make run-smp-user in CI (lines SMP SPACE RELEASE OK, PROC spawn OK, EXEC unlisted refused, PROC kill OK, SIGNAL handlers OK); docs/PROCESSES.md.',

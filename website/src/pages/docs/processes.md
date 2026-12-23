@@ -124,7 +124,7 @@ It is tried first with a second PML4 that is a copy of the first and a program t
 under it, so that every test that exists still has to pass before a real second program
 exists.
 
-## What is built (2026-12-21)
+## What is built (2026-12-23)
 
 | step | state | where |
 |---|---|---|
@@ -134,7 +134,9 @@ exists.
 | P3 | done for what exists: the policy has a capability `exec` and a list of paths that may be started (wire format version 3); a path that is not listed is refused with `EACCES` whether the file exists or not, and the compromised table says `denied` for it | this branch |
 | P4a | done: `kill` ends a child that loops in ring 3 (its threads stop at the next interrupt or system call), `wait4` reports the signal (`WIFSIGNALED`); a process signals itself and its children only, never the first process; the signals that stop a process answer `EINVAL` | this branch |
 | P4b | done: `rt_sigaction` keeps the action, a signal with a handler is delivered where a thread goes back to ring 3 (the end of a system call, or the timer interrupt that finds it in ring 3) with the `rt_sigframe` of x86-64 Linux on the user stack, `rt_sigreturn` brings every register back through an `iretq` (RCX and R11 too) with the vector registers the handler may have used; the mask belongs to the thread, the pending set to the process; a sleep ends with `EINTR` when a signal comes; `SIGKILL` and `SIGSTOP` cannot be caught | this branch |
-| P5 to P7 | not started; they wait for what the software of the agent asks for | |
+| P5 | done on 2026-12-23: `fork` with copy on write, below | |
+| P6 | done: the kernel reads `PT_INTERP` and loads `ld-musl`, which maps the shared objects | [`rabbit-posix/dynamic`](https://github.com/NicolasBecasAzagra/Rabbit/blob/main/rabbit-posix/dynamic) |
+| P7 | done: a shell script run by a static busybox, the same output in the guest and on Linux, in CI | [`rabbit-posix/suite.sh`](https://github.com/NicolasBecasAzagra/Rabbit/blob/main/rabbit-posix/suite.sh) |
 
 Decisions the code shows, so they are not made twice:
 
@@ -152,7 +154,7 @@ Decisions the code shows, so they are not made twice:
 
 ## Not done in the signals
 
-No alternate signal stack (`sigaltstack` still only reports none), no queue of real time
+No queue of real time
 signals (a signal is pending or it is not), no `siginfo` beyond the number, the code (`SI_USER`) and the pid of the sender, a system call
 that a handler interrupts fails with `EINTR` and is not restarted, and a fault (a bad
 address, a division by zero) still ends the program and is not turned into `SIGSEGV` or
@@ -165,7 +167,60 @@ comparison does not cover is the layout of the saved vector registers, which is 
 kernel's own (the `fpstate` pointer points at it, but it is not the `XSAVE` format of Linux),
 and any field of the frame the program does not read.
 
-## Next
+## The POSIX suite and the faults (2026-12-23)
 
-P5, `fork` proper, only if the software of the agent asks for it: the cost of copying an
-address space, measured, decides. Nothing else of P0 to P4 is open but the limits above.
+[`rabbit-posix`](https://github.com/NicolasBecasAzagra/Rabbit/blob/main/rabbit-posix) is a static C program that prints what it observes. It runs
+in the guest (`make run-posix`) and natively on the runner, and CI compares the two outputs
+line by line.
+
+A fault of a program is now a signal: `SIGSEGV` (with `SEGV_MAPERR`, `SEGV_ACCERR` or
+`SI_KERNEL`), `SIGFPE`, `SIGILL`, `SIGTRAP` and `SIGBUS`, with `si_addr` and the `trapno`, `err`
+and `cr2` of the `sigcontext`. A handler may repair the cause and return, or leave with
+`siglongjmp`. Without a handler, or with the signal blocked or ignored, the process ends with
+the signal and its parent sees it in `wait4`; the first process still ends the boot with the
+report, as before. A handler at an address outside the user half ends the program instead of
+reaching `iretq`, which on a real processor faults in ring 0 (QEMU with its own emulation
+delivers it in ring 3, so this was not reproduced). `tkill`, which `raise` of musl uses, was
+missing and is there.
+
+`sigaltstack` and `SA_ONSTACK` work, for a thread each: a program recovers from the overflow
+of its stack. `SS_AUTODISARM` is refused, and `rt_sigreturn` does not restore the alternate
+stack from a `ucontext` the handler changed.
+
+The older notes below say that a fault ends the program and is not turned into a signal: that
+was true until this change.
+
+## Descriptors and pipes (2026-12-23)
+
+Each process has its own table of descriptors, as in Linux: a new process gets a copy, `dup`
+and the copy share the offset, `close-on-exec` works, and a pipe holds 64 KiB, blocks, ends
+with zero when nobody writes and with `EPIPE` and `SIGPIPE` when nobody reads. A `write` of up
+to 4096 bytes to a pipe is never split. The console and a socket still answer at once: the
+console reads as at its end and a socket with nothing gives `EAGAIN` whatever its flags. `poll`
+reports data and room but not `POLLHUP`.
+
+Where the text above says that a child shares the table of descriptors with its parent: it did,
+until this change.
+
+## `fork` (2026-12-23)
+
+`fork`, `vfork` and `clone` without `CLONE_VM` work. The frames are shared and copied on the
+first write; 2 MiB pages are split first; pages held by `mlock` are copied at once; the pages
+of a device are not passed on. `SIGCHLD`, `rt_sigsuspend`, the vector registers of the child,
+orphans (their parent reads as 1 and nobody has to wait for them) and futexes kept apart by
+address space go with it. The suite forks 600 times with a megabyte written in each.
+
+Building it showed four faults that were there before (see the commit that fixes them): the
+worst made a process return into the code of its child.
+
+Not measured: the cost of a `fork`. Not built: `SA_RESTART`, so a call that a handler
+interrupts fails with `EINTR`; process groups and job control; `CLD_*` codes in the
+`siginfo` of `SIGCHLD`.
+
+## What this does not show
+
+The dynamic program is linked against `musl`: `glibc` has not been tried, and neither has a
+userland of a distribution. The sections of this document are written in the order the work
+was done, so an earlier one may describe as missing what a later one builds.
+
+Dynamic linking (P6) and the shell suite (P7).
