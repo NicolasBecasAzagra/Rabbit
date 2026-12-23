@@ -19,10 +19,10 @@ Reasons, in the order they weigh:
    project drives the same family from user space without the Linux driver
    (see *The route*), so what the kernel has to give is device registers, memory
    the device can reach, and interrupts. It is not a display stack.
-3. **One input is unverified: the licence of the firmware.** The device does not
-   start without signed firmware blobs from AMD. Their licence decides whether
-   an image of Rabbit may carry them. This document could not read the text
-   (see *What is not verified*), so it cannot call this a go.
+3. **The firmware licence sets one condition.** The device does not start without
+   signed firmware blobs from AMD. The licence text that was read allows an image to
+   carry them unmodified, in binary form, with its notices. It was read from a mirror
+   (see *What is not verified*), so M0 compares it with the file of the day.
 
 ## The candidate
 
@@ -88,16 +88,16 @@ manual.
 
 ## What is not verified
 
-- **The licence of the firmware.** The text of `LICENSE.amdgpu` of
-  `linux-firmware` could not be fetched (a 404, a 403 and a page that did not
-  load). A secondary source, the Debian packaging of the same files, classifies
-  the AMD graphics blobs as `binary-redist-AMD-restrictive`, which says there are
-  conditions and does not say which. An older AMD blob licence of the same kind
-  (the `amd_blobs` agreement of coreboot) permits redistribution in binary form
-  and forbids modification and reverse engineering. **Until the text is read, the
-  project assumes the weakest reading: the blobs may be redistributed unmodified,
-  with the licence, and nothing more.** Consequence: an image that carries them is
-  possible but the project does not edit them, and the licence has to be shipped.
+- **The licence of the firmware as `linux-firmware` ships it today.** The text of
+  `LICENSE.amdgpu` was read from
+  [a mirror of `linux-firmware`](https://github.com/thesofproject/linux-firmware/blob/master/LICENSE.amdgpu)
+  whose copy is dated 2019. It permits, free of any fee, installing, copying and
+  distributing the microcode **in binary form only**; it forbids reverse engineering,
+  decompilation and disassembly; a redistribution has to carry the copyright notice,
+  the permission notice and the disclaimers; and it names the export regulations of the
+  United States. It grants no right to modify. The file of the upstream repository of
+  today could not be fetched, so M0 compares the two. Consequence: an image may carry
+  the blobs unmodified, with the licence text next to them.
 - **The behaviour of any part on this route.** Everything above is the reading of
   documentation and of another project's source. Nothing was run, because there
   is nothing to run it on.
@@ -165,7 +165,8 @@ is embedded in it. When the tests of the device made it too large the symbol tab
 
 1. The owner gets a machine with a part of the family (also needed by #28 and
    #60). The machine is chosen with a device of this family in mind.
-2. M0, starting with the licence text, read from a source that loads.
+2. M0, starting with the licence text of the upstream repository, compared with the
+   copy read here.
 3. This document is accepted or changed by the owner before M1.
 
 ## Sources
@@ -178,4 +179,4 @@ is embedded in it. When the tests of the device made it too large the symbol tab
 | [Linux `amdgpu` driver core](https://docs.kernel.org/gpu/amdgpu/driver-core.html) | what each block does | first 40 KB read, the rest summarised |
 | [GPUOpen ISA documentation](https://gpuopen.com/amd-isa-documentation/) | which documents are public | the page, not the PDFs |
 | Debian `firmware-nonfree` copyright file | the class of the licence of the blobs | search result only |
-| `LICENSE.amdgpu` | the actual terms | **not read** |
+| `LICENSE.amdgpu`, from a mirror (2019 copy) | the actual terms | yes |
