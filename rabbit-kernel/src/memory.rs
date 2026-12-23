@@ -68,6 +68,7 @@ extern "C" {
     static __kernel_physical_end__: u8;
     static mm_pdpt_direct: u8;
     static mm_pd_direct: u8;
+    static mm_pml4: u8;
 }
 
 /// The heap bookkeeping. It is a static so that the allocator never stores its
@@ -709,14 +710,83 @@ pub fn map_mmio_uncached(physical: u64) -> bool {
     map_window(physical, 0x83 | (1 << 3) | (1 << 4))
 }
 
+/// Top level entries of the page table the direct map and its extension take: the entry of the
+/// direct map itself (273) and the ones after it, each of 512 GiB.
+const MMIO_SLOTS: usize = 16;
+
+/// Index of the top level entry of the direct map.
+const DIRECT_MAP_SLOT: usize = ((rabbit_mm::DIRECT_MAP_BASE >> 39) & 0x1ff) as usize;
+
+/// Physical addresses a window can be mapped for: 8 TiB. `phys_to_virt` is linear, so the
+/// addresses above 512 GiB (where firmware puts the 64-bit regions of a graphics card) fall in the
+/// entries after the one of the direct map.
+pub const MMIO_SPAN: u64 = (MMIO_SLOTS as u64) << 39;
+
+/// Mask of the address in an entry of a table.
+const ENTRY_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+/// Give the entries after the direct map a table of their own, empty.
+///
+/// Every address space copies the upper half of the top level table when it is made, so these
+/// entries have to be there before the first space is: the page directories are added later, under
+/// tables all spaces share. Call it once, early, after the allocator works. Returns `false`, with
+/// the extension unavailable, when there is no memory.
+pub fn reserve_mmio_tables() -> bool {
+    let pml4 = core::ptr::addr_of!(mm_pml4) as *mut u64;
+    for slot in 1..MMIO_SLOTS {
+        let Some(frame) = with(|manager| manager.alloc_zeroed_frame()).flatten() else {
+            return false;
+        };
+        // SAFETY: `mm_pml4` is the 512 entry top level table of the boot code and `slot` is below
+        // 16, so the entry is inside it and in the upper half; the frame is zeroed.
+        unsafe { pml4.add(DIRECT_MAP_SLOT + slot).write_volatile(frame | 0x3) };
+    }
+    true
+}
+
 fn map_window(physical: u64, flags: u64) -> bool {
-    if physical >= DIRECT_MAP_SPAN {
+    if physical >= MMIO_SPAN {
         return false;
     }
+    let top = (physical >> 39) as usize;
     let directory = ((physical >> 30) & 0x1ff) as usize;
     let entry = ((physical >> 21) & 0x1ff) as usize;
     let window = physical & !0x1f_ffff;
-    let pdpt = core::ptr::addr_of!(mm_pdpt_direct) as *mut u64;
+    let pdpt = if top == 0 {
+        core::ptr::addr_of!(mm_pdpt_direct) as *mut u64
+    } else {
+        let pml4 = core::ptr::addr_of!(mm_pml4) as *const u64;
+        // SAFETY: `top` is below 16, so the entry is in the upper half of the top level table.
+        let present = unsafe { pml4.add(DIRECT_MAP_SLOT + top).read_volatile() };
+        if present & 1 == 0 {
+            return false;
+        }
+        phys_to_virt(present & ENTRY_ADDRESS) as *mut u64
+    };
+    if physical >= DIRECT_MAP_SPAN {
+        // SAFETY: the table has 512 entries and `directory` is below that. Callers map windows
+        // one at a time (the device calls hold their lock), so two do not create the same
+        // directory together.
+        let present = unsafe { pdpt.add(directory).read() };
+        let page_physical = if present & 1 != 0 {
+            present & ENTRY_ADDRESS
+        } else {
+            let Some(frame) = with(|manager| manager.alloc_zeroed_frame()).flatten() else {
+                return false;
+            };
+            // SAFETY: as above; the frame is zeroed, so every window of it starts unmapped.
+            unsafe { pdpt.add(directory).write(frame | 0x3) };
+            frame
+        };
+        let page = phys_to_virt(page_physical) as *mut u64;
+        // SAFETY: `page` is a zeroed or already used page directory reached through the direct
+        // map, and `entry` is below 512.
+        unsafe {
+            page.add(entry).write(window | flags);
+            rabbit_arch::cpu::flush_tlb();
+        }
+        return true;
+    }
     let directories = core::ptr::addr_of!(mm_pd_direct) as *mut u64;
     let page = directories.wrapping_add(directory * 512);
     let page_physical = page as u64 - kernel_virtual_base() + KERNEL_PHYSICAL_BASE;

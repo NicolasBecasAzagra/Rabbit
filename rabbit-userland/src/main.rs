@@ -1981,6 +1981,54 @@ fn device_facts(id: u16) -> bool {
     true
 }
 
+/// Read both ends of every region the kernel mapped for a device. A region that is not mapped
+/// all the way would fault the kernel on the far end, so the reads show the mapping covers it,
+/// wherever the firmware placed it (the kernel prints the address).
+fn device_memory_facts(id: u16) -> bool {
+    let mut granted = Capabilities::EMPTY;
+    granted.insert(Capability::Device);
+    let mut policy = Policy::new(granted);
+    if policy.add_device(id).is_err() {
+        return false;
+    }
+    let mut bytes = [0u8; MAX_ENCODED_LEN];
+    let Ok(length) = policy.encode(&mut bytes) else {
+        return false;
+    };
+    if install(&bytes[..length]) != 0 {
+        println!("DEVICE FAIL install");
+        return false;
+    }
+    let handle = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
+    if handle < 0 {
+        println!("DEVICE FAIL open {handle}");
+        return false;
+    }
+    let handle = handle as usize;
+    let mut checked = 0;
+    for bar in 0..6 {
+        let size = device_call(DEVICE_BAR_SIZE, handle, bar, 0, 0);
+        if size < 4096 {
+            continue;
+        }
+        let size = size as usize;
+        let first = device_call(DEVICE_READ32, handle, bar, 0, 0);
+        let last = device_call(DEVICE_READ32, handle, bar, size - 4, 0);
+        if first < 0 || last < 0 {
+            println!("DEVICE FAIL memory bar{bar} first={first} last={last}");
+            return false;
+        }
+        println!("DEVICE memory bar{bar} size=0x{size:x} first=0x{first:x} last=0x{last:x}");
+        checked += 1;
+    }
+    if checked == 0 {
+        println!("DEVICE FAIL no region");
+        return false;
+    }
+    println!("DEVICE MEMORY OK");
+    true
+}
+
 fn main() {
     // The program a test started with `execve`: it says what it was given and
     // ends with 5.
@@ -1995,6 +2043,15 @@ fn main() {
             .and_then(|text| u16::from_str_radix(text.trim_start_matches("0x"), 16).ok());
         std::process::exit(match id {
             Some(id) if device_facts(id) => 0,
+            _ => 1,
+        });
+    }
+    if given.first().map(String::as_str) == Some("--device-memory-test") {
+        let id = given
+            .get(1)
+            .and_then(|text| u16::from_str_radix(text.trim_start_matches("0x"), 16).ok());
+        std::process::exit(match id {
+            Some(id) if device_memory_facts(id) => 0,
             _ => 1,
         });
     }
