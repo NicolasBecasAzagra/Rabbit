@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Enumeration of the PCI configuration space.
 //!
-//! The guest has no firmware, so nothing hands the kernel a list of the
-//! devices of the machine: it walks bus zero itself, reads the vendor id of
+//! Nothing hands the kernel a list of the devices of the machine: it walks bus
+//! zero and the buses behind its bridges itself, reads the vendor id of
 //! every function through the pair of ports of the host bridge, and reports
 //! what answers. The configuration space needs no interrupt, so the bus is
 //! enumerated before the interrupt controller is programmed.
 
 use rabbit_arch::pci::{self, CONFIG_ADDRESS, CONFIG_DATA};
 use rabbit_arch::port::{inl, outl};
-
-/// Bus the enumeration walks. A `q35` machine puts every device on it.
-const BUS: u8 = 0;
 
 /// Slots of one bus.
 const SLOTS: u8 = 32;
@@ -21,6 +18,14 @@ const FUNCTIONS: u8 = 8;
 
 /// Configuration register that holds the vendor and device id.
 const VENDOR_REGISTER: u8 = 0x00;
+
+/// Configuration register whose third byte says what the header describes, and
+/// the value of a PCI to PCI bridge.
+const HEADER_REGISTER: u8 = 0x0c;
+const HEADER_BRIDGE: u32 = 1;
+
+/// Configuration register of a bridge with its bus numbers.
+const BUS_REGISTER: u8 = 0x18;
 
 /// Configuration register that holds the revision and the class code.
 const CLASS_REGISTER: u8 = 0x08;
@@ -75,45 +80,88 @@ pub fn write_register(bus: u8, device: u8, function: u8, offset: u8, value: u32)
     outl(CONFIG_DATA, value);
 }
 
-/// Print one line per function that answers on bus zero.
+/// A function of a device: where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Function {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+/// Call `visit` with every function that answers and its vendor and device
+/// register, on bus zero and behind every bridge, until it returns `true`: that
+/// function is returned.
+///
+/// The firmware numbered the buses before the kernel started (SeaBIOS and OVMF
+/// both do), and each bridge says which bus is behind it.
+pub fn find(mut visit: impl FnMut(Function, u32) -> bool) -> Option<Function> {
+    walk(0, &mut visit)
+}
+
+fn walk(bus: u8, visit: &mut dyn FnMut(Function, u32) -> bool) -> Option<Function> {
+    for device in 0..SLOTS {
+        for function in 0..FUNCTIONS {
+            let register = match read_register(bus, device, function, VENDOR_REGISTER) {
+                Ok(value) if pci::vendor_id(value) != pci::NO_VENDOR => value,
+                // Function zero of an empty slot means the whole device is
+                // absent, so the remaining functions are not worth a port
+                // access each.
+                _ if function == 0 => break,
+                _ => continue,
+            };
+            let at = Function {
+                bus,
+                device,
+                function,
+            };
+            if visit(at, register) {
+                return Some(at);
+            }
+            if let Some(behind) = bus_behind(at) {
+                if let Some(found) = walk(behind, visit) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The bus behind a function that is a PCI to PCI bridge. A bus number only
+/// grows with the depth, which bounds the walk whatever a bridge answers.
+fn bus_behind(at: Function) -> Option<u8> {
+    let header = read_register(at.bus, at.device, at.function, HEADER_REGISTER).ok()?;
+    if (header >> 16) & 0x7f != HEADER_BRIDGE {
+        return None;
+    }
+    let buses = read_register(at.bus, at.device, at.function, BUS_REGISTER).ok()?;
+    let secondary = (buses >> 8) as u8;
+    (secondary > at.bus).then_some(secondary)
+}
+
+/// Print one line per function that answers.
 ///
 /// The line is fixed so the boot gate can match it:
 /// `[pci] <bus>:<slot>.<function> <vendor>:<device> class <class>`, with the
 /// vendor, the device and the class code as hexadecimal digits.
 pub fn enumerate() {
-    for device in 0..SLOTS {
-        for function in 0..FUNCTIONS {
-            let vendor_register = match read_register(BUS, device, function, VENDOR_REGISTER) {
-                Ok(value) => value,
-                // The slot is empty. Function zero of an empty slot means the
-                // whole device is absent, so the remaining functions are not
-                // worth a port access each.
-                Err(_) if function == 0 => break,
-                Err(_) => continue,
-            };
-            let vendor = pci::vendor_id(vendor_register);
-            if vendor == pci::NO_VENDOR {
-                if function == 0 {
-                    break;
-                }
-                continue;
-            }
-            // A function that answered the vendor read has a class code; if
-            // the second read fails anyway, report the class the kernel cannot
-            // know instead of dropping the device from the log.
-            let class = match read_register(BUS, device, function, CLASS_REGISTER) {
-                Ok(value) => pci::class_code(value),
-                Err(_) => u32::MAX,
-            };
-            crate::kprintln!(
-                "[pci] {:02x}:{:02x}.{} {:04x}:{:04x} class {:06x}",
-                BUS,
-                device,
-                function,
-                vendor,
-                pci::device_id(vendor_register),
-                class
-            );
-        }
-    }
+    let _ = find(|at, register| {
+        // A function that answered the vendor read has a class code; if the
+        // second read fails anyway, report the class the kernel cannot know
+        // instead of dropping the device from the log.
+        let class = match read_register(at.bus, at.device, at.function, CLASS_REGISTER) {
+            Ok(value) => pci::class_code(value),
+            Err(_) => u32::MAX,
+        };
+        crate::kprintln!(
+            "[pci] {:02x}:{:02x}.{} {:04x}:{:04x} class {:06x}",
+            at.bus,
+            at.device,
+            at.function,
+            pci::vendor_id(register),
+            pci::device_id(register),
+            class
+        );
+        false
+    });
 }

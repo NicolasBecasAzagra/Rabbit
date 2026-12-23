@@ -258,6 +258,11 @@ fn decode(bus: u8, device: u8, function: u8, index: usize) -> Option<(Region, us
 
 /// Give a region without an address one from the window, and write it into the register.
 fn place(bus: u8, device: u8, function: u8, index: usize, wide: bool, size: u64) -> Option<u64> {
+    // A bridge forwards only the window the firmware gave it, so a region
+    // behind one cannot go to the window of the kernel.
+    if bus != 0 {
+        return None;
+    }
     let mut next = WINDOW_NEXT.load(Ordering::Relaxed);
     loop {
         let base = next.div_ceil(size) * size;
