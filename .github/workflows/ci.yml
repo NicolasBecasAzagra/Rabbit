@@ -623,6 +623,9 @@ jobs:
           # refused and counted.
           grep -qF "DEVICE dma roundtrip OK bytes=4096" device.log
           grep -qE "^DEVICE dma unmapped refused faults=[1-9][0-9]*" device.log
+          # An interrupt: the kernel points the message interrupt of the device at a vector of
+          # its own, the program makes the device raise it and sees the count.
+          grep -qE "^DEVICE interrupt OK vector=0x60 count=1 " device.log
           grep -qxF "DEVICE OK" device.log
 
       - name: Find the IOMMU of AMD

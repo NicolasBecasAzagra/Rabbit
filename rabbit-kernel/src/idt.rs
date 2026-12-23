@@ -235,6 +235,16 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
         return;
     }
 
+    // A device a program has open signalled a message interrupt.
+    if (u64::from(crate::vectors::DEVICE_VECTOR_BASE)
+        ..u64::from(crate::vectors::DEVICE_VECTOR_BASE) + crate::user::MAX_OPEN_DEVICES as u64)
+        .contains(&vector)
+    {
+        crate::user::device_interrupt(vector as u8);
+        lapic::eoi();
+        return;
+    }
+
     if vector == u64::from(SPURIOUS_VECTOR) {
         return;
     }

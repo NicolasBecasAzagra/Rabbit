@@ -1757,6 +1757,8 @@ const DEVICE_DMA_WRITE: usize = 8;
 const DEVICE_DMA_READ: usize = 9;
 const DEVICE_DMA_FREE: usize = 10;
 const DEVICE_FAULTS: usize = 11;
+const DEVICE_IRQ_ENABLE: usize = 12;
+const DEVICE_IRQ_COUNT: usize = 13;
 const EBADF: i64 = -9;
 
 /// What a program can do with a device through the kernel, on the `edu` device of QEMU (a toy
@@ -1935,6 +1937,34 @@ fn device_facts(id: u16) -> bool {
     if refused <= 0 {
         return false;
     }
+    // An interrupt. The kernel points the message interrupt of the device at a vector of its own;
+    // the device raises it when the program writes to the register at 0x60, the program polls the
+    // count, and acknowledges through the register at 0x64.
+    let vector = device_call(DEVICE_IRQ_ENABLE, handle, 0, 0, 0);
+    if vector < 0 || device_call(DEVICE_IRQ_COUNT, handle, 0, 0, 0) != 0 {
+        println!("DEVICE FAIL irq-enable {vector}");
+        return false;
+    }
+    if write(0x60, 0x2a) != 0 {
+        return false;
+    }
+    let mut waited = 0;
+    while device_call(DEVICE_IRQ_COUNT, handle, 0, 0, 0) < 1 {
+        waited += 1;
+        if waited > 50_000_000 {
+            println!("DEVICE FAIL irq-wait");
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+    let status = read(0x24);
+    if write(0x64, status as u32) != 0 {
+        return false;
+    }
+    println!(
+        "DEVICE interrupt OK vector=0x{vector:x} count={} status=0x{status:x}",
+        device_call(DEVICE_IRQ_COUNT, handle, 0, 0, 0)
+    );
     if device_call(DEVICE_DMA_FREE, handle, first, 0, 0) != 0
         || device_call(DEVICE_DMA_FREE, handle, first, 0, 0) != EINVAL
     {
