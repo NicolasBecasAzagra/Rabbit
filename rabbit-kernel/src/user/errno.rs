@@ -23,6 +23,8 @@ pub const EAGAIN: i64 = -11;
 pub const EINTR: i64 = -4;
 /// Cannot allocate memory.
 pub const ENOMEM: i64 = -12;
+/// The thing is in use by another thread.
+pub const EBUSY: i64 = -16;
 /// Bad address.
 pub const EFAULT: i64 = -14;
 /// Invalid argument.

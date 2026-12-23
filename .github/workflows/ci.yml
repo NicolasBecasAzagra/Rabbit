@@ -626,6 +626,10 @@ jobs:
           # An interrupt: the kernel points the message interrupt of the device at a vector of
           # its own, the program makes the device raise it and sees the count.
           grep -qE "^DEVICE interrupt OK vector=0x60 count=1 " device.log
+          # The program sleeps until the interrupt of a DMA that takes a tenth of a second, and a
+          # wait with nothing coming ends at its time limit.
+          grep -qE "^DEVICE wait woken by interrupt count=2 " device.log
+          grep -qxF "DEVICE wait timed out" device.log
           grep -qxF "DEVICE OK" device.log
 
       - name: Find the IOMMU of AMD

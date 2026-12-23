@@ -166,6 +166,7 @@ pub fn load_base(program: &Program) -> u64 {
 /// expiry scan before the scheduler picks the next thread.
 pub(crate) fn on_tick() {
     futex::on_tick();
+    devices::on_tick();
 }
 
 /// Stop the calling user thread if its program is exiting.

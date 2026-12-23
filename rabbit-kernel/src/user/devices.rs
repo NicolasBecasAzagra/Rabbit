@@ -31,8 +31,10 @@
 //!   space the direct map reaches), and regions that the kernel itself would have to place above
 //!   4 GiB: it places only what fits below, and a graphics card relies on the firmware for the
 //!   rest. The firmware also sets the windows of the bridges, which the kernel does not touch.
-//! - Interrupts other than a message interrupt with one vector (no MSI-X, no legacy line), a wait
-//!   that blocks (the program polls the count), and any width but 32 bits.
+//! - Interrupts other than a message interrupt with one vector (no MSI-X, no legacy line), and any
+//!   width but 32 bits.
+//! - A wait that lasts more than a minute: [`OP_IRQ_WAIT`] takes a time limit, so a thread never
+//!   sleeps for good on a device that stays silent.
 //! - More than [`MAX_OPEN`] devices open at once, shared across the programs.
 
 use core::cell::UnsafeCell;
@@ -45,9 +47,13 @@ use rabbit_mm::{phys_to_virt, FRAME_SIZE};
 use crate::iommu;
 use crate::memory::{self, MMIO_SPAN};
 use crate::pci::{read_register, read_register_raw, write_register};
-use crate::sync::IrqSpinLock;
+use crate::pit;
+use crate::sched;
+use crate::sync::{self, IrqSpinLock};
 
-use super::errno::{EACCES, EBADF, EFAULT, EINVAL, ENODEV, ENOMEM, ENOSPC};
+use super::errno::{
+    EACCES, EBADF, EBUSY, EFAULT, EINTR, EINVAL, ENODEV, ENOMEM, ENOSPC, ETIMEDOUT,
+};
 
 /// Operations of the call.
 const OP_OPEN: u64 = 1;
@@ -63,6 +69,10 @@ const OP_DMA_FREE: u64 = 10;
 const OP_FAULTS: u64 = 11;
 const OP_IRQ_ENABLE: u64 = 12;
 const OP_IRQ_COUNT: u64 = 13;
+const OP_IRQ_WAIT: u64 = 14;
+
+/// Longest time limit of a wait, in milliseconds.
+const MAX_WAIT_MS: u64 = 60_000;
 
 /// Buffers one open device can hold, and the largest one (1 MiB, so an order of at most 8).
 const MAX_BUFFERS: usize = 8;
@@ -148,6 +158,7 @@ pub fn call(op: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
         OP_FAULTS => faults(a),
         OP_IRQ_ENABLE => irq_enable(a),
         OP_IRQ_COUNT => irq_count(a),
+        OP_IRQ_WAIT => irq_wait(a, b, c),
         _ => EINVAL,
     }
 }
@@ -400,7 +411,7 @@ fn close(handle: u64) -> i64 {
         return EBADF;
     };
     let owner = super::process::current_pid();
-    let _guard = LOCK.lock();
+    let guard = LOCK.lock();
     // SAFETY: `LOCK` is held.
     let table = unsafe { &mut *TABLE.0.get() };
     match table.get_mut(slot) {
@@ -410,6 +421,10 @@ fn close(handle: u64) -> i64 {
             if let Some(open) = entry.take() {
                 free_buffers(&open);
             }
+            drop(guard);
+            // A thread asleep on this device looks again and finds the handle gone. Outside the
+            // lock, because waking a thread may switch to it.
+            wake(slot);
             0
         }
         _ => EBADF,
@@ -435,8 +450,100 @@ static IRQS: [AtomicU64; MAX_OPEN] = [const { AtomicU64::new(0) }; MAX_OPEN];
 
 /// Called from the interrupt handler: the device of the slot behind `vector` signalled.
 pub fn on_interrupt(vector: u8) {
-    if let Some(count) = IRQS.get(usize::from(vector.wrapping_sub(DEVICE_VECTOR_BASE))) {
-        count.fetch_add(1, Ordering::Relaxed);
+    let slot = usize::from(vector.wrapping_sub(DEVICE_VECTOR_BASE));
+    if let Some(count) = IRQS.get(slot) {
+        // The count first, then the waiter under its lock: a thread that is about to sleep either
+        // sees the new count or is already registered here.
+        count.fetch_add(1, Ordering::SeqCst);
+        wake(slot);
+    }
+}
+
+/// A thread asleep in [`irq_wait`], one per slot: its token (zero for none) and the tick at which
+/// it gives up.
+static WAITERS: [AtomicU64; MAX_OPEN] = [const { AtomicU64::new(0) }; MAX_OPEN];
+static DEADLINES: [AtomicU64; MAX_OPEN] = [const { AtomicU64::new(0) }; MAX_OPEN];
+static WAIT_LOCK: IrqSpinLock = IrqSpinLock::new("device-wait");
+
+/// Make the thread that waits on `slot`, if there is one, runnable.
+fn wake(slot: usize) {
+    let token = {
+        let _guard = WAIT_LOCK.lock();
+        WAITERS[slot].swap(0, Ordering::SeqCst)
+    };
+    if token != 0 {
+        sched::wake_thread(token);
+    }
+}
+
+/// Timer hook: wake the waiters whose time is up.
+pub fn on_tick() {
+    for slot in 0..MAX_OPEN {
+        if WAITERS[slot].load(Ordering::SeqCst) != 0
+            && pit::ticks() >= DEADLINES[slot].load(Ordering::SeqCst)
+        {
+            wake(slot);
+        }
+    }
+}
+
+/// Wake every waiter, so each one looks again at whether its program is exiting.
+pub fn wake_all() {
+    for slot in 0..MAX_OPEN {
+        wake(slot);
+    }
+}
+
+/// Sleep until the device has sent more than `seen` interrupts, and answer the count.
+///
+/// The thread leaves the run queue; the interrupt, the time limit, the exit of the program or
+/// closing the device bring it back. `ETIMEDOUT` when `milliseconds` pass, `EINTR` for a signal or
+/// an exit, `EBUSY` when another thread already waits on the device.
+fn irq_wait(handle: u64, seen: u64, milliseconds: u64) -> i64 {
+    if milliseconds == 0 || milliseconds > MAX_WAIT_MS {
+        return EINVAL;
+    }
+    let caller_flags = sync::interrupt_save_disable();
+    let token = sched::current_token();
+    let deadline = pit::ticks() + (milliseconds * pit::TICK_HZ).div_ceil(1000);
+    loop {
+        // Interrupts stay off from here to the block, so neither the interrupt of the device nor
+        // the tick can run on this processor between the check and the sleep.
+        let _flags = sync::interrupt_save_disable();
+        // The handle is looked up each time: another thread may have closed the device.
+        let finished = match irq_count(handle) {
+            error if error < 0 => Some(error),
+            count if count as u64 > seen => Some(count),
+            _ if super::syscall::interrupted() => Some(EINTR),
+            _ if pit::ticks() >= deadline => Some(ETIMEDOUT),
+            _ => {
+                let slot = handle as usize;
+                let _guard = WAIT_LOCK.lock();
+                let holder = WAITERS[slot].load(Ordering::SeqCst);
+                if holder != 0 && holder != token {
+                    Some(EBUSY)
+                } else if IRQS[slot].load(Ordering::SeqCst) > seen {
+                    None
+                } else {
+                    sched::block_current();
+                    DEADLINES[slot].store(deadline, Ordering::SeqCst);
+                    WAITERS[slot].store(token, Ordering::SeqCst);
+                    None
+                }
+            }
+        };
+        if let Some(result) = finished {
+            if let Some(waiter) = WAITERS.get(handle as usize) {
+                let _ = waiter.compare_exchange(token, 0, Ordering::SeqCst, Ordering::SeqCst);
+            }
+            sched::resume_current();
+            sync::interrupt_restore(caller_flags);
+            return result;
+        }
+        sched::yield_now();
+        // Sleep until the next tick or a wakeup; the loop looks again.
+        rabbit_arch::cpu::enable_interrupts();
+        rabbit_arch::cpu::hlt();
     }
 }
 
