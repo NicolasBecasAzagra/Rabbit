@@ -363,6 +363,8 @@ fn setup(at: Function) -> Result<Controller, Error> {
     // The IOMMU, when the machine has one, limits the controller to the memory the driver gives
     // it below: it gets a domain that maps nothing, and every block allocated next is mapped.
     let device_id = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
+    // The kernel drives it from here on: no program may open it.
+    crate::pci::claim(device_id);
     if iommu::enabled() {
         iommu::attach(device_id).map_err(Error::Unsupported)?;
         DMA_DEVICE.store(u32::from(device_id), Ordering::Relaxed);

@@ -2218,6 +2218,8 @@ fn sys_execve(path: u64, argv: u64, envp: u64) -> i64 {
             load_fs_base(0);
             super::process::release_parent();
             fd::close_all(super::process::current_slot(), true);
+            // Nor a device: the new program asks for its own.
+            super::devices::release_all(super::process::current_pid());
             super::signal::reset_on_exec(super::process::current_slot());
             if let Some(id) = crate::sched::current_id() {
                 crate::thread::set_altstack(id, (0, 0));
