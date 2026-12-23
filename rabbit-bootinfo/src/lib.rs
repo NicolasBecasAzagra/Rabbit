@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ivrs;
+pub mod screen;
 pub mod uefi;
 
 /// Magic value of `struct hvm_start_info` (`HVM_START_MAGIC`).

@@ -43,7 +43,6 @@ use alloc::vec::Vec;
 use rabbit_initramfs::Entry;
 use rabbit_mm::virt_to_phys;
 
-use crate::console::console;
 use crate::net;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
@@ -641,7 +640,7 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
                 // The serial line is slow and interrupts are off, so a shootdown
                 // is answered between the chunks.
                 for chunk in bytes.chunks(CONSOLE_CHUNK) {
-                    console().write_bytes(chunk);
+                    crate::console::write_bytes(chunk);
                     crate::tlb::service_pending();
                 }
                 i64::try_from(bytes.len()).unwrap_or(i64::MAX)

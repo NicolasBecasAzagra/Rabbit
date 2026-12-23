@@ -594,6 +594,14 @@ jobs:
           grep -qF "SMP processors=4" uefi-smp-clean.log
           grep -qF "SMP OK cpus=4" uefi-smp-clean.log
 
+      - name: The console on the screen, read back from a picture
+        run: |
+          # Issue 26: a machine with no serial port. The loader hands the
+          # framebuffer of the firmware to the kernel, and the gate takes a
+          # picture and reads the last lines of the boot back from its pixels.
+          make run-uefi-screen | tee uefi-screen.log
+          grep -qF "screen gate: passed" uefi-screen.log
+
       - name: Boot the user program through UEFI with an initramfs and a command line
         run: |
           # The loader reads \initramfs.cpio and \cmdline.txt from the disk
