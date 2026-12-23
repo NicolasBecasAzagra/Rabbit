@@ -488,7 +488,7 @@ fn close(handle: u64) -> i64 {
             // on: closing is not a reset. What it could reach is taken away and returned.
             let closed = entry.take();
             if let Some(open) = &closed {
-                irq_disable(open);
+                irq_disable(slot, open);
                 free_buffers(open);
             }
             drop(guard);
@@ -512,10 +512,10 @@ pub fn release_all(owner: usize) {
     let _guard = LOCK.lock();
     // SAFETY: `LOCK` is held.
     let table = unsafe { &mut *TABLE.0.get() };
-    for entry in table.iter_mut() {
+    for (slot, entry) in table.iter_mut().enumerate() {
         if entry.is_some_and(|open| open.owner == owner) {
             if let Some(open) = entry.take() {
-                irq_disable(&open);
+                irq_disable(slot, &open);
                 free_buffers(&open);
             }
         }
@@ -529,12 +529,19 @@ static IRQS: [AtomicU64; MAX_OPEN] = [const { AtomicU64::new(0) }; MAX_OPEN];
 pub fn on_interrupt(vector: u8) {
     let slot = usize::from(vector.wrapping_sub(DEVICE_VECTOR_BASE));
     if let Some(count) = IRQS.get(slot) {
+        if GRANTED.load(Ordering::SeqCst) & (1 << slot) == 0 {
+            crate::kprintln!("[device] interrupt on vector 0x{vector:02x}, which no device holds");
+            return;
+        }
         // The count first, then the waiter under its lock: a thread that is about to sleep either
         // sees the new count or is already registered here.
         count.fetch_add(1, Ordering::SeqCst);
         wake(slot);
     }
 }
+
+/// A bit for each slot whose device was given its vector.
+static GRANTED: AtomicU64 = AtomicU64::new(0);
 
 /// A thread asleep in [`irq_wait`], one per slot: its token (zero for none) and the tick at which
 /// it gives up.
@@ -695,8 +702,13 @@ fn msix_of(bus: u8, device: u8, function: u8, regions: &[Option<Region>; BARS]) 
 }
 
 /// Turn the message interrupts of a device off, so a slot that is reused does not count them.
-fn irq_disable(open: &Open) {
+fn irq_disable(slot: usize, open: &Open) {
     let (bus, device, function) = parts(open.id);
+    GRANTED.fetch_and(!(1 << slot), Ordering::SeqCst);
+    if iommu::enabled() {
+        // It cannot be interrupted for failing: the entry goes with the device.
+        let _ = iommu::block_interrupts(open.id);
+    }
     if let Some(msix) = open.msix {
         if let Ok(header) = read_register(bus, device, function, msix.at) {
             write_register(bus, device, function, msix.at, header & !(1 << 31));
@@ -751,6 +763,13 @@ fn irq_enable(handle: u64) -> i64 {
     let (bus, device, function) = parts(open.id);
     let vector = u32::from(DEVICE_VECTOR_BASE) + slot as u32;
     let address = 0xfee0_0000 | (crate::lapic::id() << 12);
+    // Behind an IOMMU the device may raise this vector and no other.
+    if iommu::enabled()
+        && iommu::allow_interrupt(open.id, vector as u8, crate::lapic::id() as u8).is_err()
+    {
+        return ENOMEM;
+    }
+    GRANTED.fetch_or(1 << slot, Ordering::SeqCst);
     if let Some(msix) = open.msix {
         let Some(region) = open.regions[msix.bar] else {
             return ENODEV;

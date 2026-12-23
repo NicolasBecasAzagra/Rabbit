@@ -21,7 +21,11 @@
 //! - The exception is what the firmware asks for in the unity map ranges (`IVMD`) of the IVRS
 //!   table: the memory a device keeps using after boot. Those stay mapped at their own address
 //!   for the devices they name, in the blocked entries and in every domain.
-//! - Interrupt remapping, the I/O page fault log and the peripheral page request log.
+//! - A device with a domain of its own can send no interrupt: its entry says to abort them.
+//!   [`allow_interrupt`] gives it a remapping table with one valid entry, so it raises the vector it
+//!   was given and no other, whatever it writes to the interrupt addresses. Without this a driver
+//!   that can start a DMA could raise any vector on any processor.
+//! - The I/O page fault log and the peripheral page request log.
 //! - Only the I/O page fault entry of the event log is looked at ([`take_event`]); the others are
 //!   returned raw.
 //!
@@ -100,8 +104,19 @@ const DOMAIN_BLOCKED: u64 = 2;
 /// Command types (bits 31:28 of the second word) and the completion wait store flag.
 const COMMAND_COMPLETION_WAIT: u32 = 0x01;
 const COMMAND_INVALIDATE_DEVICE: u32 = 0x02;
+const COMMAND_INVALIDATE_INTERRUPTS: u32 = 0x05;
 const COMMAND_INVALIDATE_ALL: u32 = 0x08;
 const COMPLETION_STORE: u32 = 1;
+
+/// Third word of a device table entry: interrupts are checked (`IV`, bit 0), the length of the
+/// remapping table as a power of two (bits 4:1, 9 is 512 entries), the address of the table (bits
+/// 51:6) and what is done with a fixed interrupt (`IntCtl`, bits 61:60: 0 aborts it, 2 remaps it).
+const DTE_INTERRUPTS_CHECKED: u64 = 1;
+const DTE_INTERRUPT_TABLE_512: u64 = 9 << 1;
+const DTE_INTERRUPT_REMAP: u64 = 2 << 60;
+/// An entry of the remapping table: valid (bit 0), the destination (bits 15:8) and the vector
+/// (bits 23:16). The delivery is fixed and physical.
+const IRTE_VALID: u32 = 1;
 
 /// Spins to wait for the unit before giving up.
 const WAIT_SPINS: u32 = 5_000_000;
@@ -232,6 +247,23 @@ impl State {
     fn flush_all(&mut self) -> Result<(), &'static str> {
         self.submit([0, COMMAND_INVALIDATE_ALL << 28, 0, 0]);
         self.wait()
+    }
+
+    /// Replace the interrupt word of the entry of `device`, tell the unit, and give back the table
+    /// the old one named.
+    fn set_interrupts(&mut self, device: u16, word: u64) -> Result<(), &'static str> {
+        let entry = self.entry(device);
+        // SAFETY: the entry is inside the device table block.
+        let old = unsafe { entry.add(2).read_volatile() };
+        // SAFETY: as above.
+        unsafe { entry.add(2).write_volatile(word) };
+        self.submit([u32::from(device), COMMAND_INVALIDATE_INTERRUPTS << 28, 0, 0]);
+        self.flush_device(device)?;
+        // Only now has the unit stopped reading the old table.
+        if old & PTE_ADDRESS != 0 {
+            let _ = memory::with(|manager| manager.free_frame(old & PTE_ADDRESS));
+        }
+        Ok(())
     }
 
     /// Tell the unit that the entry of `device` changed, then wait. Without it the unit may keep
@@ -373,11 +405,44 @@ pub fn attach(device: u16) -> Result<(), &'static str> {
     // SAFETY: as above.
     unsafe {
         entry.add(1).write_volatile(u64::from(domain));
+        entry.add(2).write_volatile(DTE_INTERRUPTS_CHECKED);
         entry.write_volatile(
             1 | (1 << 1) | (PAGE_TABLE_MODE << 9) | (root & PTE_ADDRESS) | PTE_READ_WRITE,
         );
     }
     state.flush_device(device)
+}
+
+/// Let `device`, which has a domain, raise `vector` on the processor `destination` and nothing
+/// else. The device sends it as the message whose data is the vector.
+pub fn allow_interrupt(device: u16, vector: u8, destination: u8) -> Result<(), &'static str> {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
+    // A page holds the 512 entries of 4 bytes and is aligned as the unit asks.
+    let table = alloc(0)?;
+    let entry = IRTE_VALID | (u32::from(destination) << 8) | (u32::from(vector) << 16);
+    // SAFETY: `table` is a zeroed page and the index is below 512.
+    unsafe {
+        (phys_to_virt(table) as *mut u32)
+            .add(usize::from(vector))
+            .write_volatile(entry);
+    }
+    state.set_interrupts(
+        device,
+        DTE_INTERRUPTS_CHECKED
+            | DTE_INTERRUPT_TABLE_512
+            | (table & PTE_ADDRESS)
+            | DTE_INTERRUPT_REMAP,
+    )
+}
+
+/// Take every interrupt away from `device` again.
+pub fn block_interrupts(device: u16) -> Result<(), &'static str> {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
+    state.set_interrupts(device, DTE_INTERRUPTS_CHECKED)
 }
 
 /// Let `device` reach `bytes` bytes of memory from `phys`, at the same address (the address the

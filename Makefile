@@ -1037,14 +1037,17 @@ run-device-unity: build
 
 run-device: build
 	@mkdir -p $(DEVICE_DIR)
+	@rm -f $(DEVICE_DIR)/interrupts.trace
 	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
 	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
 		-append "-- --device-test $(DEVICE_ID)" \
 		-device edu,addr=5,dma_mask=0xffffffff $(IOMMU_DEVICE) \
 		-display none -monitor none -no-reboot \
-		-serial file:$(DEVICE_DIR)/serial.log \
+		-serial file:$(DEVICE_DIR)/serial.log -trace amdvi_ir_irte_val -D $(DEVICE_DIR)/interrupts.trace \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
 	cat $(DEVICE_DIR)/serial.log; \
+	grep -q "amdvi_ir_irte_val" $(DEVICE_DIR)/interrupts.trace || \
+		{ echo "the interrupt of the device did not go through its remapping table"; exit 1; }; \
 	grep -q "^DEVICE OK" $(DEVICE_DIR)/serial.log || { echo "the device test did not finish"; exit 1; }; \
 	echo "device OK: a program drove a PCI device through the kernel (QEMU exit status $$status)"
 
