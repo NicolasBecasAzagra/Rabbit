@@ -130,6 +130,7 @@ pub fn create() -> Option<usize> {
             slot.owned_space.store(0, Ordering::Release);
             super::signal::inherit(current_slot(), index);
             super::fd::inherit(current_slot(), index);
+            super::cwd::inherit(current_slot(), index);
             slot.parent.store(parent, Ordering::Release);
             return Some(index);
         }

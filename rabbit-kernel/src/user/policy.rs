@@ -128,6 +128,23 @@ fn with_installed<R>(check: impl FnOnce(&Policy) -> R) -> Option<R> {
     installed.as_ref().map(check)
 }
 
+/// Ask whether the program may make a new process.
+pub fn check_spawn() -> Result<(), i64> {
+    match with_installed(|policy| policy.check_spawn()) {
+        None | Some(rabbit_policy::Verdict::Allow) => Ok(()),
+        Some(rabbit_policy::Verdict::Deny(reason)) => {
+            Err(deny(format_args!("spawn reason={reason:?}")))
+        }
+    }
+}
+
+/// `true` once a program installed its policy.
+pub fn is_installed() -> bool {
+    let _guard = LOCK.lock();
+    // SAFETY: the lock is held for the read.
+    unsafe { (*INSTALLED.0.get()).is_some() }
+}
+
 /// Print the count of the denials of the boot, printed or not, when there were
 /// any.
 ///
@@ -174,16 +191,6 @@ pub fn check_open<'a>(
             "open reason={reason:?} path={}",
             Sanitized(path)
         ))),
-    }
-}
-
-/// Ask whether the program may make a new process.
-pub fn check_spawn() -> Result<(), i64> {
-    match with_installed(|policy| policy.check_spawn()) {
-        None | Some(rabbit_policy::Verdict::Allow) => Ok(()),
-        Some(rabbit_policy::Verdict::Deny(reason)) => {
-            Err(deny(format_args!("spawn reason={reason:?}")))
-        }
     }
 }
 

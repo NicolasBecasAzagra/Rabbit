@@ -88,7 +88,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use rabbit_elf::USER_SPACE_END;
 use rabbit_mm::ahead::Stream;
-use rabbit_mm::mapping::{Mapping, PROT_WRITE};
+use rabbit_mm::mapping::{Mapping, PROT_READ, PROT_WRITE};
 use rabbit_mm::paging::{LARGE_PAGE_SIZE, PAGE_SIZE};
 use rabbit_mm::pin::Pin;
 use rabbit_mm::{phys_to_virt, LARGE_PAGE_ORDER};
@@ -186,6 +186,9 @@ const BREAK_LIMIT: u64 = 0x0000_0000_1000_0000;
 
 /// One past the last address `mmap` may hand out, 256 GiB.
 pub(super) const MMAP_LIMIT: u64 = 0x0000_0040_0000_0000;
+
+/// `MAP_PRIVATE`: what is written stays in the process.
+const MAP_PRIVATE: u64 = 1 << 1;
 
 /// `MAP_FIXED`: map exactly at the requested address, replacing what is there.
 pub const MAP_FIXED: u64 = 1 << 4;
@@ -396,6 +399,21 @@ pub fn mmap(
     }
     let length = checked_length(length)?;
     let anonymous = flags & MAP_ANONYMOUS != 0;
+    // A private mapping of a file that is to be written, or that goes past the
+    // end of the file as a loader reserves the span of a library, is a copy.
+    if !anonymous && flags & MAP_PRIVATE != 0 {
+        if let Ok(descriptor) = u64::try_from(descriptor) {
+            let (physical, size) = fd::file_backing(descriptor)?;
+            let end = offset.checked_add(length).ok_or(EINVAL)?;
+            if protection & PROT_WRITE != 0 || end > page_up(size) {
+                if !offset.is_multiple_of(PAGE_SIZE) {
+                    return Err(EINVAL);
+                }
+                let filled = size.saturating_sub(offset).min(length);
+                return private_copy(hint, length, protection, flags, physical + offset, filled);
+            }
+        }
+    }
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
 
     // Bytes of the file in its last page, when the mapping covers a page that
@@ -512,6 +530,32 @@ fn map_file_tail(address: u64, protection: u64, source: u64, filled: u64) -> Res
         return Err(ENOMEM);
     }
     Ok(())
+}
+
+/// A private file mapping made as anonymous memory with the bytes of the file,
+/// `filled` of them from `source`, and zeros after them.
+fn private_copy(
+    hint: u64,
+    length: u64,
+    protection: u64,
+    flags: u64,
+    source: u64,
+    filled: u64,
+) -> Result<u64, i64> {
+    let writable = PROT_READ | PROT_WRITE;
+    let base = mmap(hint, length, writable, flags | MAP_ANONYMOUS, -1, 0)?;
+    // SAFETY: the bytes are inside the file in the reserved initramfs, seen
+    // through the direct map.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(phys_to_virt(source) as *const u8, filled as usize) };
+    if !super::syscall::write_user_bytes(base, bytes) {
+        let _ = munmap(base, length);
+        return Err(ENOMEM);
+    }
+    if protection != writable {
+        mprotect(base, length, protection)?;
+    }
+    Ok(base)
 }
 
 /// Reserve `length` bytes from the anonymous mapping bump allocator.

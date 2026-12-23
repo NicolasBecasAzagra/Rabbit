@@ -35,6 +35,12 @@ struct RamFile {
     name: Vec<u8>,
     /// Contents.
     data: Vec<u8>,
+    /// A directory the program made, which holds nothing of its own.
+    directory: bool,
+    /// Open files that name it.
+    open: u32,
+    /// Removed: no name finds it, and it goes when the last open file does.
+    removed: bool,
 }
 
 /// The files, by slot. A removed file leaves `None`, so the slot of the others
@@ -99,16 +105,21 @@ pub fn parent(key: &[u8]) -> &[u8] {
 /// The slot of the file named `key`.
 pub fn find(key: &[u8]) -> Option<usize> {
     with_store(|store| {
-        store
-            .files
-            .iter()
-            .position(|file| file.as_ref().is_some_and(|file| file.name == key))
+        store.files.iter().position(|file| {
+            file.as_ref()
+                .is_some_and(|file| !file.removed && !file.directory && file.name == key)
+        })
     })
 }
 
 /// Create an empty file named `key` and return its slot. A name that exists is
 /// not created again: the caller looked it up first.
 pub fn create(key: &[u8]) -> Result<usize, i64> {
+    add(key, false)
+}
+
+/// A file or a directory named `key`, in a free slot.
+fn add(key: &[u8], directory: bool) -> Result<usize, i64> {
     if key.is_empty() {
         return Err(EINVAL);
     }
@@ -116,6 +127,9 @@ pub fn create(key: &[u8]) -> Result<usize, i64> {
         let file = RamFile {
             name: key.to_vec(),
             data: Vec::new(),
+            directory,
+            open: 0,
+            removed: false,
         };
         if let Some(slot) = store.files.iter().position(Option::is_none) {
             store.files[slot] = Some(file);
@@ -190,14 +204,85 @@ pub fn write_at(slot: usize, offset: usize, bytes: &[u8]) -> Result<usize, i64> 
     })
 }
 
-/// The names of the files, for a directory listing: each normalized path.
-pub fn names() -> Vec<Vec<u8>> {
+/// One more open file names the file in `slot`.
+pub fn opened(slot: usize) {
+    with_store(|store| {
+        if let Some(Some(file)) = store.files.get_mut(slot) {
+            file.open += 1;
+        }
+    });
+}
+
+/// An open file that named the file in `slot` is gone.
+pub fn closed(slot: usize) {
+    with_store(|store| {
+        if let Some(entry) = store.files.get_mut(slot) {
+            let gone = entry.as_mut().is_some_and(|file| {
+                file.open = file.open.saturating_sub(1);
+                file.removed && file.open == 0
+            });
+            if gone {
+                *entry = None;
+            }
+        }
+    });
+}
+
+/// Make the directory `key`. The caller checked that the name is free and that
+/// its parent is a directory.
+pub fn make_directory(key: &[u8]) -> Result<(), i64> {
+    add(key, true).map(|_| ())
+}
+
+/// Whether the store holds `key`: a file (`false`) or a made directory.
+pub fn kind(key: &[u8]) -> Option<bool> {
     with_store(|store| {
         store
             .files
             .iter()
             .flatten()
-            .map(|file| file.name.clone())
+            .find(|file| !file.removed && file.name == key)
+            .map(|file| file.directory)
+    })
+}
+
+/// Remove the name `key` of the store.
+pub fn remove(key: &[u8]) {
+    with_store(|store| {
+        for entry in &mut store.files {
+            let Some(file) = entry else { continue };
+            if !file.removed && file.name == key {
+                if file.open == 0 {
+                    *entry = None;
+                } else {
+                    file.removed = true;
+                }
+            }
+        }
+    });
+}
+
+/// Give the file or directory `from` the name `to`, which the caller removed.
+pub fn rename(from: &[u8], to: &[u8]) {
+    with_store(|store| {
+        for file in store.files.iter_mut().flatten() {
+            if !file.removed && file.name == from {
+                file.name = to.to_vec();
+            }
+        }
+    });
+}
+
+/// The names of the files and made directories, for a directory listing: each
+/// normalized path, with whether it is a directory.
+pub fn names() -> Vec<(Vec<u8>, bool)> {
+    with_store(|store| {
+        store
+            .files
+            .iter()
+            .flatten()
+            .filter(|file| !file.removed)
+            .map(|file| (file.name.clone(), file.directory))
             .collect()
     })
 }
@@ -242,8 +327,8 @@ pub fn children(prefix: &[u8]) -> Vec<(Vec<u8>, bool)> {
         }
         consider(name.as_bytes(), entry.is_directory());
     }
-    for name in names() {
-        consider(&name, false);
+    for (name, directory) in names() {
+        consider(&name, directory);
     }
     found
 }
@@ -269,8 +354,10 @@ pub fn is_directory(key: &[u8]) -> bool {
             return true;
         }
     }
-    names().iter().any(|name| {
-        name.strip_prefix(key)
-            .is_some_and(|rest| rest.starts_with(b"/"))
+    names().iter().any(|(name, directory)| {
+        (*directory && name == key)
+            || name
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(b"/"))
     })
 }

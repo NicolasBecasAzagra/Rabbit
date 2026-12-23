@@ -48,8 +48,8 @@ use crate::net;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
-    EAGAIN, EBADF, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENFILE, ENODEV, ENOENT,
-    ENOSYS, ENOTDIR, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS, ESPIPE,
+    EAGAIN, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENFILE, ENODEV,
+    ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS, ESPIPE,
 };
 use super::process::MAX_PROCESSES;
 use super::ramfs;
@@ -90,6 +90,8 @@ const FILE_CHUNK: usize = 1 << 20;
 /// Size of the x86-64 `struct stat`, in bytes.
 pub const STAT_SIZE: usize = 144;
 
+/// `S_IFLNK`: symbolic link.
+const S_IFLNK: u32 = 0o120000;
 /// `S_IFCHR`: character device.
 const S_IFCHR: u32 = 0o020000;
 /// `S_IFIFO`: named pipe.
@@ -319,6 +321,9 @@ impl Table {
             references: 0,
             nonblocking: flags & O_NONBLOCK != 0,
         });
+        if let Kind::Ram(handle) = kind {
+            ramfs::opened(handle.slot);
+        }
         self.attach(descriptor, file, flags & O_CLOEXEC != 0);
         Ok(descriptor)
     }
@@ -336,6 +341,7 @@ impl Table {
         self.files[index] = None;
         match kind {
             Kind::Socket(socket) => return Release(Some(socket)),
+            Kind::Ram(handle) => ramfs::closed(handle.slot),
             Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => {
                 if let Some(state) = &mut self.pipes[pipe] {
                     if matches!(kind, Kind::PipeRead(_)) {
@@ -1101,16 +1107,106 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
     let Some(kind) = guard.table.kind(descriptor) else {
         return Err(EBADF);
     };
-    let (mode, size) = match kind {
-        Kind::Console(mode) | Kind::Null(mode) => (mode, 0),
-        Kind::PipeRead(_) | Kind::PipeWrite(_) => (S_IFIFO | 0o600, 0),
-        Kind::File(file) => (file.entry.mode(), file.entry.data().len() as u64),
-        Kind::Disk(handle) => (handle.file.mode, handle.file.size),
-        Kind::Ram(handle) => (S_IFREG | 0o644, ramfs::size(handle.slot) as u64),
-        Kind::Dir(_) => (S_IFDIR | 0o755, 0),
-        Kind::Socket(_) => (S_IFSOCK | 0o600, 0),
+    let (mode, size, inode) = match kind {
+        Kind::Console(mode) | Kind::Null(mode) => (mode, 0, 1),
+        Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => (S_IFIFO | 0o600, 0, 2 + pipe as u64),
+        Kind::File(file) => (
+            file.entry.mode(),
+            file.entry.data().len() as u64,
+            archive_inode(&file.entry),
+        ),
+        Kind::Disk(handle) => (
+            handle.file.mode,
+            handle.file.size,
+            DISK_INODE + handle.file.start,
+        ),
+        Kind::Ram(handle) => (
+            S_IFREG | 0o644,
+            ramfs::size(handle.slot) as u64,
+            STORE_INODE + handle.slot as u64,
+        ),
+        Kind::Dir(handle) => (
+            S_IFDIR | 0o755,
+            0,
+            directory_inode(&handle.prefix[..handle.length]),
+        ),
+        Kind::Socket(socket) => (S_IFSOCK | 0o600, 0, 32 + socket as u64),
     };
-    Ok(stat_block(mode, 1, size))
+    Ok(stat_block(mode, 1, size, inode))
+}
+
+/// The directory a descriptor is open on, as a key.
+pub fn directory_of(descriptor: u64) -> Result<Vec<u8>, i64> {
+    let guard = lock();
+    match guard.table.kind(descriptor) {
+        Some(Kind::Dir(handle)) => Ok(handle.prefix[..handle.length].to_vec()),
+        Some(_) => Err(ENOTDIR),
+        None => Err(EBADF),
+    }
+}
+
+/// `mkdir` in the writable store.
+pub fn make_directory(path: &[u8]) -> i64 {
+    let Ok(key) = ramfs::key(path) else {
+        return ENOENT;
+    };
+    if stat_path(path, false).is_ok() {
+        return EEXIST;
+    }
+    if !ramfs::is_directory(ramfs::parent(&key)) {
+        return ENOENT;
+    }
+    match ramfs::make_directory(&key) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
+}
+
+/// `unlink`, or `rmdir` when `directory`. Only what the program made can go:
+/// the archive is read only.
+pub fn remove(path: &[u8], directory: bool) -> i64 {
+    let Ok(key) = ramfs::key(path) else {
+        return ENOENT;
+    };
+    match ramfs::kind(&key) {
+        Some(true) if !directory => EISDIR,
+        Some(false) if directory => ENOTDIR,
+        Some(true) if !ramfs::children(&key).is_empty() => ENOTEMPTY,
+        Some(_) => {
+            ramfs::remove(&key);
+            0
+        }
+        None if stat_path(path, false).is_ok() => EROFS,
+        None => ENOENT,
+    }
+}
+
+/// `rename` of a file the program made, over another or to a free name.
+pub fn rename(from: &[u8], to: &[u8]) -> i64 {
+    let (Ok(source), Ok(target)) = (ramfs::key(from), ramfs::key(to)) else {
+        return ENOENT;
+    };
+    match ramfs::kind(&source) {
+        Some(false) => {}
+        // A directory would take everything under it along.
+        Some(true) => return EPERM,
+        None if stat_path(from, false).is_ok() => return EROFS,
+        None => return ENOENT,
+    }
+    if !ramfs::is_directory(ramfs::parent(&target)) {
+        return ENOENT;
+    }
+    if source == target {
+        return 0;
+    }
+    match ramfs::kind(&target) {
+        Some(false) => ramfs::remove(&target),
+        Some(true) => return EISDIR,
+        None if stat_path(to, false).is_ok() => return EROFS,
+        None => {}
+    }
+    ramfs::rename(&source, &target);
+    0
 }
 
 /// `newfstatat`: describe one path of the archive.
@@ -1118,13 +1214,19 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
 /// The entry mode comes from the archive, so a program that was stored with an
 /// execute bit still reports it. A path that climbs above the root or names no
 /// entry reports `ENOENT`, exactly like `openat`.
-pub fn stat_path(path: &[u8]) -> Result<[u8; STAT_SIZE], i64> {
+pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
     if let Ok(key) = ramfs::key(path) {
         if let Some(slot) = ramfs::find(&key) {
-            return Ok(stat_block(S_IFREG | 0o644, 1, ramfs::size(slot) as u64));
+            let size = ramfs::size(slot) as u64;
+            return Ok(stat_block(
+                S_IFREG | 0o644,
+                1,
+                size,
+                STORE_INODE + slot as u64,
+            ));
         }
         if ramfs::is_directory(&key) {
-            return Ok(stat_block(S_IFDIR | 0o755, 2, 0));
+            return Ok(stat_block(S_IFDIR | 0o755, 2, 0, directory_inode(&key)));
         }
     }
     if super::disk::is_mounted_path(path) {
@@ -1133,24 +1235,56 @@ pub fn stat_path(path: &[u8]) -> Result<[u8; STAT_SIZE], i64> {
                 .strip_prefix(b"disk")
                 .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest));
             if relative.is_some_and(super::disk::is_directory) {
-                return Ok(stat_block(S_IFDIR | 0o755, 2, 0));
+                return Ok(stat_block(S_IFDIR | 0o755, 2, 0, directory_inode(&key)));
             }
         }
         return match super::disk::lookup(path) {
-            Ok(file) => Ok(stat_block(file.mode, 1, file.size)),
+            Ok(file) => Ok(stat_block(file.mode, 1, file.size, DISK_INODE + file.start)),
             Err(_) => Err(ENOENT),
         };
     }
+    if !follow {
+        if let Some(target) = super::initramfs::link_target(path) {
+            let inode = LINK_INODE + super::initramfs::offset_of(target);
+            return Ok(stat_block(S_IFLNK | 0o777, 1, target.len() as u64, inode));
+        }
+    }
     match super::initramfs::resolve(path) {
-        Ok(Some(entry)) => Ok(stat_block(entry.mode(), 1, entry.data().len() as u64)),
+        Ok(Some(entry)) => Ok(stat_block(
+            entry.mode(),
+            1,
+            entry.data().len() as u64,
+            archive_inode(&entry),
+        )),
         Ok(None) | Err(_) => Err(ENOENT),
     }
 }
 
+/// Inode numbers. A program tells two files apart by them (the loader of musl
+/// does, for its libraries), so each kind of thing has a range of its own.
+const STORE_INODE: u64 = 1 << 32;
+const DISK_INODE: u64 = 2 << 32;
+const DIRECTORY_INODE: u64 = 3 << 32;
+const LINK_INODE: u64 = 4 << 32;
+
+/// The inode of a file of the archive: where its name is in it, which no other
+/// entry has.
+fn archive_inode(entry: &Entry<'_>) -> u64 {
+    64 + super::initramfs::offset_of(entry.name())
+}
+
+/// The inode of a directory, from its key: many are only a part of a name.
+fn directory_inode(key: &[u8]) -> u64 {
+    let hash = key.iter().fold(0x811c_9dc5u32, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+    });
+    DIRECTORY_INODE + u64::from(hash)
+}
+
 /// Build a zeroed `struct stat` with the fields a program reads.
-fn stat_block(mode: u32, links: u64, size: u64) -> [u8; STAT_SIZE] {
+fn stat_block(mode: u32, links: u64, size: u64, inode: u64) -> [u8; STAT_SIZE] {
     let mut buffer = [0u8; STAT_SIZE];
-    buffer[8..16].copy_from_slice(&1u64.to_le_bytes()); // st_ino
+    buffer[8..16].copy_from_slice(&inode.to_le_bytes()); // st_ino
     buffer[16..24].copy_from_slice(&links.to_le_bytes()); // st_nlink
     buffer[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
     buffer[48..56].copy_from_slice(&size.to_le_bytes()); // st_size
@@ -1209,6 +1343,29 @@ pub fn writable(descriptor: u64) -> bool {
         Some(Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_)) => false,
         Some(Kind::Socket(index)) => net::socket_writable(index),
         None => false,
+    }
+}
+
+/// `POLLHUP` for a pipe nobody writes to any more, `POLLERR` for one nobody
+/// reads, and nothing for the rest.
+pub fn hangup(descriptor: u64) -> i16 {
+    let guard = lock();
+    let Some(kind) = guard.table.kind(descriptor) else {
+        return 0;
+    };
+    let gone = |index: usize, write: bool| {
+        guard.table.pipes[index].as_ref().is_some_and(|pipe| {
+            !if write {
+                pipe.write_open
+            } else {
+                pipe.read_open
+            }
+        })
+    };
+    match kind {
+        Kind::PipeRead(index) if gone(index, true) => 0x10,
+        Kind::PipeWrite(index) if gone(index, false) => 0x08,
+        _ => 0,
     }
 }
 

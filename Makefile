@@ -66,7 +66,8 @@ posix:
 
 run-posix: build posix
 	@mkdir -p $(POSIX_DIR)/tmp
-	@TMPDIR=$(POSIX_DIR)/tmp sh bench/mkinitramfs.sh $(POSIX_DIR)/initramfs.cpio $(POSIX_DIR)/posix
+	@TMPDIR=$(POSIX_DIR)/tmp EXTRA_DIR=$(POSIX_DIR)/root \
+		sh bench/mkinitramfs.sh $(POSIX_DIR)/initramfs.cpio $(POSIX_DIR)/posix
 	@$(QEMU) -M q35 -cpu Skylake-Client -m $(or $(QEMU_MEM),512M) \
 		-kernel $(KERNEL) -initrd $(POSIX_DIR)/initramfs.cpio \
 		-display none -monitor none -no-reboot \

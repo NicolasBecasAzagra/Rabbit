@@ -55,6 +55,8 @@ pub const ENODEV: i64 = -19;
 pub const EMFILE: i64 = -24;
 /// `ENFILE`: the table of open files of the system is full.
 pub const ENFILE: i64 = -23;
+/// `ENOTEMPTY`: the directory has something in it.
+pub const ENOTEMPTY: i64 = -39;
 /// No such process.
 pub const ESRCH: i64 = -3;
 /// `ECHILD`: the caller has no child to wait for.

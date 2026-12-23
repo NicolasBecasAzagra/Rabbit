@@ -234,6 +234,26 @@ const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
 /// `pipe` system call number.
 const SYS_PIPE: u64 = 22;
+/// The calls on paths.
+const SYS_STAT: u64 = 4;
+const SYS_LSTAT: u64 = 6;
+const SYS_ACCESS: u64 = 21;
+const SYS_CHDIR: u64 = 80;
+const SYS_RENAME: u64 = 82;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_UNLINK: u64 = 87;
+const SYS_UMASK: u64 = 95;
+const SYS_GETPGRP: u64 = 111;
+const SYS_MKDIRAT: u64 = 258;
+const SYS_UNLINKAT: u64 = 263;
+const SYS_RENAMEAT: u64 = 264;
+const SYS_FACCESSAT: u64 = 269;
+const SYS_PPOLL: u64 = 271;
+const SYS_RENAMEAT2: u64 = 316;
+const SYS_FACCESSAT2: u64 = 439;
+/// `AT_REMOVEDIR` of `unlinkat`.
+const AT_REMOVEDIR: u64 = 0x200;
 /// `fork` system call number.
 const SYS_FORK: u64 = 57;
 /// `vfork` system call number.
@@ -512,7 +532,35 @@ pub extern "C" fn rabbit_syscall_dispatch(
         // of a file that is there would believe it is gone.
         SYS_STATX => ENOSYS,
         SYS_GETDENTS64 => sys_getdents64(argument1, argument2, argument3),
-        SYS_POLL => sys_poll(argument1, argument2),
+        SYS_POLL => sys_poll(
+            argument1,
+            argument2,
+            u64::try_from(argument3 as i32)
+                .ok()
+                .map(|ms| ms * 1_000_000),
+        ),
+        SYS_PPOLL => match user_timeout(argument3) {
+            Ok(limit) => sys_poll(argument1, argument2, limit),
+            Err(error) => error,
+        },
+        SYS_STAT => sys_newfstatat(AT_FDCWD as u64, argument1, argument2, 0),
+        SYS_LSTAT => sys_newfstatat(AT_FDCWD as u64, argument1, argument2, AT_SYMLINK_NOFOLLOW),
+        SYS_CHDIR => sys_chdir(argument1),
+        SYS_MKDIR => sys_change_path(AT_FDCWD as u64, argument1, fd::make_directory),
+        SYS_MKDIRAT => sys_change_path(argument1, argument2, fd::make_directory),
+        SYS_RMDIR => sys_change_path(AT_FDCWD as u64, argument1, |path| fd::remove(path, true)),
+        SYS_UNLINK => sys_change_path(AT_FDCWD as u64, argument1, |path| fd::remove(path, false)),
+        SYS_UNLINKAT => sys_change_path(argument1, argument2, |path| {
+            fd::remove(path, argument3 & AT_REMOVEDIR != 0)
+        }),
+        SYS_RENAME => sys_rename(AT_FDCWD as u64, argument1, AT_FDCWD as u64, argument2),
+        SYS_RENAMEAT | SYS_RENAMEAT2 if number == SYS_RENAMEAT || argument5 == 0 => {
+            sys_rename(argument1, argument2, argument3, argument4)
+        }
+        SYS_ACCESS => sys_access(AT_FDCWD as u64, argument1),
+        SYS_FACCESSAT | SYS_FACCESSAT2 => sys_access(argument1, argument2),
+        SYS_UMASK => 0o22,
+        SYS_GETPGRP => 1,
         SYS_IOCTL => sys_ioctl(argument1),
         SYS_FCNTL => fd::fcntl(argument1, argument2, argument3),
         SYS_PRLIMIT64 => sys_prlimit64(argument2, argument3, argument4),
@@ -554,7 +602,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
             argument1, argument2, argument3, argument4, argument5, argument6,
         ),
         SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4),
-        SYS_EXECVE => sys_execve(argument1, argument2),
+        SYS_EXECVE => sys_execve(argument1, argument2, argument3),
         SYS_WAIT4 => sys_wait4(argument1, argument2, argument3),
         SYS_CLONE => sys_clone(argument1, argument2, argument3, argument4, argument5),
         SYS_FORK => sys_clone(SIGCHLD, 0, 0, 0, 0),
@@ -567,7 +615,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETPPID => super::process::current_ppid() as i64,
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
         // No links: glibc asks for the name of its executable and goes on.
-        SYS_READLINK | SYS_READLINKAT => ENOSYS,
+        SYS_READLINK => sys_readlink(AT_FDCWD as u64, argument1, argument2, argument3),
+        SYS_READLINKAT => sys_readlink(argument1, argument2, argument3, argument4),
         // Nothing is ever written to a file, so there is nothing to flush.
         SYS_SYNC => 0,
         // Advice about reading a file: every file is in memory already.
@@ -799,17 +848,12 @@ fn sys_open(path: u64, flags: u64) -> i64 {
 
 /// `openat`: open one entry of the initramfs archive.
 ///
-/// Only `AT_FDCWD` is meaningful, because the working directory is the archive
-/// root. The mode argument is ignored: nothing can be created.
+/// The mode argument is ignored.
 ///
 /// The old `open` call is the same one with the working directory, and a
 /// program that uses the standard library asks for it: without it the call
 /// answers ENOSYS and the program cannot read a file.
 fn sys_openat(dirfd: u64, address: u64, flags: u64) -> i64 {
-    if dirfd as i32 != AT_FDCWD {
-        crate::kprintln!("openat refused: dirfd={dirfd:#x} path={address:#x}");
-        return EINVAL;
-    }
     // The program can rewrite its path while the kernel works, so the path is
     // copied into the kernel once, byte by byte, and the policy and the file
     // system only ever see the copy. With a policy installed they see the
@@ -818,6 +862,7 @@ fn sys_openat(dirfd: u64, address: u64, flags: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
     let path = match checked_path(
+        dirfd,
         address,
         flags & fd::O_ACCMODE != 0,
         &mut copy,
@@ -849,19 +894,21 @@ fn sys_openat(dirfd: u64, address: u64, flags: u64) -> i64 {
 /// whether a file exists is something a program outside the read roots does
 /// not learn.
 fn sys_newfstatat(dirfd: u64, path: u64, address: u64, flags: u64) -> i64 {
-    if dirfd as i32 != AT_FDCWD {
-        return EINVAL;
-    }
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return EINVAL;
     }
+    // An empty path with `AT_EMPTY_PATH` asks about the descriptor itself.
+    let mut first = [0u8; 1];
+    if flags & AT_EMPTY_PATH != 0 && copy_in(path, &mut first) && first[0] == 0 {
+        return sys_fstat(dirfd, address);
+    }
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    let path = match checked_path(path, false, &mut copy, &mut normalized) {
+    let path = match checked_path(dirfd, path, false, &mut copy, &mut normalized) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    match fd::stat_path(path) {
+    match fd::stat_path(path, flags & AT_SYMLINK_NOFOLLOW == 0) {
         Ok(block) => {
             if write_user_bytes(address, &block) {
                 0
@@ -922,7 +969,28 @@ fn sys_getdents64(descriptor: u64, address: u64, length: u64) -> i64 {
 /// descriptor is always ready for its direction; a pipe reports ready when it
 /// has data or room. The timeout is ignored because no wait is ever needed:
 /// every descriptor this kernel can report is ready or permanently empty.
-fn sys_poll(descriptors: u64, count: u64) -> i64 {
+/// `poll` and `ppoll`: wait until a descriptor is ready, for at most
+/// `timeout` nanoseconds, or for ever with `None`.
+fn sys_poll(descriptors: u64, count: u64, timeout: Option<u64>) -> i64 {
+    let tick = 1_000_000_000 / pit::TICK_HZ;
+    let deadline = timeout.map(|limit| pit::ticks() + limit.div_ceil(tick));
+    loop {
+        let ready = poll_once(descriptors, count);
+        if ready != 0
+            || count == 0 && timeout.is_none()
+            || deadline.is_some_and(|deadline| pit::ticks() >= deadline)
+        {
+            return ready;
+        }
+        if interrupted() {
+            return EINTR;
+        }
+        sleep_nanoseconds(1_000_000);
+    }
+}
+
+/// One look at every descriptor of a `poll`.
+fn poll_once(descriptors: u64, count: u64) -> i64 {
     /// `POLLIN`: data may be read.
     const POLLIN: i16 = 0x001;
     /// `POLLOUT`: data may be written.
@@ -964,6 +1032,8 @@ fn sys_poll(descriptors: u64, count: u64) -> i64 {
             if fd::writable(descriptor as u64) {
                 ready |= events & POLLOUT;
             }
+            // Reported whether it was asked for or not.
+            ready |= fd::hangup(descriptor as u64);
             ready
         };
         if !write_user_bytes(entry + 6, &revents.to_le_bytes()) {
@@ -1618,6 +1688,82 @@ fn sys_rt_sigsuspend(mask: u64) -> i64 {
     EINTR
 }
 
+/// `mkdir`, `unlink` and `rmdir`: a change of a path, which needs the right to
+/// write it.
+fn sys_change_path(dirfd: u64, path: u64, change: impl FnOnce(&[u8]) -> i64) -> i64 {
+    let mut copy = [0u8; PATH_COPY_LEN];
+    let mut normalized = [0u8; PATH_COPY_LEN];
+    match checked_path(dirfd, path, true, &mut copy, &mut normalized) {
+        Ok(path) => change(path),
+        Err(error) => error,
+    }
+}
+
+/// `rename`: both names need the right to write.
+fn sys_rename(from_dirfd: u64, from: u64, to_dirfd: u64, to: u64) -> i64 {
+    sys_change_path(from_dirfd, from, |from| {
+        sys_change_path(to_dirfd, to, |to| fd::rename(from, to))
+    })
+}
+
+/// `access`: whether the path is there and may be read.
+fn sys_access(dirfd: u64, path: u64) -> i64 {
+    let mut copy = [0u8; PATH_COPY_LEN];
+    let mut normalized = [0u8; PATH_COPY_LEN];
+    match checked_path(dirfd, path, false, &mut copy, &mut normalized) {
+        Ok(path) => match fd::stat_path(path, true) {
+            Ok(_) => 0,
+            Err(error) => error,
+        },
+        Err(error) => error,
+    }
+}
+
+/// `readlink`: the target of a symbolic link of the archive.
+fn sys_readlink(dirfd: u64, path: u64, address: u64, size: u64) -> i64 {
+    let mut copy = [0u8; PATH_COPY_LEN];
+    let mut normalized = [0u8; PATH_COPY_LEN];
+    let path = match checked_path(dirfd, path, false, &mut copy, &mut normalized) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let Some(target) = super::initramfs::link_target(path) else {
+        return match fd::stat_path(path, true) {
+            Ok(_) => EINVAL,
+            Err(error) => error,
+        };
+    };
+    let count = target
+        .len()
+        .min(usize::try_from(size).unwrap_or(usize::MAX));
+    if write_user_bytes(address, &target[..count]) {
+        count as i64
+    } else {
+        EFAULT
+    }
+}
+
+/// `chdir`: the directory relative paths start from.
+fn sys_chdir(path: u64) -> i64 {
+    let mut copy = [0u8; PATH_COPY_LEN];
+    let mut normalized = [0u8; PATH_COPY_LEN];
+    let path = match checked_path(AT_FDCWD as u64, path, false, &mut copy, &mut normalized) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let Ok(key) = super::ramfs::key(path) else {
+        return ENOENT;
+    };
+    if !super::ramfs::is_directory(&key) {
+        return match fd::stat_path(path, true) {
+            Ok(_) => ENOTDIR,
+            Err(error) => error,
+        };
+    }
+    super::cwd::set(key);
+    0
+}
+
 /// `uname`: fill the six fixed size fields with the kernel identity.
 fn sys_uname(address: u64) -> i64 {
     let fields = ["Linux", "rabbit", "6.1.0-rabbit", "M4b", "x86_64", "(none)"];
@@ -2002,15 +2148,32 @@ fn copy_user_string(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
     }
 }
 
-/// `execve`: replace the program of the process with a static one from the
-/// archive.
+/// Read the list of strings at `address`, a vector of pointers ended by a zero.
+fn copy_user_strings(address: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i64> {
+    let mut strings = alloc::vec::Vec::new();
+    if address == 0 {
+        return Ok(strings);
+    }
+    for index in 0..=super::MAX_ARGUMENTS as u64 {
+        let Some(pointer) = read_user::<u64>(address + index * 8) else {
+            return Err(EFAULT);
+        };
+        if pointer == 0 {
+            return Ok(strings);
+        }
+        strings.push(copy_user_string(pointer)?);
+    }
+    Err(E2BIG)
+}
+
+/// `execve`: replace the program of the process with one from the archive.
 ///
 /// The new program is loaded into an address space of its own, so the old one,
-/// which a child made by `clone` shares with its parent, is left as it was. The
-/// environment is not passed on. Only a process with one thread can do it. The
-/// space a process made by an earlier `execve` is given back here, and the one
-/// it has when it ends is given back then.
-fn sys_execve(path: u64, argv: u64) -> i64 {
+/// which a child made by `clone` shares with its parent, is left as it was. Only
+/// a process with one thread can do it. The space a process made by an earlier
+/// `execve` or by `fork` is given back here, and the one it has when it ends is
+/// given back then.
+fn sys_execve(path: u64, argv: u64, envp: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
     let path = match copy_user_path(path, &mut copy) {
@@ -2026,39 +2189,28 @@ fn sys_execve(path: u64, argv: u64) -> i64 {
             Err(error) => return error,
         },
     };
-    let bytes = match super::initramfs::resolve(path) {
-        Ok(Some(entry)) if entry.mode() & 0o170_000 == 0o100_000 => entry.data(),
-        _ => return ENOENT,
+    let Some(bytes) = super::initramfs::resolve_program(path) else {
+        return ENOENT;
     };
     // After the policy: a program that may not read the file learns the same
     // whatever its threads do.
     if !super::process::is_single_thread() {
         return EAGAIN;
     }
-    // `argv[0]` is the name the kernel gives the program: the rest follow it.
-    let mut arguments: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
-    if argv != 0 {
-        for index in 1..=super::MAX_ARGUMENTS as u64 {
-            let Some(pointer) = read_user::<u64>(argv + index * 8) else {
-                return EFAULT;
-            };
-            if pointer == 0 {
-                break;
-            }
-            match copy_user_string(pointer) {
-                Ok(argument) => arguments.push(argument),
-                Err(error) => return error,
-            }
-        }
-    }
+    let (arguments, environment) = match (copy_user_strings(argv), copy_user_strings(envp)) {
+        (Ok(arguments), Ok(environment)) => (arguments, environment),
+        (Err(error), _) | (_, Err(error)) => return error,
+    };
     let views: alloc::vec::Vec<&[u8]> = arguments.iter().map(alloc::vec::Vec::as_slice).collect();
+    let variables: alloc::vec::Vec<&[u8]> =
+        environment.iter().map(alloc::vec::Vec::as_slice).collect();
 
     let old = super::space::current();
     let Some(new) = super::space::AddressSpace::create() else {
         return ENOMEM;
     };
     new.enter();
-    match super::exec_into(bytes, &views) {
+    match super::exec_into(bytes, &views, &variables) {
         Ok(start) => {
             if let Some(id) = crate::sched::current_id() {
                 crate::thread::set_fs_base(id, 0);
@@ -2235,13 +2387,16 @@ fn leave(status: u64) -> ! {
 
 /// `getcwd`: the program lives at the root of an empty file system.
 fn sys_getcwd(buffer: u64, size: u64) -> i64 {
-    if size < 2 {
+    let mut path = alloc::vec![b'/'];
+    path.extend(super::cwd::get());
+    path.push(0);
+    if size < path.len() as u64 {
         return ERANGE;
     }
-    if !write_user_bytes(buffer, b"/\0") {
+    if !write_user_bytes(buffer, &path) {
         return EFAULT;
     }
-    2
+    path.len() as i64
 }
 
 /// `pipe2`: create an anonymous pipe and store the two descriptors.
@@ -2450,6 +2605,36 @@ fn copy_user_path(address: u64, out: &mut [u8; PATH_COPY_LEN]) -> UserPath {
     UserPath::TooLong
 }
 
+/// Make the relative path in `copy` absolute, from the directory `dirfd` names.
+///
+/// With a policy installed a relative path is left as it is, and the policy
+/// refuses it: what it checks is what the program wrote.
+fn from_directory(dirfd: u64, copy: &mut [u8; PATH_COPY_LEN], length: usize) -> Result<usize, i64> {
+    if length == 0 {
+        return Err(ENOENT);
+    }
+    if copy[0] == b'/' || policy::is_installed() {
+        return Ok(length);
+    }
+    let base = if dirfd as i32 == AT_FDCWD {
+        super::cwd::get()
+    } else {
+        fd::directory_of(dirfd)?
+    };
+    // A slash before the directory and one after it, unless it is the root.
+    let prefix = if base.is_empty() { 1 } else { base.len() + 2 };
+    if prefix + length > PATH_COPY_LEN {
+        return Err(ENAMETOOLONG);
+    }
+    copy.copy_within(..length, prefix);
+    copy[0] = b'/';
+    if !base.is_empty() {
+        copy[1..=base.len()].copy_from_slice(&base);
+        copy[base.len() + 1] = b'/';
+    }
+    Ok(prefix + length)
+}
+
 /// Bring the path at `address` into the kernel and ask the policy about it.
 ///
 /// Returns the path to use: the bytes the policy accepted in normalized form
@@ -2458,6 +2643,7 @@ fn copy_user_path(address: u64, out: &mut [u8; PATH_COPY_LEN]) -> UserPath {
 /// bytes is read; without one it names nothing, because the archive holds no
 /// name that long.
 fn checked_path<'a>(
+    dirfd: u64,
     address: u64,
     write: bool,
     copy: &'a mut [u8; PATH_COPY_LEN],
@@ -2469,7 +2655,10 @@ fn checked_path<'a>(
             policy::check_long_path()?;
             Err(ENOENT)
         }
-        UserPath::Copied(length) => policy::check_open(&copy[..length], write, normalized),
+        UserPath::Copied(length) => {
+            let length = from_directory(dirfd, copy, length)?;
+            policy::check_open(&copy[..length], write, normalized)
+        }
     }
 }
 

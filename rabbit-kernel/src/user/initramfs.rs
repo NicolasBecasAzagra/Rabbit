@@ -106,8 +106,13 @@ pub fn resolve(path: &[u8]) -> Result<Option<Entry<'static>>, PathError> {
     // SAFETY: the cell was written once before user mode and is never mutated
     // afterwards. `Archive` is `Copy`, so the read yields an independent view.
     let archive = unsafe { *ARCHIVE.0.get() };
+    // Under a policy an open does not follow links: the path the policy
+    // checked is the path that is read.
+    let follow = !super::policy::is_installed();
+    let absolute = from_root(path);
     let result = match archive {
-        Some(archive) => archive.resolve(path),
+        Some(archive) if follow => archive.resolve_following(&absolute),
+        Some(archive) => archive.resolve(&absolute),
         None => Ok(None),
     };
     // The name and the answer are in the log: a program that opens a file
@@ -123,6 +128,43 @@ pub fn resolve(path: &[u8]) -> Result<Option<Entry<'static>>, PathError> {
         }
     );
     result
+}
+
+/// `path` from the root, which is where every program is.
+fn from_root(path: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
+    if path.first() == Some(&b'/') || path.is_empty() {
+        return path.into();
+    }
+    let mut absolute = alloc::vec![b'/'];
+    absolute.extend_from_slice(path);
+    absolute.into()
+}
+
+/// The target of the symbolic link `path` names, if it is one.
+pub fn link_target(path: &[u8]) -> Option<&'static [u8]> {
+    // SAFETY: as in `resolve`.
+    let archive = unsafe { *ARCHIVE.0.get() }?;
+    let entry = archive.resolve(&from_root(path)).ok()??;
+    entry.is_symlink().then(|| entry.data())
+}
+
+/// Where `bytes`, a name or the data of an entry, start in the archive.
+pub fn offset_of(bytes: &[u8]) -> u64 {
+    // SAFETY: as in `resolve`.
+    let archive = unsafe { *ARCHIVE.0.get() };
+    archive.map_or(0, |archive| {
+        (bytes.as_ptr() as u64).wrapping_sub(archive.bytes().as_ptr() as u64)
+    })
+}
+
+/// The program or the interpreter `path` names, links followed: what `execve`
+/// runs. The policy checks the path that was asked for, and the archive is read
+/// only, so a listed name stays the same bytes.
+pub fn resolve_program(path: &[u8]) -> Option<&'static [u8]> {
+    // SAFETY: as in `resolve`.
+    let archive = unsafe { *ARCHIVE.0.get() }?;
+    let entry = archive.resolve_following(&from_root(path)).ok()??;
+    entry.is_regular_file().then(|| entry.data())
 }
 
 /// Find the archive among the loader's modules.

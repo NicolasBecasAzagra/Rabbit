@@ -17,6 +17,9 @@
 /// stays independent of the ELF loader and the address-space constant.
 pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 
+/// `PROT_READ`: the mapping can be read.
+pub const PROT_READ: u64 = 1 << 0;
+
 /// Protection bit that allows a write. It matches the Linux `PROT_WRITE`.
 pub const PROT_WRITE: u64 = 1 << 1;
 
