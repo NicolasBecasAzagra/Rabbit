@@ -18,7 +18,12 @@ use crate::memory;
 use crate::sync::IrqSpinLock;
 
 /// Size of every kernel thread stack.
-pub const STACK_SIZE: usize = 16 * 1024;
+pub const STACK_SIZE: usize = 32 * 1024;
+
+/// Words written at the bottom of a kernel stack. There is no guard page: a
+/// stack that grew past its end wrote over them, and over whatever lies below.
+const CANARY: u64 = 0x5261_6262_6974_5354;
+const CANARY_WORDS: usize = 8;
 
 /// Bytes below the top of a new stack reserved for the trampoline return
 /// address. Keeping the initial RSP 16 byte aligned matches the SysV ABI once
@@ -53,9 +58,21 @@ impl Stack {
         let base = memory::with(|manager| manager.alloc(STACK_SIZE))
             .ok_or(SpawnError::OutOfMemory)?
             .ok_or(SpawnError::OutOfMemory)?;
+        for index in 0..CANARY_WORDS {
+            // SAFETY: the words are at the start of the block just taken.
+            unsafe { base.as_ptr().cast::<u64>().add(index).write(CANARY) };
+        }
         Ok(Self {
             base,
             size: STACK_SIZE,
+        })
+    }
+
+    /// `false` once the stack has grown into the words at its bottom.
+    fn is_intact(&self) -> bool {
+        (0..CANARY_WORDS).all(|index| {
+            // SAFETY: the words are inside the block the stack owns.
+            unsafe { self.base.as_ptr().cast::<u64>().add(index).read_volatile() == CANARY }
         })
     }
 
@@ -212,6 +229,10 @@ unsafe fn table() -> &'static mut [Option<Thread>; MAX_THREADS] {
 /// The boot thread owns no heap stack: it keeps running on the stack the
 /// trampoline built, and its context is filled in on the first switch away.
 pub(crate) fn install_boot() {
+    // The stack its system calls and interrupts from ring 3 arrive on. Without
+    // memory for it the caller keeps the interrupt stack.
+    let stack = Stack::allocate().ok();
+    let top = stack.as_ref().map_or(0, Stack::top);
     let _guard = TABLE_LOCK.lock();
     // SAFETY: the lock excludes every other table access and the guard is
     // dropped before any switch.
@@ -225,8 +246,8 @@ pub(crate) fn install_boot() {
         vector: rabbit_arch::vector::Area::clean(),
         entry: None,
         user: None,
-        stack: None,
-        kernel_stack_top: 0,
+        stack,
+        kernel_stack_top: top,
         fs_base: 0,
         space: 0,
         process: 0,
@@ -727,6 +748,18 @@ pub(crate) fn live_user_threads() -> usize {
         .flatten()
         .filter(|thread| thread.user.is_some() && thread.state != ThreadState::Finished)
         .count()
+}
+
+/// `false` when the kernel stack of thread `id` overflowed.
+pub(crate) fn stack_intact(id: usize) -> bool {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    slots
+        .get(id)
+        .and_then(Option::as_ref)
+        .and_then(|thread| thread.stack.as_ref())
+        .is_none_or(Stack::is_intact)
 }
 
 /// Give one stack back to the heap, if the thread owned one.
