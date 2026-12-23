@@ -20,6 +20,8 @@ static sigjmp_buf back;
 static volatile sig_atomic_t seen_signal, seen_code;
 static void *volatile seen_address;
 static char *volatile guarded;
+// Addresses no program has, in variables so the compiler does not reason on them.
+static volatile uintptr_t low = 16, beyond = 0x1234000000000000ull;
 
 static void jump_out(int signal, siginfo_t *info, void *context)
 {
@@ -67,7 +69,7 @@ static int die_of_null(void *unused)
 {
 	(void)unused;
 	signal(SIGSEGV, SIG_DFL);
-	*(volatile int *)16 = 1;
+	*(volatile int *)low = 1;
 	return 0;
 }
 
@@ -80,7 +82,7 @@ static int die_blocked(void *unused)
 	sigemptyset(&set);
 	sigaddset(&set, SIGSEGV);
 	sigprocmask(SIG_BLOCK, &set, 0);
-	*(volatile int *)16 = 1;
+	*(volatile int *)low = 1;
 	return 0;
 }
 
@@ -117,7 +119,7 @@ void faults(void)
 
 	catch_fault(SIGSEGV, jump_out);
 	if (!sigsetjmp(back, 1))
-		*(volatile int *)16 = 1;
+		*(volatile int *)low = 1;
 	report("unmapped", (void *)16);
 
 	// The mask came back with the jump, so a second fault is caught too.
@@ -133,7 +135,7 @@ void faults(void)
 	forget();
 	catch_fault(SIGSEGV, jump_out);
 	if (!sigsetjmp(back, 1))
-		*(volatile int *)0x1234000000000000ull = 1;
+		*(volatile int *)beyond = 1;
 	report("non-canonical", 0);
 
 	forget();
