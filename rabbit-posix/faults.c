@@ -65,6 +65,67 @@ static void report(const char *name, const void *expected)
 	    (int)seen_code, seen_address == expected ? "expected" : "other");
 }
 
+static char alternate[65536];
+
+// Use the stack until there is no more of it.
+static int descend(int depth)
+{
+	volatile char page[4096];
+
+	page[0] = (char)depth;
+	if (depth == 1 << 30)
+		return 0;
+	return descend(depth + 1) + page[0];
+}
+
+static volatile sig_atomic_t on_alternate, change_refused;
+
+static void on_overflow(int signal, siginfo_t *info, void *context)
+{
+	stack_t now;
+	char here;
+
+	(void)info;
+	(void)context;
+	seen_signal = signal;
+	sigaltstack(0, &now);
+	on_alternate = (now.ss_flags & SS_ONSTACK) != 0 && &here > alternate &&
+		       &here < alternate + sizeof alternate;
+	// musl refuses `SS_ONSTACK` by itself, so the kernel is asked with none.
+	now.ss_flags = 0;
+	change_refused = sigaltstack(&now, 0) == -1 && errno == EPERM;
+	siglongjmp(back, 1);
+}
+
+static void overflow(void)
+{
+	stack_t stack = { .ss_sp = alternate, .ss_size = sizeof alternate };
+	stack_t small = { .ss_sp = alternate, .ss_size = 512 };
+	stack_t old;
+	struct sigaction action;
+
+	say("fault altstack none disabled=%d\n",
+	    !sigaltstack(0, &old) && old.ss_flags == SS_DISABLE);
+	say("fault altstack small refused=%d\n",
+	    sigaltstack(&small, 0) == -1 && errno == ENOMEM);
+	say("fault altstack set=%d\n", sigaltstack(&stack, 0));
+
+	memset(&action, 0, sizeof action);
+	action.sa_sigaction = on_overflow;
+	action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sigaction(SIGSEGV, &action, 0);
+	forget();
+	if (!sigsetjmp(back, 1))
+		descend(0);
+	say("fault overflow signal=%d on-alternate=%d change-refused=%d\n",
+	    (int)seen_signal, (int)on_alternate, (int)change_refused);
+
+	stack.ss_flags = SS_DISABLE;
+	sigaltstack(&stack, 0);
+	say("fault altstack off=%d\n",
+	    !sigaltstack(0, &old) && old.ss_flags == SS_DISABLE);
+}
+
 static int die_of_null(void *unused)
 {
 	(void)unused;
@@ -152,6 +213,8 @@ void faults(void)
 	if (!sigsetjmp(back, 1))
 		__asm__ volatile("ud2");
 	say("fault opcode signal=%d code=%d\n", (int)seen_signal, (int)seen_code);
+
+	overflow();
 
 	signal(SIGUSR1, (void (*)(int))SIG_IGN);
 	say("fault raise ignored=%d\n", raise(SIGUSR1));

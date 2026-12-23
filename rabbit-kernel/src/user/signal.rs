@@ -15,7 +15,7 @@
 //! What is simpler than Linux, on purpose: the pending set belongs to the
 //! process, so a signal is taken by the first thread of the process that does not
 //! block it and returns to ring 3; the mask belongs to the thread, as in Linux;
-//! there is no alternate signal stack, no
+//! there is no
 //! queue of real time signals (a signal is pending or it is not), and a system
 //! call that a handler interrupts fails with `EINTR` and is not restarted.
 
@@ -40,8 +40,15 @@ const SIG_IGN: u64 = 1;
 
 /// `SA_NODEFER` and `SA_RESETHAND`; `SA_RESTORER` needs no test, because the
 /// restorer is used whenever the program gave one.
+const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
+
+/// `SS_ONSTACK` and `SS_DISABLE` of `stack_t`.
+const SS_ONSTACK: u32 = 1;
+const SS_DISABLE: u32 = 2;
+/// Smallest alternate stack Linux accepts on x86-64.
+const MINSIGSTKSZ: u64 = 2048;
 
 /// `SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH`: ignored unless caught.
 const IGNORED_BY_DEFAULT: u64 = (1 << 16) | (1 << 17) | (1 << 22) | (1 << 27);
@@ -66,6 +73,73 @@ static PENDING: [AtomicU64; MAX_PROCESSES] = [WORD; MAX_PROCESSES];
 
 const fn bit(signal: u64) -> u64 {
     1 << (signal - 1)
+}
+
+/// The alternate signal stack of the running thread.
+fn altstack() -> (u64, u64) {
+    crate::sched::current_id().map_or((0, 0), crate::thread::altstack)
+}
+
+/// `true` when `rsp` is inside the stack `(base, size)`.
+fn on_stack(rsp: u64, (base, size): (u64, u64)) -> bool {
+    size != 0 && rsp > base && rsp - base <= size
+}
+
+/// `stack_t` as a program reads it when its stack pointer is `rsp`.
+fn stack_block(rsp: u64) -> [u8; 24] {
+    let (base, size) = altstack();
+    let flags = if size == 0 {
+        SS_DISABLE
+    } else if on_stack(rsp, (base, size)) {
+        SS_ONSTACK
+    } else {
+        0
+    };
+    let mut block = [0u8; 24];
+    block[..8].copy_from_slice(&base.to_le_bytes());
+    block[8..12].copy_from_slice(&flags.to_le_bytes());
+    block[16..].copy_from_slice(&size.to_le_bytes());
+    block
+}
+
+/// `sigaltstack`: report the alternate stack of the thread at `old` and take
+/// the one at `new`, either of them zero for not asked. `rsp` is the user stack
+/// pointer of the caller: a thread that runs on the stack cannot change it.
+pub fn sigaltstack(new: u64, old: u64, rsp: u64) -> i64 {
+    use super::errno::{EFAULT, EINVAL, ENOMEM, EPERM};
+    let mut block = [0u8; 24];
+    if new != 0 && !super::syscall::copy_in(new, &mut block) {
+        return EFAULT;
+    }
+    let before = stack_block(rsp);
+    if new != 0 {
+        if on_stack(rsp, altstack()) {
+            return EPERM;
+        }
+        let base = word_at(&block, 0);
+        let flags = word_at(&block, 8) as u32;
+        let size = word_at(&block, 16);
+        let stack = match flags {
+            SS_DISABLE => (0, 0),
+            0 | SS_ONSTACK => {
+                if size < MINSIGSTKSZ {
+                    return ENOMEM;
+                }
+                if base.checked_add(size).is_none() {
+                    return EINVAL;
+                }
+                (base, size)
+            }
+            _ => return EINVAL,
+        };
+        if let Some(id) = crate::sched::current_id() {
+            crate::thread::set_altstack(id, stack);
+        }
+    }
+    if old != 0 && !super::syscall::write_user_bytes(old, &before) {
+        return EFAULT;
+    }
+    0
 }
 
 /// What the program asked for a signal.
@@ -378,11 +452,25 @@ fn push_frame(regs: &mut Regs, signal: u64, action: Action, cause: Cause) -> boo
     // The layout below the red zone, from the top: the vector registers, the
     // frame, at an address that is 8 modulo 16 so the handler sees the stack as
     // after a `call`.
-    let area_at = (regs.rsp.wrapping_sub(128 + vector::AREA_SIZE as u64)) & !63;
+    // With `SA_ONSTACK` the frame starts at the top of the alternate stack,
+    // unless the thread runs on it already.
+    let stack = altstack();
+    let switch = action.flags & SA_ONSTACK != 0 && stack.1 != 0 && !on_stack(regs.rsp, stack);
+    let top = if switch {
+        stack.0.wrapping_add(stack.1)
+    } else {
+        regs.rsp.wrapping_sub(128)
+    };
+    let area_at = top.wrapping_sub(vector::AREA_SIZE as u64) & !63;
     let frame_at = (area_at.wrapping_sub(FRAME_LEN as u64) & !15).wrapping_sub(8);
     let mut frame = [0u8; FRAME_LEN];
     put(&mut frame, 0, action.restorer);
-    put(&mut frame, UCONTEXT + 32, 0);
+    // A frame that would run off the alternate stack is not written.
+    if (switch || on_stack(regs.rsp, stack)) && frame_at <= stack.0 {
+        return false;
+    }
+    // `uc_stack`: the alternate stack as it was when the signal came.
+    frame[UCONTEXT + 16..UCONTEXT + 40].copy_from_slice(&stack_block(regs.rsp));
     for (index, word) in context_words(regs).iter().enumerate() {
         put(&mut frame, MCONTEXT + 8 * index, *word);
     }
