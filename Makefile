@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
+.PHONY: all build uefi run run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -942,6 +942,21 @@ run-device-memory: build
 	cat $(DEVICE_DIR)/memory.log; \
 	grep -q "^DEVICE MEMORY OK" $(DEVICE_DIR)/memory.log || { echo "the memory test did not finish"; exit 1; }; \
 	echo "device memory OK: a region of a device was read at both ends (QEMU exit status $$status)"
+
+# A driver in the program for the random number device of QEMU, behind the IOMMU (iommu_platform):
+# a queue in DMA memory, mapped registers, a doorbell and an MSI-X interrupt (issue 34).
+run-device-msix: build
+	@mkdir -p $(DEVICE_DIR)
+	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
+		-append "-- --device-virtio-test 0x30" \
+		-device virtio-rng-pci,disable-legacy=on,iommu_platform=on,addr=6 $(IOMMU_DEVICE) \
+		-display none -monitor none -no-reboot \
+		-serial file:$(DEVICE_DIR)/msix.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(DEVICE_DIR)/msix.log; \
+	grep -q "^VIRTIO OK" $(DEVICE_DIR)/msix.log || { echo "the virtio driver did not finish"; exit 1; }; \
+	echo "device msix OK: a driver in a program used a device with DMA and MSI-X (QEMU exit status $$status)"
 
 run-device: build
 	@mkdir -p $(DEVICE_DIR)

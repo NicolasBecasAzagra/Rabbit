@@ -32,8 +32,12 @@
 //!   space the direct map reaches), and regions that the kernel itself would have to place above
 //!   4 GiB: it places only what fits below, and a graphics card relies on the firmware for the
 //!   rest. The firmware also sets the windows of the bridges, which the kernel does not touch.
-//! - Interrupts other than a message interrupt with one vector (no MSI-X, no legacy line), and any
-//!   width but 32 bits.
+//! - Interrupts other than one message interrupt per device (MSI-X entry zero when the device has
+//!   it, MSI otherwise; no legacy line), and any width but 32 bits through the call.
+//!
+//! The table of MSI-X lives in a region of the device and says where its interrupts are written.
+//! A program that could write it could raise any vector on any processor, so the pages that hold
+//! it are never read, written or mapped for a program; only the kernel writes them.
 //! - A wait that lasts more than a minute: [`OP_IRQ_WAIT`] takes a time limit, so a thread never
 //!   sleeps for good on a device that stays silent.
 //! - More than [`MAX_OPEN`] devices open at once, shared across the programs.
@@ -121,6 +125,26 @@ const WINDOW: u64 = 2 << 20;
 struct Region {
     base: u64,
     size: u64,
+    /// Offsets of the pages of this region the program may not touch (the MSI-X table), from the
+    /// first to one past the last; both zero when there is none.
+    kernel_only: (u64, u64),
+}
+
+/// Where the MSI-X table of a device is.
+#[derive(Clone, Copy)]
+struct Msix {
+    /// Offset of the capability in the configuration space.
+    at: u8,
+    bar: usize,
+    offset: u64,
+    entries: u64,
+}
+
+impl Region {
+    /// Whether `length` bytes from `offset` touch the pages reserved for the kernel.
+    fn reserved(&self, offset: u64, length: u64) -> bool {
+        offset < self.kernel_only.1 && offset.saturating_add(length) > self.kernel_only.0
+    }
 }
 
 /// Memory the device may reach: a block of `1 << order` pages.
@@ -142,6 +166,8 @@ struct Open {
     buffers: [Option<Buffer>; MAX_BUFFERS],
     /// What each region has mapped into the program: the first address and the length.
     mapped: [Option<(u64, u64)>; BARS],
+    /// The MSI-X table, when the device has one in a region the kernel mapped.
+    msix: Option<Msix>,
     /// I/O page faults of this device the kernel has taken from the log.
     faults: u64,
 }
@@ -219,7 +245,15 @@ fn decode(bus: u8, device: u8, function: u8, index: usize) -> Option<(Region, us
         return None;
     }
     let base = (u64::from(high) << 32) | u64::from(low & !BAR_FLAGS);
-    Some((Region { base, size }, if wide { 2 } else { 1 }, wide))
+    Some((
+        Region {
+            base,
+            size,
+            kernel_only: (0, 0),
+        },
+        if wide { 2 } else { 1 },
+        wide,
+    ))
 }
 
 /// Give a region without an address one from the window, and write it into the register.
@@ -356,12 +390,24 @@ fn open(id: u64) -> i64 {
             );
         }
     }
+    // The table of MSI-X is kept from the program: its pages are reserved for the kernel.
+    let msix = msix_of(bus, device, function, &regions);
+    if let Some(msix) = msix {
+        if let Some(region) = regions[msix.bar].as_mut() {
+            let page = FRAME_SIZE as u64;
+            region.kernel_only = (
+                msix.offset / page * page,
+                (msix.offset + msix.entries * 16).div_ceil(page) * page,
+            );
+        }
+    }
     table[slot] = Some(Open {
         id,
         owner,
         regions,
         buffers: [None; MAX_BUFFERS],
         mapped: [None; BARS],
+        msix,
         faults: 0,
     });
     slot as i64
@@ -393,6 +439,9 @@ fn register(handle: u64, bar: u64, offset: u64) -> Result<u64, i64> {
     let region = region_of(handle, bar)?;
     if offset % 4 != 0 || offset.checked_add(4).is_none_or(|end| end > region.size) {
         return Err(EINVAL);
+    }
+    if region.reserved(offset, 4) {
+        return Err(EACCES);
     }
     Ok(rabbit_mm::phys_to_virt(region.base) + offset)
 }
@@ -434,6 +483,7 @@ fn close(handle: u64) -> i64 {
             // on: closing is not a reset. What it could reach is taken away and returned.
             let closed = entry.take();
             if let Some(open) = &closed {
+                irq_disable(open);
                 free_buffers(open);
             }
             drop(guard);
@@ -460,6 +510,7 @@ pub fn release_all(owner: usize) {
     for entry in table.iter_mut() {
         if entry.is_some_and(|open| open.owner == owner) {
             if let Some(open) = entry.take() {
+                irq_disable(&open);
                 free_buffers(&open);
             }
         }
@@ -535,6 +586,9 @@ fn map(handle: u64, bar: u64, offset: u64, length: u64) -> i64 {
         || !region.base.is_multiple_of(page)
     {
         return EINVAL;
+    }
+    if region.reserved(offset, length) {
+        return EACCES;
     }
     let (slot, bar) = (handle as usize, bar as usize);
     let address = USER_WINDOW + (slot * BARS + bar) as u64 * USER_WINDOW_REGION + offset;
@@ -618,6 +672,38 @@ fn irq_wait(handle: u64, seen: u64, milliseconds: u64) -> i64 {
     }
 }
 
+/// The MSI-X table of a function, when it has one inside a region the kernel mapped.
+fn msix_of(bus: u8, device: u8, function: u8, regions: &[Option<Region>; BARS]) -> Option<Msix> {
+    let at = capability(bus, device, function, 0x11)?;
+    let header = read_register(bus, device, function, at).ok()?;
+    let place = read_register(bus, device, function, at + 4).ok()?;
+    let entries = u64::from((header >> 16) & 0x7ff) + 1;
+    let bar = (place & 7) as usize;
+    let offset = u64::from(place & !7);
+    let region = regions.get(bar).copied().flatten()?;
+    (offset + entries * 16 <= region.size).then_some(Msix {
+        at,
+        bar,
+        offset,
+        entries,
+    })
+}
+
+/// Turn the message interrupts of a device off, so a slot that is reused does not count them.
+fn irq_disable(open: &Open) {
+    let (bus, device, function) = parts(open.id);
+    if let Some(msix) = open.msix {
+        if let Ok(header) = read_register(bus, device, function, msix.at) {
+            write_register(bus, device, function, msix.at, header & !(1 << 31));
+        }
+    }
+    if let Some(at) = capability(bus, device, function, 0x05) {
+        if let Ok(header) = read_register(bus, device, function, at) {
+            write_register(bus, device, function, at, header & !(1 << 16));
+        }
+    }
+}
+
 /// Capability of a function in its configuration space, as its offset, or `None`.
 fn capability(bus: u8, device: u8, function: u8, wanted: u32) -> Option<u8> {
     let status = read_register(bus, device, function, COMMAND_REGISTER).ok()? >> 16;
@@ -648,23 +734,51 @@ fn irq_enable(handle: u64) -> i64 {
         return EBADF;
     };
     let owner = super::process::current_pid();
-    let id = {
+    let open = {
         let _guard = LOCK.lock();
         // SAFETY: `LOCK` is held.
         let table = unsafe { &*TABLE.0.get() };
         match table.get(slot) {
-            Some(Some(open)) if open.owner == owner => open.id,
+            Some(Some(open)) if open.owner == owner => *open,
             _ => return EBADF,
         }
     };
-    let (bus, device, function) = parts(id);
+    let (bus, device, function) = parts(open.id);
+    let vector = u32::from(DEVICE_VECTOR_BASE) + slot as u32;
+    let address = 0xfee0_0000 | (crate::lapic::id() << 12);
+    if let Some(msix) = open.msix {
+        let Some(region) = open.regions[msix.bar] else {
+            return ENODEV;
+        };
+        IRQS[slot].store(0, Ordering::Relaxed);
+        let table = phys_to_virt(region.base) + msix.offset;
+        // SAFETY: the table lies inside a region the kernel mapped uncached (`msix_of` checked
+        // that it fits), and no program can reach its pages.
+        unsafe {
+            for entry in 0..msix.entries {
+                ((table + entry * 16 + 12) as *mut u32).write_volatile(1);
+            }
+            (table as *mut u32).write_volatile(address);
+            ((table + 4) as *mut u32).write_volatile(0);
+            ((table + 8) as *mut u32).write_volatile(vector);
+            ((table + 12) as *mut u32).write_volatile(0);
+        }
+        let header = read_register(bus, device, function, msix.at).unwrap_or(0);
+        // Enable (bit 31) with the function not masked (bit 30).
+        write_register(
+            bus,
+            device,
+            function,
+            msix.at,
+            (header | (1 << 31)) & !(1 << 30),
+        );
+        return i64::from(vector);
+    }
     let Some(at) = capability(bus, device, function, 0x05) else {
         return ENODEV;
     };
     let header = read_register(bus, device, function, at).unwrap_or(0);
     let wide = header & (1 << 23) != 0;
-    let vector = u32::from(DEVICE_VECTOR_BASE) + slot as u32;
-    let address = 0xfee0_0000 | (crate::lapic::id() << 12);
     IRQS[slot].store(0, Ordering::Relaxed);
     write_register(bus, device, function, at + 4, address);
     if wide {
