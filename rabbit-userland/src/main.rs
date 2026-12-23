@@ -1768,11 +1768,13 @@ const ENOMEM: i64 = -12;
 
 const ETIMEDOUT: i64 = -110;
 const EBADF: i64 = -9;
+const ENODEV: i64 = -19;
+const EBUSY: i64 = -16;
 
 /// What a program can do with a device through the kernel, on the `edu` device of QEMU (a toy
 /// PCI device: an identification register, a liveness register and a factorial unit). It prints
 /// one line per fact and ends with `DEVICE OK`.
-fn device_facts(id: u16) -> bool {
+fn device_facts(id: u16, kernel_owned: Option<u16>, bridge: Option<u16>) -> bool {
     // No policy: nothing, even for a device that exists.
     if device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0) != EACCES {
         println!("DEVICE FAIL no-policy");
@@ -1783,7 +1785,10 @@ fn device_facts(id: u16) -> bool {
     let mut granted = Capabilities::EMPTY;
     granted.insert(Capability::Device);
     let mut policy = Policy::new(granted);
-    if policy.add_device(id).is_err() {
+    if policy.add_device(id).is_err()
+        || kernel_owned.is_some_and(|other| policy.add_device(other).is_err())
+        || bridge.is_some_and(|other| policy.add_device(other).is_err())
+    {
         return false;
     }
     let mut bytes = [0u8; MAX_ENCODED_LEN];
@@ -1801,6 +1806,24 @@ fn device_facts(id: u16) -> bool {
         return false;
     }
     println!("DEVICE unlisted refused");
+
+    // Listed by the policy and still refused: a device the kernel drives, and a bridge.
+    if let Some(other) = kernel_owned {
+        let answer = device_call(DEVICE_OPEN, usize::from(other), 0, 0, 0);
+        if answer != EBUSY {
+            println!("DEVICE FAIL kernel-owned {answer}");
+            return false;
+        }
+        println!("DEVICE kernel's own refused");
+    }
+    if let Some(other) = bridge {
+        let answer = device_call(DEVICE_OPEN, usize::from(other), 0, 0, 0);
+        if answer != ENODEV {
+            println!("DEVICE FAIL bridge {answer}");
+            return false;
+        }
+        println!("DEVICE bridge refused");
+    }
 
     let handle = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
     if handle < 0 {
@@ -2081,7 +2104,133 @@ fn device_facts(id: u16) -> bool {
         return false;
     }
     println!("DEVICE mapping gone with the handle");
+
+    // A thread asleep on a device that another thread closes comes back.
+    let handle = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
+    if handle < 0 {
+        println!("DEVICE FAIL reopen {handle}");
+        return false;
+    }
+    let handle = handle as usize;
+    let wait = move || device_call(DEVICE_IRQ_WAIT, handle, i32::MAX as usize, 60_000, 0);
+    let waiter = std::thread::spawn(wait);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    if device_call(DEVICE_CLOSE, handle, 0, 0, 0) != 0 {
+        println!("DEVICE FAIL close with a waiter");
+        return false;
+    }
+    let answer = waiter.join().unwrap_or(0);
+    if answer != EBADF || started.elapsed().as_secs() >= 30 {
+        println!("DEVICE FAIL waiter after close {answer}");
+        return false;
+    }
+    println!("DEVICE close woke the waiter");
+
+    // A thread asleep on a device when the program exits: the exit must not wait for its time
+    // limit of a minute, which the gate checks by the time the machine takes to stop.
+    let handle = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
+    if handle < 0 {
+        println!("DEVICE FAIL reopen {handle}");
+        return false;
+    }
+    let handle = handle as usize;
+    std::thread::spawn(move || device_call(DEVICE_IRQ_WAIT, handle, i32::MAX as usize, 60_000, 0));
+    std::thread::sleep(std::time::Duration::from_millis(100));
     println!("DEVICE OK");
+    true
+}
+
+/// On a machine with no IOMMU a program has the registers of a device and nothing else: no
+/// memory for it to reach and no interrupt, since both need it to be a bus master.
+fn device_without_iommu(id: u16) -> bool {
+    let mut granted = Capabilities::EMPTY;
+    granted.insert(Capability::Device);
+    let mut policy = Policy::new(granted);
+    let mut bytes = [0u8; MAX_ENCODED_LEN];
+    if policy.add_device(id).is_err() {
+        return false;
+    }
+    let Ok(length) = policy.encode(&mut bytes) else {
+        return false;
+    };
+    if install(&bytes[..length]) != 0 {
+        return false;
+    }
+    let handle = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
+    if handle < 0 {
+        println!("DEVICE FAIL open {handle}");
+        return false;
+    }
+    let handle = handle as usize;
+    let identification = device_call(DEVICE_READ32, handle, 0, 0, 0);
+    let memory = device_call(DEVICE_DMA_ALLOC, handle, 4096, 0, 0);
+    let interrupt = device_call(DEVICE_IRQ_ENABLE, handle, 0, 0, 0);
+    if identification != 0x0100_00ed || memory != ENODEV || interrupt != ENODEV {
+        println!("DEVICE FAIL no-iommu 0x{identification:x} {memory} {interrupt}");
+        return false;
+    }
+    println!("DEVICE no IOMMU: registers only, no DMA and no interrupt");
+    true
+}
+
+/// Open a device and become another program with `execve`: [`device_after_exec`] then asks
+/// whether the new one inherited it.
+fn device_before_exec(id: u16) -> bool {
+    let mut granted = Capabilities::EMPTY;
+    granted.insert(Capability::Device);
+    granted.insert(Capability::Exec);
+    let mut policy = Policy::new(granted);
+    let mut bytes = [0u8; MAX_ENCODED_LEN];
+    if policy.add_device(id).is_err() || policy.add_exec_path(b"/init").is_err() {
+        return false;
+    }
+    let Ok(length) = policy.encode(&mut bytes) else {
+        return false;
+    };
+    if install(&bytes[..length]) != 0 {
+        return false;
+    }
+    let handle = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
+    if handle != 0 {
+        println!("DEVICE FAIL open {handle}");
+        return false;
+    }
+    let target = format!("{id}\0");
+    let argv = [
+        c"x".as_ptr() as usize,
+        c"--device-after-exec".as_ptr() as usize,
+        target.as_ptr() as usize,
+        0,
+    ];
+    // SAFETY: the strings and the vector live for the call, which does not return unless it
+    // fails.
+    let refused = unsafe {
+        syscall(
+            SYS_EXECVE,
+            [
+                c"/init".as_ptr() as usize,
+                argv.as_ptr() as usize,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    println!("DEVICE FAIL execve {refused}");
+    false
+}
+
+/// The handle of the program before is gone, and the device is free to be opened again.
+fn device_after_exec(id: u16) -> bool {
+    let old = device_call(DEVICE_BAR_SIZE, 0, 0, 0, 0);
+    let again = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
+    if old != EBADF || again < 0 {
+        println!("DEVICE FAIL after exec {old} {again}");
+        return false;
+    }
+    println!("DEVICE execve closed the device");
     true
 }
 
@@ -2308,13 +2457,42 @@ fn main() {
         std::process::exit(5);
     }
     if given.first().map(String::as_str) == Some("--device-test") {
+        let id_at = |at: usize| {
+            given
+                .get(at)
+                .and_then(|text| u16::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+        };
+        std::process::exit(match id_at(1) {
+            Some(id) if device_facts(id, id_at(2), id_at(3)) => 0,
+            _ => 1,
+        });
+    }
+    if given.first().map(String::as_str) == Some("--device-noiommu-test") {
         let id = given
             .get(1)
             .and_then(|text| u16::from_str_radix(text.trim_start_matches("0x"), 16).ok());
         std::process::exit(match id {
-            Some(id) if device_facts(id) => 0,
+            Some(id) if device_without_iommu(id) => 0,
             _ => 1,
         });
+    }
+    if let Some(mode @ ("--device-exec-test" | "--device-after-exec")) =
+        given.first().map(String::as_str)
+    {
+        let id = given.get(1).and_then(|text| {
+            text.strip_prefix("0x").map_or_else(
+                || text.parse().ok(),
+                |hex| u16::from_str_radix(hex, 16).ok(),
+            )
+        });
+        let passed = id.is_some_and(|id| {
+            if mode == "--device-exec-test" {
+                device_before_exec(id)
+            } else {
+                device_after_exec(id)
+            }
+        });
+        std::process::exit(if passed { 0 } else { 1 });
     }
     if given.first().map(String::as_str) == Some("--device-memory-test") {
         let id = given

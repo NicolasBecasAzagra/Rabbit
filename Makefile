@@ -1013,6 +1013,7 @@ run-device-memory: build
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
 	cat $(DEVICE_DIR)/memory.log; \
 	grep -q "^DEVICE MEMORY OK" $(DEVICE_DIR)/memory.log || { echo "the memory test did not finish"; exit 1; }; \
+	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
 	echo "device memory OK: a region of a device was read at both ends (QEMU exit status $$status)"
 
 # A driver in the program for the random number device of QEMU, behind the IOMMU (iommu_platform):
@@ -1028,6 +1029,7 @@ run-device-msix: build
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
 	cat $(DEVICE_DIR)/msix.log; \
 	grep -q "^VIRTIO OK" $(DEVICE_DIR)/msix.log || { echo "the virtio driver did not finish"; exit 1; }; \
+	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
 	echo "device msix OK: a driver in a program used a device with DMA and MSI-X (QEMU exit status $$status)"
 
 # The device behind a PCI Express root port, on bus 1: the kernel walks the bridge,
@@ -1074,16 +1076,34 @@ run-device: build
 	@rm -f $(DEVICE_DIR)/interrupts.trace
 	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
 	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
-		-append "-- --device-test $(DEVICE_ID)" \
+		-append "-- --device-test $(DEVICE_ID) 0x38 0x40" \
 		-device edu,addr=5,dma_mask=0xffffffff $(IOMMU_DEVICE) \
+		-drive if=none,id=nv,driver=null-co,size=1M,read-zeroes=on -device nvme,drive=nv,serial=owned,addr=7 \
+		-device pci-bridge,chassis_nr=1,addr=8 \
 		-display none -monitor none -no-reboot \
 		-serial file:$(DEVICE_DIR)/serial.log -trace amdvi_ir_irte_val -D $(DEVICE_DIR)/interrupts.trace \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
 	cat $(DEVICE_DIR)/serial.log; \
 	grep -q "amdvi_ir_irte_val" $(DEVICE_DIR)/interrupts.trace || \
 		{ echo "the interrupt of the device did not go through its remapping table"; exit 1; }; \
+	grep -q "^DEVICE close woke the waiter" $(DEVICE_DIR)/serial.log || { echo "the waiter was not woken"; exit 1; }; \
 	grep -q "^DEVICE OK" $(DEVICE_DIR)/serial.log || { echo "the device test did not finish"; exit 1; }; \
+	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
 	echo "device OK: a program drove a PCI device through the kernel (QEMU exit status $$status)"
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
+		-append "-- --device-noiommu-test $(DEVICE_ID)" -device edu,addr=5 \
+		-display none -monitor none -no-reboot -serial file:$(DEVICE_DIR)/noiommu.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; \
+	grep -q "^DEVICE no IOMMU: registers only" $(DEVICE_DIR)/noiommu.log || \
+		{ cat $(DEVICE_DIR)/noiommu.log; echo "a device got DMA with no IOMMU"; exit 1; }; \
+	echo "device without IOMMU OK"
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
+		-append "-- --device-exec-test $(DEVICE_ID)" -device edu,addr=5 $(IOMMU_DEVICE) \
+		-display none -monitor none -no-reboot -serial file:$(DEVICE_DIR)/exec.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	{ [ $$status -eq 33 ] && grep -q "^DEVICE execve closed the device" $(DEVICE_DIR)/exec.log; } || \
+		{ cat $(DEVICE_DIR)/exec.log; echo "a new program kept the device of the old one"; exit 1; }; \
+	echo "device execve OK"
 
 run-nvme-iommu: NVME_EXTRA = $(IOMMU_DEVICE)
 run-nvme-iommu: run-nvme

@@ -308,10 +308,11 @@ pub fn probe() -> Result<Option<Device>, Error> {
 
 /// Bring the card up through the modern interface.
 fn probe_modern(at: Function, modern: Modern) -> Result<Device, Error> {
+    // The kernel drives it from here on: no program may open it.
+    let device_id = (u16::from(at.bus) << 8) | (u16::from(at.device) << 3) | u16::from(at.function);
+    crate::pci::claim(device_id);
     // The IOMMU first, then the bus master bit.
     if iommu::enabled() {
-        let device_id =
-            (u16::from(at.bus) << 8) | (u16::from(at.device) << 3) | u16::from(at.function);
         iommu::attach(device_id).map_err(|_| Error::OutOfMemory)?;
         DMA_DEVICE.store(u32::from(device_id), Ordering::Relaxed);
     }
@@ -432,9 +433,11 @@ fn probe_legacy(at: Function) -> Result<Option<Device>, Error> {
         u32::from(BAR_BASE) | BAR_IO,
     );
 
+    // The kernel drives it from here on: no program may open it.
+    let device_id = (u16::from(pci_bus) << 8) | (u16::from(device) << 3) | u16::from(function);
+    crate::pci::claim(device_id);
     // The IOMMU, when the machine has one, limits the card before it can do any DMA.
     if iommu::enabled() {
-        let device_id = (u16::from(pci_bus) << 8) | (u16::from(device) << 3) | u16::from(function);
         iommu::attach(device_id).map_err(|_| Error::OutOfMemory)?;
         DMA_DEVICE.store(u32::from(device_id), Ordering::Relaxed);
     }

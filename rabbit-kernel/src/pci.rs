@@ -80,6 +80,31 @@ pub fn write_register(bus: u8, device: u8, function: u8, offset: u8, value: u32)
     outl(CONFIG_DATA, value);
 }
 
+/// The functions a driver of the kernel owns, as PCI identifiers plus one (zero is a free slot).
+static CLAIMED: [core::sync::atomic::AtomicU32; 8] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+
+/// A driver of the kernel takes the function `id` for itself: no program may open it.
+pub fn claim(id: u16) {
+    use core::sync::atomic::Ordering;
+    let value = u32::from(id) + 1;
+    for slot in &CLAIMED {
+        let taken = slot.compare_exchange(0, value, Ordering::SeqCst, Ordering::SeqCst);
+        if taken.is_ok() || taken == Err(value) {
+            return;
+        }
+    }
+    panic!("more drivers than the table of claimed functions holds");
+}
+
+/// Whether a driver of the kernel owns the function `id`.
+pub fn claimed(id: u16) -> bool {
+    let value = u32::from(id) + 1;
+    CLAIMED
+        .iter()
+        .any(|slot| slot.load(core::sync::atomic::Ordering::SeqCst) == value)
+}
+
 /// A function of a device: where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Function {
