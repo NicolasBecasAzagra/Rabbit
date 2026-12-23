@@ -55,6 +55,10 @@ pub const SPLIT: u64 = 1 << 9;
 /// never given back to the allocator, and it is never pinned.
 pub const DEVICE: u64 = 1 << 10;
 
+/// Entry flag, ignored by the CPU: the page is read only because another address
+/// space maps the same frame, and a write gives the writer a copy.
+pub const COPY_ON_WRITE: u64 = 1 << 11;
+
 /// Entry flags that make an access reach the device: write through and cache disable.
 pub const UNCACHED: u64 = (1 << 3) | (1 << 4);
 

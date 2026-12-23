@@ -505,6 +505,16 @@ pub(crate) fn set_space(id: usize, space: usize, cr3: u64) {
     }
 }
 
+/// Give thread `id`, which has not run yet, the vector registers the running
+/// processor holds: `fork` and `clone` hand them on.
+pub(crate) fn inherit_vector(id: usize) {
+    if let Some(area) = vector_mut_ptr(id) {
+        // SAFETY: the thread does not run, so nothing else reaches its area, and
+        // the registers hold the state of the program that asked.
+        unsafe { rabbit_arch::vector::save(&mut *area) };
+    }
+}
+
 /// Make thread `id` belong to the process in `slot`.
 pub(crate) fn set_process(id: usize, slot: usize) {
     let _guard = TABLE_LOCK.lock();

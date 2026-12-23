@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// `fork`, `vfork`, copy on write, and what a process tells its parent.
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "posix.h"
+
+static int global = 1;
+static char shared_buffer[8192];
+
+static int status_of(pid_t child)
+{
+	int status = 0;
+
+	if (child < 0 || waitpid(child, &status, 0) != child)
+		return -1;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+// Each side writes what it was given by the other and sees only its own.
+static void copies(void)
+{
+	char *heap = malloc(64);
+	char *mapped = mmap(0, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	volatile int stack = 1;
+	int go[2], done[2];
+	char byte = 0;
+	pid_t child;
+
+	strcpy(heap, "before");
+	mapped[40000] = 5;
+	if (pipe(go) || pipe(done))
+		return;
+	child = fork();
+	if (child == 0) {
+		// The parent has written by now: this side still has the old bytes.
+		(void)!read(go[0], &byte, 1);
+		int old = global == 1 && stack == 1 && !strcmp(heap, "before") && mapped[40000] == 5;
+
+		global = 3;
+		stack = 3;
+		strcpy(heap, "child");
+		mapped[40000] = 7;
+		(void)!write(done[1], "x", 1);
+		_exit(old && global == 3 && stack == 3 ? 21 : 1);
+	}
+	global = 2;
+	stack = 2;
+	strcpy(heap, "parent");
+	mapped[40000] = 6;
+	(void)!write(go[1], "x", 1);
+	(void)!read(done[0], &byte, 1);
+	say("processes fork child=%d parent keeps global=%d stack=%d heap=%s mapped=%d\n",
+	    status_of(child), global, stack, heap, mapped[40000]);
+	close(go[0]);
+	close(go[1]);
+	close(done[0]);
+	close(done[1]);
+	munmap(mapped, 1 << 16);
+	free(heap);
+}
+
+// The kernel writes into a page the two still share.
+static void kernel_writes(void)
+{
+	int ends[2];
+	pid_t child;
+
+	memset(shared_buffer, 'a', sizeof shared_buffer);
+	if (pipe(ends))
+		return;
+	child = fork();
+	if (child == 0) {
+		ssize_t got = read(ends[0], shared_buffer + 4090, 10);
+
+		_exit(got == 10 && shared_buffer[4096] == 'z' ? 22 : 1);
+	}
+	(void)!write(ends[1], "zzzzzzzzzz", 10);
+	say("processes kernel write child=%d parent=%c\n", status_of(child), shared_buffer[4096]);
+	close(ends[0]);
+	close(ends[1]);
+}
+
+static void protections(void)
+{
+	char *page = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	pid_t child;
+
+	page[0] = 1;
+	child = fork();
+	if (child == 0) {
+		mprotect(page, 4096, PROT_READ);
+		mprotect(page, 4096, PROT_READ | PROT_WRITE);
+		page[0] = 9;
+		_exit(page[0]);
+	}
+	say("processes mprotect child=%d parent=%d\n", status_of(child), page[0]);
+	munmap(page, 4096);
+}
+
+// Large pages and locked pages, which are not shared the plain way.
+static void large_and_locked(void)
+{
+	size_t size = 6 << 20;
+	char *region = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	char *locked = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	pid_t child;
+
+	madvise(region, size, MADV_HUGEPAGE);
+	memset(region, 4, size);
+	locked[0] = 8;
+	mlock(locked, 4096);
+	child = fork();
+	if (child == 0) {
+		int sum = region[0] + region[3 << 20] + region[size - 1] + locked[0];
+
+		region[3 << 20] = 100;
+		locked[0] = 100;
+		_exit(sum);
+	}
+	locked[1] = 2;
+	say("processes large child=%d parent=%d locked=%d\n", status_of(child), region[3 << 20],
+	    locked[0]);
+	munlock(locked, 4096);
+	munmap(region, size);
+	munmap(locked, 4096);
+}
+
+// The registers a system call keeps, in the child too.
+static void vectors(void)
+{
+	uint64_t in = 0x1122334455667788ull, out = 0;
+	long child;
+
+	__asm__ volatile("movq %[in], %%xmm7\n\t"
+			 "syscall\n\t"
+			 "movq %%xmm7, %[out]"
+			 : "=a"(child), [out] "=r"(out)
+			 : "a"(SYS_fork), [in] "r"(in)
+			 : "rcx", "r11", "xmm7", "memory");
+	if (child == 0)
+		_exit(out == in ? 23 : 1);
+	say("processes vectors child=%d parent=%d\n", status_of(child), out == in);
+}
+
+static void *idle(void *argument)
+{
+	while (!*(volatile int *)argument)
+		usleep(1000);
+	return 0;
+}
+
+// Only the thread that forks goes on in the child.
+static void with_threads(void)
+{
+	volatile int stop = 0;
+	pthread_t thread;
+	pid_t child;
+
+	pthread_create(&thread, 0, idle, (void *)&stop);
+	child = fork();
+	if (child == 0)
+		_exit(24);
+	say("processes fork with a thread child=%d\n", status_of(child));
+	stop = 1;
+	pthread_join(thread, 0);
+}
+
+static volatile sig_atomic_t children;
+
+static void on_child(int signal)
+{
+	(void)signal;
+	children++;
+}
+
+static void child_signal(void)
+{
+	struct sigaction action = { .sa_handler = on_child };
+	sigset_t block, before;
+	pid_t child;
+	int suspended, restored;
+	sigset_t now;
+
+	sigaction(SIGCHLD, &action, 0);
+	sigemptyset(&block);
+	sigaddset(&block, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &block, &before);
+	child = fork();
+	if (child == 0)
+		_exit(25);
+	suspended = sigsuspend(&before) == -1 && errno == EINTR;
+	sigprocmask(SIG_BLOCK, 0, &now);
+	restored = sigismember(&now, SIGCHLD);
+	sigprocmask(SIG_SETMASK, &before, 0);
+	say("processes sigchld handled=%d suspend=%d mask-back=%d status=%d\n", (int)children,
+	    suspended, restored, status_of(child));
+
+	// A child nobody waits for leaves no zombie.
+	signal(SIGCHLD, SIG_IGN);
+	child = fork();
+	if (child == 0)
+		_exit(0);
+	say("processes ignored no child=%d\n",
+	    waitpid(child, 0, 0) == -1 && errno == ECHILD);
+	signal(SIGCHLD, SIG_DFL);
+}
+
+// A megabyte written by each child: what is not given back runs out.
+static void many(void)
+{
+	size_t size = 1 << 20;
+	char *region = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int good = 0;
+
+	memset(region, 1, size);
+	for (int i = 0; i < 600; i++) {
+		pid_t child = fork();
+
+		if (child == 0) {
+			memset(region, 2, size);
+			_exit(region[size - 1]);
+		}
+		good += status_of(child) == 2 && region[0] == 1;
+	}
+	say("processes forks=%d\n", good);
+	munmap(region, size);
+}
+
+static void shared_memory_child(void)
+{
+	volatile int seen = 0;
+	pid_t child = vfork();
+
+	if (child == 0) {
+		seen = 26;
+		_exit(0);
+	}
+	say("processes vfork status=%d parent saw=%d\n", status_of(child), seen);
+}
+
+void processes(void)
+{
+	copies();
+	kernel_writes();
+	protections();
+	large_and_locked();
+	vectors();
+	with_threads();
+	child_signal();
+	shared_memory_child();
+	many();
+}

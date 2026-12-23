@@ -175,6 +175,39 @@ impl AddressSpace {
     }
 }
 
+/// A copy of the current space for a new process: the records, the break, and
+/// the frames shared until one side writes. `None` when memory runs out.
+pub(crate) fn fork() -> Option<&'static AddressSpace> {
+    let child = AddressSpace::create()?;
+    let parent = current();
+    let copied = {
+        let _guard = parent.lock_memory();
+        {
+            let _records = parent.lock_mappings();
+            // SAFETY: the parent table is held, and nobody else has the child.
+            unsafe { core::ptr::copy_nonoverlapping(parent.mappings(), child.mappings(), 1) };
+        }
+        child.next_mapping.store(
+            parent.next_mapping.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        child.program_break.store(
+            parent.program_break.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        let copied = super::paging::share_into(child.root());
+        // Threads of the parent on other processors may still write.
+        crate::tlb::shootdown(0, rabbit_elf::USER_SPACE_END);
+        copied
+    };
+    if copied.is_none() {
+        // SAFETY: nobody runs in it and no thread has its address.
+        unsafe { release(child) };
+        return None;
+    }
+    Some(child)
+}
+
 /// Make the calling thread run in the initial space again.
 pub(crate) fn leave() {
     INITIAL.enter();
@@ -192,6 +225,8 @@ pub(crate) fn leave() {
 pub(crate) unsafe fn release(space: &'static AddressSpace) {
     let back = current_address();
     space.enter();
+    // What `mlock` still holds goes first, or its frames would stay taken.
+    let _ = super::vm::munlock(FRAME_SIZE as u64, super::vm::MMAP_LIMIT);
     // Every span the page tables map, found first and unmapped after: the walk
     // must not run while the tables change under it.
     let mut spans: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();

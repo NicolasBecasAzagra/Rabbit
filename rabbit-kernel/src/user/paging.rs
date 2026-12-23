@@ -21,7 +21,7 @@ use core::sync::atomic::{fence, Ordering};
 use rabbit_mm::paging;
 use rabbit_mm::{phys_to_virt, FRAME_SIZE, LARGE_PAGE_ORDER};
 
-use super::space;
+use super::{pins, share, space};
 use crate::memory;
 
 /// Physical address an entry points at.
@@ -302,6 +302,133 @@ pub fn permits(address: u64, write: bool) -> bool {
     entry & needed == needed
 }
 
+/// Give `child`, the root of an empty address space, the memory of the current
+/// one. Both then map the same frames, read only where they were writable
+/// ([`COPY_ON_WRITE`](paging::COPY_ON_WRITE)); a pinned frame is copied for the
+/// child, because whoever pinned it keeps writing there. The pages of a device
+/// are not passed on. `None` when memory runs out: the child then holds part of
+/// the memory, and releasing its space gives that back.
+///
+/// The caller holds the user memory lock and drops the translations it narrowed
+/// from every processor before it lets go of it.
+pub fn share_into(child: *mut u64) -> Option<()> {
+    // The 2 MiB leaves over memory are split first: frames are shared one by one.
+    let mut large = alloc::vec::Vec::new();
+    for_each_leaf(|address, size, _| {
+        if size == paging::LARGE_PAGE_SIZE
+            && large_page_at(address).is_some_and(|block| !memory::is_archive(block))
+        {
+            large.push(address);
+        }
+    });
+    for address in large {
+        let block = split_large_page(address)?;
+        pins::split_block(address, block);
+    }
+
+    let mut leaves = alloc::vec::Vec::new();
+    for_each_leaf(|address, size, _| leaves.push((address, size)));
+    for (address, size) in leaves {
+        if size == paging::LARGE_PAGE_SIZE {
+            // Over the archive, which nobody frees.
+            let entry = read_entry(directory_entry(address)?, 0);
+            let indices = paging::Indices::of(address);
+            let mut table = child;
+            for index in [indices.pml4, indices.pdpt] {
+                table = next_table(table, index)?;
+            }
+            write_entry(table, indices.directory, entry);
+            continue;
+        }
+        let source = leaf_entry(address)?;
+        let mut entry = read_entry(source, 0);
+        if entry & paging::DEVICE != 0 {
+            continue;
+        }
+        let frame = entry_address(entry);
+        let indices = paging::Indices::of(address);
+        let mut table = child;
+        for index in [indices.pml4, indices.pdpt, indices.directory] {
+            table = next_table(table, index)?;
+        }
+        if !memory::is_archive(frame) {
+            if pins::holds_physical(frame, paging::PAGE_SIZE) {
+                let copy = copy_frame(frame)?;
+                write_entry(table, indices.table, (entry & !paging::ADDRESS_MASK) | copy);
+                continue;
+            }
+            share::add(frame)?;
+            if entry & paging::WRITABLE != 0 {
+                entry = (entry & !paging::WRITABLE) | paging::COPY_ON_WRITE;
+                write_entry(source, 0, entry);
+            }
+        }
+        write_entry(table, indices.table, entry);
+    }
+    // The parent goes on with what it may no longer write in its TLB.
+    // SAFETY: the tables are consistent and CR3 does not change.
+    unsafe { rabbit_arch::cpu::flush_tlb() };
+    Some(())
+}
+
+/// A new frame with the bytes of `frame`.
+fn copy_frame(frame: u64) -> Option<u64> {
+    let copy = memory::with(|manager| manager.alloc_frame())??;
+    // SAFETY: both are frames the direct map translates, the new one has no other
+    // reference, and they do not overlap.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            phys_to_virt(frame) as *const u8,
+            phys_to_virt(copy) as *mut u8,
+            FRAME_SIZE,
+        );
+    }
+    Some(copy)
+}
+
+/// `true` when the page of `address` is read only until it is written.
+pub fn is_copy_on_write(address: u64) -> bool {
+    leaf_entry(address).is_some_and(|table| {
+        let entry = read_entry(table, 0);
+        entry & paging::PRESENT != 0 && entry & paging::COPY_ON_WRITE != 0
+    })
+}
+
+/// What a write to a copy on write page did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Broken {
+    /// The page is writable now, over the same frame.
+    InPlace,
+    /// The page is writable now over a frame of its own. Other processors may
+    /// still read the old frame: the caller drops their translation, and then
+    /// gives the frame to [`share::release`].
+    Copied(u64),
+    /// No frame for the copy.
+    OutOfMemory,
+}
+
+/// Make the copy on write page of `address` writable. The caller holds the user
+/// memory lock and saw [`is_copy_on_write`].
+pub fn break_copy_on_write(address: u64) -> Broken {
+    let Some(table) = leaf_entry(address) else {
+        return Broken::OutOfMemory;
+    };
+    let entry = read_entry(table, 0);
+    let frame = entry_address(entry);
+    let flags = (entry & !paging::ADDRESS_MASK & !paging::COPY_ON_WRITE) | paging::WRITABLE;
+    let (frame, broken) = if share::is_shared(frame) {
+        let Some(copy) = copy_frame(frame) else {
+            return Broken::OutOfMemory;
+        };
+        (copy, Broken::Copied(frame))
+    } else {
+        (frame, Broken::InPlace)
+    };
+    write_entry(table, 0, frame | flags);
+    rabbit_arch::cpu::invalidate_page(address);
+    broken
+}
+
 /// Make a mapped user page writable or read only.
 ///
 /// Returns `true` when the entry changed: `false` when the address is not
@@ -330,10 +457,14 @@ pub fn set_writable(address: u64, writable: bool) -> bool {
     if entry & paging::PRESENT == 0 {
         return false;
     }
-    let updated = if writable {
-        entry | paging::WRITABLE
+    let plain = entry & !(paging::WRITABLE | paging::COPY_ON_WRITE);
+    let updated = if !writable {
+        plain
+    } else if share::is_shared(entry_address(entry)) {
+        // Another space maps the frame: the first write makes the copy.
+        plain | paging::COPY_ON_WRITE
     } else {
-        entry & !paging::WRITABLE
+        plain | paging::WRITABLE
     };
     write_entry(table, 0, updated);
     rabbit_arch::cpu::invalidate_page(address);

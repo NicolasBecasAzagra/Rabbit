@@ -82,9 +82,16 @@ pub fn current_pid() -> usize {
 
 /// Process number of the parent of the running process, zero for the first.
 pub fn current_ppid() -> usize {
-    TABLE
-        .get(current_slot())
-        .map_or(0, |slot| slot.parent.load(Ordering::Acquire))
+    let index = current_slot();
+    let parent = TABLE
+        .get(index)
+        .map_or(0, |slot| slot.parent.load(Ordering::Acquire));
+    // An orphan answers the first process, as on Linux.
+    if parent == 0 && index != 0 {
+        1
+    } else {
+        parent
+    }
 }
 
 /// The first `exit_group` of the running process decides its status.
@@ -146,17 +153,18 @@ pub fn thread_started() {
     }
 }
 
-/// A thread of the running process ended with `status`. The last one turns the
-/// process into a zombie, with the status `exit_group` chose if it was called,
-/// and the call says `true`: the process ended, and its own space is to be
-/// given back with [`end_of_process`].
-pub fn thread_ended(status: u64) -> bool {
+/// `SIGCHLD`, and the handler value that ignores a signal.
+const SIGCHLD: u64 = 17;
+
+/// A thread of the running process ended with `status`. The last one ends the
+/// process, with the status `exit_group` chose if it was called: the call then
+/// gives back the address of the space the process made for itself (zero when it
+/// ran in the one of its parent), for [`end_of_process`].
+pub fn thread_ended(status: u64) -> Option<usize> {
     let index = current_slot();
-    let Some(slot) = TABLE.get(index) else {
-        return false;
-    };
+    let slot = TABLE.get(index)?;
     if slot.threads.fetch_sub(1, Ordering::AcqRel) != 1 || index == 0 {
-        return false;
+        return None;
     }
     let wait_status = match slot.group_exit.load(Ordering::Acquire) {
         0 => (status & 0xff) << 8,
@@ -168,9 +176,42 @@ pub fn thread_ended(status: u64) -> bool {
     super::fd::close_all(index, false);
     // The devices the process had open go with it.
     super::devices::release_all(index + 1);
-    slot.status.store(wait_status, Ordering::Release);
-    slot.state.store(ZOMBIE, Ordering::Release);
-    true
+    // Taken now: once the slot is free another processor can fill it.
+    let owned = slot.owned_space.swap(0, Ordering::AcqRel);
+    orphan_children(index + 1);
+    let parent = slot.parent.load(Ordering::Acquire);
+    // Nobody collects an orphan, nor the child of a process that ignores
+    // `SIGCHLD`.
+    if parent == 0 || super::signal::ignores(parent - 1, SIGCHLD) {
+        slot.parent.store(0, Ordering::Release);
+        slot.state.store(FREE, Ordering::Release);
+    } else {
+        slot.status.store(wait_status, Ordering::Release);
+        slot.state.store(ZOMBIE, Ordering::Release);
+        let _ = super::signal::send(parent - 1, SIGCHLD);
+    }
+    Some(owned)
+}
+
+/// The children of a process that ends have no parent any more: the ones that
+/// ended already are forgotten, the others are when they do.
+fn orphan_children(parent: usize) {
+    for slot in TABLE.iter().skip(1) {
+        if slot.parent.load(Ordering::Acquire) != parent {
+            continue;
+        }
+        slot.parent.store(0, Ordering::Release);
+        let _ = slot
+            .state
+            .compare_exchange(ZOMBIE, FREE, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// Give the process in `slot`, which has not run yet, a space of its own.
+pub fn give_space(slot: usize, address: usize) {
+    if let Some(slot) = TABLE.get(slot) {
+        slot.owned_space.store(address, Ordering::Release);
+    }
 }
 
 /// Note the space the running process made, and return the one it made before.
@@ -239,15 +280,13 @@ pub fn reap(pid: i64) -> Reaped {
     }
 }
 
-/// The last thread of the running process calls this when it has nothing left
-/// to do in user memory: the space the process made is given back.
-pub fn end_of_process() {
-    let owned = TABLE
-        .get(current_slot())
-        .map_or(0, |slot| slot.owned_space.swap(0, Ordering::AcqRel));
+/// The last thread of a process calls this when it has nothing left to do in
+/// user memory: the space the process made is given back.
+pub fn end_of_process(owned: usize) {
     if owned != 0 {
-        // SAFETY: the process made the space with `execve`, it had one thread
-        // and that thread is the caller, which is leaving it for good.
+        // SAFETY: the space was made for this process alone (by `fork` or
+        // `execve`), its last thread is the caller, which is leaving it for good,
+        // and a child that shared it has already started a program or ended.
         unsafe { super::space::release(&*(owned as *const super::space::AddressSpace)) };
     }
 }
