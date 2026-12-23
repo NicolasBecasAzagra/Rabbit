@@ -725,6 +725,20 @@ jobs:
           cat serve-linux.log
           test "$(grep -c '^CLIENT ok' client-linux.log)" -eq 9
           grep -q "^SERVE done requests=9" serve-linux.log
+          # The same server with a client that this repository did not write: the
+          # official Python SDK, on both kernels.
+          python3 -m venv "$RUNNER_TEMP/mcp-sdk"
+          "$RUNNER_TEMP/mcp-sdk/bin/pip" install --quiet "mcp==2.4.0"
+          PATH="$RUNNER_TEMP/mcp-sdk/bin:$PATH" make run-serve-mcp SDK=--sdk
+          ./rabbit-agent/rabbit-agent.elf --serve-mcp --http_port="$port" > serve-sdk.log 2>&1 &
+          agent=$!
+          for _ in $(seq 1 30); do
+            grep -q "SERVE kernel=linux mcp port=$port ready" serve-sdk.log && break
+            sleep 1
+          done
+          "$RUNNER_TEMP/mcp-sdk/bin/python" bench/serve/sdk_client.py 127.0.0.1 "$port" | tee sdk-linux.log
+          kill "$agent"
+          test "$(grep -c '^SDK ok' sdk-linux.log)" -eq 4
 
       - name: Serve the model over the API of OpenAI
         run: |

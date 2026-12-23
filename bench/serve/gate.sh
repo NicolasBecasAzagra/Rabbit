@@ -5,11 +5,15 @@
 # listens under a policy that lists one port, and a client of the host makes the
 # requests of bench/serve/client.py.
 #
-# Usage: bench/serve/gate.sh KERNEL INITRAMFS WORKDIR [REQUESTS]
+# Usage: bench/serve/gate.sh KERNEL INITRAMFS WORKDIR [REQUESTS | --sdk]
 #
 # QEMU forwards a port of the host to port 8080 of the guest. The guest leaves with
 # status 33 after REQUESTS requests (nine by default), which is the count the client
 # makes.
+#
+# With `--sdk` the client is the official `mcp` package (bench/serve/sdk_client.py),
+# which must be installed. How many requests it makes is its own choice, so the
+# guest is stopped when the client is done and not by a count.
 
 set -eu
 
@@ -17,6 +21,11 @@ kernel=$1
 initramfs=$2
 work=$3
 requests=${4:-9}
+sdk=
+if [ "$requests" = --sdk ]; then
+    sdk=yes
+    requests=1000
+fi
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 mkdir -p "$work"
 log="$work/serial.log"
@@ -45,6 +54,15 @@ until grep -q "SERVE kernel=rabbit mcp port=8080 ready" "$log" 2>/dev/null; do
     fi
     sleep 1
 done
+
+if [ -n "$sdk" ]; then
+    python3 "$repo/bench/serve/sdk_client.py" 127.0.0.1 "$hostport" > "$work/sdk.log" 2>&1 \
+        || { cat "$work/sdk.log" "$log"; echo "serve gate: the SDK client failed" >&2; exit 1; }
+    cat "$work/sdk.log"
+    [ "$(grep -c '^SDK ok' "$work/sdk.log")" -eq 4 ]
+    echo "serve gate: passed with the SDK"
+    exit 0
+fi
 
 python3 "$repo/bench/serve/client.py" 127.0.0.1 "$hostport" | tee "$work/client.log"
 

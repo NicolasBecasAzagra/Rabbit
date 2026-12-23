@@ -70,7 +70,9 @@ same answer as a stream (the text is equal), a refused `tools`, a refused foreig
 origin and a refused `GET`. The tokens of both answers are those of the runtime called
 directly in the same guest. With `LIBRARY=--library` the published `openai` package makes
 three more requests with only its base URL changed. Both run in the CI. `make run-serve-mcp`
-does the same for the protocol, on Rabbit and on Linux (`bench/serve/client.py`).
+does the same for the protocol, on Rabbit and on Linux (`bench/serve/client.py`), and
+`make run-serve-mcp SDK=--sdk` does it with the official `mcp` package of Python, which
+this repository did not write: it lists the tools and calls one (`bench/serve/sdk_client.py`).
 
 What the proof does not cover: a real model (the synthetic one repeats a token), a long
 answer, and more than one client.
