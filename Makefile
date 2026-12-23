@@ -300,12 +300,13 @@ run-listen: agent build
 
 # The HTTP transport of the Model Context Protocol: the agent serves /mcp on a port
 # that QEMU forwards, and a client of the host checks the rules of the transport.
+# SDK=--sdk uses the official `mcp` Python package as the client instead.
 SERVE_DIR := $(TARGET_DIR)/serve
 
 run-serve-mcp: agent build
 	@mkdir -p $(SERVE_DIR)
 	@sh bench/mkinitramfs.sh $(SERVE_DIR)/initramfs.cpio $(AGENT_ELF)
-	@sh bench/serve/gate.sh $(KERNEL) $(SERVE_DIR)/initramfs.cpio $(SERVE_DIR)
+	@sh bench/serve/gate.sh $(KERNEL) $(SERVE_DIR)/initramfs.cpio $(SERVE_DIR) $(SDK)
 
 # The chat endpoint of the API of OpenAI: the agent serves the model of the
 # initramfs, a client of the host asks it, and the tokens are compared with those of
