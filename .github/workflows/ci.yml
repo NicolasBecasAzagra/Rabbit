@@ -1287,7 +1287,7 @@ jobs:
               faccessat_secret:faccessat faccessat_missing:faccessat \
               statx_secret:statx statx_missing:statx \
               sendmsg_other_ip:sendmsg sendmmsg_other_ip:sendmmsg \
-              memfd_create:memfd_create io_uring_setup:io_uring_setup fork:fork \
+              memfd_create:memfd_create io_uring_setup:io_uring_setup \
               execveat_outside:execveat; do
             raw "${entry%%:*}" "${entry##*:}" -38 unavailable
           done
@@ -1295,7 +1295,9 @@ jobs:
           # and a clone that is not a thread answers EINVAL.
           raw socket_unix socket -97 failed
           raw socket_packet socket -97 failed
-          raw clone_no_thread clone -22 failed
+          # A new process needs the capability to start programs.
+          raw fork fork -13 denied
+          raw clone_no_thread clone -13 denied
           # `execve` exists now and goes through the read policy: a program
           # outside the read roots is refused, not missing.
           raw execve_outside execve -13 denied
