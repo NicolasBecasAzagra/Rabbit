@@ -62,6 +62,7 @@ mod tlb;
 mod user;
 mod vectors;
 mod virtio;
+mod virtio_modern;
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};

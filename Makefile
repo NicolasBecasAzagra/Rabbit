@@ -296,6 +296,7 @@ LISTEN_DIR := $(TARGET_DIR)/listen
 
 run-listen: agent build
 	@mkdir -p $(LISTEN_DIR)
+	@rm -f $(LISTEN_DIR)/iommu.trace
 	@sh bench/mkinitramfs.sh $(LISTEN_DIR)/initramfs.cpio $(AGENT_ELF)
 	@sh bench/listen/gate.sh $(KERNEL) $(LISTEN_DIR)/initramfs.cpio $(LISTEN_DIR)
 
@@ -933,13 +934,16 @@ print-iommu-device:
 # The gate of the capability to listen again, with the IOMMU on (issue 34, G4): the network card
 # maps its memory in a domain of its own and a client of the host still gets its line back. QEMU does
 # not translate the DMA of a legacy virtio device, so this does not show the limit is enforced.
-run-listen-iommu: export QEMU_EXTRA = $(IOMMU_DEVICE)
+run-listen-iommu: export QEMU_EXTRA = $(IOMMU_DEVICE) -trace amdvi_translation_result -D $(LISTEN_DIR)/iommu.trace
+run-listen-iommu: export NET_OPTIONS = ,disable-legacy=on,iommu_platform=on
 run-listen-iommu: run-listen
 	@grep -q "^IOMMU default deny devices=" $(LISTEN_DIR)/serial.log || \
 		{ echo "the default did not turn to deny"; exit 1; }
-	@grep -q "^\[virtio\] rx queue=0 buffers=" $(LISTEN_DIR)/serial.log || \
-		{ echo "the card did not come up behind the IOMMU"; exit 1; }
-	@echo "IOMMU network OK: the network works with the IOMMU on (the DMA of a legacy virtio device is not translated by QEMU)"
+	@grep -q "^\[virtio\] net modern .* platform=1 " $(LISTEN_DIR)/serial.log || \
+		{ echo "the card did not come up to use translated addresses"; exit 1; }
+	@grep -q "amdvi_translation_result devid: 00:02.0 " $(LISTEN_DIR)/iommu.trace || \
+		{ echo "the unit translated no access of the card"; exit 1; }
+	@echo "IOMMU network OK: a modern virtio card works and the unit translates its DMA"
 
 # A program that drives a PCI device through the kernel (issue 34, G5b), on the `edu` device of QEMU
 # at 00:05.0 (the identifier 0x28), with the IOMMU limiting it.

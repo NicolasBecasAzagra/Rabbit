@@ -24,7 +24,7 @@ hostport=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 
 
 qemu-system-x86_64 -M q35 -cpu Skylake-Client -m 512M \
     -kernel "$kernel" -initrd "$initramfs" -append "-- --listen-test --http_port=8080" \
-    -device virtio-net-pci,netdev=n0 \
+    -device "virtio-net-pci,netdev=n0${NET_OPTIONS:-}" \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$hostport-:8080" \
     -display none -monitor none -no-reboot \
     -serial "file:$log" \
