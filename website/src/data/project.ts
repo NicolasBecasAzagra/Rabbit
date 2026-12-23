@@ -434,7 +434,7 @@ export const milestones: Milestone[] = [
   {
     id: 'v0.12',
     name: 'One accelerator',
-    delivers: 'One integrated or discrete accelerator driven from the kernel, chosen after a written go or no-go. The decision is written (docs/ACCELERATOR.md): no driver until a machine with a device of the RDNA3 or RDNA4 family exists. The licence of the firmware is read. The groundwork that needs no device is built and tested in QEMU: the IOMMU with a domain per device, a Device capability in the policy, and the calls a program uses to drive a device with protected DMA, interrupts and regions mapped wherever the firmware puts them.',
+    delivers: 'One integrated or discrete accelerator driven from the kernel, chosen after a written go or no-go. The decision is written (docs/ACCELERATOR.md): no driver until a machine with a device of the RDNA3 or RDNA4 family exists. The licence of the firmware is read. The groundwork that needs no device is built and tested in QEMU: the IOMMU with a domain per device, a Device capability in the policy, and the calls a program uses to drive a device with protected DMA, mapped registers, MSI and MSI-X interrupts and regions mapped wherever the firmware puts them.',
     state: 'next',
     exit: 'A matrix product computed by the device equals the CPU path within a stated tolerance, and the report says which is faster.',
     verification: 'A boot test on the named machine and a dataset with the raw logs.',
