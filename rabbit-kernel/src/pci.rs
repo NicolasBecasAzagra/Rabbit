@@ -49,6 +49,19 @@ pub fn read_register(bus: u8, device: u8, function: u8, offset: u8) -> Result<u3
     }
 }
 
+/// Read one 32-bit register without taking all ones for an absent function.
+///
+/// The size of a base address register is read back after writing all ones to it, and the upper
+/// half of a 64-bit one legitimately answers all ones when the region is smaller than 4 GiB. The
+/// caller has already proved the function is there.
+pub fn read_register_raw(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    outl(
+        CONFIG_ADDRESS,
+        pci::config_address(bus, device, function, offset),
+    );
+    inl(CONFIG_DATA)
+}
+
 /// Write one 32-bit register of the configuration space of a function.
 ///
 /// The caller has already proved the function answers: the enumeration reads

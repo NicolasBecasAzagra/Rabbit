@@ -301,6 +301,13 @@ unsafe extern "C" fn _start(
     }
     kprintln!("MEM OK");
     kprintln!("HEAP OK {}", memory::SELF_TEST_BLOCKS);
+    // The tables that let a device region above 512 GiB be mapped later: they must exist before the
+    // first address space copies the top level table.
+    if memory::reserve_mmio_tables() {
+        kprintln!("[mm] device windows: up to {} GiB", memory::MMIO_SPAN >> 30);
+    } else {
+        kprintln!("[mm] device windows: no memory for the tables, nothing above 512 GiB");
+    }
 
     // Parse the program and build its address space and stack now, so a bad
     // image stops the boot before the threads start. An initramfs handed over

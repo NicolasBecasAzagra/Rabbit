@@ -659,6 +659,19 @@ jobs:
           make run-nvme NVME_GPT=1 | tee nvme-gpt.log
           grep -qE "^\[disk\] partition rabbit-models: byte 1048576," nvme-gpt.log
 
+      - name: Map the regions of a device wherever the firmware put them
+        run: |
+          # A device with a 64-bit region (virtio, modern mode). Booted by SeaBIOS the region is
+          # below 4 GiB; booted by OVMF it is in the window the firmware keeps above the RAM,
+          # which can be above the 32 GiB of the direct map. The kernel maps both ends of every
+          # region and the program reads them (issue 34: a graphics card has its registers
+          # and its memory there).
+          make run-device-memory | tee device-memory.log
+          grep -qF "DEVICE MEMORY OK" device-memory.log
+          make run-uefi-device-memory | tee uefi-device-memory.log
+          grep -qF "DEVICE MEMORY OK" uefi-device-memory.log
+          grep -qE "DEVICE open id=00:06.0 bar4 base=0x[1-9a-f][0-9a-f]{8,} " uefi-device-memory.log
+
       - name: Read a file from an NVMe disk through UEFI
         run: |
           # The firmware enumerates the controller and gives its registers an

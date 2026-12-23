@@ -27,9 +27,10 @@
 //!
 //! ## Not done
 //!
-//! - Regions larger than 64 MiB, or that need an address above the 4 GiB the placement window
-//!   covers, when the firmware did not place them. A graphics card places its large regions
-//!   through the firmware, and the mapping of the kernel stops at what the direct map covers.
+//! - Regions larger than 16 GiB, or placed by the firmware above 512 GiB (the part of the address
+//!   space the direct map reaches), and regions that the kernel itself would have to place above
+//!   4 GiB: it places only what fits below, and a graphics card relies on the firmware for the
+//!   rest. The firmware also sets the windows of the bridges, which the kernel does not touch.
 //! - Interrupts other than a message interrupt with one vector (no MSI-X, no legacy line), a wait
 //!   that blocks (the program polls the count), and any width but 32 bits.
 //! - More than [`MAX_OPEN`] devices open at once, shared across the programs.
@@ -39,11 +40,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::vectors::DEVICE_VECTOR_BASE;
 
-use rabbit_mm::{phys_to_virt, DIRECT_MAP_SPAN, FRAME_SIZE};
+use rabbit_mm::{phys_to_virt, FRAME_SIZE};
 
 use crate::iommu;
-use crate::memory;
-use crate::pci::{read_register, write_register};
+use crate::memory::{self, MMIO_SPAN};
+use crate::pci::{read_register, read_register_raw, write_register};
 use crate::sync::IrqSpinLock;
 
 use super::errno::{EACCES, EBADF, EFAULT, EINVAL, ENODEV, ENOMEM, ENOSPC};
@@ -92,7 +93,7 @@ const WINDOW_END: u64 = 0xfe00_0000;
 static WINDOW_NEXT: AtomicU64 = AtomicU64::new(WINDOW_START);
 
 /// Largest region the kernel maps for a program, and the size of one mapping window.
-const MAX_REGION: u64 = 64 << 20;
+const MAX_REGION: u64 = 16 << 30;
 const WINDOW: u64 = 2 << 20;
 
 /// One decoded region.
@@ -172,11 +173,11 @@ fn decode(bus: u8, device: u8, function: u8, index: usize) -> Option<(Region, us
     };
     // Size: all ones in, read back, restore. The decode is off while this happens.
     write_register(bus, device, function, offset, u32::MAX);
-    let low_back = read_register(bus, device, function, offset).ok()?;
+    let low_back = read_register_raw(bus, device, function, offset);
     write_register(bus, device, function, offset, low);
     let size = if wide {
         write_register(bus, device, function, offset + 4, u32::MAX);
-        let high_back = read_register(bus, device, function, offset + 4).ok()?;
+        let high_back = read_register_raw(bus, device, function, offset + 4);
         write_register(bus, device, function, offset + 4, high);
         let mask = (u64::from(high_back) << 32) | u64::from(low_back & !BAR_FLAGS);
         if mask == 0 {
@@ -280,13 +281,23 @@ fn open(id: u64) -> i64 {
             }
         }
         let mut window = region.base & !(WINDOW - 1);
-        let mut mapped = region.base < DIRECT_MAP_SPAN;
+        let mut mapped = region.base + region.size <= MMIO_SPAN;
         while mapped && window < region.base + region.size {
             mapped = memory::map_mmio_uncached(window);
             window += WINDOW;
         }
         if mapped {
             regions[index] = Some(region);
+        } else {
+            crate::kprintln!(
+                "DEVICE open id={:02x}:{:02x}.{} bar{} base=0x{:x} size=0x{:x} cannot be mapped (above 512 GiB or no memory for a table)",
+                bus,
+                device,
+                function,
+                index,
+                region.base,
+                region.size
+            );
         }
         index += width;
     }

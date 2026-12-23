@@ -136,7 +136,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
+.PHONY: all build uefi run run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -912,6 +912,36 @@ run-listen-iommu: run-listen
 DEVICE_ID ?= 0x28
 
 DEVICE_DIR := $(TARGET_DIR)/device
+
+# The same call on a device whose region sits above the 32 GiB of the direct map. QEMU is given room
+# for memory that is not there (maxmem), so the firmware places the 64-bit regions above it.
+# The same through UEFI: OVMF places the 64-bit regions of a device in a window of its own, which
+# can be above the 32 GiB of the direct map.
+UEFI_DEVICE_DIR := $(TARGET_DIR)/device-uefi
+
+run-uefi-device-memory: build
+	@rm -rf $(UEFI_DEVICE_DIR) && mkdir -p $(UEFI_DEVICE_DIR)
+	@TMPDIR=$(UEFI_DEVICE_DIR) sh bench/mkinitramfs.sh $(UEFI_DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(MAKE) --no-print-directory -o musl-std run-uefi UEFI_INITRAMFS=$(UEFI_DEVICE_DIR)/initramfs.cpio \
+		UEFI_CMDLINE='-- --device-memory-test 0x30' UEFI_MEM=1G \
+		UEFI_QEMU_EXTRA='-device virtio-rng-pci,disable-legacy=on,addr=6 $(IOMMU_DEVICE)' \
+		> $(UEFI_DEVICE_DIR)/out.log; status=$$?; \
+	cat $(UEFI_DEVICE_DIR)/out.log; \
+	grep -q "^DEVICE MEMORY OK" $(UEFI_DEVICE_DIR)/out.log || { echo "the memory test did not finish"; exit 1; }; \
+	echo "device memory OK through UEFI"
+
+run-device-memory: build
+	@mkdir -p $(DEVICE_DIR)
+	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M,slots=2,maxmem=40G -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
+		-append "-- --device-memory-test 0x30" \
+		-device virtio-rng-pci,disable-legacy=on,addr=6 $(IOMMU_DEVICE) \
+		-display none -monitor none -no-reboot \
+		-serial file:$(DEVICE_DIR)/memory.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(DEVICE_DIR)/memory.log; \
+	grep -q "^DEVICE MEMORY OK" $(DEVICE_DIR)/memory.log || { echo "the memory test did not finish"; exit 1; }; \
+	echo "device memory OK: a region of a device was read at both ends (QEMU exit status $$status)"
 
 run-device: build
 	@mkdir -p $(DEVICE_DIR)
