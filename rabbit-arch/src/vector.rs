@@ -38,6 +38,8 @@ const ECX_AVX: u32 = 1 << 28;
 /// masked, round to nearest.
 const FCW_DEFAULT: u16 = 0x037F;
 const MXCSR_DEFAULT: u32 = 0x1F80;
+/// Bits of `MXCSR` that are reserved on every processor: loading one faults.
+const MXCSR_RESERVED: u32 = 0xFFFF_0000;
 
 /// How the state is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +114,25 @@ impl Area {
         bytes[26] = mxcsr[2];
         bytes[27] = mxcsr[3];
         Area(bytes)
+    }
+
+    /// Whether [`restore`] can load the area without faulting, for a processor in `mode` with
+    /// `xcr0`. An area that came back from a program has to be asked: the fault of a reserved
+    /// value would be taken by the kernel.
+    pub fn is_restorable(&self, mode: Mode, xcr0: u64) -> bool {
+        let word = |at: usize| {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&self.0[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        // `MXCSR` is at byte 24 of the legacy area.
+        if (word(24) as u32) & MXCSR_RESERVED != 0 {
+            return false;
+        }
+        // The header of the `XSAVE` format: the components present, which have to be enabled,
+        // then `XCOMP_BV` and reserved bytes, all zero in the standard format.
+        mode == Mode::Fxsave
+            || (word(512) & !xcr0 == 0 && self.0[520..576].iter().all(|byte| *byte == 0))
     }
 
     /// The bytes of the area, to fill from a copy that was saved elsewhere.
@@ -243,8 +264,9 @@ mod imp {
     ///
     /// # Safety
     ///
-    /// `area` must hold a state written by [`save`] or [`Area::clean`], and the
-    /// mode must have been enabled on this processor.
+    /// `area` must hold a state written by [`save`] or [`Area::clean`], or one
+    /// that [`Area::is_restorable`] accepted, and the mode must have been enabled
+    /// on this processor.
     pub unsafe fn restore(area: *const Area) {
         let mask = super::xcr0();
         if super::mode() == Mode::Xsave {
@@ -364,6 +386,29 @@ mod tests {
         );
         // The XSAVE header is zero: nothing is marked as modified.
         assert!(bytes[512..576].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn only_what_the_processor_accepts_is_restorable() {
+        let clean = Area::clean();
+        assert!(clean.is_restorable(Mode::Xsave, WITH_AVX));
+        assert!(clean.is_restorable(Mode::Fxsave, 0));
+        let with = |at: usize, value: u8| {
+            let mut area = Area::clean();
+            area.bytes_mut()[at] = value;
+            area
+        };
+        // A reserved bit of MXCSR, in either mode.
+        assert!(!with(26, 1).is_restorable(Mode::Xsave, WITH_AVX));
+        assert!(!with(27, 0x80).is_restorable(Mode::Fxsave, 0));
+        // A component that is not enabled, XCOMP_BV, a reserved byte of the header.
+        assert!(with(512, 0b111).is_restorable(Mode::Xsave, WITH_AVX));
+        assert!(!with(512, 0b100).is_restorable(Mode::Xsave, LEGACY));
+        assert!(!with(519, 0x80).is_restorable(Mode::Xsave, WITH_AVX));
+        assert!(!with(520, 1).is_restorable(Mode::Xsave, WITH_AVX));
+        assert!(!with(575, 1).is_restorable(Mode::Xsave, WITH_AVX));
+        // FXRSTOR reads nothing there.
+        assert!(with(520, 1).is_restorable(Mode::Fxsave, 0));
     }
 
     #[test]

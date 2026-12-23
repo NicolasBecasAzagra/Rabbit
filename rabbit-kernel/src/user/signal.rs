@@ -585,8 +585,14 @@ pub fn sigreturn(user_rsp: u64) -> i64 {
     if area_at != 0 && area_at % 64 == 0 {
         let mut area = vector::Area::clean();
         if super::syscall::copy_in(area_at, area.bytes_mut()) {
-            // SAFETY: the area is a saved state of the program, written by
-            // `deliver`; the vector registers are the program's.
+            // The handler may have written anything there, and a reserved value
+            // would fault the restore in the kernel. Linux ends the program.
+            if !area.is_restorable(vector::mode(), vector::xcr0()) {
+                super::process::end_with(SIGSEGV);
+                return super::errno::EFAULT;
+            }
+            // SAFETY: the processor accepts the area, checked above, and the
+            // vector registers are the program's.
             unsafe { vector::restore(&area) };
         }
     }
