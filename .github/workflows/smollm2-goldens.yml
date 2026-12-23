@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: SmolLM2 goldens
+
+# The real SmolLM2-135M files of bench/gguf, rebuilt and compared (issue 41). It
+# builds llama.cpp at the commit of provenance.json, downloads the checkpoint at
+# the recorded revision, converts and quantizes it, and runs Rabbit on the three
+# files against the committed goldens. It runs once a week, on demand, and when
+# the workflow itself changes, never on every pull request.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/smollm2-goldens.yml
+
+permissions:
+  contents: read
+
+jobs:
+  goldens:
+    name: compare the real checkpoint with llama.cpp
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src
+
+      - name: Download the checkpoint of provenance.json
+        run: |
+          provenance=bench/gguf/provenance.json
+          repository="$(jq -er .source_model.repository "$provenance")"
+          revision="$(jq -er .source_model.revision "$provenance")"
+          # The name of the directory goes into the metadata of the GGUF file.
+          dir="$RUNNER_TEMP/SmolLM2-135M"
+          mkdir -p "$dir"
+          jq -r '.source_model.sha256 | to_entries[] | "\(.value)  \(.key)"' \
+            "$provenance" > "$RUNNER_TEMP/model.sha256"
+          while read -r _ file; do
+            curl --fail --location --retry 3 -o "$dir/$file" \
+              "https://huggingface.co/$repository/resolve/$revision/$file"
+          done < "$RUNNER_TEMP/model.sha256"
+          (cd "$dir" && sha256sum -c "$RUNNER_TEMP/model.sha256")
+
+      - name: Build llama.cpp at the pinned commit
+        run: |
+          commit="$(jq -er .llama_cpp.commit bench/gguf/provenance.json)"
+          src="$RUNNER_TEMP/llama.cpp"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 \
+            https://github.com/ggml-org/llama.cpp "$commit"
+          git -C "$src" checkout -q FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+          # The options of `llama_cpp.cmake` in provenance.json.
+          cmake -S "$src" -B "$src/build" -DGGML_NATIVE=OFF -DGGML_CUDA=OFF \
+            -DGGML_BLAS=OFF -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$src/build" -j "$(nproc)" --target llama llama-quantize
+          g++ -O2 -std=c++17 -Wno-deprecated-declarations \
+            -I"$src/include" -I"$src/ggml/include" \
+            bench/gguf/llama_golden.cpp -o "$RUNNER_TEMP/llama_golden" \
+            -L"$src/build/bin" -lllama -lggml -lggml-base -lggml-cpu
+
+      - name: Convert and quantize
+        run: |
+          src="$RUNNER_TEMP/llama.cpp"
+          out="$RUNNER_TEMP/gguf"
+          mkdir -p "$out"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          # The versions that the pinned commit of llama.cpp asks for.
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet \
+            -r "$src/requirements/requirements-convert_hf_to_gguf.txt"
+          "$RUNNER_TEMP/venv/bin/pip" list 2>/dev/null \
+            | grep -Ei '^(torch|transformers|numpy|gguf) ' | tee "$out/python.txt"
+          "$RUNNER_TEMP/venv/bin/python" "$src/convert_hf_to_gguf.py" \
+            "$RUNNER_TEMP/SmolLM2-135M" --outtype f16 \
+            --outfile "$out/smollm2-135m-f16.gguf"
+          export LD_LIBRARY_PATH="$src/build/bin"
+          for type in Q8_0 Q4_K_M; do
+            "$LD_LIBRARY_PATH/llama-quantize" "$out/smollm2-135m-f16.gguf" \
+              "$out/smollm2-135m-$type.gguf" "$type"
+          done
+
+      - name: Check the files against the recorded hashes
+        run: |
+          out="$RUNNER_TEMP/gguf"
+          for file in smollm2-135m-f16.gguf smollm2-135m-Q8_0.gguf \
+            smollm2-135m-Q4_K_M.gguf; do
+            expected="$(jq -er --arg file "$file" \
+              '.sha256_of_gguf_files[$file]' bench/gguf/provenance.json)"
+            actual="$(sha256sum "$out/$file" | cut -d' ' -f1)"
+            # A different file is reported and not fatal by itself: the header
+            # holds metadata. The tensors are checked by the next step.
+            if [ "$actual" = "$expected" ]; then
+              echo "SAME      $file $actual"
+            else
+              echo "DIFFERENT $file $actual, recorded $expected"
+            fi
+          done | tee "$out/hashes.txt"
+
+      - name: Verify the quantized tensors and compare the tokens
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/gguf"
+          golden() {
+            cargo run --quiet --release --manifest-path rabbit-infer/Cargo.toml \
+              --target "$(rustc -vV | sed -n 's/^host: //p')" \
+              --target-dir "$RUNNER_TEMP/target" --bin rabbit-infer-golden -- "$@"
+          }
+          # Every file is run before the step fails, so one failure does not
+          # hide the others.
+          status=0
+          for type in Q8_0 Q4_K_M; do
+            golden --verify-tensors "$out/smollm2-135m-$type.gguf" \
+              "bench/gguf/smollm2/ref/tensors-smollm2-135m-$type.gguf.json" \
+              | tee -a "$out/verify.txt" || status=1
+          done
+          for type in f16 Q8_0 Q4_K_M; do
+            echo "== $type" | tee -a "$out/golden.txt"
+            golden "$out/smollm2-135m-$type.gguf" 32 \
+              bench/gguf/smollm2/prompts.txt \
+              "bench/gguf/smollm2/golden-$type.json" \
+              2>&1 > "$out/run-$type.json" | tee -a "$out/golden.txt" || status=1
+          done
+          exit "$status"
+
+      - name: Summary
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/gguf"
+          {
+            echo '## SmolLM2-135M against llama.cpp'
+            echo '```'
+            lscpu | grep -E '^(Model name|Architecture)'
+            cat "$out/python.txt" "$out/hashes.txt" "$out/verify.txt" 2>/dev/null || true
+            grep 'GOLDEN ' "$out/golden.txt" 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
