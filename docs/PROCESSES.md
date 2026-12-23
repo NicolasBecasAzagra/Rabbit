@@ -183,6 +183,18 @@ stack from a `ucontext` the handler changed.
 The older notes below say that a fault ends the program and is not turned into a signal: that
 was true until this change.
 
+## Descriptors and pipes (2026-12-23)
+
+Each process has its own table of descriptors, as in Linux: a new process gets a copy, `dup`
+and the copy share the offset, `close-on-exec` works, and a pipe holds 64 KiB, blocks, ends
+with zero when nobody writes and with `EPIPE` and `SIGPIPE` when nobody reads. A `write` of up
+to 4096 bytes to a pipe is never split. The console and a socket still answer at once: the
+console reads as at its end and a socket with nothing gives `EAGAIN` whatever its flags. `poll`
+reports data and room but not `POLLHUP`.
+
+Where the text above says that a child shares the table of descriptors with its parent: it did,
+until this change.
+
 ## Next
 
 P5, `fork` proper, only if the software of the agent asks for it: the cost of copying an

@@ -25,6 +25,7 @@ void say(const char *format, ...)
 int main(void)
 {
 	faults();
+	files();
 	say("done\n");
 	return 0;
 }
