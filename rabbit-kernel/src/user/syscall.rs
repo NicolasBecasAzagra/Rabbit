@@ -525,7 +525,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_RT_SIGACTION => sys_rt_sigaction(argument1, argument2, argument3),
         SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(argument1, argument2, argument3),
         SYS_RT_SIGRETURN => super::signal::sigreturn(user_stack()),
-        SYS_SIGALTSTACK => sys_sigaltstack(argument2),
+        SYS_SIGALTSTACK => super::signal::sigaltstack(argument1, argument2, user_stack()),
         SYS_SET_TID_ADDRESS => current_tid(),
         SYS_SET_ROBUST_LIST => 0,
         // Nothing keeps a restartable sequence area up to date, and glibc
@@ -1566,21 +1566,6 @@ fn sys_rt_sigprocmask(how: u64, set: u64, old_mask: u64) -> i64 {
     0
 }
 
-/// `sigaltstack`: report a disabled alternate stack, accept any new one.
-fn sys_sigaltstack(old_stack: u64) -> i64 {
-    if old_stack == 0 {
-        return 0;
-    }
-    // `stack_t`: ss_sp, ss_flags, ss_size. `SS_DISABLE` is 2.
-    let mut block = [0u8; 24];
-    block[8..12].copy_from_slice(&2u32.to_le_bytes());
-    if write_user_bytes(old_stack, &block) {
-        0
-    } else {
-        EFAULT
-    }
-}
-
 /// `uname`: fill the six fixed size fields with the kernel identity.
 fn sys_uname(address: u64) -> i64 {
     let fields = ["Linux", "rabbit", "6.1.0-rabbit", "M4b", "x86_64", "(none)"];
@@ -1976,6 +1961,9 @@ fn sys_execve(path: u64, argv: u64) -> i64 {
             load_fs_base(0);
             super::process::release_parent();
             super::signal::reset_on_exec(super::process::current_slot());
+            if let Some(id) = crate::sched::current_id() {
+                crate::thread::set_altstack(id, (0, 0));
+            }
             let before = super::process::set_owned_space(new as *const _ as usize);
             if before != 0 {
                 // SAFETY: made by an earlier `execve` of this process, which

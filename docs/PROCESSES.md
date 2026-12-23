@@ -147,7 +147,7 @@ Decisions the code shows, so they are not made twice:
 
 ## Not done in the signals
 
-No alternate signal stack (`sigaltstack` still only reports none), no queue of real time
+No queue of real time
 signals (a signal is pending or it is not), no `siginfo` beyond the number, the code (`SI_USER`) and the pid of the sender, a system call
 that a handler interrupts fails with `EINTR` and is not restarted, and a fault (a bad
 address, a division by zero) still ends the program and is not turned into `SIGSEGV` or
@@ -175,6 +175,10 @@ report, as before. A handler at an address outside the user half ends the progra
 reaching `iretq`, which on a real processor faults in ring 0 (QEMU with its own emulation
 delivers it in ring 3, so this was not reproduced). `tkill`, which `raise` of musl uses, was
 missing and is there.
+
+`sigaltstack` and `SA_ONSTACK` work, for a thread each: a program recovers from the overflow
+of its stack. `SS_AUTODISARM` is refused, and `rt_sigreturn` does not restore the alternate
+stack from a `ucontext` the handler changed.
 
 The older notes below say that a fault ends the program and is not turned into a signal: that
 was true until this change.

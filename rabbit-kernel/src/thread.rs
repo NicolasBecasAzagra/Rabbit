@@ -154,6 +154,9 @@ pub struct Thread {
     process: usize,
     /// The signals the thread blocks, a bit for each.
     sigmask: u64,
+    /// Alternate signal stack: its lowest address and its size, zero when
+    /// there is none.
+    altstack: (u64, u64),
     /// User address the kernel clears and wakes when the thread exits.
     clear_child_tid: u64,
     /// User stack pointer saved by the system call stub when the thread last
@@ -228,6 +231,7 @@ pub(crate) fn install_boot() {
         space: 0,
         process: 0,
         sigmask: 0,
+        altstack: (0, 0),
         clear_child_tid: 0,
         user_stack: 0,
         cpu: 0,
@@ -263,6 +267,7 @@ pub(crate) fn install_idle(id: usize, name: &'static str, stack_top: u64) {
         space: 0,
         process: 0,
         sigmask: 0,
+        altstack: (0, 0),
         clear_child_tid: 0,
         user_stack: 0,
         cpu: id,
@@ -368,6 +373,7 @@ fn spawn_thread(
         space: crate::user::space::current_address(),
         process: crate::user::process::current_slot(),
         sigmask: inherited_mask,
+        altstack: (0, 0),
         clear_child_tid,
         user_stack: 0,
         cpu: 0,
@@ -506,6 +512,27 @@ pub(crate) fn set_process(id: usize, slot: usize) {
     let slots = unsafe { table() };
     if let Some(Some(thread)) = slots.get_mut(id) {
         thread.process = slot;
+    }
+}
+
+/// The alternate signal stack of a thread: lowest address and size.
+pub(crate) fn altstack(id: usize) -> (u64, u64) {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    slots
+        .get(id)
+        .and_then(Option::as_ref)
+        .map_or((0, 0), |thread| thread.altstack)
+}
+
+/// Set the alternate signal stack of a thread.
+pub(crate) fn set_altstack(id: usize, altstack: (u64, u64)) {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    if let Some(thread) = slots.get_mut(id).and_then(Option::as_mut) {
+        thread.altstack = altstack;
     }
 }
 
