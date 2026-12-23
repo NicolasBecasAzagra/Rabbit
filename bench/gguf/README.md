@@ -23,27 +23,25 @@ versions, commands and the SHA-256 of every file are in
 The files of the real model (145 and 105 MB) are not committed. Their SHA-256 is
 in `provenance.json`, and `ref/tensors-*.json` has the hash of every tensor.
 
-**What cannot be reproduced from the tree.** Every statement below about the real
-SmolLM2 files (the 211 tensors verified, the noise table, the equal and near tie
-counts) comes from one run, on one Mac (arm64) for Rabbit and one x86 host for the
-oracle (`provenance.json`), and cannot be checked from a clone: the GGUF files are
-not in it, and CI does not run them. Only the synthetic files and the golden JSON
-files are committed, and the unit tests of `rabbit-infer` run on them. Whoever
-wants to reproduce the real numbers has to build llama.cpp at the commit of
-`provenance.json`, download `HuggingFaceTB/SmolLM2-135M` at the revision of that
-file (and check its hashes), convert and quantize it with the commands of
-[Rebuilding it](#rebuilding-it), and then run on the files that result:
+**What the tree alone does not show, and what a workflow rebuilds.** The GGUF files of
+the real model are not committed, so a clone cannot check them by itself. The
+[SmolLM2 goldens](../../.github/workflows/smollm2-goldens.yml) workflow builds
+llama.cpp at the commit of `provenance.json`, downloads `HuggingFaceTB/SmolLM2-135M`
+at the revision of that file (checking its hashes), converts and quantizes it, verifies
+the quantized tensors against `ref/` and compares Rabbit with the committed goldens. It
+runs once a week and on demand. In its first run
+([51370017012](https://github.com/NicolasBecasAzagra/Rabbit/actions/runs/51370017012)):
 
-```sh
-rabbit-infer-golden --verify-tensors smollm2-135m-Q8_0.gguf ref/tensors-smollm2-135m-Q8_0.gguf.json
-rabbit-infer-golden smollm2-135m-Q8_0.gguf 32 smollm2/prompts.txt smollm2/golden-Q8_0.json > run-Q8_0.json
-rabbit-infer-golden --compare run-Q8_0.json smollm2/golden-Q8_0.json
-```
+- all 211 quantized tensors of `Q8_0` and of `Q4_K_M` had the recorded raw and float32
+  hashes;
+- against the goldens: `F16` 8 equal, `Q8_0` 7 equal and 1 near tie, `Q4_K_M` 4 equal
+  and 4 near ties, no failure;
+- **the SHA-256 of the three whole files differed from the recorded ones.** Since the
+  quantized tensors are the same bytes, the difference is elsewhere in the files
+  (the header's metadata is the likely place). That was not verified: the files of the
+  first run were not kept, so their headers cannot be compared.
 
-(`dump_reference.py` writes the `ref/` of the files that were converted by the
-person who runs it, and the hashes only match if the file is the same: compare
-them with `provenance.json` first. The last command needs no model: it reads the
-`weights` and `mode` fields of the run document.)
+The noise table and the emulated comparison below still come from one run on one Mac.
 
 ## The tensor types of the files
 
