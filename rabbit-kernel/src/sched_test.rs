@@ -343,10 +343,39 @@ fn vector_rounds(pattern: u64) {
         !pattern ^ 1,
     ];
     let avx = rabbit_arch::vector::xcr0() & 0b100 != 0;
+    // `zmm16` and `k1` are state that only AVX-512 has.
+    let avx512 = rabbit_arch::vector::xcr0() & 0b1110_0000 == 0b1110_0000;
+    let huge = [
+        pattern,
+        !pattern,
+        pattern.rotate_left(8),
+        pattern.rotate_left(16),
+        pattern.rotate_left(24),
+        pattern.rotate_left(32),
+        pattern.rotate_left(40),
+        pattern.rotate_left(48),
+    ];
+    let mask = pattern as u16;
     for _ in 0..VECTOR_ROUNDS {
         let mut back0 = [0u64; 2];
         let mut back15 = [0u64; 2];
         let mut back_wide = [0u64; 4];
+        let mut back_huge = [0u64; 8];
+        let mut back_mask = 0u32;
+        if avx512 {
+            // SAFETY: reads 64 bytes of `huge`. AVX-512 is enabled, as `xcr0`
+            // says; the kernel never uses these registers, and the target has no
+            // AVX-512, which is why they are not named as clobbers.
+            unsafe {
+                core::arch::asm!(
+                    "vmovdqu64 zmm16, [{huge}]",
+                    "kmovw k1, {mask:e}",
+                    huge = in(reg) huge.as_ptr(),
+                    mask = in(reg) u32::from(mask),
+                    options(nostack, readonly),
+                );
+            }
+        }
         if avx {
             // SAFETY: reads 32 bytes of `wide`. AVX is enabled, as `xcr0`
             // says; the kernel never uses `ymm1`, and the target has no AVX,
@@ -394,8 +423,21 @@ fn vector_rounds(pattern: u64) {
                 );
             }
         }
+        if avx512 {
+            // SAFETY: writes 64 bytes into `back_huge`; AVX-512 is enabled.
+            unsafe {
+                core::arch::asm!(
+                    "vmovdqu64 [{out}], zmm16",
+                    "kmovw {mask:e}, k1",
+                    out = in(reg) back_huge.as_mut_ptr(),
+                    mask = out(reg) back_mask,
+                    options(nostack),
+                );
+            }
+        }
         let wide_ok = !avx || back_wide == wide;
-        if back0 != lanes || back15 != lanes || !wide_ok {
+        let huge_ok = !avx512 || (back_huge == huge && back_mask == u32::from(mask));
+        if back0 != lanes || back15 != lanes || !wide_ok || !huge_ok {
             VECTOR_CORRUPTED.fetch_add(1, Ordering::AcqRel);
         }
     }

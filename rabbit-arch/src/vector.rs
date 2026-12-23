@@ -12,15 +12,16 @@
 //!
 //! AVX is enabled when the processor offers it: a program that detects AVX2 at
 //! run time, as the standard library does, only sees it when `CR4.OSXSAVE` is
-//! set and `XCR0` names the AVX state. AVX-512 is not enabled.
+//! set and `XCR0` names the AVX state. AVX-512 is enabled too when the
+//! processor has it and reports all three of its components (issue 39).
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// Bytes reserved for the saved state of one thread.
 ///
-/// The standard format with x87, SSE and AVX needs 832 bytes, see
-/// [`required_size`]. The rest is room that a wider state does not use yet.
-pub const AREA_SIZE: usize = 1024;
+/// The standard format with everything this module enables needs 2688 bytes, see
+/// [`required_size`].
+pub const AREA_SIZE: usize = 2688;
 
 /// Alignment `XSAVE` requires of its area.
 pub const AREA_ALIGN: usize = 64;
@@ -29,10 +30,15 @@ pub const AREA_ALIGN: usize = 64;
 const XCR0_X87: u64 = 1 << 0;
 const XCR0_SSE: u64 = 1 << 1;
 const XCR0_AVX: u64 = 1 << 2;
+/// The mask registers, the upper halves of the first sixteen `zmm` registers and
+/// the other sixteen. The processor takes all three or none.
+const XCR0_AVX512: u64 = 0b111 << 5;
 
 /// `CPUID.1:ECX` bits.
 const ECX_XSAVE: u32 = 1 << 26;
 const ECX_AVX: u32 = 1 << 28;
+/// `CPUID.7.0:EBX`: AVX-512 foundation.
+const EBX_AVX512F: u32 = 1 << 16;
 
 /// Power on value of the x87 control word, and of `MXCSR`: every exception
 /// masked, round to nearest.
@@ -61,20 +67,25 @@ pub struct Plan {
 /// Bytes the standard `XSAVE` format uses for the components of `xcr0`.
 ///
 /// The legacy area is 512 bytes and the header 64. The AVX component, the upper
-/// halves of the sixteen `ymm` registers, is 256 bytes at offset 576.
+/// halves of the sixteen `ymm` registers, is 256 bytes at offset 576. The three
+/// components of AVX-512 end at byte 2688, after `Hi16_ZMM` (1024 bytes at 1664);
+/// the boot checks that against what the processor reports.
 pub const fn required_size(xcr0: u64) -> usize {
-    if xcr0 & XCR0_AVX != 0 {
+    if xcr0 & XCR0_AVX512 != 0 {
+        1664 + 1024
+    } else if xcr0 & XCR0_AVX != 0 {
         576 + 256
     } else {
         576
     }
 }
 
-const _: () = assert!(required_size(XCR0_X87 | XCR0_SSE | XCR0_AVX) <= AREA_SIZE);
+const _: () = assert!(required_size(u64::MAX) <= AREA_SIZE);
 
-/// Decide what to enable from `CPUID.1:ECX` and from the components the
-/// processor can put in `XCR0` (`CPUID.0xD.0:EDX:EAX`, zero without `XSAVE`).
-pub const fn plan(leaf1_ecx: u32, supported_xcr0: u64) -> Plan {
+/// Decide what to enable from `CPUID.1:ECX`, `CPUID.7.0:EBX` and from the
+/// components the processor can put in `XCR0` (`CPUID.0xD.0:EDX:EAX`, zero
+/// without `XSAVE`).
+pub const fn plan(leaf1_ecx: u32, leaf7_ebx: u32, supported_xcr0: u64) -> Plan {
     let legacy = XCR0_X87 | XCR0_SSE;
     if leaf1_ecx & ECX_XSAVE == 0 || supported_xcr0 & legacy != legacy {
         return Plan {
@@ -85,6 +96,9 @@ pub const fn plan(leaf1_ecx: u32, supported_xcr0: u64) -> Plan {
     let mut xcr0 = legacy;
     if leaf1_ecx & ECX_AVX != 0 && supported_xcr0 & XCR0_AVX != 0 {
         xcr0 |= XCR0_AVX;
+        if leaf7_ebx & EBX_AVX512F != 0 && supported_xcr0 & XCR0_AVX512 == XCR0_AVX512 {
+            xcr0 |= XCR0_AVX512;
+        }
     }
     Plan {
         mode: Mode::Xsave,
@@ -161,6 +175,12 @@ pub fn mode() -> Mode {
     }
 }
 
+/// Bytes of an [`Area`] that [`save`] writes and [`restore`] reads with what is
+/// enabled: what a signal frame has to carry.
+pub fn saved_len() -> usize {
+    required_size(xcr0())
+}
+
 /// The value `XCR0` holds on every processor.
 pub fn xcr0() -> u64 {
     XCR0.load(Ordering::Acquire)
@@ -214,9 +234,19 @@ mod imp {
         } else {
             0
         };
-        let chosen = plan(leaf1.ecx, supported);
+        let leaf7 = if cpu::cpuid(0).eax >= 7 {
+            cpu::cpuid_subleaf(7, 0).ebx
+        } else {
+            0
+        };
+        let mut chosen = plan(leaf1.ecx, leaf7, supported);
         if chosen.mode == Mode::Xsave {
             enable_xsave(chosen.xcr0);
+            // With `XCR0` written, the processor says how large the area has to be.
+            if cpu::cpuid_subleaf(0xD, 0).ebx as usize > super::AREA_SIZE {
+                chosen.xcr0 &= !super::XCR0_AVX512;
+                enable_xsave(chosen.xcr0);
+            }
             MODE.store(1, Ordering::Release);
         } else {
             MODE.store(0, Ordering::Release);
@@ -330,49 +360,58 @@ mod tests {
 
     #[test]
     fn a_processor_without_xsave_uses_fxsave_and_no_avx() {
-        let chosen = plan(ECX_AVX, 0);
+        let chosen = plan(ECX_AVX, 0, 0);
         assert_eq!(chosen.mode, Mode::Fxsave);
         assert_eq!(chosen.xcr0, 0);
     }
 
     #[test]
     fn xsave_with_avx_enables_x87_sse_and_avx() {
-        let chosen = plan(ECX_XSAVE | ECX_AVX, WITH_AVX);
+        let chosen = plan(ECX_XSAVE | ECX_AVX, 0, WITH_AVX);
         assert_eq!(chosen.mode, Mode::Xsave);
         assert_eq!(chosen.xcr0, WITH_AVX);
     }
 
     #[test]
     fn xsave_without_avx_stays_with_the_legacy_components() {
-        let chosen = plan(ECX_XSAVE, LEGACY);
+        let chosen = plan(ECX_XSAVE, 0, LEGACY);
         assert_eq!(chosen.mode, Mode::Xsave);
         assert_eq!(chosen.xcr0, LEGACY);
     }
 
     #[test]
     fn the_avx_bit_is_not_enough_without_the_avx_state_component() {
-        let chosen = plan(ECX_XSAVE | ECX_AVX, LEGACY);
+        let chosen = plan(ECX_XSAVE | ECX_AVX, 0, LEGACY);
         assert_eq!(chosen.xcr0, LEGACY);
     }
 
     #[test]
-    fn avx512_components_are_never_enabled() {
-        let everything = u64::MAX;
-        let chosen = plan(ECX_XSAVE | ECX_AVX, everything);
-        assert_eq!(chosen.xcr0, WITH_AVX);
+    fn avx512_is_enabled_whole_or_not_at_all() {
+        let flags = ECX_XSAVE | ECX_AVX;
+        let chosen = plan(flags, EBX_AVX512F, u64::MAX);
+        assert_eq!(chosen.xcr0, WITH_AVX | XCR0_AVX512);
+        // Without the instructions, or with one component missing, nothing of it.
+        assert_eq!(plan(flags, 0, u64::MAX).xcr0, WITH_AVX);
+        assert_eq!(
+            plan(flags, EBX_AVX512F, WITH_AVX | 0b011 << 5).xcr0,
+            WITH_AVX
+        );
+        // It needs the AVX state under it.
+        assert_eq!(plan(ECX_XSAVE, EBX_AVX512F, u64::MAX).xcr0, LEGACY);
     }
 
     #[test]
     fn a_processor_that_cannot_hold_the_legacy_state_falls_back() {
         // Bit 0 and bit 1 are both required in XCR0.
-        assert_eq!(plan(ECX_XSAVE, XCR0_X87).mode, Mode::Fxsave);
+        assert_eq!(plan(ECX_XSAVE, 0, XCR0_X87).mode, Mode::Fxsave);
     }
 
     #[test]
     fn the_area_covers_what_xsave_writes() {
         assert_eq!(required_size(LEGACY), 576);
         assert_eq!(required_size(WITH_AVX), 832);
-        assert!(required_size(WITH_AVX) <= AREA_SIZE);
+        assert_eq!(required_size(WITH_AVX | XCR0_AVX512), 2688);
+        assert_eq!(AREA_SIZE, 2688);
     }
 
     #[test]
