@@ -28,7 +28,7 @@ jobs:
   rehearsal:
     name: both sides of the comparison under TCG
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -102,7 +102,10 @@ jobs:
         run: |
           # Issue 57: the same program writes the same tokens on both kernels.
           out="$RUNNER_TEMP/llama-on-linux"
-          python3 bench/compare/same_tokens.py --accel tcg \
+          # The time limit of a boot only cuts a hang. The runners differ a lot under
+          # emulation: these boots took 4 to 30 minutes in all on different days with the
+          # same kernel, and on the slowest the first one passed 900 seconds.
+          python3 bench/compare/same_tokens.py --accel tcg --timeout 1800 \
             --rabbit "$(make -s print-kernel-path)" \
             --llama "$out/llama-bench.elf" --out "$RUNNER_TEMP/compare/rabbit" \
             --case synthetic "$out/synthetic/model.gguf" \
