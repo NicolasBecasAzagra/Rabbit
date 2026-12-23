@@ -318,6 +318,30 @@ fn put(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+/// What the `siginfo` of a delivery says after the signal number.
+#[derive(Clone, Copy)]
+enum Cause {
+    /// Sent by a process: `SI_USER`, and the pid that sent it.
+    Sent(u32),
+    /// Raised by the processor for something the program did.
+    Fault(Fault),
+}
+
+/// A fault of a program, as its handler sees it.
+#[derive(Clone, Copy)]
+pub struct Fault {
+    /// The signal: `SIGSEGV`, `SIGFPE`, `SIGILL`, `SIGTRAP` or `SIGBUS`.
+    pub signal: u64,
+    /// `si_code`.
+    pub code: i32,
+    /// `si_addr`: the address the access was for, or the instruction.
+    pub address: u64,
+    /// `trapno`, `err` and `cr2` of the `sigcontext`.
+    pub vector: u64,
+    pub error: u64,
+    pub cr2: u64,
+}
+
 /// Run the handler of a pending signal, if there is one: build the frame on the
 /// user stack and point `regs` at the handler. Returns `true` when `regs` was
 /// changed.
@@ -333,8 +357,24 @@ pub fn deliver(regs: &mut Regs) -> bool {
         // Changed to the default or ignored between the send and now.
         return false;
     }
-    let old_mask = mask();
+    let sender = SENDER[slot][signal as usize - 1].load(Ordering::Acquire) as u32;
+    if !push_frame(regs, signal, action, Cause::Sent(sender)) {
+        super::process::end_with(SIGSEGV);
+        return false;
+    }
+    true
+}
 
+/// Build the frame of `signal` on the user stack and point `regs` at the handler
+/// of `action`. `false`, with `regs` as it was, when the handler is not an address
+/// of the program or the frame cannot be written.
+fn push_frame(regs: &mut Regs, signal: u64, action: Action, cause: Cause) -> bool {
+    // A return to an address outside the user half faults in the kernel.
+    if action.handler >= rabbit_elf::USER_SPACE_END {
+        return false;
+    }
+    let slot = super::process::current_slot();
+    let old_mask = mask();
     // The layout below the red zone, from the top: the vector registers, the
     // frame, at an address that is 8 modulo 16 so the handler sees the stack as
     // after a `call`.
@@ -350,11 +390,23 @@ pub fn deliver(regs: &mut Regs) -> bool {
     put(&mut frame, MCONTEXT + 8 * 18, USER_CS | (USER_SS << 48));
     put(&mut frame, FPSTATE, area_at);
     put(&mut frame, SIGMASK, old_mask);
-    // `siginfo`: the number, no error, `SI_USER` (zero) as `kill` sends it, the
-    // pid of the sender and its user, which is root.
+    // `siginfo`: the number, no error, the code, and then either the pid of the
+    // sender and its user (root) or the address of the fault.
     frame[SIGINFO..SIGINFO + 4].copy_from_slice(&(signal as u32).to_le_bytes());
-    let sender = SENDER[slot][signal as usize - 1].load(Ordering::Acquire) as u32;
-    frame[SIGINFO + 16..SIGINFO + 20].copy_from_slice(&sender.to_le_bytes());
+    match cause {
+        // `SI_USER` is zero.
+        Cause::Sent(sender) => {
+            frame[SIGINFO + 16..SIGINFO + 20].copy_from_slice(&sender.to_le_bytes());
+        }
+        Cause::Fault(fault) => {
+            frame[SIGINFO + 8..SIGINFO + 12].copy_from_slice(&fault.code.to_le_bytes());
+            put(&mut frame, SIGINFO + 16, fault.address);
+            put(&mut frame, MCONTEXT + 8 * 19, fault.error);
+            put(&mut frame, MCONTEXT + 8 * 20, fault.vector);
+            put(&mut frame, MCONTEXT + 8 * 21, old_mask);
+            put(&mut frame, MCONTEXT + 8 * 22, fault.cr2);
+        }
+    }
     let mut area = vector::Area::clean();
     // SAFETY: the vector registers hold the state of the program that goes to
     // ring 3 and nothing else has used them since.
@@ -362,7 +414,6 @@ pub fn deliver(regs: &mut Regs) -> bool {
     if !super::syscall::write_user_bytes(frame_at, &frame)
         || !super::syscall::write_user_bytes(area_at, area.bytes())
     {
-        super::process::end_with(SIGSEGV);
         return false;
     }
 
@@ -443,12 +494,27 @@ pub unsafe fn deliver_in_interrupt(frame: &mut crate::idt::InterruptFrame) {
     if !deliverable() {
         return;
     }
+    // SAFETY: the caller's frame came from ring 3.
+    let mut regs = unsafe { regs_of(frame) };
+    if !deliver(&mut regs) {
+        return;
+    }
+    // SAFETY: as above.
+    unsafe { resume_at(frame, &regs) };
+}
+
+/// The registers of the thread that was interrupted in ring 3.
+///
+/// # Safety
+///
+/// `frame` came from ring 3, so the stack pointer and the segment follow the flags.
+unsafe fn regs_of(frame: &mut crate::idt::InterruptFrame) -> Regs {
     let tail = (frame as *mut crate::idt::InterruptFrame)
         .wrapping_add(1)
         .cast::<u64>();
     // SAFETY: the CPU pushed the stack pointer and the segment above the flags.
     let rsp = unsafe { tail.read() };
-    let mut regs = Regs {
+    Regs {
         r15: frame.r15,
         r14: frame.r14,
         r13: frame.r13,
@@ -467,16 +533,48 @@ pub unsafe fn deliver_in_interrupt(frame: &mut crate::idt::InterruptFrame) {
         rip: frame.rip,
         rflags: frame.rflags,
         rsp,
-    };
-    if !deliver(&mut regs) {
-        return;
     }
+}
+
+/// Make the return of the interrupt go to the handler: the registers `deliver`
+/// changes.
+///
+/// # Safety
+///
+/// As [`regs_of`].
+unsafe fn resume_at(frame: &mut crate::idt::InterruptFrame, regs: &Regs) {
     frame.rdi = regs.rdi;
     frame.rsi = regs.rsi;
     frame.rdx = regs.rdx;
     frame.rax = regs.rax;
     frame.rip = regs.rip;
     frame.rflags = regs.rflags;
-    // SAFETY: as above.
+    let tail = (frame as *mut crate::idt::InterruptFrame)
+        .wrapping_add(1)
+        .cast::<u64>();
+    // SAFETY: the word above the flags is the stack pointer the CPU returns to.
     unsafe { tail.write(regs.rsp) };
+}
+
+/// Run the handler for a fault of the running thread in ring 3. `false` when there
+/// is none to run: no handler, the signal ignored or blocked, or no stack for the
+/// frame. The program then has to end, because the instruction would fault again.
+///
+/// # Safety
+///
+/// `frame` came from ring 3.
+pub unsafe fn deliver_fault(frame: &mut crate::idt::InterruptFrame, fault: Fault) -> bool {
+    let slot = super::process::current_slot();
+    let action = action_of(slot, fault.signal);
+    if action.handler <= SIG_IGN || mask() & bit(fault.signal) != 0 {
+        return false;
+    }
+    // SAFETY: the caller's frame came from ring 3.
+    let mut regs = unsafe { regs_of(frame) };
+    if !push_frame(&mut regs, fault.signal, action, Cause::Fault(fault)) {
+        return false;
+    }
+    // SAFETY: as above.
+    unsafe { resume_at(frame, &regs) };
+    true
 }

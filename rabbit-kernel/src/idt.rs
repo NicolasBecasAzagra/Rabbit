@@ -168,6 +168,84 @@ fn stop_if_exiting(frame: &mut InterruptFrame) {
     }
 }
 
+/// The signal a fault of a program is, with its `si_code` and `si_addr`, or `None`
+/// for a vector that is not the fault of an instruction of the program.
+fn fault_signal(
+    frame: &InterruptFrame,
+    address: u64,
+    outcome: PageFaultOutcome,
+) -> Option<crate::user::signal::Fault> {
+    let (signal, code, at, cr2) = match frame.vector {
+        // SIGFPE, FPE_INTDIV.
+        0 => (8, 1, frame.rip, 0),
+        // SIGTRAP, TRAP_BRKPT.
+        1 | 3 => (5, 1, frame.rip, 0),
+        // SIGILL, ILL_ILLOPN.
+        6 => (4, 2, frame.rip, 0),
+        // SIGBUS, SI_KERNEL.
+        11 | 12 => (7, 0x80, 0, 0),
+        // SIGSEGV, SI_KERNEL: a bad selector, a privileged instruction or a
+        // non canonical address.
+        4 | 5 | 13 => (11, 0x80, 0, 0),
+        // SIGSEGV, SEGV_ACCERR or SEGV_MAPERR.
+        14 => {
+            let code = if outcome == PageFaultOutcome::Protection {
+                2
+            } else {
+                1
+            };
+            (11, code, address, address)
+        }
+        // SIGFPE: an x87 or SSE exception the program unmasked.
+        16 | 19 => (8, 0, frame.rip, 0),
+        // SIGBUS, BUS_ADRALN.
+        17 => (7, 1, 0, 0),
+        _ => return None,
+    };
+    Some(crate::user::signal::Fault {
+        signal,
+        code,
+        address: at,
+        vector: frame.vector,
+        error: frame.error_code,
+        cr2,
+    })
+}
+
+/// A fault of ring 3: run the handler of the program, or end the process. Returns
+/// `true` when the program goes on in its handler. A process other than the first
+/// one ends here and the call does not return; `false` means the first process
+/// has no way on, and the caller reports it.
+fn user_fault(frame: &mut InterruptFrame, address: u64, outcome: PageFaultOutcome) -> bool {
+    let Some(fault) = fault_signal(frame, address, outcome) else {
+        return false;
+    };
+    // Out of memory is not a fault of the program, so no handler answers it.
+    let signal = if outcome == PageFaultOutcome::OutOfMemory {
+        9
+    } else {
+        // SAFETY: the callers checked that the fault came from ring 3.
+        if unsafe { crate::user::signal::deliver_fault(frame, fault) } {
+            return true;
+        }
+        fault.signal
+    };
+    if crate::user::process::current_slot() == 0 {
+        return false;
+    }
+    crate::kprintln!(
+        "[user] process {} ended by signal {}: exception {} at RIP=0x{:016x}",
+        crate::user::process::current_pid(),
+        signal,
+        frame.vector,
+        frame.rip
+    );
+    crate::user::process::end_with(signal);
+    // Does not return: the process is exiting.
+    crate::user::stop_if_exiting();
+    false
+}
+
 /// Common entry point called from `isr_common` for every vector.
 ///
 /// # Safety
@@ -266,12 +344,18 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
         if crate::fault::resume_after_user_fault(frame, address) {
             return;
         }
+        if frame.cs & 3 == 3 && user_fault(frame, address, outcome) {
+            return;
+        }
         fatal_page_fault(frame, address, outcome);
     }
 
     // A fault in ring 3 cannot be resumed by the kernel: report it with the
     // reason and the program counter, then leave QEMU instead of hanging.
     if frame.cs & 3 == 3 {
+        if user_fault(frame, 0, PageFaultOutcome::Resolved) {
+            return;
+        }
         crate::kprintln!(
             "Rabbit: user program FAILED: exception {} {} RIP=0x{:016x}",
             vector,

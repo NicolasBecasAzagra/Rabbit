@@ -160,6 +160,25 @@ comparison does not cover is the layout of the saved vector registers, which is 
 kernel's own (the `fpstate` pointer points at it, but it is not the `XSAVE` format of Linux),
 and any field of the frame the program does not read.
 
+## The POSIX suite and the faults (2026-12-23)
+
+[`rabbit-posix`](../rabbit-posix) is a static C program that prints what it observes. It runs
+in the guest (`make run-posix`) and natively on the runner, and CI compares the two outputs
+line by line.
+
+A fault of a program is now a signal: `SIGSEGV` (with `SEGV_MAPERR`, `SEGV_ACCERR` or
+`SI_KERNEL`), `SIGFPE`, `SIGILL`, `SIGTRAP` and `SIGBUS`, with `si_addr` and the `trapno`, `err`
+and `cr2` of the `sigcontext`. A handler may repair the cause and return, or leave with
+`siglongjmp`. Without a handler, or with the signal blocked or ignored, the process ends with
+the signal and its parent sees it in `wait4`; the first process still ends the boot with the
+report, as before. A handler at an address outside the user half ends the program instead of
+reaching `iretq`, which on a real processor faults in ring 0 (QEMU with its own emulation
+delivers it in ring 3, so this was not reproduced). `tkill`, which `raise` of musl uses, was
+missing and is there.
+
+The older notes below say that a fault ends the program and is not turned into a signal: that
+was true until this change.
+
 ## Next
 
 P5, `fork` proper, only if the software of the agent asks for it: the cost of copying an

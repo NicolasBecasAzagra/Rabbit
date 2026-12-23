@@ -221,6 +221,8 @@ const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
 /// `tgkill` system call number.
 const SYS_TGKILL: u64 = 234;
+/// `tkill` system call number, what `raise` of musl uses.
+const SYS_TKILL: u64 = 200;
 /// `openat` system call number.
 const SYS_OPENAT: u64 = 257;
 /// `newfstatat` system call number.
@@ -572,6 +574,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         }
         SYS_KILL => sys_kill(argument1, argument2),
         SYS_TGKILL => sys_tgkill(argument1, argument2, argument3),
+        SYS_TKILL => sys_tkill(argument1, argument2),
         SYS_SOCKET => sys_socket(argument1, argument2, argument3),
         SYS_CONNECT => sys_connect(argument1, argument2, argument3),
         SYS_ACCEPT | SYS_ACCEPT4 => sys_accept(argument1, argument2, argument3),
@@ -2168,8 +2171,6 @@ fn sys_pipe2(address: u64) -> i64 {
 /// stop one. A process can signal itself and its children and no one else, and
 /// the first process, the one the kernel started, is not ended by a signal.
 fn sys_kill(pid: u64, signal: u64) -> i64 {
-    /// `SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH`: ignored by default.
-    const IGNORED: [u64; 4] = [17, 18, 23, 28];
     /// `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`: stop by default.
     const STOPPING: [u64; 4] = [19, 20, 21, 22];
     if signal > 64 {
@@ -2184,12 +2185,6 @@ fn sys_kill(pid: u64, signal: u64) -> i64 {
     let Ok(pid) = usize::try_from(pid as i64) else {
         return ESRCH;
     };
-    if IGNORED.contains(&signal) {
-        return match super::process::kill(pid, 0) {
-            Ok(()) => 0,
-            Err(error) => signal_error(error),
-        };
-    }
     match super::process::kill(pid, signal) {
         Ok(()) => 0,
         Err(error) => signal_error(error),
@@ -2214,6 +2209,11 @@ fn sys_tgkill(tgid: u64, tid: u64, signal: u64) -> i64 {
         return ESRCH;
     }
     sys_kill(tgid, signal)
+}
+
+/// `tkill`: `tgkill` without the thread group, what `raise` of musl calls.
+fn sys_tkill(tid: u64, signal: u64) -> i64 {
+    sys_tgkill(super::process::current_pid() as u64, tid, signal)
 }
 
 /// `nanosleep` and `clock_nanosleep`: wait for the requested duration.

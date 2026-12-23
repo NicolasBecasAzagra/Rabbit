@@ -31,7 +31,7 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 cpio
+          sudo apt-get install -y qemu-system-x86 cpio musl-tools
 
       - name: Check formatting
         run: make fmt-check
@@ -749,6 +749,17 @@ jobs:
           # the update: the store is byte for byte the same and the model still
           # verifies.
           make run-image
+
+      - name: The POSIX suite, the same on Rabbit and on Linux
+        run: |
+          # Issue 16: one static C program that prints what it observes of signals
+          # and processes. It runs in the guest and natively on the runner, and
+          # the two outputs have to be identical.
+          make run-posix
+          suite="$HOME/.cache/rabbit/target/posix"
+          "$suite/posix" > linux.txt
+          cat linux.txt
+          diff linux.txt "$suite/rabbit.txt"
 
       - name: The hardware matrix has a log for every row
         run: |
