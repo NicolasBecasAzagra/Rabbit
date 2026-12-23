@@ -666,6 +666,16 @@ jobs:
           make run-nvme NVME_GPT=1 | tee nvme-gpt.log
           grep -qE "^\[disk\] partition rabbit-models: byte 1048576," nvme-gpt.log
 
+      - name: A driver in a program, with DMA and MSI-X
+        run: |
+          # The program drives the random number device of QEMU itself: a queue in DMA memory the
+          # IOMMU maps for it, mapped registers, a doorbell, and an MSI-X interrupt. The kernel
+          # keeps the MSI-X table of the device out of the reach of the program (issue 34).
+          make run-device-msix | tee device-msix.log
+          grep -qxF "VIRTIO msix table refused to the program" device-msix.log
+          grep -qE "^VIRTIO msix interrupt vector=0x60, [1-9][0-9]* random bytes by DMA" device-msix.log
+          grep -qxF "VIRTIO OK" device-msix.log
+
       - name: Map the regions of a device wherever the firmware put them
         run: |
           # A device with a 64-bit region (virtio, modern mode). Booted by SeaBIOS the region is

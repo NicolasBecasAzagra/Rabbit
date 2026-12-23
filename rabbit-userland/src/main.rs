@@ -2094,6 +2094,11 @@ fn device_memory_facts(id: u16) -> bool {
         let size = size as usize;
         let first = device_call(DEVICE_READ32, handle, bar, 0, 0);
         let last = device_call(DEVICE_READ32, handle, bar, size - 4, 0);
+        // The page of the MSI-X table stays with the kernel, at either end.
+        if first == EACCES || last == EACCES {
+            println!("DEVICE memory bar{bar} size=0x{size:x} holds a table the kernel keeps");
+            continue;
+        }
         if first < 0 || last < 0 {
             println!("DEVICE FAIL memory bar{bar} first={first} last={last}");
             return false;
@@ -2106,6 +2111,167 @@ fn device_memory_facts(id: u16) -> bool {
         return false;
     }
     println!("DEVICE MEMORY OK");
+    true
+}
+
+/// A driver of the random number device of QEMU (`virtio-rng`, modern mode) written in this
+/// program, which is what a user space driver of an accelerator looks like: the queue lives in DMA
+/// memory, the registers are mapped, a write rings the doorbell, the interrupt (MSI-X) wakes the
+/// program and the device has written the answer by DMA. The places of the structures inside the
+/// region are those of QEMU's `virtio-pci`: the common configuration at 0, the notifications at
+/// 0x3000 with 4 bytes per queue.
+fn virtio_random_facts(id: u16) -> bool {
+    let mut granted = Capabilities::EMPTY;
+    granted.insert(Capability::Device);
+    let mut policy = Policy::new(granted);
+    let mut bytes = [0u8; MAX_ENCODED_LEN];
+    if policy.add_device(id).is_err() {
+        return false;
+    }
+    let Ok(length) = policy.encode(&mut bytes) else {
+        return false;
+    };
+    if install(&bytes[..length]) != 0 {
+        println!("VIRTIO FAIL install");
+        return false;
+    }
+    let handle = device_call(DEVICE_OPEN, usize::from(id), 0, 0, 0);
+    if handle < 0 {
+        println!("VIRTIO FAIL open {handle}");
+        return false;
+    }
+    let handle = handle as usize;
+    // The table of MSI-X is in region 1 and stays with the kernel.
+    if device_call(DEVICE_READ32, handle, 1, 0, 0) != EACCES
+        || device_call(DEVICE_WRITE32, handle, 1, 0, 0) != EACCES
+        || device_call(DEVICE_MAP, handle, 1, 0, 4096) != EACCES
+    {
+        println!("VIRTIO FAIL msix table reachable");
+        return false;
+    }
+    println!("VIRTIO msix table refused to the program");
+    let mapped = device_call(DEVICE_MAP, handle, 4, 0, 0x4000);
+    let buffer = device_call(DEVICE_DMA_ALLOC, handle, 4096, 0, 0);
+    if mapped <= 0 || buffer < 0 {
+        println!("VIRTIO FAIL map {mapped} {buffer}");
+        return false;
+    }
+    let buffer = buffer as usize;
+    let iova = device_call(DEVICE_DMA_ADDR, handle, buffer, 0, 0) as u64;
+    let base = mapped as usize;
+    // SAFETY (all of the accessors): the kernel mapped 0x4000 bytes of registers at `base`, and
+    // every offset used below is inside them and aligned to its width.
+    let read8 = |at: usize| unsafe { ((base + at) as *const u8).read_volatile() };
+    let read16 = |at: usize| unsafe { ((base + at) as *const u16).read_volatile() };
+    let read32 = |at: usize| unsafe { ((base + at) as *const u32).read_volatile() };
+    let write8 = |at: usize, value: u8| unsafe { ((base + at) as *mut u8).write_volatile(value) };
+    let write16 =
+        |at: usize, value: u16| unsafe { ((base + at) as *mut u16).write_volatile(value) };
+    let write32 =
+        |at: usize, value: u32| unsafe { ((base + at) as *mut u32).write_volatile(value) };
+    let write64 = |at: usize, value: u64| {
+        write32(at, value as u32);
+        write32(at + 4, (value >> 32) as u32);
+    };
+
+    // The queue: a descriptor for 64 bytes the device writes, offered in the available ring.
+    let mut page = vec![0u8; 4096];
+    page[0..8].copy_from_slice(&(iova + 0xc00).to_le_bytes());
+    page[8..12].copy_from_slice(&64u32.to_le_bytes());
+    page[12..14].copy_from_slice(&2u16.to_le_bytes());
+    page[0x402..0x404].copy_from_slice(&1u16.to_le_bytes());
+    // SAFETY: `page` is valid for 4096 bytes.
+    if unsafe {
+        device_copy(
+            DEVICE_DMA_WRITE,
+            handle,
+            buffer,
+            0,
+            page.as_ptr() as usize,
+            4096,
+        )
+    } != 4096
+    {
+        return false;
+    }
+
+    // Reset, acknowledge, take the version 1 and platform (IOMMU) features.
+    write8(0x14, 0);
+    while read8(0x14) != 0 {
+        std::hint::spin_loop();
+    }
+    write8(0x14, 1);
+    write8(0x14, 3);
+    write32(0x00, 1);
+    let offered = read32(0x04);
+    if offered & 3 != 3 {
+        println!("VIRTIO FAIL features 0x{offered:x}");
+        return false;
+    }
+    write32(0x08, 0);
+    write32(0x0c, 0);
+    write32(0x08, 1);
+    write32(0x0c, 3);
+    write8(0x14, 3 | 8);
+    if read8(0x14) & 8 == 0 {
+        println!("VIRTIO FAIL features refused");
+        return false;
+    }
+    let vector = device_call(DEVICE_IRQ_ENABLE, handle, 0, 0, 0);
+    if vector < 0 {
+        println!("VIRTIO FAIL msix {vector}");
+        return false;
+    }
+    write16(0x16, 0);
+    write16(0x18, 8);
+    write16(0x1a, 0);
+    if read16(0x1a) != 0 {
+        println!("VIRTIO FAIL queue vector");
+        return false;
+    }
+    write64(0x20, iova);
+    write64(0x28, iova + 0x400);
+    write64(0x30, iova + 0x800);
+    let notify = 0x3000 + usize::from(read16(0x1e)) * 4;
+    write16(0x1c, 1);
+    write8(0x14, 3 | 8 | 4);
+    // Ring the doorbell and sleep until the interrupt.
+    write16(notify, 0);
+    let count = device_call(DEVICE_IRQ_WAIT, handle, 0, 3000, 0);
+    if count < 1 {
+        println!("VIRTIO FAIL wait {count}");
+        return false;
+    }
+    // SAFETY: `page` is valid for 4096 bytes.
+    if unsafe {
+        device_copy(
+            DEVICE_DMA_READ,
+            handle,
+            buffer,
+            0,
+            page.as_mut_ptr() as usize,
+            4096,
+        )
+    } != 4096
+    {
+        return false;
+    }
+    let used = u16::from_le_bytes([page[0x802], page[0x803]]);
+    let written = u32::from_le_bytes([page[0x808], page[0x809], page[0x80a], page[0x80b]]);
+    let random = page[0xc00..0xc40].iter().any(|&byte| byte != 0);
+    if used != 1 || written == 0 || !random {
+        println!("VIRTIO FAIL used={used} written={written} random={random}");
+        return false;
+    }
+    println!("VIRTIO msix interrupt vector=0x{vector:x}, {written} random bytes by DMA");
+    if device_call(DEVICE_FAULTS, handle, 0, 0, 0) != 0 {
+        println!("VIRTIO FAIL faults");
+        return false;
+    }
+    if device_call(DEVICE_CLOSE, handle, 0, 0, 0) != 0 {
+        return false;
+    }
+    println!("VIRTIO OK");
     true
 }
 
@@ -2132,6 +2298,15 @@ fn main() {
             .and_then(|text| u16::from_str_radix(text.trim_start_matches("0x"), 16).ok());
         std::process::exit(match id {
             Some(id) if device_memory_facts(id) => 0,
+            _ => 1,
+        });
+    }
+    if given.first().map(String::as_str) == Some("--device-virtio-test") {
+        let id = given
+            .get(1)
+            .and_then(|text| u16::from_str_radix(text.trim_start_matches("0x"), 16).ok());
+        std::process::exit(match id {
+            Some(id) if virtio_random_facts(id) => 0,
             _ => 1,
         });
     }
