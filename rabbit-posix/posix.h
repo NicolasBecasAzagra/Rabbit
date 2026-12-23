@@ -8,5 +8,6 @@ void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void faults(void);
 void files(void);
 void processes(void);
+void fuzz(unsigned long long seed, int rounds);
 
 #endif

@@ -805,6 +805,15 @@ jobs:
           cat "$suite/linux.txt"
           diff "$suite/linux.txt" "$suite/rabbit.txt"
 
+      - name: Random system calls must not bring the kernel down
+        run: |
+          # Forked children call with arguments on the edges (rabbit-posix/fuzz.c), on
+          # four processors. Fixed seeds, so a failure can be run again with
+          # `make run-fuzz SEED=n`.
+          for seed in 1 2 3; do
+            timeout 600 make run-fuzz SEED="$seed"
+          done
+
       - name: The hardware matrix has a log for every row
         run: |
           # Issue 38: a machine is listed only with the log of its boot.
