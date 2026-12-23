@@ -8,6 +8,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "posix.h"
 
 void say(const char *format, ...)
@@ -39,8 +42,13 @@ static void shell(void)
 	say("shell status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	// `fuzz SEED ROUNDS`: random system calls, in Rabbit only.
+	if (argc == 4 && !strcmp(argv[1], "fuzz")) {
+		fuzz(strtoull(argv[2], 0, 10), atoi(argv[3]));
+		return 0;
+	}
 	faults();
 	files();
 	processes();

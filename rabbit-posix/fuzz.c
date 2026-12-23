@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Random system calls, to find the ones that bring the kernel down.
+//
+// Each round forks a child that makes calls with arguments drawn from values
+// that are on the edges: pointers into its own memory, into the kernel and past
+// the end of the address space, huge lengths, small descriptors. What a call
+// answers is not checked: a child may die in any way. The kernel may not. It
+// runs inside Rabbit only, never on the Linux the suite is compared with.
+
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "posix.h"
+
+#define CALLS 120
+#define SCRATCH (4 * 4096)
+
+// Left out of the table: the calls that end or create processes (56, 57, 58, 60,
+// 231, 435), signal others (62, 200, 234), stop the machine (169) or replace the
+// policy the parent needs to go on (500).
+static const int calls[] = {
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 24, 25, 28,
+	32, 33, 35, 39, 41, 42, 43, 44, 45, 48, 49, 50, 51, 54, 59, 61, 63, 72, 79, 80, 82, 83,
+	84, 87, 89, 95, 96, 98, 99, 102, 104, 107, 108, 110, 111, 130, 131, 149, 150, 157, 158,
+	162, 186, 202, 204, 217, 218, 221, 228, 230, 257, 258, 262, 263, 264, 267, 269, 271,
+	273, 288, 292, 293, 302, 309, 316, 318, 324, 332, 334, 439, 501,
+};
+
+static uint64_t state;
+
+static uint64_t next(void)
+{
+	state ^= state << 13;
+	state ^= state >> 7;
+	state ^= state << 17;
+	return state;
+}
+
+static uint64_t value(const unsigned char *scratch)
+{
+	static const uint64_t edges[] = {
+		0, 1, 2, 3, 4, 5, 8, 16, 64, 4095, 4096, 4097, 1u << 20, 0x7fffffff, 0x80000000u,
+		0xffffffffu, 0x00007ffffffff000ull, 0x00007fffffffffffull, 0x0000800000000000ull,
+		0xffff800000000000ull, 0xffff888000000000ull, 0xffffffff80000000ull,
+		0x8000000000000000ull, ~0ull, ~0ull - 4095, -100ull /* AT_FDCWD */,
+	};
+
+	switch (next() % 6) {
+	case 0:
+		return (uint64_t)(uintptr_t)scratch + next() % SCRATCH;
+	case 1:
+		return (uint64_t)(uintptr_t)scratch + SCRATCH - next() % 16;
+	case 2:
+		return next() % 64;
+	case 3:
+		return next();
+	default:
+		return edges[next() % (sizeof edges / sizeof edges[0])];
+	}
+}
+
+static long raw(long number, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
+{
+	register uint64_t r10 __asm__("r10") = d;
+	register uint64_t r8 __asm__("r8") = e;
+	register uint64_t r9 __asm__("r9") = f;
+	long result;
+
+	__asm__ volatile("syscall"
+			 : "=a"(result)
+			 : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+			 : "rcx", "r11", "memory");
+	return result;
+}
+
+static void child(unsigned char *scratch)
+{
+	// The console stays out of reach: what a child writes is noise.
+	close(0);
+	close(1);
+	close(2);
+	for (int call = 0; call < CALLS; call++) {
+		// The scratch memory holds the structures the pointers lead to.
+		for (int word = 0; word < 32; word++) {
+			uint64_t *at = (uint64_t *)scratch + next() % (SCRATCH / 8);
+
+			*at = value(scratch);
+		}
+		long number = calls[next() % (sizeof calls / sizeof calls[0])];
+
+		raw(number, value(scratch), value(scratch), value(scratch), value(scratch),
+		    value(scratch), value(scratch));
+	}
+	raw(231, 0, 0, 0, 0, 0, 0);
+}
+
+static long long milliseconds(void)
+{
+	struct timespec now = { 0, 0 };
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+}
+
+static void one_round(unsigned char *scratch)
+{
+	const struct timespec step = { 0, 1000000 };
+	int status = 0;
+	int pid = fork();
+
+	if (pid == 0)
+		child(scratch);
+	if (pid < 0) {
+		say("fuzz no child\n");
+		exit(1);
+	}
+	// A call may wait for ever; the child is then killed, which is a test too.
+	// By the clock: a short sleep may last a whole tick of the kernel.
+	const long long deadline = milliseconds() + 200;
+
+	while (milliseconds() < deadline) {
+		if (waitpid(pid, &status, WNOHANG) == pid)
+			return;
+		nanosleep(&step, 0);
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, &status, 0);
+}
+
+void fuzz(unsigned long long seed, int rounds)
+{
+	unsigned char *scratch = mmap(0, SCRATCH, PROT_READ | PROT_WRITE,
+				      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	if (scratch == MAP_FAILED)
+		exit(1);
+	for (int round = 0; round < rounds; round++) {
+		// Printed before the round, so a crash names the one to run again.
+		say("fuzz seed=%llu round=%d\n", (unsigned long long)seed, round);
+		state = (seed * 1000003u + round) * 0x9e3779b97f4a7c15ull + 1;
+		one_round(scratch);
+	}
+	say("fuzz done rounds=%d calls=%d\n", rounds, rounds * CALLS);
+}
