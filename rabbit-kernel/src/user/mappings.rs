@@ -22,6 +22,7 @@ use core::cell::UnsafeCell;
 use rabbit_mm::mapping::{Mapping, MappingError, MappingTable};
 
 use super::space;
+use crate::sync::IrqSpinLock;
 
 /// Slots in the table.
 ///
@@ -45,6 +46,9 @@ struct Scratch(UnsafeCell<MappingTable<CAPACITY>>);
 // SAFETY: the scratch is only borrowed from [`replace`], which runs inside
 // [`with`] and therefore holds the lock of the mapping table for the whole edit.
 unsafe impl Sync for Scratch {}
+
+/// Guards [`SCRATCH`]: the lock of a table is the one of its own space.
+static SCRATCH_LOCK: IrqSpinLock = IrqSpinLock::new("mapping scratch");
 
 static SCRATCH: Scratch = Scratch(UnsafeCell::new(MappingTable::new()));
 
@@ -70,8 +74,9 @@ pub fn record(mapping: Mapping) -> Result<(), MappingError> {
 /// kernel stack.
 pub fn replace(base: u64, length: u64, mapping: Mapping) -> Result<(), MappingError> {
     with(|table| {
-        // SAFETY: `with` holds the lock of the table, and `SCRATCH` is only read or written
-        // here, so this exclusive borrow cannot overlap another one.
+        let _scratch = SCRATCH_LOCK.lock();
+        // SAFETY: `SCRATCH` is only read or written here, under its lock, so
+        // this exclusive borrow cannot overlap another one.
         let next = unsafe { &mut *SCRATCH.0.get() };
         *next = *table;
         next.remove_range(base, base.saturating_add(length))?;

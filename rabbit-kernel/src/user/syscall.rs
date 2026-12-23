@@ -2046,13 +2046,20 @@ fn current_tid() -> i64 {
     }
 }
 
-/// Pointer to the register frame the system call stub saved.
+/// Words the system call stub pushes, the frame [`current_frame`] points at.
+const FRAME_WORDS: u64 = 15;
+
+/// Pointer to the register frame the system call stub saved for the running
+/// thread.
+///
+/// The stub pushes it at the top of the kernel stack of the thread. It is found
+/// from there and not from a slot of the processor: a call that sleeps lets
+/// other threads make calls of their own, and the slot would name the last one.
 fn current_frame() -> *const u64 {
-    // SAFETY: `rabbit_syscall_entry` stores the attacker cannot reach the
-    // pointer before the dispatcher runs, interrupts are masked, and the frame
-    // lives on the current kernel stack. No other path mutates the slot during
-    // the call.
-    unsafe { *crate::percpu::this().user_frame.get() as *const u64 }
+    let top = crate::sched::current_id()
+        .and_then(crate::thread::kernel_stack_top)
+        .unwrap_or(0);
+    (top - FRAME_WORDS * 8) as *const u64
 }
 
 /// `exit`: end the calling thread only.

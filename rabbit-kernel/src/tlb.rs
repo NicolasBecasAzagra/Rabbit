@@ -7,8 +7,8 @@
 //!
 //! ## One request at a time
 //!
-//! Only the holder of the user memory lock starts a shootdown, so there is one
-//! request slot: the range, and one generation per processor that says which
+//! A shootdown is started by the holder of a user memory lock, and there is one
+//! request slot, taken for the time of a request: the range, and one generation per processor that says which
 //! request that processor has to answer and which one it answered. The
 //! initiator does not write the slot again before every target answered.
 //!
@@ -25,7 +25,7 @@
 //! nothing is sent and nothing is waited for.
 
 use core::fmt::Write as _;
-use core::sync::atomic::{fence, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_mm::paging::PAGE_SIZE;
@@ -42,6 +42,12 @@ const INVALIDATE_LIMIT: u64 = 32;
 /// Counter rate assumed when the time stamp counter was not calibrated, so the
 /// wait for an acknowledgement still has a bound.
 const FALLBACK_HZ: u64 = 1_000_000_000;
+
+/// One request at a time: two address spaces have two memory locks.
+static BUSY: AtomicBool = AtomicBool::new(false);
+/// A root that is about to be freed, and the one to load in its place.
+static RETIRED: AtomicU64 = AtomicU64::new(0);
+static REPLACEMENT: AtomicU64 = AtomicU64::new(0);
 
 /// Processors that have run user code, one bit each.
 static USERS: AtomicU64 = AtomicU64::new(0);
@@ -82,6 +88,11 @@ pub fn service_pending() -> bool {
     if requested == ACKNOWLEDGED[index].load(Ordering::Relaxed) {
         return false;
     }
+    let retired = RETIRED.load(Ordering::Relaxed);
+    if retired != 0 && cpu::read_cr3() == retired {
+        // SAFETY: the replacement maps the kernel as every root does.
+        unsafe { cpu::write_cr3(REPLACEMENT.load(Ordering::Relaxed)) };
+    }
     let start = START.load(Ordering::Relaxed);
     let end = END.load(Ordering::Relaxed);
     if (end - start).div_ceil(PAGE_SIZE) > INVALIDATE_LIMIT {
@@ -107,6 +118,11 @@ const ACKNOWLEDGE_SECONDS: u64 = 5;
 /// The caller holds the user memory lock and has already edited the page tables
 /// and dropped its own translations.
 pub fn shootdown(start: u64, end: u64) {
+    request(start, end, 0, 0);
+}
+
+/// A shootdown that can also take a root away, see [`retire_root`].
+fn request(start: u64, end: u64, retired: u64, replacement: u64) {
     // The page table stores have to be visible before the mask is read, or a
     // processor that joins now could be left with what it cached before them.
     fence(Ordering::SeqCst);
@@ -114,6 +130,16 @@ pub fn shootdown(start: u64, end: u64) {
     if targets == 0 {
         return;
     }
+    // The waiter answers whoever holds the slot.
+    while BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        service_pending();
+        core::hint::spin_loop();
+    }
+    RETIRED.store(retired, Ordering::Relaxed);
+    REPLACEMENT.store(replacement, Ordering::Relaxed);
     START.store(start, Ordering::Relaxed);
     END.store(end, Ordering::Relaxed);
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
@@ -140,6 +166,16 @@ pub fn shootdown(start: u64, end: u64) {
             core::hint::spin_loop();
         }
     }
+    BUSY.store(false, Ordering::Release);
+}
+
+/// Make every other processor that has `root` loaded load `replacement`, before
+/// the pages of `root` are freed. The caller does not run under it.
+pub fn retire_root(root: u64, replacement: u64) {
+    if root == 0 || replacement == 0 {
+        return;
+    }
+    request(0, rabbit_elf::USER_SPACE_END, root, replacement);
 }
 
 /// Report a processor that did not answer in time and leave QEMU.

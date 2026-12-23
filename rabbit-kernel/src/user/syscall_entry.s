@@ -162,9 +162,6 @@ rabbit_syscall_entry:
     pushq %r14           /*   8 */
     pushq %r15           /*   0 */
 
-    /* Publish the frame for `clone`, which copies the parent registers. */
-    movq %rsp, %gs:8
-
     /*
      * Marshal the Linux argument order into the SysV order of
      * rabbit_syscall_dispatch(number, a1, a2, a3, a4, a5, a6): the sixth

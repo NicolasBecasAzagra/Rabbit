@@ -228,6 +228,9 @@ pub(crate) unsafe fn release(space: &'static AddressSpace) {
 /// it was removed, so no leaf is left holding memory.
 pub(crate) unsafe fn destroy(space: &'static AddressSpace) {
     let root = space.root();
+    // A processor that idles since it ran a thread of this space still has the
+    // root loaded.
+    crate::tlb::retire_root(space.cr3(), INITIAL.cr3());
     // SAFETY: the caller promises nobody runs under this root.
     unsafe { super::paging::release_tables(root) };
     let _ = memory::with(|manager| manager.free_frame(space.cr3()));
@@ -287,6 +290,11 @@ pub fn use_private_root() -> bool {
     // SAFETY: the copy has every entry of the table that is loaded now, so the
     // code, the stack and the direct map are mapped in it.
     unsafe { cpu::write_cr3(frame) };
+    // The calling thread names the root too: a thread that names none keeps the
+    // one that is loaded, which after a switch is the one of another process.
+    if let Some(id) = crate::sched::current_id() {
+        crate::thread::set_space(id, 0, frame);
+    }
     true
 }
 
