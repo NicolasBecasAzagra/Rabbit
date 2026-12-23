@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: AVX-512
+
+# The kernel on a real processor with AVX-512 (issue 39). QEMU without
+# virtualisation does not offer it, so this boots Rabbit under KVM with the
+# processor of the runner. Not every hosted runner has it and the job cannot
+# choose: two are started, and one that lands on a processor without it says so
+# and does nothing else.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/avx512.yml
+      - rabbit-arch/**
+      - rabbit-kernel/**
+
+permissions:
+  contents: read
+
+jobs:
+  kvm:
+    name: boot under KVM with AVX-512
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Look at the processor
+        id: processor
+        run: |
+          lscpu | grep -E '^Model name'
+          if grep -qw avx512f /proc/cpuinfo; then
+            echo "avx512=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "SKIPPED: this runner has no AVX-512" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Checkout
+        if: steps.processor.outputs.avx512 == 'yes'
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        if: steps.processor.outputs.avx512 == 'yes'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install QEMU and open KVM
+        if: steps.processor.outputs.avx512 == 'yes'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio musl-tools busybox-static
+          sudo chmod 666 /dev/kvm
+          # Every boot of the targets below, under KVM with the processor of the
+          # host. The last `-cpu` of the command line wins over that of a target.
+          printf '#!/bin/sh\nexec %s "$@" -accel kvm -cpu host\n' \
+            "$(command -v qemu-system-x86_64)" > "$RUNNER_TEMP/qemu-kvm"
+          chmod +x "$RUNNER_TEMP/qemu-kvm"
+
+      - name: The boot, the threads and the signals keep the AVX-512 registers
+        if: steps.processor.outputs.avx512 == 'yes'
+        run: |
+          set -o pipefail
+          make run QEMU="$RUNNER_TEMP/qemu-kvm" | tee boot.log
+          # x87, SSE, AVX and the three components of AVX-512.
+          grep -qE "\[cpu\] vector state: Xsave xcr0=0xe7" boot.log
+          grep -qF "SCHED vector OK" boot.log
+          make run-smp QEMU="$RUNNER_TEMP/qemu-kvm"
+          make run-smp-user QEMU="$RUNNER_TEMP/qemu-kvm"
+
+      - name: The POSIX suite on a real processor, the same as on Linux
+        if: steps.processor.outputs.avx512 == 'yes'
+        run: |
+          suite="$HOME/.cache/rabbit/target/posix"
+          timeout 600 make run-posix QEMU="$RUNNER_TEMP/qemu-kvm" || { cat "$suite/serial.log"; exit 1; }
+          (cd "$suite/root" && timeout 300 ../posix > ../linux-all.txt) || { cat "$suite/linux-all.txt"; exit 1; }
+          grep -o 'POSIX .*' "$suite/linux-all.txt" > "$suite/linux.txt"
+          diff "$suite/linux.txt" "$suite/rabbit.txt"
+          timeout 600 make run-fuzz QEMU="$RUNNER_TEMP/qemu-kvm" SEED=1
+          echo "PASSED on $(lscpu | grep -E '^Model name' | cut -d: -f2 | xargs)" >> "$GITHUB_STEP_SUMMARY"

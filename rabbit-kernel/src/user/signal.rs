@@ -491,7 +491,10 @@ fn push_frame(regs: &mut Regs, signal: u64, action: Action, cause: Cause) -> boo
     } else {
         regs.rsp.wrapping_sub(128)
     };
-    let area_at = top.wrapping_sub(vector::AREA_SIZE as u64) & !63;
+    // Only what the processor saves goes on the stack of the program: a small
+    // alternate stack is not to pay for registers the machine does not have.
+    let saved = vector::saved_len();
+    let area_at = top.wrapping_sub(saved as u64) & !63;
     let frame_at = (area_at.wrapping_sub(FRAME_LEN as u64) & !15).wrapping_sub(8);
     let mut frame = [0u8; FRAME_LEN];
     put(&mut frame, 0, action.restorer);
@@ -530,7 +533,7 @@ fn push_frame(regs: &mut Regs, signal: u64, action: Action, cause: Cause) -> boo
     // ring 3 and nothing else has used them since.
     unsafe { vector::save(&mut area) };
     if !super::syscall::write_user_bytes(frame_at, &frame)
-        || !super::syscall::write_user_bytes(area_at, area.bytes())
+        || !super::syscall::write_user_bytes(area_at, &area.bytes()[..saved])
     {
         return false;
     }
@@ -584,7 +587,7 @@ pub fn sigreturn(user_rsp: u64) -> i64 {
     let area_at = word_at(&frame, FPSTATE);
     if area_at != 0 && area_at % 64 == 0 {
         let mut area = vector::Area::clean();
-        if super::syscall::copy_in(area_at, area.bytes_mut()) {
+        if super::syscall::copy_in(area_at, &mut area.bytes_mut()[..vector::saved_len()]) {
             // The handler may have written anything there, and a reserved value
             // would fault the restore in the kernel. Linux ends the program.
             if !area.is_restorable(vector::mode(), vector::xcr0()) {
