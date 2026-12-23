@@ -57,7 +57,7 @@ export const roadmapSteps: RoadmapStep[] = [
   },
   {
     title: 'An accelerator',
-    state: 'Decision written: not yet',
+    state: 'Groundwork built in QEMU; waits for a machine',
     done: false,
     question: 'Can it use the hardware that does most of the work?',
     proof: 'One computation on the device matches the processor, then a model runs on it.',
