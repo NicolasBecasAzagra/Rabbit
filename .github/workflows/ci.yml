@@ -685,8 +685,9 @@ jobs:
           # NetListen and one listed bind, QEMU forwards a port of the host to it,
           # and a client of the host gets its line back. Another port is refused.
           make run-listen
-          # The same, with the IOMMU limiting the network card (issue 34): the card has a
-          # domain of its own and every device nobody claimed is blocked.
+          # The same with the IOMMU on: the card asks for a domain and maps its memory, and the
+          # network still works. QEMU does not translate the DMA of a legacy virtio device, so this
+          # does not show that the unit limits the card (docs/ACCELERATOR.md, G4).
           make run-listen-iommu
 
       - name: Serve the Model Context Protocol over HTTP, on Rabbit and on Linux

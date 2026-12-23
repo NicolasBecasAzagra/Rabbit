@@ -896,16 +896,16 @@ IOMMU_DEVICE = -device amd-iommu$(shell $(QEMU) -device amd-iommu,help 2>&1 | gr
 print-iommu-device:
 	@echo "$(IOMMU_DEVICE)"
 
-# The gate of the capability to listen again, with the IOMMU limiting the network card too (issue
-# 34, G4): a client of the host still gets its line back, and the log shows the card attached
-# after the default turned to deny.
+# The gate of the capability to listen again, with the IOMMU on (issue 34, G4): the network card
+# maps its memory in a domain of its own and a client of the host still gets its line back. QEMU does
+# not translate the DMA of a legacy virtio device, so this does not show the limit is enforced.
 run-listen-iommu: export QEMU_EXTRA = $(IOMMU_DEVICE)
 run-listen-iommu: run-listen
 	@grep -q "^IOMMU default deny devices=" $(LISTEN_DIR)/serial.log || \
 		{ echo "the default did not turn to deny"; exit 1; }
 	@grep -q "^\[virtio\] rx queue=0 buffers=" $(LISTEN_DIR)/serial.log || \
 		{ echo "the card did not come up behind the IOMMU"; exit 1; }
-	@echo "IOMMU network OK: the card works behind a domain of its own"
+	@echo "IOMMU network OK: the network works with the IOMMU on (the DMA of a legacy virtio device is not translated by QEMU)"
 
 # A program that drives a PCI device through the kernel (issue 34, G5b), on the `edu` device of QEMU
 # at 00:05.0 (the identifier 0x28), with the IOMMU limiting it.
