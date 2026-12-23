@@ -158,7 +158,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run posix run-posix run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge
+.PHONY: all build uefi run posix run-posix run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -1008,6 +1008,28 @@ run-device-bridge: build
 	cat $(DEVICE_DIR)/bridge.log; \
 	grep -q "^DEVICE OK" $(DEVICE_DIR)/bridge.log || { echo "the device test did not finish"; exit 1; }; \
 	echo "device OK behind a bridge (QEMU exit status $$status)"
+
+# The same device with a unity map range (IVMD) over an address the test never
+# maps: the firmware's way of saying the device keeps reaching it. QEMU writes no
+# such block, so a second IVRS table with only that block is handed over, and the
+# copy the other test sees refused goes through.
+run-device-unity: build
+	@mkdir -p $(DEVICE_DIR)
+	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@python3 bench/mkivmd.py $(DEVICE_DIR)/ivmd.bin 00:05.0 0x1000 0x1000
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
+		-append "-- --device-test 0x28" \
+		-device edu,addr=5,dma_mask=0xffffffff $(IOMMU_DEVICE) \
+		-acpitable file=$(DEVICE_DIR)/ivmd.bin \
+		-display none -monitor none -no-reboot \
+		-serial file:$(DEVICE_DIR)/unity.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(DEVICE_DIR)/unity.log; \
+	grep -q "unity map devices=0028-0028 start=0x1000" $(DEVICE_DIR)/unity.log || \
+		{ echo "the range was not read"; exit 1; }; \
+	grep -q "^DEVICE dma unmapped refused faults=0" $(DEVICE_DIR)/unity.log || \
+		{ echo "the copy from the range was still refused"; exit 1; }; \
+	echo "unity map honoured: the device reached the range (QEMU exit status $$status)"
 
 run-device: build
 	@mkdir -p $(DEVICE_DIR)

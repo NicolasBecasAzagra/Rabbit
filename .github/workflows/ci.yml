@@ -645,6 +645,15 @@ jobs:
           grep -qF "DEVICE OK" bridge.log
           make run-nvme-bridge
 
+      - name: Keep what the firmware asks a device to reach
+        run: |
+          # The unity map ranges (IVMD) of the IVRS table. QEMU writes none, so a table
+          # with one is handed over, and the copy that `make run-device` sees refused
+          # from the same address goes through.
+          make run-device-unity | tee unity.log
+          grep -qF "unity map devices=0028-0028 start=0x1000" unity.log
+          grep -qF "DEVICE dma unmapped refused faults=0" unity.log
+
       - name: Find the IOMMU of AMD
         run: |
           # QEMU emulates AMD-Vi. The kernel has to find it through the IVRS table of

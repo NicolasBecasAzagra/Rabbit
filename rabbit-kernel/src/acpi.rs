@@ -187,8 +187,13 @@ fn locate_rsdp(rsdp_paddr: u64) -> Result<u64, Error> {
         .ok_or(Error::NoRsdp)
 }
 
-/// Find the first table with `signature` under the RSDT or XSDT at `root`.
-fn find_table(root: u64, signature: &[u8; 4]) -> Result<Option<u64>, Error> {
+/// Call `visit` with the address of every table with `signature` under the RSDT
+/// or XSDT at `root`.
+fn for_each_table(
+    root: u64,
+    signature: &[u8; 4],
+    mut visit: impl FnMut(u64) -> Result<(), Error>,
+) -> Result<(), Error> {
     if root == 0 {
         return Err(Error::BadRootTable);
     }
@@ -209,10 +214,20 @@ fn find_table(root: u64, signature: &[u8; 4]) -> Result<Option<u64>, Error> {
             u64::from(u32_at(table, offset).ok_or(Error::Truncated)?)
         };
         if child != 0 && &bytes(child, HEADER_SIZE)?[0..4] == signature {
-            return Ok(Some(child));
+            visit(child)?;
         }
     }
-    Ok(None)
+    Ok(())
+}
+
+/// The first table with `signature`, if there is one.
+fn find_table(root: u64, signature: &[u8; 4]) -> Result<Option<u64>, Error> {
+    let mut found = None;
+    for_each_table(root, signature, |physical| {
+        found = found.or(Some(physical));
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 /// Offset of the first block of the IVRS table (the header, `IVinfo` and eight reserved bytes).
@@ -241,6 +256,17 @@ pub struct IommuUnit {
     pub segment: u16,
     /// Image of the extended feature register the table carries (zero for type `0x10`).
     pub efr: u64,
+}
+
+/// Call `visit` with every IVRS table. Firmware gives one; the walk does not
+/// assume it, so a table of its own with only memory ranges counts too.
+pub fn ivrs_tables(rsdp_paddr: u64, mut visit: impl FnMut(&[u8])) -> Result<(), Error> {
+    let root = rsdp_root(locate_rsdp(rsdp_paddr)?)?;
+    for_each_table(root, b"IVRS", |physical| {
+        let length = table_length(physical, b"IVRS")?;
+        visit(bytes(physical, length)?);
+        Ok(())
+    })
 }
 
 /// Find the IVRS table and the first IOMMU it describes. `Ok(None)` is a machine without one.

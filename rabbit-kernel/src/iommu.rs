@@ -18,9 +18,9 @@
 //!   nothing, and [`map`] and [`unmap`], which add and take away the memory the driver hands it.
 //!   After the drivers of the kernel have attached, [`deny_unattached`] turns every other entry
 //!   into a blocked one, so a device nobody claimed cannot read or write anything.
-//! - The unity map ranges (`IVMD`) of the IVRS table are not read. They matter once an entry stops
-//!   being pass-through, because the firmware of a real board uses them for the memory a device
-//!   keeps using after boot.
+//! - The exception is what the firmware asks for in the unity map ranges (`IVMD`) of the IVRS
+//!   table: the memory a device keeps using after boot. Those stay mapped at their own address
+//!   for the devices they name, in the blocked entries and in every domain.
 //! - Interrupt remapping, the I/O page fault log and the peripheral page request log.
 //! - Only the I/O page fault entry of the event log is looked at ([`take_event`]); the others are
 //!   returned raw.
@@ -33,6 +33,8 @@
 use core::cell::UnsafeCell;
 
 use rabbit_mm::phys_to_virt;
+
+use rabbit_bootinfo::ivrs::{self, Unity};
 
 use crate::acpi;
 use crate::memory;
@@ -166,6 +168,7 @@ pub fn init(rsdp_paddr: u64) -> Option<Found> {
         features,
         control,
     };
+    read_unity(rsdp_paddr);
     match enable(&found) {
         Ok(()) => Some(found),
         Err(reason) => {
@@ -280,8 +283,72 @@ const PAGE_TABLE_MODE: u64 = 3;
 const IOVA_LIMIT: u64 = 1 << 39;
 /// Page table entry bits: present, next level in bits 11:9, read and write allowed.
 const PTE_PRESENT: u64 = 1;
-const PTE_READ_WRITE: u64 = (1 << 61) | (1 << 62);
+const PTE_READ: u64 = 1 << 61;
+const PTE_WRITE: u64 = 1 << 62;
+const PTE_READ_WRITE: u64 = PTE_READ | PTE_WRITE;
 const PTE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+/// Ranges the firmware asks to keep reachable, and how many there are.
+const MAX_UNITY: usize = 16;
+
+struct Ranges(UnsafeCell<[Option<Unity>; MAX_UNITY]>);
+
+// SAFETY: written once by `read_unity` while the boot is single threaded and only
+// read afterwards.
+unsafe impl Sync for Ranges {}
+
+/// Static: the boot stack is not to carry a table.
+static UNITY: Ranges = Ranges(UnsafeCell::new([None; MAX_UNITY]));
+
+/// The ranges read at boot.
+fn unity() -> &'static [Option<Unity>; MAX_UNITY] {
+    // SAFETY: nothing writes after `read_unity`.
+    unsafe { &*UNITY.0.get() }
+}
+
+/// Read the unity ranges of every IVRS table.
+fn read_unity(rsdp_paddr: u64) {
+    // SAFETY: boot is single threaded and nothing reads the cell yet.
+    let ranges = unsafe { &mut *UNITY.0.get() };
+    let mut count = 0;
+    let read = acpi::ivrs_tables(rsdp_paddr, |table| {
+        for range in ivrs::unity_ranges(table) {
+            crate::kprintln!(
+                "[iommu] unity map devices={:04x}-{:04x} start=0x{:x} length=0x{:x} read={} write={}",
+                range.first,
+                range.last,
+                range.start,
+                range.length,
+                u8::from(range.read),
+                u8::from(range.write)
+            );
+            if let Some(slot) = ranges.get_mut(count) {
+                *slot = Some(range);
+                count += 1;
+            } else {
+                crate::kprintln!("[iommu] unity map left out: the table holds {MAX_UNITY}");
+            }
+        }
+    });
+    if let Err(error) = read {
+        crate::kprintln!("[iommu] unity maps could not be read: {:?}", error);
+    }
+}
+
+/// Put the unity ranges for which `wanted` answers into the page table at `root`.
+fn map_unity(root: u64, wanted: impl Fn(&Unity) -> bool) -> Result<(), &'static str> {
+    for range in unity().iter().flatten().filter(|range| wanted(range)) {
+        let permissions =
+            if range.read { PTE_READ } else { 0 } | if range.write { PTE_WRITE } else { 0 };
+        let end = range.start.saturating_add(range.length);
+        if end > IOVA_LIMIT {
+            crate::kprintln!("[iommu] unity map at 0x{:x} is past 39 bits", range.start);
+            continue;
+        }
+        map_pages(root, range.start, end, permissions)?;
+    }
+    Ok(())
+}
 
 /// Give a device a domain of its own whose page table maps nothing, so every DMA it does faults
 /// until [`map`] says otherwise.
@@ -298,6 +365,7 @@ pub fn attach(device: u16) -> Result<(), &'static str> {
         return Ok(());
     }
     let root = alloc(0)?;
+    map_unity(root, |range| range.covers(device))?;
     let domain = state.next_domain;
     state.next_domain += 1;
     // The second word first, the word with the valid bits last, so the unit never reads an entry
@@ -332,7 +400,14 @@ pub fn map(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
     if end > IOVA_LIMIT {
         return Err("address beyond the 39 bits of the page table");
     }
-    let mut page = start;
+    map_pages(root, start, end, PTE_READ_WRITE)?;
+    state.flush_all()
+}
+
+/// Identity map the pages of `[start, end)` in the three level table at `root`,
+/// with `permissions` in the leaves.
+fn map_pages(root: u64, start: u64, end: u64, permissions: u64) -> Result<(), &'static str> {
+    let mut page = start & !0xfff;
     while page < end {
         let mut table = root;
         for level in [3u64, 2, 1] {
@@ -342,7 +417,7 @@ pub fn map(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
             let slot = unsafe { (phys_to_virt(table) as *mut u64).add(index as usize) };
             if level == 1 {
                 // SAFETY: as above.
-                unsafe { slot.write_volatile((page & PTE_ADDRESS) | PTE_PRESENT | PTE_READ_WRITE) };
+                unsafe { slot.write_volatile((page & PTE_ADDRESS) | PTE_PRESENT | permissions) };
             } else {
                 // SAFETY: as above.
                 let entry = unsafe { slot.read_volatile() };
@@ -366,7 +441,7 @@ pub fn map(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
         }
         page += 4096;
     }
-    state.flush_all()
+    Ok(())
 }
 
 /// Take `bytes` bytes from `phys` away from `device`: the pages stop being reachable for it.
@@ -406,6 +481,8 @@ pub fn unmap(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
         }
         page += 4096;
     }
+    // What the firmware asks for stays, whatever a driver takes back.
+    map_unity(root, |range| range.covers(device))?;
     state.flush_all()
 }
 
@@ -413,26 +490,44 @@ pub fn unmap(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
 /// three levels that all share one empty top table, so a device that no driver attached reaches
 /// nothing. Call it after the drivers of the kernel have attached their devices.
 ///
-/// On a real board the firmware may keep a device working through memory the IVRS table lists as a
-/// unity map (`IVMD`); this kernel does not read those yet, so the call is the place to honour
-/// them before it is used on one.
+/// What the firmware lists as unity maps stays reachable for the devices it names.
 pub fn deny_unattached() -> Result<usize, &'static str> {
     let _guard = LOCK.lock();
     // SAFETY: `LOCK` is held.
     let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
-    let empty = alloc(0)?;
-    let blocked = 1 | (1 << 1) | (PAGE_TABLE_MODE << 9) | (empty & PTE_ADDRESS) | PTE_READ_WRITE;
+    // One page table for every blocked device, with only what the firmware
+    // asks for every device.
+    let shared = alloc(0)?;
+    map_unity(shared, Unity::is_for_all)?;
+    let entry_of =
+        |root: u64| 1 | (1 << 1) | (PAGE_TABLE_MODE << 9) | (root & PTE_ADDRESS) | PTE_READ_WRITE;
     let mut changed = 0;
     for device in 0..=u16::MAX {
         let entry = state.entry(device);
         // SAFETY: the entry is inside the device table block.
-        unsafe {
-            if (entry.read_volatile() >> 9) & 7 == 0 {
-                entry.add(1).write_volatile(DOMAIN_BLOCKED);
-                entry.write_volatile(blocked);
-                changed += 1;
-            }
+        if unsafe { (entry.read_volatile() >> 9) & 7 } != 0 {
+            continue;
         }
+        let named = unity()
+            .iter()
+            .flatten()
+            .any(|range| !range.is_for_all() && range.covers(device));
+        // A device the firmware names has a domain of its own with its ranges.
+        let (domain, root) = if named {
+            let root = alloc(0)?;
+            map_unity(root, |range| range.covers(device))?;
+            let domain = state.next_domain;
+            state.next_domain += 1;
+            (u64::from(domain), root)
+        } else {
+            (DOMAIN_BLOCKED, shared)
+        };
+        // SAFETY: as above.
+        unsafe {
+            entry.add(1).write_volatile(domain);
+            entry.write_volatile(entry_of(root));
+        }
+        changed += 1;
     }
     state.flush_all()?;
     Ok(changed)
