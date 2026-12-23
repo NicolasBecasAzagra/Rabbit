@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#ifndef RABBIT_POSIX_H
+#define RABBIT_POSIX_H
+
+// One line of the suite, written with one call so it is whole or absent.
+void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+void faults(void);
+
+#endif
