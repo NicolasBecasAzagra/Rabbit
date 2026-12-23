@@ -11,7 +11,7 @@
 //! | Offset | Field | Reader |
 //! |--------|-------|--------|
 //! | `0x00` | `user_stack` | `syscall_entry.s` at `GS:0` |
-//! | `0x08` | `user_frame` | `syscall_entry.s` at `GS:8` |
+//! | `0x08` | reserved | nothing |
 //! | `0x10` | `tss_base` | `syscall_entry.s` at `GS:16` |
 //! | `0x18` | `self_base` | [`this`] |
 //! | `0x20` | `index` | the kernel |
@@ -23,7 +23,7 @@
 //! | `0x50` | `idle_thread` | the scheduler |
 //! | `0x58` | `last_out` | the context switch |
 //!
-//! The three fields at `GS:0`, `GS:8` and `GS:16` are fixed by the assembly and
+//! The fields at `GS:0` and `GS:16` are fixed by the assembly, and all three are
 //! checked at compile time. Everything after them is Rust private state.
 //!
 //! ## Why no global lock
@@ -76,8 +76,8 @@ pub const DEPARTED_SLOTS: usize = 8;
 pub struct PerCpu {
     /// User stack pointer saved by the system call stub at `GS:0`.
     pub user_stack: UnsafeCell<u64>,
-    /// Register frame saved by the system call stub at `GS:8`.
-    pub user_frame: UnsafeCell<u64>,
+    /// Unused: keeps the offset of the field after it, which the stub reads.
+    pub reserved: UnsafeCell<u64>,
     /// Address of the TSS of this processor, read by the system call stub at
     /// `GS:16` to find `rsp0`.
     pub tss_base: AtomicU64,
@@ -172,7 +172,7 @@ impl PerCpu {
     pub const fn new(index: usize) -> Self {
         Self {
             user_stack: UnsafeCell::new(0),
-            user_frame: UnsafeCell::new(0),
+            reserved: UnsafeCell::new(0),
             tss_base: AtomicU64::new(0),
             self_base: AtomicU64::new(0),
             index,
@@ -234,7 +234,7 @@ impl PerCpu {
 }
 
 const _: () = assert!(offset_of!(PerCpu, user_stack) == 0);
-const _: () = assert!(offset_of!(PerCpu, user_frame) == 8);
+const _: () = assert!(offset_of!(PerCpu, reserved) == 8);
 const _: () = assert!(offset_of!(PerCpu, tss_base) == 16);
 const _: () = assert!(offset_of!(PerCpu, self_base) == 24);
 const _: () = assert!(size_of::<PerCpu>() <= PER_CPU_SIZE);
