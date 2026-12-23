@@ -248,6 +248,24 @@ Limits of this first stage:
   `make run-uefi-nvme` adds an NVMe disk; both run in the CI. No physical machine
   has booted it.
 
+## The screen
+
+A small computer often has no serial port. The loader asks the firmware for its
+picture (the graphics output protocol) and puts a word before the command line of the
+file, `rabbit.screen=BASE,WIDTH,HEIGHT,STRIDE`; a user program never sees it, because
+it comes before `--`. From the point where it has the memory manager, the kernel writes
+its console and the console of the programs on that framebuffer as well as on the
+serial line. The font is drawn for the project (5 by 7 dots, doubled), and the screen
+wraps instead of scrolling, so video memory is never read.
+
+`make run-uefi-screen` boots through OVMF, takes a picture of the emulated screen and
+reads the last lines of the boot back from its pixels (`bench/screen/gate.py`).
+
+Not covered: what is printed before the memory manager is on the serial line only; a
+boot through PVH has no screen; and nothing of this has run on a physical machine. One
+risk is not tested at all: the IOMMU blocks the devices that have no driver, the
+display included, and on an integrated GPU that might stop the picture.
+
 ## The disk
 
 The kernel enumerates the PCI bus before the interrupt controller is programmed

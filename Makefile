@@ -158,7 +158,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run posix run-posix run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity
+.PHONY: all build uefi run posix run-posix run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-uefi-screen
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -712,6 +712,20 @@ run-uefi: uefi
 	else \
 		echo "unexpected QEMU exit status $$status"; exit $$status; \
 	fi
+
+# The console on the screen (issue 26): a UEFI boot whose picture is read back.
+SCREEN_DIR := $(TARGET_DIR)/screen
+
+run-uefi-screen: uefi
+	@test -n "$(OVMF_CODE)" -a -n "$(OVMF_VARS)" || { \
+		echo "no OVMF firmware found: install the ovmf package or pass OVMF_CODE and OVMF_VARS"; exit 1; }
+	@rm -rf $(SCREEN_DIR) && mkdir -p $(SCREEN_DIR)/esp/EFI/BOOT
+	@cp $(UEFI_EFI) $(SCREEN_DIR)/esp/EFI/BOOT/BOOTX64.EFI
+	@cp $(OVMF_VARS) $(SCREEN_DIR)/vars.fd
+	@python3 bench/screen/gate.py $(SCREEN_DIR) rabbit-drivers/src/text.rs $(QEMU) -M q35 -m 512M \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(SCREEN_DIR)/vars.fd \
+		-drive format=raw,file=fat:rw:$(SCREEN_DIR)/esp
 
 # The user program from an initramfs and a command line, both read by the UEFI
 # loader from the ESP. The program prints the arguments it was given.

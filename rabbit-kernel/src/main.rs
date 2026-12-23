@@ -105,6 +105,37 @@ static DEMO_DONE: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of the kernel command line that are read, the NUL included.
 const COMMAND_LINE_LIMIT: usize = 1024;
 
+/// Map the framebuffer and write the console on it too. A range that touches
+/// RAM, or cannot be mapped, is refused: it did not come from the firmware.
+fn show_screen(screen: rabbit_bootinfo::screen::Screen, boot_info: &BootInfo) {
+    let end = screen.base + screen.bytes();
+    let over_ram = boot_info
+        .ram_regions()
+        .any(|region| region.addr < end && screen.base < region.end());
+    if over_ram || end > memory::MMIO_SPAN {
+        kprintln!("[screen] refused: 0x{:x} to 0x{end:x}", screen.base);
+        return;
+    }
+    let window = 2 << 20;
+    let mut at = screen.base & !(window - 1);
+    while at < end {
+        if !memory::map_mmio_uncached(at) {
+            kprintln!("[screen] cannot map 0x{at:x}");
+            return;
+        }
+        at += window;
+    }
+    // SAFETY: mapped just above, not RAM, and only the console writes it.
+    if let Some((columns, lines)) = unsafe { console::show_on(screen) } {
+        kprintln!(
+            "[screen] {}x{} at 0x{:x}: {columns} columns, {lines} lines",
+            screen.width,
+            screen.height,
+            screen.base
+        );
+    }
+}
+
 /// Copy the NUL terminated command line at `paddr` into `out`.
 ///
 /// `out` is zeroed by the caller. Zero means the loader passed none. Returns
@@ -308,6 +339,12 @@ unsafe extern "C" fn _start(
         kprintln!("[mm] device windows: up to {} GiB", memory::MMIO_SPAN >> 30);
     } else {
         kprintln!("[mm] device windows: no memory for the tables, nothing above 512 GiB");
+    }
+
+    // The picture of the firmware, when the loader found one: a machine with no
+    // serial port shows the rest of the boot on it (issue 26).
+    if let Some(screen) = rabbit_bootinfo::screen::Screen::from_command_line(&command_line) {
+        show_screen(screen, &boot_info);
     }
 
     // Parse the program and build its address space and stack now, so a bad

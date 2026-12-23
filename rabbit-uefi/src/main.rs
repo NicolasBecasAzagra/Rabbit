@@ -12,8 +12,10 @@
 //!
 //! The firmware structures are declared by hand with the layout of the UEFI
 //! specification, and every offset this program relies on is asserted at
-//! compile time. The console protocols are never used: after boot services
-//! are gone only the serial port is touched, with direct port access.
+//! compile time. The loader prints on COM1 only, with direct port access. It
+//! asks the firmware where its picture is (the graphics output protocol) and
+//! tells the kernel in the command line, so a machine with no serial port shows
+//! the boot on its screen.
 
 #![no_std]
 #![no_main]
@@ -24,6 +26,7 @@ use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 
+use rabbit_bootinfo::screen::Screen;
 use rabbit_bootinfo::uefi::{memmap_kind_from_uefi, merge_adjacent, Range, StartInfoWriter};
 use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo, MemmapKind};
 use rabbit_uefi::elf;
@@ -86,6 +89,8 @@ const MODULE_SLOTS: usize = 1;
 /// Bytes of the command line the loader reads from the ESP and hands to the
 /// kernel, with the NUL.
 const CMDLINE_BYTES: usize = 512;
+/// Room for the word about the screen, in front of the command line of the file.
+const SCREEN_WORD_BYTES: usize = 96;
 /// The file of the ESP that holds the initramfs, and the one that holds the
 /// command line (UCS-2, NUL terminated).
 const INITRAMFS_PATH: [u16; 16] = utf16(b"\\initramfs.cpio\0");
@@ -227,10 +232,12 @@ type GetMemoryMap =
 type AllocatePool = unsafe extern "efiapi" fn(u32, usize, *mut *mut u8) -> Status;
 type FreePool = unsafe extern "efiapi" fn(*mut u8) -> Status;
 type ExitBootServices = unsafe extern "efiapi" fn(Handle, usize) -> Status;
+type LocateProtocol =
+    unsafe extern "efiapi" fn(*const [u8; 16], *mut c_void, *mut *mut c_void) -> Status;
 type HandleProtocol =
     unsafe extern "efiapi" fn(Handle, *const [u8; 16], *mut *mut c_void) -> Status;
 
-/// `EFI_BOOT_SERVICES`, up to `ExitBootServices`.
+/// `EFI_BOOT_SERVICES`, up to `LocateProtocol`.
 #[repr(C)]
 #[allow(dead_code)]
 struct BootServices {
@@ -248,6 +255,68 @@ struct BootServices {
     /// Entries between `HandleProtocol` and `ExitBootServices`, unused here.
     unused_after: [usize; 9],
     exit_boot_services: ExitBootServices,
+    /// Entries between `ExitBootServices` and `LocateProtocol`, unused here.
+    unused_last: [usize; 10],
+    locate_protocol: LocateProtocol,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID`.
+const GRAPHICS_OUTPUT_GUID: [u8; 16] = [
+    0xde, 0xa9, 0x42, 0x90, 0xdc, 0x23, 0x38, 0x4a, 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a,
+];
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL`: three functions, not used, and the mode.
+#[repr(C)]
+struct GraphicsOutput {
+    unused: [usize; 3],
+    mode: *const GraphicsMode,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE`.
+#[repr(C)]
+struct GraphicsMode {
+    max_mode: u32,
+    mode: u32,
+    info: *const GraphicsInfo,
+    size_of_info: usize,
+    frame_buffer_base: u64,
+    frame_buffer_size: usize,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_MODE_INFORMATION`.
+#[repr(C)]
+struct GraphicsInfo {
+    version: u32,
+    horizontal_resolution: u32,
+    vertical_resolution: u32,
+    /// 3 is `PixelBltOnly`: there is no framebuffer to write.
+    pixel_format: u32,
+    pixel_information: [u32; 4],
+    pixels_per_scan_line: u32,
+}
+
+/// The picture the firmware has on, when there is one a program can write.
+fn find_screen(bs: &BootServices) -> Option<Screen> {
+    let mut interface: *mut c_void = ptr::null_mut();
+    // SAFETY: the GUID and the output pointer are valid for the call.
+    let status =
+        unsafe { (bs.locate_protocol)(&GRAPHICS_OUTPUT_GUID, ptr::null_mut(), &mut interface) };
+    if status != EFI_SUCCESS || interface.is_null() {
+        return None;
+    }
+    // SAFETY: a protocol the firmware returned, with its mode and information,
+    // all readable until boot services end.
+    let (mode, info) = unsafe {
+        let mode = (*interface.cast::<GraphicsOutput>()).mode.as_ref()?;
+        (mode, mode.info.as_ref()?)
+    };
+    let screen = Screen {
+        base: mode.frame_buffer_base,
+        width: info.horizontal_resolution,
+        height: info.vertical_resolution,
+        stride: info.pixels_per_scan_line,
+    };
+    (info.pixel_format < 3 && screen.bytes() <= mode.frame_buffer_size as u64).then_some(screen)
 }
 
 /// `EFI_LOADED_IMAGE_PROTOCOL`, up to the device the image was loaded from.
@@ -342,6 +411,7 @@ const _: () = {
     assert!(offset_of!(BootServices, free_pool) == 72);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
+    assert!(offset_of!(BootServices, locate_protocol) == 320);
     assert!(offset_of!(LoadedImage, device_handle) == 24);
     assert!(offset_of!(SimpleFileSystem, open_volume) == 8);
     assert!(offset_of!(FileProtocol, open) == 8);
@@ -913,7 +983,8 @@ fn allocate_buffers(bs: &BootServices) -> Buffers {
     };
     let entries = size / stride + MEMMAP_SLACK_ENTRIES;
     let pages =
-        (MEMMAP_OFFSET + entries * size_of::<HvmMemmapEntry>() + CMDLINE_BYTES).div_ceil(PAGE_SIZE);
+        (MEMMAP_OFFSET + entries * size_of::<HvmMemmapEntry>() + SCREEN_WORD_BYTES + CMDLINE_BYTES)
+            .div_ceil(PAGE_SIZE);
     let area = match allocate_pages(
         bs,
         alloc_type::MAX_ADDRESS,
@@ -1083,6 +1154,7 @@ fn build_start_info(
     rsdp: u64,
     buffers: Buffers,
     files: &BootFiles,
+    screen: Option<Screen>,
 ) -> Result<BootInfo<'static>, &'static str> {
     let count = collect_ranges(map, buffers.sorted)?;
     let merged = merge_adjacent(&buffers.sorted[..count], buffers.merged)
@@ -1108,14 +1180,26 @@ fn build_start_info(
             .map_err(|_| "the initramfs does not fit the module list")?;
     }
     let (mut start, memmap, modules) = writer.finish();
-    if files.cmdline_length != 0 {
+    let mut word = [0u8; SCREEN_WORD_BYTES];
+    let word_length = screen.and_then(|screen| screen.write_word(&mut word));
+    if files.cmdline_length != 0 || word_length.is_some() {
         // The command line lives at the end of the area, below 1 MiB with the
-        // rest of the start info, where the kernel reads it.
+        // rest of the start info, where the kernel reads it: the word about the
+        // screen first, then the file, which may hold the `--` of the program.
         let at =
             buffers.area + (MEMMAP_OFFSET + buffers.entries * size_of::<HvmMemmapEntry>()) as u64;
-        // SAFETY: `allocate_buffers` reserved `CMDLINE_BYTES` after the memory
-        // map entries of the area, and nothing else uses them.
-        unsafe { ptr::copy_nonoverlapping(files.cmdline.as_ptr(), at as *mut u8, CMDLINE_BYTES) };
+        let word_length = word_length.unwrap_or(0);
+        // SAFETY: `allocate_buffers` reserved `SCREEN_WORD_BYTES` and then
+        // `CMDLINE_BYTES` after the memory map entries of the area, and nothing
+        // else uses them. `word_length` is at most the first.
+        unsafe {
+            ptr::copy_nonoverlapping(word.as_ptr(), at as *mut u8, word_length);
+            ptr::copy_nonoverlapping(
+                files.cmdline.as_ptr(),
+                (at as *mut u8).add(word_length),
+                CMDLINE_BYTES,
+            );
+        }
         start.cmdline_paddr = at;
     }
     // SAFETY: same area, and the tables above are the only other references.
@@ -1157,6 +1241,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     // The files of the volume are read before the buffers of the map, because
     // each allocation changes the map that `ExitBootServices` is given.
     let files = load_boot_files(bs, image);
+    let screen = find_screen(bs);
     let buffers = allocate_buffers(bs);
     let (area, handover) = (buffers.area, buffers.handover);
     let mut map = first_memory_map(bs).unwrap_or_else(|reason| fail(reason));
@@ -1166,7 +1251,8 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     serial_hex(rsdp);
     serial_str("\n");
 
-    let info = build_start_info(&map, rsdp, buffers, &files).unwrap_or_else(|reason| fail(reason));
+    let info =
+        build_start_info(&map, rsdp, buffers, &files, screen).unwrap_or_else(|reason| fail(reason));
     serial_str("rabbit-uefi: start info ok, memmap=");
     serial_dec(info.memmap().len() as u64);
     serial_str(" entries, ram=");

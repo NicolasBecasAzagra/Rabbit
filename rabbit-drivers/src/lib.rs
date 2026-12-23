@@ -8,4 +8,5 @@
 extern crate std;
 
 pub mod debug_exit;
+pub mod text;
 pub mod uart;
