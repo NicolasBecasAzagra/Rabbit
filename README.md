@@ -30,7 +30,7 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 
 | | today |
 |---|---|
-| runs Linux binaries | yes, in virtual machines (QEMU and KVM) |
+| runs Linux binaries | yes, in virtual machines (QEMU and KVM): static ones, programs linked against `musl`, and a static busybox shell. `glibc` dynamic programs and a distribution userland have not been tried |
 | runs an agent that finishes a task | yes, on one task and one host |
 | limits what the tools may do | yes: which files are read and written, which addresses and ports are reached, and a socket opened before the limits is refused; 1575 attack cases on Rabbit (1576 on Linux, which has one case more) and 47 raw system calls are run against it, on Rabbit and on Linux (Landlock ABI 4, 8 and 11) |
 | talks to the world over HTTPS and to people's clients over the model context protocol | yes: TLS 1.3 with the certificate, its dates and its name checked (a wrong name and an expired certificate are refused), and the protocol over standard input and output and over HTTP (the streamable transport, one connection at a time) |
@@ -182,6 +182,8 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | M23 | The chat endpoint of OpenAI with a stream, the tokens equal to the runtime's, the `openai` package unchanged but for its base URL | done |
 | M24 | A GUID partition table for the model disk, a model store with checked hashes, the image of a stick that the firmware boots, a hardware matrix (QEMU only) | done |
 | M25 | Processes: a table with `wait4`, `clone` of a process (`CLONE_VFORK`), an address space and a page table root for each program that is given back when it ends, `execve` under a policy that lists the programs, `kill`, and signal handlers with the Linux frame (QEMU) | done |
+| M26 | Ordinary software: `fork` with copy on write, per process descriptors and blocking pipes, faults turned into signals, `sigaltstack`, and dynamic linking with the loader of `musl`; a suite whose output is the same in the guest and on Linux (QEMU) | done |
+| M27 | Groundwork for real hardware, in QEMU only: PCI behind bridges, the unity maps of the IVRS table, interrupt remapping, a modern virtio-net driver behind the IOMMU, and the console on the screen of a UEFI boot | done |
 
 </details>
 

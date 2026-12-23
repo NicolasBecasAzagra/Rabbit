@@ -119,7 +119,7 @@ It is tried first with a second PML4 that is a copy of the first and a program t
 under it, so that every test that exists still has to pass before a real second program
 exists.
 
-## What is built (2026-12-21)
+## What is built (2026-12-23)
 
 | step | state | where |
 |---|---|---|
@@ -130,7 +130,8 @@ exists.
 | P4a | done: `kill` ends a child that loops in ring 3 (its threads stop at the next interrupt or system call), `wait4` reports the signal (`WIFSIGNALED`); a process signals itself and its children only, never the first process; the signals that stop a process answer `EINVAL` | this branch |
 | P4b | done: `rt_sigaction` keeps the action, a signal with a handler is delivered where a thread goes back to ring 3 (the end of a system call, or the timer interrupt that finds it in ring 3) with the `rt_sigframe` of x86-64 Linux on the user stack, `rt_sigreturn` brings every register back through an `iretq` (RCX and R11 too) with the vector registers the handler may have used; the mask belongs to the thread, the pending set to the process; a sleep ends with `EINTR` when a signal comes; `SIGKILL` and `SIGSTOP` cannot be caught | this branch |
 | P5 | done on 2026-12-23: `fork` with copy on write, below | |
-| P6 and P7 | in progress | |
+| P6 | done: the kernel reads `PT_INTERP` and loads `ld-musl`, which maps the shared objects | [`rabbit-posix/dynamic`](../rabbit-posix/dynamic) |
+| P7 | done: a shell script run by a static busybox, the same output in the guest and on Linux, in CI | [`rabbit-posix/suite.sh`](../rabbit-posix/suite.sh) |
 
 Decisions the code shows, so they are not made twice:
 
@@ -211,6 +212,10 @@ Not measured: the cost of a `fork`. Not built: `SA_RESTART`, so a call that a ha
 interrupts fails with `EINTR`; process groups and job control; `CLD_*` codes in the
 `siginfo` of `SIGCHLD`.
 
-## Next
+## What this does not show
+
+The dynamic program is linked against `musl`: `glibc` has not been tried, and neither has a
+userland of a distribution. The sections of this document are written in the order the work
+was done, so an earlier one may describe as missing what a later one builds.
 
 Dynamic linking (P6) and the shell suite (P7).

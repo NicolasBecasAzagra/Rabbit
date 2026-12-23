@@ -1114,8 +1114,13 @@ left blocked for ever after a thread of the standard library ended (the mask bel
 thread now); a deadlock from reading the mask of the creator inside the lock of the thread
 table; a triple fault when the first space was left for a root that had not been made; and
 a release of a loaded program that kept 205 frames because `munmap` refuses a range of more than
-256 GiB. What is not built: `fork` with copy on write, dynamic linking, a handler for a
-fault and an alternate signal stack. The frame of a handler was compared with mainline Linux: the
+256 GiB. Built after it, on 2026-12-23: `fork` with copy on write, per process descriptors and blocking pipes, faults turned into signals, `sigaltstack`, and dynamic linking with the loader of `musl`.
+A static C program and a shell script print what they observe, in the guest and natively on the
+runner, and CI asks that the two be identical. A review of that day found that a program could
+halt the machine by writing a reserved value into the vector state that `rt_sigreturn` loads;
+it was reproduced, then fixed, and a system call fuzzer was added, which finds nothing and
+would not have found this one. Not measured: the cost of a `fork`.
+The frame of a handler was compared with mainline Linux: the
 same program run on both prints what its handler sees, and CI diffs the two outputs, which are
 identical (the layout of the saved vector registers is the kernel's own and is not compared).
 Plan and decisions: [docs/PROCESSES.md](docs/PROCESSES.md). All of it ran in QEMU only.
