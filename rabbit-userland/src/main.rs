@@ -1759,6 +1759,8 @@ const DEVICE_DMA_FREE: usize = 10;
 const DEVICE_FAULTS: usize = 11;
 const DEVICE_IRQ_ENABLE: usize = 12;
 const DEVICE_IRQ_COUNT: usize = 13;
+const DEVICE_IRQ_WAIT: usize = 14;
+const ETIMEDOUT: i64 = -110;
 const EBADF: i64 = -9;
 
 /// What a program can do with a device through the kernel, on the `edu` device of QEMU (a toy
@@ -1965,6 +1967,39 @@ fn device_facts(id: u16) -> bool {
         "DEVICE interrupt OK vector=0x{vector:x} count={} status=0x{status:x}",
         device_call(DEVICE_IRQ_COUNT, handle, 0, 0, 0)
     );
+    // Sleeping for an interrupt. The DMA engine of `edu` takes about 100 ms and raises an interrupt
+    // when its command has bit 2 set, so the thread has to sleep that long and be woken by it.
+    let seen = device_call(DEVICE_IRQ_COUNT, handle, 0, 0, 0);
+    let started = std::time::Instant::now();
+    if write(0x80, at_first as u32) != 0
+        || write(0x88, 0x40000) != 0
+        || write(0x90, 4096) != 0
+        || write(0x98, 1 | 4) != 0
+    {
+        return false;
+    }
+    let count = device_call(DEVICE_IRQ_WAIT, handle, seen as usize, 5000, 0);
+    let slept = started.elapsed().as_millis();
+    let status = read(0x24);
+    if count != seen + 1 || slept < 50 || write(0x64, status as u32) != 0 {
+        println!("DEVICE FAIL wait count={count} slept={slept} status=0x{status:x}");
+        return false;
+    }
+    println!(
+        "DEVICE wait woken by interrupt count={count} status=0x{status:x} after_ms_at_least=50"
+    );
+    // With nothing coming, the time limit ends the wait.
+    let started = std::time::Instant::now();
+    let timed_out = device_call(DEVICE_IRQ_WAIT, handle, count as usize, 60, 0);
+    let slept = started.elapsed().as_millis();
+    if timed_out != ETIMEDOUT
+        || slept < 50
+        || device_call(DEVICE_IRQ_WAIT, handle, 0, 0, 0) != EINVAL
+    {
+        println!("DEVICE FAIL timeout {timed_out} slept={slept}");
+        return false;
+    }
+    println!("DEVICE wait timed out");
     if device_call(DEVICE_DMA_FREE, handle, first, 0, 0) != 0
         || device_call(DEVICE_DMA_FREE, handle, first, 0, 0) != EINVAL
     {

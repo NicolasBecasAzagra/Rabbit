@@ -2069,6 +2069,7 @@ fn sys_exit(status: u64) -> ! {
 fn sys_exit_group(status: u64) -> ! {
     super::process::request_exit(status);
     futex::wake_all();
+    super::devices::wake_all();
     sys_exit(status)
 }
 

@@ -240,8 +240,9 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
         ..u64::from(crate::vectors::DEVICE_VECTOR_BASE) + crate::user::MAX_OPEN_DEVICES as u64)
         .contains(&vector)
     {
-        crate::user::device_interrupt(vector as u8);
+        // The end of interrupt first: waking the waiting thread may switch away from here.
         lapic::eoi();
+        crate::user::device_interrupt(vector as u8);
         return;
     }
 
