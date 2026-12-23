@@ -51,6 +51,18 @@ pub const LARGE_PAGE: u64 = 1 << 7;
 /// leaf, so the mapping owns it even when a file backs the range.
 pub const SPLIT: u64 = 1 << 9;
 
+/// Entry flag, ignored by the CPU: the page is a register region of a device, not memory. It is
+/// never given back to the allocator, and it is never pinned.
+pub const DEVICE: u64 = 1 << 10;
+
+/// Entry flags that make an access reach the device: write through and cache disable.
+pub const UNCACHED: u64 = (1 << 3) | (1 << 4);
+
+/// Entry of a page table that maps one page of a device for ring 3, uncached and writable.
+pub const fn device_page_entry(physical: u64) -> u64 {
+    user_page_entry(physical, true) | UNCACHED | DEVICE
+}
+
 /// Bits of an entry that hold the physical address it points at.
 pub const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 

@@ -623,3 +623,19 @@ fn only_an_allocated_block_can_be_split() {
         .expect("a frame of its own");
     assert_eq!(allocator.free_frames(), 64 - 7);
 }
+
+#[test]
+fn a_device_page_is_uncached_writable_and_marked() {
+    let entry = crate::paging::device_page_entry(0xfea0_0000);
+    assert_eq!(entry & crate::paging::ADDRESS_MASK, 0xfea0_0000);
+    for flag in [
+        crate::paging::PRESENT,
+        crate::paging::WRITABLE,
+        crate::paging::DEVICE,
+        crate::paging::UNCACHED,
+    ] {
+        assert_eq!(entry & flag, flag);
+    }
+    // It is not taken for a frame of a split large page, which would be freed.
+    assert_eq!(entry & crate::paging::SPLIT, 0);
+}

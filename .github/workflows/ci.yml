@@ -630,6 +630,9 @@ jobs:
           # wait with nothing coming ends at its time limit.
           grep -qE "^DEVICE wait woken by interrupt count=2 " device.log
           grep -qxF "DEVICE wait timed out" device.log
+          # The registers mapped into the program, refused to mlock, and gone with the handle.
+          grep -qxF "DEVICE mapped registers OK 7!=5040" device.log
+          grep -qxF "DEVICE mapping gone with the handle" device.log
           grep -qxF "DEVICE OK" device.log
 
       - name: Find the IOMMU of AMD
