@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Legacy virtio network device.
+//! Virtio network device.
+//!
+//! The legacy transport drives the transitional card of a machine without an
+//! IOMMU. A card that only has the modern one, and any card when the IOMMU is
+//! on, is driven through [`crate::virtio_modern`], which can ask the device to
+//! use the addresses the IOMMU translates.
 //!
 //! The device is the transitional virtio network card (`1af4:1000`): it
 //! carries the modern interface in its memory region and the legacy one in a
@@ -49,7 +54,8 @@ use rabbit_mm::{phys_to_virt, FRAME_SIZE};
 
 use crate::iommu;
 use crate::memory;
-use crate::pci::{read_register, write_register, Error as ConfigError};
+use crate::pci::{self as bus, read_register, write_register, Error as ConfigError, Function};
+use crate::virtio_modern::{self, Modern, FEATURE_ACCESS_PLATFORM, FEATURE_VERSION_1};
 
 /// Vendor id of a virtio device.
 const VENDOR: u16 = 0x1af4;
@@ -57,17 +63,8 @@ const VENDOR: u16 = 0x1af4;
 /// Device id of the transitional virtio network card.
 const DEVICE: u16 = 0x1000;
 
-/// Bus the enumeration walks, and the only one a `q35` machine has.
-const BUS: u8 = 0;
-
-/// Slots of one bus.
-const SLOTS: u8 = 32;
-
-/// Functions of one slot.
-const FUNCTIONS: u8 = 8;
-
-/// Configuration register with the vendor and device id.
-const VENDOR_REGISTER: u8 = 0x00;
+/// Device id of a card that only has the modern interface.
+const DEVICE_MODERN: u16 = 0x1041;
 
 /// Configuration register with the command and status words.
 const COMMAND_REGISTER: u8 = 0x04;
@@ -223,6 +220,9 @@ const RX_BUFFERS: usize = 32;
 /// not negotiated.
 const NET_HEADER: usize = 10;
 
+/// The same header with `VIRTIO_F_VERSION_1`, which adds the number of buffers.
+const NET_HEADER_MODERN: usize = 12;
+
 /// Descriptor that carries the whole frame: one buffer, no chain.
 const TX_DESCRIPTOR: u32 = 0;
 
@@ -240,6 +240,8 @@ const TX_POLL_LIMIT: u32 = 10_000_000;
 pub enum Error {
     /// The function stopped answering while its configuration was read.
     Config,
+    /// The card has no interface the driver can use where it is.
+    Unsupported,
     /// The first base address register does not map input and output ports.
     BarNotIo,
     /// The device asked for a region the kernel cannot place at [`BAR_BASE`].
@@ -278,17 +280,144 @@ impl From<ConfigError> for Error {
     }
 }
 
-/// Find the network card, claim its legacy window, bring it up and set up its
-/// queues.
+/// Find the network card and bring it up.
 ///
-/// Returns `Ok(None)` when the bus carries no such card, so a machine without
-/// one boots as before.
+/// Returns `Ok(None)` when the machine carries no such card, so it boots as
+/// before.
 pub fn probe() -> Result<Option<Device>, Error> {
-    let Some((device, function)) = find() else {
+    let mut modern_only = false;
+    let found = bus::find(|_, register| {
+        modern_only = pci::device_id(register) == DEVICE_MODERN;
+        pci::vendor_id(register) == VENDOR && (pci::device_id(register) == DEVICE || modern_only)
+    });
+    let Some(at) = found else {
         return Ok(None);
     };
+    if modern_only || iommu::enabled() {
+        if let Some(modern) = virtio_modern::find(at) {
+            return probe_modern(at, modern).map(Some);
+        }
+    }
+    // The legacy window is a range of ports, which a bridge does not forward
+    // unless the firmware asked it to: only on bus zero.
+    if modern_only || at.bus != 0 {
+        return Err(Error::Unsupported);
+    }
+    probe_legacy(at)
+}
 
-    let size = size_bar(device, function)?;
+/// Bring the card up through the modern interface.
+fn probe_modern(at: Function, modern: Modern) -> Result<Device, Error> {
+    // The IOMMU first, then the bus master bit.
+    if iommu::enabled() {
+        let device_id =
+            (u16::from(at.bus) << 8) | (u16::from(at.device) << 3) | u16::from(at.function);
+        iommu::attach(device_id).map_err(|_| Error::OutOfMemory)?;
+        DMA_DEVICE.store(u32::from(device_id), Ordering::Relaxed);
+    }
+    enable(at)?;
+
+    modern.set_status(0);
+    let mut spins = 0;
+    while modern.status() != 0 {
+        spins += 1;
+        if spins == TX_POLL_LIMIT {
+            return Err(Error::NotReset);
+        }
+        core::hint::spin_loop();
+    }
+    let step = |status: u8| {
+        modern.set_status(status);
+        (modern.status() & status == status)
+            .then_some(status)
+            .ok_or(Error::StatusRejected)
+    };
+    let status = step(STATUS_ACKNOWLEDGE)?;
+    let status = step(status | STATUS_DRIVER)?;
+
+    let offered = modern.features();
+    let needed = u64::from(NEGOTIATED) | FEATURE_VERSION_1;
+    if offered & needed != needed {
+        return Err(Error::FeatureMissing);
+    }
+    // A device that does not offer it uses physical addresses whatever the
+    // IOMMU says, and it is then said below.
+    let accepted = needed | (offered & FEATURE_ACCESS_PLATFORM);
+    modern.accept(accepted);
+    let status = step(status | STATUS_FEATURES_OK)?;
+
+    let mut mac = [0u8; 6];
+    for (index, byte) in mac.iter_mut().enumerate() {
+        *byte = modern.config_byte(index as u64);
+    }
+    crate::kprintln!(
+        "[virtio] net modern device={:02x}:{:02x}.{} features=0x{:010x} platform={} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        at.bus,
+        at.device,
+        at.function,
+        offered,
+        u8::from(accepted & FEATURE_ACCESS_PLATFORM != 0),
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5]
+    );
+
+    let rx = setup_modern_queue(&modern, QUEUE_RX)?;
+    let tx = setup_modern_queue(&modern, QUEUE_TX)?;
+    step(status | STATUS_DRIVER_OK)?;
+
+    let posted = post_receive_buffers(&rx)?;
+    crate::kprintln!("[virtio] rx queue={} buffers={}", QUEUE_RX, posted);
+    Ok(Device {
+        mac,
+        rx,
+        tx,
+        rx_used: 0,
+        rx_avail: posted as u16,
+        tx_used: 0,
+        header: NET_HEADER_MODERN,
+    })
+}
+
+/// Place the ring of one queue and turn it on.
+fn setup_modern_queue(modern: &Modern, index: u16) -> Result<Queue, Error> {
+    let allowed = modern.queue_size(index);
+    if allowed == 0 || !allowed.is_power_of_two() {
+        return Err(Error::QueueSizeUnsupported);
+    }
+    let base = dma_block(block_order(ring_bytes(allowed)))?;
+    let notify = modern.enable_queue(
+        index,
+        base,
+        base + avail_offset(allowed) as u64,
+        base + used_offset(allowed) as u64,
+    );
+    crate::kprintln!(
+        "[virtio] queue {} base=0x{:012x} descriptors={} max={}",
+        index,
+        base,
+        allowed,
+        allowed
+    );
+    Ok(Queue {
+        base,
+        descriptors: allowed,
+        doorbell: Doorbell::Memory(notify),
+    })
+}
+
+/// Claim the legacy window of the card, bring it up and set up its queues.
+fn probe_legacy(at: Function) -> Result<Option<Device>, Error> {
+    let Function {
+        bus: pci_bus,
+        device,
+        function,
+    } = at;
+
+    let size = size_bar(at)?;
     if size > BAR_LIMIT {
         return Err(Error::BarUnsupported);
     }
@@ -296,7 +425,7 @@ pub fn probe() -> Result<Option<Device>, Error> {
     // Hand the window to the function. The low bit keeps the region marked as
     // input and output ports; the base itself is four byte aligned.
     write_register(
-        BUS,
+        pci_bus,
         device,
         function,
         BAR0_REGISTER,
@@ -305,12 +434,12 @@ pub fn probe() -> Result<Option<Device>, Error> {
 
     // The IOMMU, when the machine has one, limits the card before it can do any DMA.
     if iommu::enabled() {
-        let device_id = (u16::from(BUS) << 8) | (u16::from(device) << 3) | u16::from(function);
+        let device_id = (u16::from(pci_bus) << 8) | (u16::from(device) << 3) | u16::from(function);
         iommu::attach(device_id).map_err(|_| Error::OutOfMemory)?;
         DMA_DEVICE.store(u32::from(device_id), Ordering::Relaxed);
     }
 
-    enable(device, function)?;
+    enable(at)?;
 
     // The card answers through its window only after the command register
     // turns the decoding on. An open bus reads all ones.
@@ -370,6 +499,7 @@ pub fn probe() -> Result<Option<Device>, Error> {
         rx_used: 0,
         rx_avail: posted as u16,
         tx_used: 0,
+        header: NET_HEADER,
     }))
 }
 
@@ -451,7 +581,26 @@ fn setup_queue(index: u16) -> Result<Queue, Error> {
     Ok(Queue {
         base,
         descriptors: allowed,
+        doorbell: Doorbell::Port,
     })
+}
+
+/// How a device is told that a queue has work.
+#[derive(Clone, Copy)]
+enum Doorbell {
+    /// The notify word of the legacy port window.
+    Port,
+    /// The notification word of the queue in the modern interface.
+    Memory(u64),
+}
+
+impl Doorbell {
+    fn ring(self, queue: u16) {
+        match self {
+            Self::Port => outw(BAR_BASE + QUEUE_NOTIFY, queue),
+            Self::Memory(address) => Modern::notify(address, queue),
+        }
+    }
 }
 
 /// A queue whose ring sits at `base` in physical memory.
@@ -460,6 +609,7 @@ struct Queue {
     base: u64,
     /// Number of descriptors the device reported for the queue.
     descriptors: u16,
+    doorbell: Doorbell,
 }
 
 /// Offset of the available ring inside the block of a queue.
@@ -501,6 +651,8 @@ pub struct Device {
     rx_avail: u16,
     /// Completions of the transmit queue already read.
     tx_used: u16,
+    /// Bytes of the header in front of every frame.
+    header: usize,
 }
 
 impl Device {
@@ -529,18 +681,21 @@ impl Device {
         // call, and the frame area starts after the header of the device and
         // ends at the end of that page, so the whole slice is inside it.
         let area = unsafe {
-            core::slice::from_raw_parts_mut(slot::<u8>(buffer, NET_HEADER), FRAME_SIZE - NET_HEADER)
+            core::slice::from_raw_parts_mut(
+                slot::<u8>(buffer, self.header),
+                FRAME_SIZE - self.header,
+            )
         };
         let Some(frame) = build(area) else {
             free_frame(buffer);
             return Err(Error::FrameRejected);
         };
-        if frame > FRAME_SIZE - NET_HEADER {
+        if frame > FRAME_SIZE - self.header {
             free_frame(buffer);
             return Err(Error::FrameRejected);
         }
 
-        let length = (NET_HEADER + frame) as u32;
+        let length = (self.header + frame) as u32;
         let avail = avail_offset(self.tx.descriptors);
         let used = used_offset(self.tx.descriptors);
 
@@ -582,7 +737,7 @@ impl Device {
         // The index of the available ring only says that the entry is there.
         // The write of the queue number into the notify word is what makes the
         // device read it.
-        outw(BAR_BASE + QUEUE_NOTIFY, QUEUE_TX);
+        self.tx.doorbell.ring(QUEUE_TX);
 
         // The device reports a frame by writing its descriptor index and length
         // into the used ring and then advancing the index of that ring. The
@@ -723,7 +878,7 @@ fn post_receive_buffers(queue: &Queue) -> Result<usize, Error> {
     }
     fence(Ordering::SeqCst);
 
-    outw(BAR_BASE + QUEUE_NOTIFY, QUEUE_RX);
+    queue.doorbell.ring(QUEUE_RX);
     Ok(count)
 }
 
@@ -793,13 +948,16 @@ impl Device {
                 ))
             };
 
-            if length >= NET_HEADER {
+            if length >= self.header {
                 // SAFETY: the buffer is a page the driver posted, the device wrote
                 // `length` bytes into it as reported in the used ring, the frame
                 // starts after the header of the device, and `length` is at most the
                 // size of the page, so the slice stays inside it.
                 let frame = unsafe {
-                    core::slice::from_raw_parts(slot::<u8>(buffer, NET_HEADER), length - NET_HEADER)
+                    core::slice::from_raw_parts(
+                        slot::<u8>(buffer, self.header),
+                        length - self.header,
+                    )
                 };
                 handler(frame);
             } else {
@@ -844,7 +1002,7 @@ impl Device {
         }
         fence(Ordering::SeqCst);
 
-        outw(BAR_BASE + QUEUE_NOTIFY, QUEUE_RX);
+        self.rx.doorbell.ring(QUEUE_RX);
     }
 }
 
@@ -882,38 +1040,20 @@ fn block_order(bytes: usize) -> u8 {
     pages.next_power_of_two().trailing_zeros() as u8
 }
 
-/// Walk bus zero and return the slot and function of the network card.
-fn find() -> Option<(u8, u8)> {
-    for device in 0..SLOTS {
-        for function in 0..FUNCTIONS {
-            let register = match read_register(BUS, device, function, VENDOR_REGISTER) {
-                Ok(value) => value,
-                // Function zero of an empty slot means the whole device is
-                // absent, so the remaining functions are skipped.
-                Err(_) if function == 0 => break,
-                Err(_) => continue,
-            };
-            if pci::vendor_id(register) == VENDOR && pci::device_id(register) == DEVICE {
-                return Some((device, function));
-            }
-            // A vendor of all ones is the marker of an empty slot.
-            if pci::vendor_id(register) == pci::NO_VENDOR && function == 0 {
-                break;
-            }
-        }
-    }
-    None
-}
-
 /// Ask the device how large its first region is.
 ///
 /// Writing all ones to the register makes the function report the size in the
 /// bits it decodes: the low bit keeps the kind of region and the rest form a
 /// mask over the address bits, so the size is the complement of the mask plus
 /// one.
-fn size_bar(device: u8, function: u8) -> Result<u32, Error> {
-    write_register(BUS, device, function, BAR0_REGISTER, u32::MAX);
-    let sized = read_register(BUS, device, function, BAR0_REGISTER)?;
+fn size_bar(at: Function) -> Result<u32, Error> {
+    let Function {
+        bus,
+        device,
+        function,
+    } = at;
+    write_register(bus, device, function, BAR0_REGISTER, u32::MAX);
+    let sized = read_register(bus, device, function, BAR0_REGISTER)?;
     if sized & BAR_IO == 0 {
         return Err(Error::BarNotIo);
     }
@@ -934,18 +1074,23 @@ fn size_bar(device: u8, function: u8) -> Result<u32, Error> {
 /// modern interface lives, and must be a bus master to reach the queues in
 /// guest memory later. The upper half of the register is the status word and
 /// stays as the device reports it.
-fn enable(device: u8, function: u8) -> Result<(), Error> {
-    let register = read_register(BUS, device, function, COMMAND_REGISTER)?;
+fn enable(at: Function) -> Result<(), Error> {
+    let Function {
+        bus,
+        device,
+        function,
+    } = at;
+    let register = read_register(bus, device, function, COMMAND_REGISTER)?;
     let command = (register as u16) | COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER;
     write_register(
-        BUS,
+        bus,
         device,
         function,
         COMMAND_REGISTER,
         (register & 0xffff_0000) | u32::from(command),
     );
 
-    let readback = read_register(BUS, device, function, COMMAND_REGISTER)? as u16;
+    let readback = read_register(bus, device, function, COMMAND_REGISTER)? as u16;
     if readback & command != command {
         return Err(Error::CommandRejected);
     }

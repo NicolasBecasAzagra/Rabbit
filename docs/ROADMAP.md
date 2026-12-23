@@ -146,8 +146,8 @@ interrupt (MSI or MSI-X) and map its registers into itself; and device regions m
 of address space (OVMF put one at 768 GiB). It was tried on the `edu` device of
 QEMU (registers, a factorial unit, a DMA engine and an interrupt), and MSI-X
 with a driver written in the program for `virtio-rng`. The network card asks for
-a domain too, but that the unit limits it is not shown: QEMU does not translate
-the DMA of a legacy virtio device. What it does not show: that a real board leaves the IOMMU in a state the kernel can take over,
+a domain too: with the driver of the modern virtio interface the unit translates
+its DMA (with the legacy one QEMU translated none of it). What it does not show: that a real board leaves the IOMMU in a state the kernel can take over,
 or that a GPU works behind it. The steps are in [ACCELERATOR.md](ACCELERATOR.md).
 
 The route to study first is the one of tinygrad, whose
