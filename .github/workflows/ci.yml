@@ -755,9 +755,9 @@ jobs:
           # Issue 16: one static C program that prints what it observes of signals
           # and processes. It runs in the guest and natively on the runner, and
           # the two outputs have to be identical.
-          make run-posix
           suite="$HOME/.cache/rabbit/target/posix"
-          "$suite/posix" > linux.txt
+          timeout 600 make run-posix || { cat "$suite/serial.log"; exit 1; }
+          timeout 120 "$suite/posix" > linux.txt || { cat linux.txt; exit 1; }
           cat linux.txt
           diff linux.txt "$suite/rabbit.txt"
 

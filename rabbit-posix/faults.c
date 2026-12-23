@@ -90,7 +90,10 @@ static int die_bad_handler(void *unused)
 {
 	(void)unused;
 	// A handler at an address no program can execute. The kernel must end
-	// the program and not fault itself.
+	// the program and not fault itself. The fault that follows on Linux is
+	// not to reach the handler inherited from the parent, which would jump
+	// into the parent's stack.
+	signal(SIGSEGV, SIG_DFL);
 	signal(SIGUSR1, (void (*)(int))0x800000000000ull);
 	// Not raise(): in a child that shares the memory, musl names the parent.
 	kill(getpid(), SIGUSR1);
