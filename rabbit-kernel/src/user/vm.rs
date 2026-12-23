@@ -538,6 +538,29 @@ fn allocate_address(length: u64, file_offset: Option<u64>) -> Result<u64, i64> {
     }
 }
 
+/// Map `length` bytes of the device region at `physical` at `address`, uncached.
+///
+/// Both are page aligned and the range is in the user half. It is refused when anything is mapped
+/// there. The range has no record in the mapping table: it is not memory, nothing faults it in,
+/// and `munmap` or the end of the program take it away without freeing a frame.
+pub(super) fn map_device(address: u64, physical: u64, length: u64) -> Result<(), i64> {
+    let _guard = lock();
+    if !region_is_free(address, length) {
+        return Err(EEXIST);
+    }
+    let mut done = 0;
+    while done < length {
+        if paging::map_device_page(address + done, physical + done).is_none() {
+            let mut gather = Gather::new();
+            unmap_region(address, done, Backing::Records, &mut gather);
+            gather.flush();
+            return Err(ENOMEM);
+        }
+        done += PAGE_SIZE;
+    }
+    Ok(())
+}
+
 /// `munmap`: remove a mapping and give the faulted frames back.
 pub fn munmap(address: u64, length: u64) -> Result<(), i64> {
     if address == 0 || !address.is_multiple_of(PAGE_SIZE) {
@@ -681,6 +704,11 @@ pub fn mlock(address: u64, length: u64) -> Result<(), i64> {
     let generation = pins::begin();
     let mut cursor = address;
     while cursor < end {
+        // A device is not memory: a pin would later give its pages to the allocator.
+        if paging::is_device(cursor) {
+            pins::discard(generation);
+            return Err(ENOMEM);
+        }
         let Some(candidate) = lock_unit(cursor, end) else {
             pins::discard(generation);
             return Err(ENOMEM);

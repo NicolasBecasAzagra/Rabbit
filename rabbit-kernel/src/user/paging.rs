@@ -220,6 +220,8 @@ pub enum Unmapped {
     Page { frame: u64, split: bool },
     /// One 2 MiB block, allocated at [`rabbit_mm::LARGE_PAGE_ORDER`].
     LargePage(u64),
+    /// A page of a device: nothing to give back.
+    Device,
 }
 
 /// Remove one user leaf and return the physical memory it held.
@@ -243,6 +245,9 @@ pub fn unmap(address: u64) -> Option<Unmapped> {
     }
     write_entry(table, 0, 0);
     rabbit_arch::cpu::invalidate_page(address);
+    if entry & paging::DEVICE != 0 {
+        return Some(Unmapped::Device);
+    }
     Some(Unmapped::Page {
         frame: entry_address(entry),
         split: entry & paging::SPLIT != 0,
@@ -355,6 +360,28 @@ pub fn map_page(address: u64, physical: u64, writable: bool) -> Option<()> {
         paging::user_page_entry(physical, writable),
     );
     Some(())
+}
+
+/// Map one page of a device at `address`, uncached, and marked so it is never freed or pinned.
+pub fn map_device_page(address: u64, physical: u64) -> Option<()> {
+    if !physical.is_multiple_of(paging::PAGE_SIZE) {
+        return None;
+    }
+    let indices = paging::Indices::of(address);
+    let mut table = space::current().root();
+    for index in [indices.pml4, indices.pdpt, indices.directory] {
+        table = next_table(table, index)?;
+    }
+    write_entry(table, indices.table, paging::device_page_entry(physical));
+    Some(())
+}
+
+/// Whether the 4 KiB leaf that maps `address` is a page of a device.
+pub fn is_device(address: u64) -> bool {
+    leaf_entry(address).is_some_and(|table| {
+        let entry = read_entry(table, 0);
+        entry & paging::PRESENT != 0 && entry & paging::DEVICE != 0
+    })
 }
 
 /// `true` when a 2 MiB leaf can still be installed at `address`.

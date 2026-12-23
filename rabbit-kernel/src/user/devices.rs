@@ -21,9 +21,10 @@
 //!   [`OP_DMA_WRITE`] and [`OP_DMA_READ`], and [`OP_FAULTS`] says how many accesses of the device
 //!   the IOMMU refused.
 //! - It maps the region uncached in the direct map. The program never sees an address: it passes a
-//!   register number and an offset, and the kernel checks both. This costs a system call per
-//!   access, which is fine for the setup of a device; a mapping of the region into the program is
-//!   the optimisation for later.
+//!   register number and an offset, and the kernel checks both. That costs a system call per
+//!   access, which is fine for setting a device up. For the rest, [`OP_MAP`] maps a piece of a
+//!   region into the program, uncached and never freed as memory, so it reads and writes the
+//!   registers itself; closing the device takes the mapping away.
 //!
 //! ## Not done
 //!
@@ -52,7 +53,7 @@ use crate::sched;
 use crate::sync::{self, IrqSpinLock};
 
 use super::errno::{
-    EACCES, EBADF, EBUSY, EFAULT, EINTR, EINVAL, ENODEV, ENOMEM, ENOSPC, ETIMEDOUT,
+    EACCES, EBADF, EBUSY, EEXIST, EFAULT, EINTR, EINVAL, ENODEV, ENOMEM, ENOSPC, ETIMEDOUT,
 };
 
 /// Operations of the call.
@@ -70,6 +71,15 @@ const OP_FAULTS: u64 = 11;
 const OP_IRQ_ENABLE: u64 = 12;
 const OP_IRQ_COUNT: u64 = 13;
 const OP_IRQ_WAIT: u64 = 14;
+const OP_MAP: u64 = 15;
+
+/// Window of the user half where the regions of devices are mapped, far above the stack and what
+/// `mmap` hands out: 16 GiB for each region of each slot, so no two overlap.
+const USER_WINDOW: u64 = 0x0000_7000_0000_0000;
+const USER_WINDOW_REGION: u64 = 16 << 30;
+
+/// Largest piece one call maps.
+const MAX_MAP: u64 = 16 << 20;
 
 /// Longest time limit of a wait, in milliseconds.
 const MAX_WAIT_MS: u64 = 60_000;
@@ -130,6 +140,8 @@ struct Open {
     owner: usize,
     regions: [Option<Region>; BARS],
     buffers: [Option<Buffer>; MAX_BUFFERS],
+    /// What each region has mapped into the program: the first address and the length.
+    mapped: [Option<(u64, u64)>; BARS],
     /// I/O page faults of this device the kernel has taken from the log.
     faults: u64,
 }
@@ -159,6 +171,7 @@ pub fn call(op: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
         OP_IRQ_ENABLE => irq_enable(a),
         OP_IRQ_COUNT => irq_count(a),
         OP_IRQ_WAIT => irq_wait(a, b, c),
+        OP_MAP => map(a, b, c, d),
         _ => EINVAL,
     }
 }
@@ -348,6 +361,7 @@ fn open(id: u64) -> i64 {
         owner,
         regions,
         buffers: [None; MAX_BUFFERS],
+        mapped: [None; BARS],
         faults: 0,
     });
     slot as i64
@@ -418,10 +432,17 @@ fn close(handle: u64) -> i64 {
         Some(entry) if entry.is_some_and(|open| open.owner == owner) => {
             // The device keeps its domain, which maps nothing it was given, and the decode stays
             // on: closing is not a reset. What it could reach is taken away and returned.
-            if let Some(open) = entry.take() {
-                free_buffers(&open);
+            let closed = entry.take();
+            if let Some(open) = &closed {
+                free_buffers(open);
             }
             drop(guard);
+            // The registers leave the program with the handle.
+            if let Some(open) = closed {
+                for (address, length) in open.mapped.iter().flatten() {
+                    let _ = super::vm::munmap(*address, *length);
+                }
+            }
             // A thread asleep on this device looks again and finds the handle gone. Outside the
             // lock, because waking a thread may switch to it.
             wake(slot);
@@ -491,6 +512,56 @@ pub fn on_tick() {
 pub fn wake_all() {
     for slot in 0..MAX_OPEN {
         wake(slot);
+    }
+}
+
+/// Map `length` bytes from `offset` of the region `bar` into the program, and answer the address.
+///
+/// The piece is page aligned, lies inside the region and is at most 16 MiB; a region has one piece
+/// mapped at a time.
+fn map(handle: u64, bar: u64, offset: u64, length: u64) -> i64 {
+    let region = match region_of(handle, bar) {
+        Ok(region) => region,
+        Err(error) => return error,
+    };
+    let page = FRAME_SIZE as u64;
+    if length == 0
+        || length > MAX_MAP
+        || !offset.is_multiple_of(page)
+        || !length.is_multiple_of(page)
+        || offset
+            .checked_add(length)
+            .is_none_or(|end| end > region.size)
+        || !region.base.is_multiple_of(page)
+    {
+        return EINVAL;
+    }
+    let (slot, bar) = (handle as usize, bar as usize);
+    let address = USER_WINDOW + (slot * BARS + bar) as u64 * USER_WINDOW_REGION + offset;
+    {
+        let _guard = LOCK.lock();
+        // SAFETY: `LOCK` is held.
+        let table = unsafe { &mut *TABLE.0.get() };
+        let Some(Some(open)) = table.get_mut(slot) else {
+            return EBADF;
+        };
+        if open.mapped[bar].is_some() {
+            return EEXIST;
+        }
+        open.mapped[bar] = Some((address, length));
+    }
+    // Outside the device lock: mapping takes the lock of the address space.
+    match super::vm::map_device(address, region.base + offset, length) {
+        Ok(()) => address as i64,
+        Err(error) => {
+            let _guard = LOCK.lock();
+            // SAFETY: `LOCK` is held.
+            let table = unsafe { &mut *TABLE.0.get() };
+            if let Some(Some(open)) = table.get_mut(slot) {
+                open.mapped[bar] = None;
+            }
+            error
+        }
     }
 }
 

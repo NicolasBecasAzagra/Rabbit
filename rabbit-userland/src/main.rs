@@ -1760,6 +1760,12 @@ const DEVICE_FAULTS: usize = 11;
 const DEVICE_IRQ_ENABLE: usize = 12;
 const DEVICE_IRQ_COUNT: usize = 13;
 const DEVICE_IRQ_WAIT: usize = 14;
+const DEVICE_MAP: usize = 15;
+const SYS_WRITE: i64 = 1;
+
+const EEXIST: i64 = -17;
+const ENOMEM: i64 = -12;
+
 const ETIMEDOUT: i64 = -110;
 const EBADF: i64 = -9;
 
@@ -2008,10 +2014,49 @@ fn device_facts(id: u16) -> bool {
     }
     println!("DEVICE dma freed");
 
+    // The registers mapped into the program: no call per access.
+    let mapped = device_call(DEVICE_MAP, handle, 0, 0, 4096);
+    if mapped <= 0 || device_call(DEVICE_MAP, handle, 0, 0, 4096) != EEXIST {
+        println!("DEVICE FAIL map {mapped}");
+        return false;
+    }
+    let registers = mapped as usize as *mut u32;
+    // SAFETY: the kernel mapped one page of registers at `registers`; the offsets are inside it
+    // and aligned, and the accesses are volatile as for a device.
+    let (identification, complement, factorial) = unsafe {
+        let identification = registers.read_volatile();
+        registers.add(1).write_volatile(0x0f0f_0f0f);
+        let complement = registers.add(1).read_volatile();
+        registers.add(2).write_volatile(7);
+        while registers.add(8).read_volatile() & 1 != 0 {
+            std::hint::spin_loop();
+        }
+        (identification, complement, registers.add(2).read_volatile())
+    };
+    if identification != 0x0100_00ed || complement != !0x0f0f_0f0f || factorial != 5040 {
+        println!("DEVICE FAIL mapped id=0x{identification:x} {complement:x} {factorial}");
+        return false;
+    }
+    println!("DEVICE mapped registers OK 7!={factorial}");
+    // A device is not memory: it cannot be pinned.
+    // SAFETY: the call changes no memory of the program.
+    let locked = unsafe { syscall(SYS_MLOCK, [mapped as usize, 4096, 0, 0, 0, 0]) };
+    if locked != ENOMEM {
+        println!("DEVICE FAIL mlock {locked}");
+        return false;
+    }
     if device_call(DEVICE_CLOSE, handle, 0, 0, 0) != 0 || read(0) != EBADF {
         println!("DEVICE FAIL close");
         return false;
     }
+    // The mapping went with the handle: the kernel finds nothing there to copy from.
+    // SAFETY: the call reads four bytes at an address it checks; nothing is mapped there.
+    let gone = unsafe { syscall(SYS_WRITE, [1, mapped as usize, 4, 0, 0, 0]) };
+    if gone != EFAULT {
+        println!("DEVICE FAIL unmapped {gone}");
+        return false;
+    }
+    println!("DEVICE mapping gone with the handle");
     println!("DEVICE OK");
     true
 }
