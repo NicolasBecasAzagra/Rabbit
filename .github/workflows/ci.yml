@@ -635,6 +635,16 @@ jobs:
           grep -qxF "DEVICE mapping gone with the handle" device.log
           grep -qxF "DEVICE OK" device.log
 
+      - name: Drive devices behind PCI bridges
+        run: |
+          # The `edu` device behind a root port, on bus 1, with the IOMMU limiting it, and the
+          # NVMe disk behind a root port and a switch, on bus 3.
+          make run-device-bridge | tee bridge.log
+          grep -qE "^\[pci\] 01:00.0 1234:11e8" bridge.log
+          grep -qF "DEVICE dma roundtrip OK bytes=4096" bridge.log
+          grep -qF "DEVICE OK" bridge.log
+          make run-nvme-bridge
+
       - name: Find the IOMMU of AMD
         run: |
           # QEMU emulates AMD-Vi. The kernel has to find it through the IVRS table of

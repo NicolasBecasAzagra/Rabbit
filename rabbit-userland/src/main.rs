@@ -1940,9 +1940,33 @@ fn device_facts(id: u16) -> bool {
         println!("DEVICE FAIL dma-unmapped-run");
         return false;
     }
+    // What the device memory holds now: what it had, or nothing, and in neither case the bytes of
+    // the address that was never mapped.
+    let mut after = [0xffu8; 64];
+    if !dma(0x40000, at_second, 64, 3) {
+        println!("DEVICE FAIL dma-unmapped-check-run");
+        return false;
+    }
+    // SAFETY: `after` is valid for 64 bytes.
+    let copied = unsafe {
+        device_copy(
+            DEVICE_DMA_READ,
+            handle,
+            second,
+            0,
+            after.as_mut_ptr() as usize,
+            64,
+        )
+    };
+    if copied != 64 || (after[..] != pattern[..64] && after.iter().any(|byte| *byte != 0)) {
+        println!("DEVICE FAIL dma-unmapped-arrived");
+        return false;
+    }
     let refused = device_call(DEVICE_FAULTS, handle, 0, 0, 0);
     println!("DEVICE dma unmapped refused faults={refused}");
-    if refused <= 0 {
+    // QEMU names a device in its event log by slot and function and leaves the bus out, so behind
+    // a bridge the count does not reach the device that faulted; the data check above holds.
+    if refused <= 0 && id >> 8 == 0 {
         return false;
     }
     // An interrupt. The kernel points the message interrupt of the device at a vector of its own;

@@ -158,7 +158,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run posix run-posix run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image
+.PHONY: all build uefi run posix run-posix run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -744,7 +744,7 @@ run-nvme: build
 		-kernel $(KERNEL) -initrd $(NVME_DIR)/initramfs.cpio \
 		-append "-- one two" \
 		-drive file=$(NVME_DIR)/disk.img,if=none,id=nvm,format=raw,readonly=on \
-		-device nvme,serial=rabbit,drive=nvm$(NVME_FLAGS) \
+		$(NVME_BRIDGE) -device nvme,serial=rabbit,drive=nvm$(NVME_FLAGS) \
 		$(NVME_EXTRA) -display none -monitor none -no-reboot \
 		-serial file:$(NVME_DIR)/serial.log \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
@@ -754,6 +754,17 @@ run-nvme: build
 	grep -q "DISK OK bytes=$(NVME_BYTES) fnv=$$want" $(NVME_DIR)/serial.log || \
 		{ echo "no DISK OK line with fnv=$$want"; exit 1; }; \
 	echo "disk OK: $(NVME_BYTES) bytes read through NVMe with hash $$want"
+
+# The same disk behind a root port and a PCI Express switch, three bridges deep.
+NVME_SWITCH := -device pcie-root-port,id=rp1,bus=pcie.0,chassis=1,addr=4 \
+	-device x3130-upstream,id=up,bus=rp1 \
+	-device xio3130-downstream,id=down,bus=up,chassis=2
+
+run-nvme-bridge: NVME_BRIDGE = $(NVME_SWITCH)
+run-nvme-bridge: NVME_FLAGS = ,bus=down
+run-nvme-bridge: run-nvme
+	@grep -q "^\[pci\] 03:00.0 1b36:0010" $(NVME_DIR)/serial.log || \
+		{ echo "the controller was not found on bus 3"; exit 1; }
 
 # The same disk through the UEFI loader: the firmware enumerates the NVMe
 # controller and assigns its registers an address of its own (above 4 GiB with
@@ -980,6 +991,23 @@ run-device-msix: build
 	cat $(DEVICE_DIR)/msix.log; \
 	grep -q "^VIRTIO OK" $(DEVICE_DIR)/msix.log || { echo "the virtio driver did not finish"; exit 1; }; \
 	echo "device msix OK: a driver in a program used a device with DMA and MSI-X (QEMU exit status $$status)"
+
+# The device behind a PCI Express root port, on bus 1: the kernel walks the bridge,
+# leaves the registers where the firmware put them, and the IOMMU limits the device
+# by its identifier on that bus (0x0100).
+run-device-bridge: build
+	@mkdir -p $(DEVICE_DIR)
+	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
+		-append "-- --device-test 0x100" \
+		-device pcie-root-port,id=rp1,bus=pcie.0,chassis=1,addr=4 \
+		-device edu,bus=rp1,dma_mask=0xffffffff $(IOMMU_DEVICE) \
+		-display none -monitor none -no-reboot \
+		-serial file:$(DEVICE_DIR)/bridge.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(DEVICE_DIR)/bridge.log; \
+	grep -q "^DEVICE OK" $(DEVICE_DIR)/bridge.log || { echo "the device test did not finish"; exit 1; }; \
+	echo "device OK behind a bridge (QEMU exit status $$status)"
 
 run-device: build
 	@mkdir -p $(DEVICE_DIR)

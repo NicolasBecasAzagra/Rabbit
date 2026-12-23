@@ -41,20 +41,17 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
-use rabbit_arch::pci;
+use rabbit_arch::pci as pci_arch;
 use rabbit_mm::{phys_to_virt, FRAME_SIZE};
 
 use crate::iommu;
 use crate::memory;
-use crate::pci::{read_register, write_register};
+use crate::pci::{self, read_register, read_register_raw, write_register, Function};
 use crate::sync::IrqSpinLock;
 
 /// Class code of an NVM Express controller: mass storage, non-volatile memory,
 /// NVMe interface.
 const CLASS_NVME: u32 = 0x01_08_02;
-
-/// Bus the enumeration walks.
-const BUS: u8 = 0;
 
 /// Configuration register with the command and status words.
 const COMMAND_REGISTER: u8 = 0x04;
@@ -240,10 +237,10 @@ pub fn read(offset: u64, out: &mut [u8]) -> Result<(), Error> {
 /// A machine without a controller is not an error. A controller that fails is
 /// reported and the boot goes on without a disk.
 pub fn init() -> bool {
-    let Some((device, function)) = find() else {
+    let Some(at) = find() else {
         return false;
     };
-    match setup(device, function) {
+    match setup(at) {
         Ok(controller) => {
             crate::kprintln!(
                 "[nvme] disk: {} blocks of {} bytes, {} MiB",
@@ -267,27 +264,21 @@ pub fn init() -> bool {
 }
 
 /// Walk bus zero for the first NVMe controller.
-fn find() -> Option<(u8, u8)> {
-    for device in 0..32u8 {
-        for function in 0..8u8 {
-            let Ok(class) = read_register(BUS, device, function, 0x08) else {
-                // Function zero of an empty slot means the slot is empty.
-                if function == 0 {
-                    break;
-                }
-                continue;
-            };
-            if pci::class_code(class) == CLASS_NVME {
-                return Some((device, function));
-            }
-        }
-    }
-    None
+fn find() -> Option<Function> {
+    pci::find(|at, _| {
+        read_register(at.bus, at.device, at.function, 0x08)
+            .is_ok_and(|class| pci_arch::class_code(class) == CLASS_NVME)
+    })
 }
 
-fn setup(device: u8, function: u8) -> Result<Controller, Error> {
+fn setup(at: Function) -> Result<Controller, Error> {
+    let Function {
+        bus,
+        device,
+        function,
+    } = at;
     let low =
-        read_register(BUS, device, function, BAR0_REGISTER).map_err(|_| Error::BarUnsupported)?;
+        read_register(bus, device, function, BAR0_REGISTER).map_err(|_| Error::BarUnsupported)?;
     if low & BAR_IO != 0 {
         return Err(Error::BarUnsupported);
     }
@@ -295,30 +286,48 @@ fn setup(device: u8, function: u8) -> Result<Controller, Error> {
     let wide = (low >> 1) & 0x3 == 0x2;
 
     // Size the region: all ones in, the mask of the address bits comes out.
-    write_register(BUS, device, function, BAR0_REGISTER, u32::MAX);
+    write_register(bus, device, function, BAR0_REGISTER, u32::MAX);
     let sized =
-        read_register(BUS, device, function, BAR0_REGISTER).map_err(|_| Error::BarUnsupported)?;
+        read_register(bus, device, function, BAR0_REGISTER).map_err(|_| Error::BarUnsupported)?;
     let size = (!(sized & !BAR_FLAGS)).wrapping_add(1);
     if size == 0 || !size.is_power_of_two() || !(0x2000..=BAR_LIMIT).contains(&size) {
         return Err(Error::BarUnsupported);
     }
 
-    // The window of the kernel: the low half with the flags kept, the high half
-    // zero, so the region sits below 4 GiB whatever the firmware did.
-    write_register(
-        BUS,
-        device,
-        function,
-        BAR0_REGISTER,
-        (BAR_BASE as u32) | (low & BAR_FLAGS),
-    );
-    if wide {
-        write_register(BUS, device, function, BAR1_REGISTER, 0);
-    }
-    let command = read_register(BUS, device, function, COMMAND_REGISTER)
+    // Behind a bridge the region has to stay where the firmware put it: the
+    // bridge forwards only its own window. On bus zero it is moved to the window
+    // of the kernel, the low half with the flags kept and the high half zero,
+    // so the region sits below 4 GiB whatever the firmware did.
+    let registers_at = if bus != 0 {
+        let high = if wide {
+            read_register_raw(bus, device, function, BAR1_REGISTER)
+        } else {
+            0
+        };
+        let placed = u64::from(high) << 32 | u64::from(low & !BAR_FLAGS);
+        // The size probe left all ones: put the firmware's address back.
+        write_register(bus, device, function, BAR0_REGISTER, low);
+        if placed == 0 {
+            return Err(Error::BarUnsupported);
+        }
+        placed
+    } else {
+        write_register(
+            bus,
+            device,
+            function,
+            BAR0_REGISTER,
+            (BAR_BASE as u32) | (low & BAR_FLAGS),
+        );
+        if wide {
+            write_register(bus, device, function, BAR1_REGISTER, 0);
+        }
+        BAR_BASE
+    };
+    let command = read_register(bus, device, function, COMMAND_REGISTER)
         .map_err(|_| Error::BarUnsupported)?;
     write_register(
-        BUS,
+        bus,
         device,
         function,
         COMMAND_REGISTER,
@@ -327,10 +336,10 @@ fn setup(device: u8, function: u8) -> Result<Controller, Error> {
 
     // The doorbells are in the first 8 KiB and the window is mapped by 2 MiB
     // pages, so one mapping covers the region.
-    if !memory::map_mmio_uncached(BAR_BASE) {
+    if !memory::map_mmio_uncached(registers_at) {
         return Err(Error::MapFailed);
     }
-    let registers = phys_to_virt(BAR_BASE);
+    let registers = phys_to_virt(registers_at);
 
     let cap = read64(registers, REG_CAP);
     let max_entries = (cap & 0xffff) as u16 + 1;
@@ -353,7 +362,7 @@ fn setup(device: u8, function: u8) -> Result<Controller, Error> {
 
     // The IOMMU, when the machine has one, limits the controller to the memory the driver gives
     // it below: it gets a domain that maps nothing, and every block allocated next is mapped.
-    let device_id = (u16::from(BUS) << 8) | (u16::from(device) << 3) | u16::from(function);
+    let device_id = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
     if iommu::enabled() {
         iommu::attach(device_id).map_err(Error::Unsupported)?;
         DMA_DEVICE.store(u32::from(device_id), Ordering::Relaxed);
