@@ -14,6 +14,7 @@
 //! | `0x40` | local APIC timer of the running processor |
 //! | `0x50` | inter processor interrupt: reschedule |
 //! | `0x51` | inter processor interrupt: flush the translation cache |
+//! | `0x60..0x63` | message signalled interrupts of the devices a program has open |
 //! | `0xFF` | local APIC spurious interrupt |
 
 /// Vector the PIT uses when the input output APIC routes its line.
@@ -30,6 +31,10 @@ pub const IPI_RESCHEDULE_VECTOR: u8 = 0x50;
 
 /// Inter processor interrupt that reloads CR3 on every other processor.
 pub const IPI_TLB_VECTOR: u8 = 0x51;
+
+/// First of the vectors a device a program has open signals with, one per open device, so the
+/// handler knows which one it was. The count is `user::MAX_OPEN_DEVICES`.
+pub const DEVICE_VECTOR_BASE: u8 = 0x60;
 
 /// Spurious vector of the local APIC.
 pub const SPURIOUS_VECTOR: u8 = 0xFF;

@@ -142,7 +142,8 @@ built and tested before any GPU exists. Progress, in order:
 | G5a | a `Device` capability in `rabbit-policy` (wire format version 4): up to four PCI identifiers; a program may use a device only if the policy grants `Device` and lists its identifier (`check_device`: `NotGranted`, or `DeviceNotListed` for another device) | done 2026-12-22 (host tests: 41 in the crate) |
 | G5b-1 | the calls a program uses to drive a device (private system call 501): open it (policy first: `Device` and a listed identifier, and a program without a policy gets nothing), size and read and write its registers; the kernel decodes the base address registers, places one that has no address, turns on decoding and bus mastering, and gives the device an IOMMU domain that maps nothing | done 2026-12-22 (`make run-device`, in CI) on the `edu` device of QEMU: a program reads its identification (`0x010000ed`), checks the liveness register and runs a factorial through the registers; refused without a policy and for another identifier |
 | G5b-2 | memory a program can hand to a device: `dma_alloc` takes pinned contiguous memory (up to 1 MiB a buffer, eight a device) and maps it in the IOMMU for that device only; `dma_write` and `dma_read` copy to and from it; `faults` says how many accesses of the device the IOMMU refused; closing the device takes the memory away and returns it | done 2026-12-23 (`make run-device`, in CI): the DMA engine of `edu` copies a 4096 byte pattern into the memory of the device and out into a second buffer, and the bytes are equal; a copy from an address that was never mapped is refused (`DEVICE dma unmapped refused faults=16`). The address the device uses is the physical one for now |
-| G5b-3 | the registers mapped into the program (a call per access is fine for starting a device and slow for dispatching work); interrupts of a device (MSI-X) | not started |
+| G5b-3a | the message interrupt of a device (one vector of `0x60..0x63` per open device; the kernel writes the address of its local APIC and the vector into the MSI capability, turns it on, counts what arrives and the program polls the count) | done 2026-12-23 (`make run-device`, in CI): `DEVICE interrupt OK vector=0x60 count=1 status=0x2a`. Not done: MSI-X (the capability a graphics card uses), a wait that blocks, interrupt remapping |
+| G5b-3b | the registers mapped into the program (a call per access is fine for starting a device and slow for dispatching work); MSI-X | not started |
 
 Two facts about QEMU found on the way, for whoever repeats this: QEMU 10 and later translate the DMA
 of an emulated device only with `-device amd-iommu,dma-remap=on` and only after the guest sends
@@ -152,6 +153,10 @@ device and for a page that stayed zero, not for the address.
 
 What this does not show: that the firmware of a real board leaves the IOMMU in a state the kernel
 can take over, or that a GPU works behind it. Those need the machine.
+
+A note for whoever builds the kernel: the image has to fit in 2 MiB, and the program of the tests
+is embedded in it. When the tests of the device made it too large the symbol tables of that program
+(167 KB, nothing reads them at run time) were stripped (`strip = "symbols"` in its `Cargo.toml`).
 
 ## Next
 

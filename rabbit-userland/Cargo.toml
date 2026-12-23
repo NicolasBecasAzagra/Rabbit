@@ -26,3 +26,6 @@ bench = false
 panic = "abort"
 opt-level = 2
 lto = false
+# The program is embedded in the kernel image, which has to fit in 2 MiB: the symbol tables are
+# 167 KB that nothing reads at run time.
+strip = "symbols"

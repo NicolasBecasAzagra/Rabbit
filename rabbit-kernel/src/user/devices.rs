@@ -30,11 +30,14 @@
 //! - Regions larger than 64 MiB, or that need an address above the 4 GiB the placement window
 //!   covers, when the firmware did not place them. A graphics card places its large regions
 //!   through the firmware, and the mapping of the kernel stops at what the direct map covers.
-//! - Interrupts, and any width but 32 bits.
+//! - Interrupts other than a message interrupt with one vector (no MSI-X, no legacy line), a wait
+//!   that blocks (the program polls the count), and any width but 32 bits.
 //! - More than [`MAX_OPEN`] devices open at once, shared across the programs.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::vectors::DEVICE_VECTOR_BASE;
 
 use rabbit_mm::{phys_to_virt, DIRECT_MAP_SPAN, FRAME_SIZE};
 
@@ -57,6 +60,8 @@ const OP_DMA_WRITE: u64 = 8;
 const OP_DMA_READ: u64 = 9;
 const OP_DMA_FREE: u64 = 10;
 const OP_FAULTS: u64 = 11;
+const OP_IRQ_ENABLE: u64 = 12;
+const OP_IRQ_COUNT: u64 = 13;
 
 /// Buffers one open device can hold, and the largest one (1 MiB, so an order of at most 8).
 const MAX_BUFFERS: usize = 8;
@@ -140,6 +145,8 @@ pub fn call(op: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
         OP_DMA_READ => dma_copy(a, b, c, d, e, false),
         OP_DMA_FREE => dma_free(a, b),
         OP_FAULTS => faults(a),
+        OP_IRQ_ENABLE => irq_enable(a),
+        OP_IRQ_COUNT => irq_count(a),
         _ => EINVAL,
     }
 }
@@ -409,6 +416,97 @@ pub fn release_all(owner: usize) {
                 free_buffers(&open);
             }
         }
+    }
+}
+
+/// Interrupts each open slot has received.
+static IRQS: [AtomicU64; MAX_OPEN] = [const { AtomicU64::new(0) }; MAX_OPEN];
+
+/// Called from the interrupt handler: the device of the slot behind `vector` signalled.
+pub fn on_interrupt(vector: u8) {
+    if let Some(count) = IRQS.get(usize::from(vector.wrapping_sub(DEVICE_VECTOR_BASE))) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Capability of a function in its configuration space, as its offset, or `None`.
+fn capability(bus: u8, device: u8, function: u8, wanted: u32) -> Option<u8> {
+    let status = read_register(bus, device, function, COMMAND_REGISTER).ok()? >> 16;
+    if status & (1 << 4) == 0 {
+        return None;
+    }
+    let mut at = (read_register(bus, device, function, 0x34).ok()? & 0xfc) as u8;
+    for _ in 0..48 {
+        if at < 0x40 {
+            return None;
+        }
+        let header = read_register(bus, device, function, at).ok()?;
+        if header & 0xff == wanted {
+            return Some(at);
+        }
+        at = ((header >> 8) & 0xfc) as u8;
+    }
+    None
+}
+
+/// Point the message interrupt of the device at a vector of the kernel and turn it on.
+///
+/// The address is the local APIC of the processor that asks, the data the vector of the slot, one
+/// vector, edge triggered. The device is already in its IOMMU domain; the interrupt does not go
+/// through the translation of memory, and this kernel does not turn interrupt remapping on.
+fn irq_enable(handle: u64) -> i64 {
+    let Ok(slot) = usize::try_from(handle) else {
+        return EBADF;
+    };
+    let owner = super::process::current_pid();
+    let id = {
+        let _guard = LOCK.lock();
+        // SAFETY: `LOCK` is held.
+        let table = unsafe { &*TABLE.0.get() };
+        match table.get(slot) {
+            Some(Some(open)) if open.owner == owner => open.id,
+            _ => return EBADF,
+        }
+    };
+    let (bus, device, function) = parts(id);
+    let Some(at) = capability(bus, device, function, 0x05) else {
+        return ENODEV;
+    };
+    let header = read_register(bus, device, function, at).unwrap_or(0);
+    let wide = header & (1 << 23) != 0;
+    let vector = u32::from(DEVICE_VECTOR_BASE) + slot as u32;
+    let address = 0xfee0_0000 | (crate::lapic::id() << 12);
+    IRQS[slot].store(0, Ordering::Relaxed);
+    write_register(bus, device, function, at + 4, address);
+    if wide {
+        write_register(bus, device, function, at + 8, 0);
+        write_register(bus, device, function, at + 12, vector);
+    } else {
+        write_register(bus, device, function, at + 8, vector);
+    }
+    // The enable bit, with one vector (the "multiple message enable" field cleared).
+    write_register(
+        bus,
+        device,
+        function,
+        at,
+        (header & !(0x7 << 20)) | (1 << 16),
+    );
+    vector as i64
+}
+
+/// How many message interrupts the device has sent since [`irq_enable`].
+fn irq_count(handle: u64) -> i64 {
+    let Ok(slot) = usize::try_from(handle) else {
+        return EBADF;
+    };
+    let owner = super::process::current_pid();
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let table = unsafe { &*TABLE.0.get() };
+    match table.get(slot) {
+        Some(Some(open)) if open.owner == owner => IRQS[slot].load(Ordering::Relaxed) as i64,
+        _ => EBADF,
     }
 }
 

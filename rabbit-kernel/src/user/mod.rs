@@ -47,6 +47,14 @@ mod syscall;
 pub(crate) mod vm;
 
 pub mod initramfs;
+
+/// Devices a program can have open at once.
+pub const MAX_OPEN_DEVICES: usize = devices::MAX_OPEN;
+
+/// A device a program has open signalled its interrupt `vector`.
+pub fn device_interrupt(vector: u8) {
+    devices::on_interrupt(vector);
+}
 pub(crate) mod smp_test;
 
 use core::arch::global_asm;
