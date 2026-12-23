@@ -129,7 +129,8 @@ exists.
 | P3 | done for what exists: the policy has a capability `exec` and a list of paths that may be started (wire format version 3); a path that is not listed is refused with `EACCES` whether the file exists or not, and the compromised table says `denied` for it | this branch |
 | P4a | done: `kill` ends a child that loops in ring 3 (its threads stop at the next interrupt or system call), `wait4` reports the signal (`WIFSIGNALED`); a process signals itself and its children only, never the first process; the signals that stop a process answer `EINVAL` | this branch |
 | P4b | done: `rt_sigaction` keeps the action, a signal with a handler is delivered where a thread goes back to ring 3 (the end of a system call, or the timer interrupt that finds it in ring 3) with the `rt_sigframe` of x86-64 Linux on the user stack, `rt_sigreturn` brings every register back through an `iretq` (RCX and R11 too) with the vector registers the handler may have used; the mask belongs to the thread, the pending set to the process; a sleep ends with `EINTR` when a signal comes; `SIGKILL` and `SIGSTOP` cannot be caught | this branch |
-| P5 to P7 | not started; they wait for what the software of the agent asks for | |
+| P5 | done on 2026-12-23: `fork` with copy on write, below | |
+| P6 and P7 | in progress | |
 
 Decisions the code shows, so they are not made twice:
 
@@ -195,7 +196,21 @@ reports data and room but not `POLLHUP`.
 Where the text above says that a child shares the table of descriptors with its parent: it did,
 until this change.
 
+## `fork` (2026-12-23)
+
+`fork`, `vfork` and `clone` without `CLONE_VM` work. The frames are shared and copied on the
+first write; 2 MiB pages are split first; pages held by `mlock` are copied at once; the pages
+of a device are not passed on. `SIGCHLD`, `rt_sigsuspend`, the vector registers of the child,
+orphans (their parent reads as 1 and nobody has to wait for them) and futexes kept apart by
+address space go with it. The suite forks 600 times with a megabyte written in each.
+
+Building it showed four faults that were there before (see the commit that fixes them): the
+worst made a process return into the code of its child.
+
+Not measured: the cost of a `fork`. Not built: `SA_RESTART`, so a call that a handler
+interrupts fails with `EINTR`; process groups and job control; `CLD_*` codes in the
+`siginfo` of `SIGCHLD`.
+
 ## Next
 
-P5, `fork` proper, only if the software of the agent asks for it: the cost of copying an
-address space, measured, decides. Nothing else of P0 to P4 is open but the limits above.
+Dynamic linking (P6) and the shell suite (P7).

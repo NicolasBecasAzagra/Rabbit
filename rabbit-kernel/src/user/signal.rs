@@ -224,6 +224,35 @@ pub fn reset_on_exec(slot: usize) {
     PENDING[slot].store(0, Ordering::Release);
 }
 
+/// `true` when the process in `slot` asked for `signal` to be ignored.
+pub fn ignores(slot: usize, signal: u64) -> bool {
+    action_of(slot, signal).handler == SIG_IGN
+}
+
+/// The mask `rt_sigsuspend` of each thread has to come back to, with bit 8
+/// (`SIGKILL`, which no mask holds) set while there is one.
+static SUSPENDED: [AtomicU64; rabbit_sched::MAX_THREADS] = [WORD; rabbit_sched::MAX_THREADS];
+const HAS_MASK: u64 = 1 << 8;
+
+/// `rt_sigsuspend`: the running thread blocks `mask` until a handler has run, and
+/// then has the mask it had.
+pub fn suspend(mask: u64) {
+    if let Some(id) = crate::sched::current_id() {
+        SUSPENDED[id].store(self::mask() | HAS_MASK, Ordering::Release);
+        set_mask(mask);
+    }
+}
+
+/// The mask to come back to after the handler that is about to run.
+fn mask_after() -> u64 {
+    let saved = crate::sched::current_id().map_or(0, |id| SUSPENDED[id].swap(0, Ordering::AcqRel));
+    if saved & HAS_MASK != 0 {
+        saved & !HAS_MASK
+    } else {
+        mask()
+    }
+}
+
 /// What sending a signal to a process does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fate {
@@ -448,7 +477,8 @@ fn push_frame(regs: &mut Regs, signal: u64, action: Action, cause: Cause) -> boo
         return false;
     }
     let slot = super::process::current_slot();
-    let old_mask = mask();
+    let current = mask();
+    let old_mask = mask_after();
     // The layout below the red zone, from the top: the vector registers, the
     // frame, at an address that is 8 modulo 16 so the handler sees the stack as
     // after a `call`.
@@ -505,7 +535,7 @@ fn push_frame(regs: &mut Regs, signal: u64, action: Action, cause: Cause) -> boo
         return false;
     }
 
-    let mut blocked = old_mask | action.mask;
+    let mut blocked = current | action.mask;
     if action.flags & SA_NODEFER == 0 {
         blocked |= bit(signal);
     }

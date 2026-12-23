@@ -26,6 +26,7 @@ int main(void)
 {
 	faults();
 	files();
+	processes();
 	say("done\n");
 	return 0;
 }

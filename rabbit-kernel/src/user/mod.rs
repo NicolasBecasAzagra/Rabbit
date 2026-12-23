@@ -40,6 +40,7 @@ mod pins;
 mod policy;
 pub(crate) mod process;
 mod ramfs;
+mod share;
 pub(crate) mod signal;
 pub(crate) mod space;
 mod stack;

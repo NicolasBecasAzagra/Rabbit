@@ -94,7 +94,7 @@ use rabbit_mm::pin::Pin;
 use rabbit_mm::{phys_to_virt, LARGE_PAGE_ORDER};
 
 use super::errno::{EEXIST, EINVAL, ENODEV, ENOMEM, EROFS};
-use super::{fd, mappings, paging, pins, space};
+use super::{fd, mappings, paging, pins, share, space};
 use crate::memory;
 use crate::percpu;
 use crate::sync::IrqLockGuard;
@@ -156,7 +156,10 @@ impl Gather {
         }
         for block in &self.blocks[..self.count] {
             let (physical, order) = (block & !(PAGE_SIZE - 1), (block % PAGE_SIZE) as u8);
-            let _ = memory::with(|manager| manager.free_block(physical, order));
+            // A frame another space still maps stays.
+            if order != 0 || share::release(physical) {
+                let _ = memory::with(|manager| manager.free_block(physical, order));
+            }
         }
         self.count = 0;
     }
@@ -704,6 +707,13 @@ pub fn mlock(address: u64, length: u64) -> Result<(), i64> {
     let generation = pins::begin();
     let mut cursor = address;
     while cursor < end {
+        // A pin keeps the frame the address has now, so it must be its own.
+        if paging::is_copy_on_write(cursor)
+            && resolve_copy_on_write(cursor) != PageFaultOutcome::Resolved
+        {
+            pins::discard(generation);
+            return Err(ENOMEM);
+        }
         // A device is not memory: a pin would later give its pages to the allocator.
         if paging::is_device(cursor) {
             pins::discard(generation);
@@ -1086,7 +1096,12 @@ fn release_pin(pin: &Pin) {
         return;
     }
     if pin.order == 0 {
-        let _ = memory::with(|manager| manager.free_frame(pin.physical));
+        // The frames of a run are given back one by one.
+        for offset in (0..pin.length).step_by(PAGE_SIZE as usize) {
+            if share::release(pin.physical + offset) {
+                let _ = memory::with(|manager| manager.free_frame(pin.physical + offset));
+            }
+        }
     } else {
         let _ = memory::with(|manager| manager.free_block(pin.physical, pin.order));
     }
@@ -1193,6 +1208,10 @@ pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOut
         rabbit_arch::cpu::invalidate_page(address);
         return PageFaultOutcome::Resolved;
     }
+    // A write to a page shared with another space since `fork`.
+    if error & PAGE_FAULT_WRITE != 0 && paging::is_copy_on_write(address) {
+        return resolve_copy_on_write(address);
+    }
     // A protection violation means the entry is present: the page exists, the
     // access does not fit it. Never replace such an entry with a new frame.
     if error & PAGE_FAULT_PROTECTION != 0 {
@@ -1247,6 +1266,23 @@ pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOut
         }
     }
     map_anonymous_run(&mapping, address, &mut lap)
+}
+
+/// Give the current space its own copy of the page of `address`. The caller
+/// holds the user memory lock.
+fn resolve_copy_on_write(address: u64) -> PageFaultOutcome {
+    match paging::break_copy_on_write(address) {
+        paging::Broken::InPlace => PageFaultOutcome::Resolved,
+        paging::Broken::Copied(old) => {
+            tlb::shootdown(address, address + PAGE_SIZE);
+            // The other owner can have gone meanwhile.
+            if share::release(old) {
+                let _ = memory::with(|manager| manager.free_frame(old));
+            }
+            PageFaultOutcome::Resolved
+        }
+        paging::Broken::OutOfMemory => PageFaultOutcome::OutOfMemory,
+    }
 }
 
 /// Map the faulting anonymous page and, when the fault continues a sequential

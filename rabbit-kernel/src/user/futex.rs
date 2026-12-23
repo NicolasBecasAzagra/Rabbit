@@ -41,6 +41,8 @@ const MAX_WAITERS: usize = MAX_THREADS;
 struct Waiter {
     /// Address of the futex word.
     address: u64,
+    /// Address space the word is in: two processes have the same addresses.
+    space: usize,
     /// Thread token reported by [`crate::sched::current_token`].
     thread: u64,
     /// Absolute timer tick at which the wait gives up, zero for no timeout.
@@ -53,6 +55,7 @@ struct Waiter {
 
 const EMPTY: Waiter = Waiter {
     address: 0,
+    space: 0,
     thread: 0,
     deadline: 0,
     expired: false,
@@ -138,6 +141,7 @@ fn wait_inner(
             sched::block_current();
             waiters[index] = Waiter {
                 address,
+                space: space_of(address),
                 thread,
                 deadline,
                 expired: false,
@@ -285,7 +289,11 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
             if woken as u64 >= count {
                 break;
             }
-            if !waiter.active || address.is_some_and(|address| waiter.address != address) {
+            if !waiter.active
+                || address.is_some_and(|address| {
+                    waiter.address != address || waiter.space != space_of(address)
+                })
+            {
                 continue;
             }
             tokens[woken] = waiter.thread;
@@ -299,6 +307,15 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
 
     sync::interrupt_restore(flags);
     i64::try_from(woken).unwrap_or(i64::MAX)
+}
+
+/// What tells the word at `address` of one process from the one of another.
+fn space_of(address: u64) -> usize {
+    if address >= rabbit_elf::USER_SPACE_END {
+        0
+    } else {
+        super::space::current() as *const _ as usize
+    }
 }
 
 /// Read the futex word, or `None` when its page is not there: another thread can

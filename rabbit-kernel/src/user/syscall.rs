@@ -234,6 +234,12 @@ const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
 /// `pipe` system call number.
 const SYS_PIPE: u64 = 22;
+/// `fork` system call number.
+const SYS_FORK: u64 = 57;
+/// `vfork` system call number.
+const SYS_VFORK: u64 = 58;
+/// `rt_sigsuspend` system call number.
+const SYS_RT_SIGSUSPEND: u64 = 130;
 /// `prlimit64` system call number.
 const SYS_PRLIMIT64: u64 = 302;
 /// `getcpu` system call number.
@@ -326,7 +332,11 @@ const SIGCHLD: u64 = 17;
 const CLONE_DETACHED: u64 = 0x0040_0000;
 
 /// Flags this kernel implements for `clone`.
-const CLONE_SUPPORTED: u64 = CLONE_VM
+/// `CLONE_CHILD_SETTID`: the new thread finds its identifier at `child_tid`.
+const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+const CLONE_SUPPORTED: u64 = CLONE_CHILD_SETTID
+    | CLONE_VM
     | CLONE_FS
     | CLONE_FILES
     | CLONE_SIGHAND
@@ -547,6 +557,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_EXECVE => sys_execve(argument1, argument2),
         SYS_WAIT4 => sys_wait4(argument1, argument2, argument3),
         SYS_CLONE => sys_clone(argument1, argument2, argument3, argument4, argument5),
+        SYS_FORK => sys_clone(SIGCHLD, 0, 0, 0, 0),
+        SYS_VFORK => sys_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0),
+        SYS_RT_SIGSUSPEND => sys_rt_sigsuspend(argument1),
         SYS_EXIT => sys_exit(argument1),
         SYS_EXIT_GROUP => sys_exit_group(argument1),
         SYS_GETPID => super::process::current_pid() as i64,
@@ -1592,6 +1605,19 @@ fn sys_rt_sigprocmask(how: u64, set: u64, old_mask: u64) -> i64 {
     0
 }
 
+/// `rt_sigsuspend`: block the mask given and sleep until a handler runs.
+fn sys_rt_sigsuspend(mask: u64) -> i64 {
+    let mut bytes = [0u8; 8];
+    if !copy_in(mask, &mut bytes) {
+        return EFAULT;
+    }
+    super::signal::suspend(u64::from_le_bytes(bytes));
+    while !interrupted() {
+        sleep_nanoseconds(1_000_000);
+    }
+    EINTR
+}
+
 /// `uname`: fill the six fixed size fields with the kernel identity.
 fn sys_uname(address: u64) -> i64 {
     let fields = ["Linux", "rabbit", "6.1.0-rabbit", "M4b", "x86_64", "(none)"];
@@ -1746,8 +1772,10 @@ fn user_timeout(address: u64) -> Result<Option<u64>, i64> {
 
 /// `clone`: create a thread that shares the address space of the caller.
 ///
-/// The six sharing flags are required together; a call without them would be a
-/// process, which this milestone does not implement. The child resumes at the
+/// With `CLONE_THREAD` the child is a thread of the caller. Without it, it is a
+/// process: with `CLONE_VM` it shares the memory of its parent, as `vfork` and
+/// `posix_spawn` ask, and without it it has a copy of it, as `fork` asks. The
+/// child resumes at the
 /// `syscall` return address of the parent with RAX zero, exactly like Linux, and
 /// the parent receives the child thread identifier.
 fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
@@ -1761,17 +1789,22 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
         );
         return EINVAL;
     }
-    // A thread joins the process of its creator. Without `CLONE_THREAD` the
-    // child is a process of its own; until `fork` exists it shares the memory
-    // of its parent, as `posix_spawn` asks.
     let is_thread = flags & CLONE_THREAD != 0;
     if is_thread {
         if flags & CLONE_VM == 0 || exit_signal != 0 {
             return EINVAL;
         }
-    } else if flags & CLONE_VM == 0 || (exit_signal != 0 && exit_signal != SIGCHLD) {
+    } else if exit_signal != 0 && exit_signal != SIGCHLD {
         return EINVAL;
     }
+    // A new process may go on with the stack pointer of its parent; a thread
+    // needs a stack of its own.
+    let child_stack = if child_stack == 0 && !is_thread {
+        user_stack()
+    } else {
+        child_stack
+    };
+    let copy_memory = flags & CLONE_VM == 0;
     if child_stack == 0 || child_stack >= USER_SPACE_END {
         return EINVAL;
     }
@@ -1854,9 +1887,44 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             None => return EAGAIN,
         }
     };
+    // The memory of a `fork`, copied before the child can run.
+    let child_space = if copy_memory {
+        let space = super::space::fork();
+        if space.is_none() {
+            if let Some(slot) = child_slot {
+                super::process::abandon(slot);
+            }
+            return ENOMEM;
+        }
+        space
+    } else {
+        None
+    };
+    if flags & CLONE_CHILD_SETTID != 0 {
+        // In the memory of the child, which is a copy for a `fork`.
+        let parent_space = super::space::current();
+        if let Some(space) = child_space {
+            space.enter();
+        }
+        let tid = child_slot.map_or(0, |slot| slot as u32 + 1);
+        // A bad address is the program's to find out, as on Linux.
+        let _ = write_user_bytes(child_tid, &tid.to_le_bytes());
+        if child_space.is_some() {
+            parent_space.enter();
+        }
+    }
+    let altstack = crate::thread::altstack(current);
     let publish = |id: usize| {
+        // The handed on registers, for a thread as for a process.
+        crate::thread::inherit_vector(id);
         if let Some(slot) = child_slot {
             crate::thread::set_process(id, slot);
+            crate::thread::set_altstack(id, altstack);
+        }
+        if let (Some(slot), Some(space)) = (child_slot, child_space) {
+            let address = space as *const super::space::AddressSpace as usize;
+            super::process::give_space(slot, address);
+            crate::thread::set_space(id, address, space.cr3());
         }
         publish(id);
     };
@@ -1871,7 +1939,7 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
     match spawned {
         Ok(id) => match child_slot {
             Some(slot) => {
-                if flags & CLONE_VFORK != 0 {
+                if flags & CLONE_VFORK != 0 && !copy_memory {
                     while super::process::holds_parent(slot) && !interrupted() {
                         sleep_nanoseconds(1_000_000);
                     }
@@ -1885,9 +1953,15 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             // looking for the problem in the program instead of in the kernel.
             crate::kprintln!("[user] clone refused: {error:?}");
             match child_slot {
-                Some(slot) => super::process::abandon(slot),
+                Some(slot) => {
+                    super::process::abandon(slot);
+                    if let Some(space) = child_space {
+                        // SAFETY: no thread was made to run in it.
+                        unsafe { super::space::release(space) };
+                    }
+                }
                 None => {
-                    super::process::thread_ended(0);
+                    let _ = super::process::thread_ended(0);
                 }
             }
             // No thread has that identifier, so the word does not keep it.
@@ -2079,8 +2153,8 @@ fn sys_exit(status: u64) -> ! {
             if address != 0 && write_user_bytes(address, &0u32.to_le_bytes()) {
                 futex::wake(address, u64::MAX);
             }
-            if ended {
-                super::process::end_of_process();
+            if let Some(owned) = ended {
+                super::process::end_of_process(owned);
             }
             crate::sched::retire_current()
         }
@@ -2115,8 +2189,8 @@ pub(super) fn stop_if_exiting() {
         Some(0) | None => leave(0),
         Some(_) => {
             sched::release_user_thread();
-            if super::process::thread_ended(0) {
-                super::process::end_of_process();
+            if let Some(owned) = super::process::thread_ended(0) {
+                super::process::end_of_process(owned);
             }
             sched::retire_current()
         }
@@ -2454,7 +2528,11 @@ fn pages_are_writable(address: u64, length: usize) -> bool {
     let end = address + length as u64;
     let mut page = address & !(PAGE_SIZE - 1);
     while page < end {
-        if !paging::permits(page, true) {
+        if !paging::permits(page, true)
+            && !(paging::is_copy_on_write(page)
+                && vm::handle_page_fault(page, vm::PAGE_FAULT_WRITE)
+                    == vm::PageFaultOutcome::Resolved)
+        {
             return false;
         }
         page += PAGE_SIZE;
