@@ -161,6 +161,37 @@ static int die_bad_handler(void *unused)
 	return 0;
 }
 
+// What a handler may write into the saved vector state before it returns: the
+// processor refuses these values, and the refusal is the program's to take.
+static volatile int spoil;
+
+static void spoil_state(int signal, siginfo_t *info, void *context)
+{
+	ucontext_t *saved = context;
+	unsigned char *area = (unsigned char *)saved->uc_mcontext.fpregs;
+
+	(void)signal;
+	(void)info;
+	if (spoil == 0)
+		memset(area + 24, 0xff, 4); // reserved bits of MXCSR
+	else
+		memset(area + 520, 0xff, 8); // XCOMP_BV of the XSAVE header
+}
+
+static int die_spoiled(void *unused)
+{
+	struct sigaction action;
+
+	(void)unused;
+	signal(SIGSEGV, SIG_DFL);
+	memset(&action, 0, sizeof action);
+	action.sa_sigaction = spoil_state;
+	action.sa_flags = SA_SIGINFO;
+	sigaction(SIGUSR1, &action, 0);
+	kill(getpid(), SIGUSR1);
+	return 0;
+}
+
 static void child_ends(const char *name, int (*entry)(void *))
 {
 	static char stack[65536] __attribute__((aligned(16)));
@@ -222,4 +253,8 @@ void faults(void)
 	child_ends("null", die_of_null);
 	child_ends("blocked", die_blocked);
 	child_ends("bad-handler", die_bad_handler);
+	spoil = 0;
+	child_ends("spoiled-mxcsr", die_spoiled);
+	spoil = 1;
+	child_ends("spoiled-header", die_spoiled);
 }
