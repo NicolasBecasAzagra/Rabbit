@@ -249,6 +249,8 @@ pub struct Config {
     /// token with the scales converted together. Every shape has the same bits;
     /// it is for the measurement that picks one.
     pub q8_shape: Option<usize>,
+    /// Run batches of the integer product on the AVX-512 kernel (`q8int::set_avx512`).
+    pub avx512: Option<bool>,
     /// `false` skips the pin of the weights, so the first token pays for the
     /// faults of the pages it touches: the first token of a cold start. On when
     /// the file says nothing.
@@ -284,6 +286,7 @@ impl Default for Config {
             batch: None,
             profile: None,
             q8_shape: None,
+            avx512: None,
             pin: None,
             huge: None,
             generation_eos: Vec::new(),
@@ -406,6 +409,7 @@ impl Config {
                 "batch" => config.batch = parse_optional_usize(&mut scanner)?,
                 "profile" => config.profile = parse_optional_bool(&mut scanner)?,
                 "q8_shape" => config.q8_shape = parse_optional_usize(&mut scanner)?,
+                "avx512" => config.avx512 = parse_optional_bool(&mut scanner)?,
                 "pin" => config.pin = parse_optional_bool(&mut scanner)?,
                 "huge" => config.huge = parse_optional_bool(&mut scanner)?,
                 _ => scanner.skip_value()?,
@@ -523,6 +527,7 @@ impl Config {
             config.batch = file.batch;
             config.profile = file.profile;
             config.q8_shape = file.q8_shape;
+            config.avx512 = file.avx512;
             config.pin = file.pin;
             config.huge = file.huge;
         }

@@ -319,6 +319,10 @@ fn load_model<'a>(
             crate::q8int::set_batch_shape(shape)?;
             println!("INFER q8_shape={shape}");
         }
+        if config.avx512 == Some(true) {
+            let used = crate::q8int::set_avx512(true);
+            println!("INFER q8_avx512={used}");
+        }
     }
     let dims = model.dims();
     let vocab_start = Instant::now();
