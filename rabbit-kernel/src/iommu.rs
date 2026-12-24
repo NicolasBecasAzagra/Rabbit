@@ -38,7 +38,7 @@ use core::cell::UnsafeCell;
 
 use rabbit_mm::phys_to_virt;
 
-use rabbit_bootinfo::ivrs::{self, Unity};
+use rabbit_bootinfo::ivrs::{self, Alias, Unity};
 
 use crate::acpi;
 use crate::memory;
@@ -184,6 +184,7 @@ pub fn init(rsdp_paddr: u64) -> Option<Found> {
         control,
     };
     read_unity(rsdp_paddr);
+    read_aliases(rsdp_paddr);
     match enable(&found) {
         Ok(()) => Some(found),
         Err(reason) => {
@@ -249,6 +250,21 @@ impl State {
         self.wait()
     }
 
+    /// Give the entry of `to` what the entry of `from` says, the word with the valid bits last.
+    fn copy_entry(&mut self, from: u16, to: u16) -> Result<(), &'static str> {
+        let (source, target) = (self.entry(from), self.entry(to));
+        // SAFETY: both entries are inside the device table block.
+        unsafe {
+            for word in [1, 2, 0] {
+                target
+                    .add(word)
+                    .write_volatile(source.add(word).read_volatile());
+            }
+        }
+        self.submit([u32::from(to), COMMAND_INVALIDATE_INTERRUPTS << 28, 0, 0]);
+        self.flush_device(to)
+    }
+
     /// Replace the interrupt word of the entry of `device`, tell the unit, and give back the table
     /// the old one named.
     fn set_interrupts(&mut self, device: u16, word: u64) -> Result<(), &'static str> {
@@ -259,6 +275,9 @@ impl State {
         unsafe { entry.add(2).write_volatile(word) };
         self.submit([u32::from(device), COMMAND_INVALIDATE_INTERRUPTS << 28, 0, 0]);
         self.flush_device(device)?;
+        if let Some(source) = source_of(device) {
+            self.copy_entry(device, source)?;
+        }
         // Only now has the unit stopped reading the old table.
         if old & PTE_ADDRESS != 0 {
             let _ = memory::with(|manager| manager.free_frame(old & PTE_ADDRESS));
@@ -332,6 +351,68 @@ unsafe impl Sync for Ranges {}
 /// Static: the boot stack is not to carry a table.
 static UNITY: Ranges = Ranges(UnsafeCell::new([None; MAX_UNITY]));
 
+/// Aliases the firmware describes, and how many there can be.
+const MAX_ALIASES: usize = 16;
+
+struct Aliases(UnsafeCell<[Option<Alias>; MAX_ALIASES]>);
+
+// SAFETY: written once by `read_aliases` while the boot is single threaded and only read
+// afterwards.
+unsafe impl Sync for Aliases {}
+
+static ALIASES: Aliases = Aliases(UnsafeCell::new([None; MAX_ALIASES]));
+
+fn aliases() -> &'static [Option<Alias>; MAX_ALIASES] {
+    // SAFETY: nothing writes after `read_aliases`.
+    unsafe { &*ALIASES.0.get() }
+}
+
+/// The identifier the accesses of `device` carry, when it is not its own.
+fn source_of(device: u16) -> Option<u16> {
+    aliases()
+        .iter()
+        .flatten()
+        .find(|alias| device >= alias.first && device <= alias.last)
+        .map(|alias| alias.source)
+        .filter(|&source| source != device)
+}
+
+/// Whether the unit cannot tell `device` from another: it signs as another, or another signs
+/// as it. Such a device cannot be limited on its own.
+pub fn shares_identifier(device: u16) -> bool {
+    source_of(device).is_some()
+        || aliases()
+            .iter()
+            .flatten()
+            .any(|alias| alias.source == device && (alias.first, alias.last) != (device, device))
+}
+
+/// Read the aliases of every IVRS table.
+fn read_aliases(rsdp_paddr: u64) {
+    // SAFETY: boot is single threaded and nothing reads the cell yet.
+    let found = unsafe { &mut *ALIASES.0.get() };
+    let mut count = 0;
+    let read = acpi::ivrs_tables(rsdp_paddr, |table| {
+        ivrs::aliases(table, |alias| {
+            crate::kprintln!(
+                "[iommu] alias devices={:04x}-{:04x} source={:04x}",
+                alias.first,
+                alias.last,
+                alias.source
+            );
+            if let Some(slot) = found.get_mut(count) {
+                *slot = Some(alias);
+                count += 1;
+            } else {
+                crate::kprintln!("[iommu] alias left out: the table holds {MAX_ALIASES}");
+            }
+        });
+    });
+    if let Err(error) = read {
+        crate::kprintln!("[iommu] aliases could not be read: {:?}", error);
+    }
+}
+
 /// The ranges read at boot.
 fn unity() -> &'static [Option<Unity>; MAX_UNITY] {
     // SAFETY: nothing writes after `read_unity`.
@@ -396,6 +477,19 @@ pub fn attach(device: u16) -> Result<(), &'static str> {
     if (first >> 9) & 7 == PAGE_TABLE_MODE && domain_of != DOMAIN_BLOCKED {
         return Ok(());
     }
+    // The accesses may carry another identifier, whose entry then has to say the same. If that
+    // one has a domain already (another device behind the same bridge), this one joins it.
+    let source = source_of(device);
+    if let Some(source) = source {
+        let from = state.entry(source);
+        // SAFETY: inside the device table block.
+        let (first, domain) =
+            unsafe { (from.read_volatile(), from.add(1).read_volatile() & 0xffff) };
+        if (first >> 9) & 7 == PAGE_TABLE_MODE && domain != DOMAIN_BLOCKED {
+            state.copy_entry(source, device)?;
+            return Ok(());
+        }
+    }
     let root = alloc(0)?;
     map_unity(root, |range| range.covers(device))?;
     let domain = state.next_domain;
@@ -410,7 +504,11 @@ pub fn attach(device: u16) -> Result<(), &'static str> {
             1 | (1 << 1) | (PAGE_TABLE_MODE << 9) | (root & PTE_ADDRESS) | PTE_READ_WRITE,
         );
     }
-    state.flush_device(device)
+    state.flush_device(device)?;
+    match source {
+        Some(source) => state.copy_entry(device, source),
+        None => Ok(()),
+    }
 }
 
 /// Let `device`, which has a domain, raise `vector` on the processor `destination` and nothing

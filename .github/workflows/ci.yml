@@ -661,6 +661,8 @@ jobs:
           make run-device-unity | tee unity.log
           grep -qF "unity map devices=0028-0028 start=0x1000" unity.log
           grep -qF "DEVICE dma unmapped refused faults=0" unity.log
+          # A device whose accesses carry the identifier of another is not handed out.
+          make run-device-alias
 
       - name: Find the IOMMU of AMD
         run: |

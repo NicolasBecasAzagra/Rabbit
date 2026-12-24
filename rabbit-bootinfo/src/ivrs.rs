@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The memory the firmware asks to keep reachable for a device: the `IVMD`
-//! blocks of the ACPI IVRS table of an AMD IOMMU.
+//! What the ACPI IVRS table of an AMD IOMMU says about particular devices: the
+//! memory the firmware asks to keep reachable (the `IVMD` blocks), and the devices
+//! whose accesses carry the identifier of another (the alias entries of the `IVHD`
+//! blocks).
 //!
 //! The layout is the one of the AMD I/O Virtualization Technology (IOMMU)
 //! specification and of the Linux driver (`struct ivmd_header`): type, flags,
@@ -94,6 +96,88 @@ fn unity(block: &[u8]) -> Option<Unity> {
     })
 }
 
+/// Devices whose accesses reach the unit with the identifier `source`: one behind a bridge
+/// that signs its requests itself, for one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alias {
+    /// First and last PCI identifier it is about.
+    pub first: u16,
+    pub last: u16,
+    /// Identifier the accesses carry.
+    pub source: u16,
+}
+
+/// `IVHD` block types, and the length of the header of each before its entries.
+const IVHD_HEADERS: [(u8, usize); 3] = [(0x10, 24), (0x11, 40), (0x40, 40)];
+/// Device entries: the end of a range, one alias, the start of a range of aliases,
+/// and the one whose length is in the entry.
+const ENTRY_RANGE_END: u8 = 0x04;
+const ENTRY_ALIAS: u8 = 0x42;
+const ENTRY_ALIAS_RANGE: u8 = 0x43;
+const ENTRY_ACPI_DEVICE: u8 = 0xf0;
+
+/// Bytes of the device entry that starts `entries`, or `None` when it cannot be told: the two
+/// top bits of the type give it, but for the entry of an ACPI device.
+fn entry_length(entries: &[u8]) -> Option<usize> {
+    let kind = *entries.first()?;
+    match kind {
+        ENTRY_ACPI_DEVICE => Some(22 + usize::from(*entries.get(21)?)),
+        0..0xc0 => Some(4 << (kind >> 6)),
+        _ => None,
+    }
+}
+
+/// The aliases one block holds. `visit` is not called for a block that is not an `IVHD`.
+fn block_aliases(block: &[u8], visit: &mut impl FnMut(Alias)) {
+    let Some(&(_, header)) = IVHD_HEADERS
+        .iter()
+        .find(|(kind, _)| block.first() == Some(kind))
+    else {
+        return;
+    };
+    let mut entries = block.get(header..).unwrap_or(&[]);
+    // A range of aliases is open: its first identifier and its source.
+    let mut range: Option<(u16, u16)> = None;
+    while let Some(length) = entry_length(entries) {
+        let Some(entry) = entries.get(..length) else {
+            return;
+        };
+        let device = word16(entry, 1);
+        match (entry[0], device, word16(entry, 5)) {
+            (ENTRY_ALIAS, Some(device), Some(source)) => visit(Alias {
+                first: device,
+                last: device,
+                source,
+            }),
+            (ENTRY_ALIAS_RANGE, Some(device), Some(source)) => range = Some((device, source)),
+            (ENTRY_RANGE_END, Some(last), _) => {
+                if let Some((first, source)) = range.take() {
+                    visit(Alias {
+                        first,
+                        last,
+                        source,
+                    });
+                }
+            }
+            _ => {}
+        }
+        entries = &entries[length..];
+    }
+}
+
+/// Call `visit` with every alias of an IVRS `table`. A block whose length does not make sense
+/// ends the walk.
+pub fn aliases(table: &[u8], mut visit: impl FnMut(Alias)) {
+    let mut offset = BLOCKS;
+    while let Some(length) = word16(table, offset + 2).map(usize::from) {
+        let Some(block) = table.get(offset..offset + length).filter(|_| length >= 4) else {
+            return;
+        };
+        block_aliases(block, &mut visit);
+        offset += length;
+    }
+}
+
 /// The unity ranges of an IVRS `table`, in order. A block whose length does not
 /// make sense ends the list.
 pub fn unity_ranges(table: &[u8]) -> impl Iterator<Item = Unity> + '_ {
@@ -160,5 +244,59 @@ mod tests {
         let no_length = ivmd(0x21, 7, 8, 0, 0x1000, 0);
         assert_eq!(unity_ranges(&table(&[no_flags, no_length])).count(), 0);
         assert_eq!(unity_ranges(&[0; 10]).count(), 0);
+    }
+
+    fn ivhd(entries: &[u8]) -> Vec<u8> {
+        let mut block = vec![0x10, 0, 0, 0];
+        block.resize(24, 0);
+        block.extend_from_slice(entries);
+        let length = (block.len() as u16).to_le_bytes();
+        block[2..4].copy_from_slice(&length);
+        block
+    }
+
+    fn found(bytes: &[u8]) -> Vec<Alias> {
+        let mut found = Vec::new();
+        aliases(bytes, |alias| found.push(alias));
+        found
+    }
+
+    #[test]
+    fn reads_the_aliases_of_one_device_and_of_a_range() {
+        let entries = [
+            // All devices, one selected: four bytes each, skipped.
+            0x01, 0, 0, 0, 0x02, 0x08, 0, 0, // Device 0x0128 signs as 0x0100.
+            0x42, 0x28, 0x01, 0, 0, 0x00, 0x01, 0,
+            // Devices 0x0200 to 0x02ff sign as 0x0300.
+            0x43, 0x00, 0x02, 0, 0, 0x00, 0x03, 0, 0x04, 0xff, 0x02, 0,
+        ];
+        let all = found(&table(&[
+            ivmd(0x21, 3, 8, 0, 0x1000, 0x1000),
+            ivhd(&entries),
+        ]));
+        assert_eq!(
+            all,
+            [
+                Alias {
+                    first: 0x0128,
+                    last: 0x0128,
+                    source: 0x0100
+                },
+                Alias {
+                    first: 0x0200,
+                    last: 0x02ff,
+                    source: 0x0300
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_entry_ends_its_block() {
+        // Cut short, and an entry whose length cannot be told.
+        assert!(found(&table(&[ivhd(&[0x42, 0x28, 0x01])])).is_empty());
+        assert!(found(&table(&[ivhd(&[0xc8, 0, 0, 0, 0x42, 1, 0, 0, 0, 2, 0, 0])])).is_empty());
+        assert!(found(&table(&[vec![0x10, 0, 0, 0]])).is_empty());
+        assert!(found(&[0; 10]).is_empty());
     }
 }
