@@ -42,6 +42,11 @@ use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES}
 #[cfg(target_arch = "x86_64")]
 const BATCH_TOKENS: usize = 4;
 
+/// Tokens from which the AVX-512 kernel is used. With one token it was slower than the AVX2
+/// kernel (0.79x on a Xeon 8573C), with 8 and 64 faster (1.29x and 1.21x).
+#[cfg(target_arch = "x86_64")]
+const AVX512_TOKENS: usize = 8;
+
 /// Blocks ahead that the AVX2 kernel asks the cache for when it reads one row at
 /// a time. On the Ryzen 5 PRO 3600 (Zen 2) 32 blocks read 1 GB of weights 10%
 /// faster than 16, and 16 faster than none; a Xeon showed no such order.
@@ -234,6 +239,7 @@ mod avx512 {
         columns: usize,
         acts: &[Activation],
         out: &mut [f32],
+        steps: (usize, usize),
     ) {
         let blocks = columns / BLOCK;
         let tokens = acts.len();
@@ -241,11 +247,15 @@ mod avx512 {
         // SAFETY: the rows and tokens of each tile exist, and the caller vouches for the rest.
         unsafe {
             while token + 8 <= tokens {
-                columns_of::<2, 8>(weights, rows, blocks, acts, token, out);
+                columns_of::<2, 8>(weights, rows, blocks, acts, token, out, steps);
                 token += 8;
             }
+            while token + 4 <= tokens {
+                columns_of::<2, 4>(weights, rows, blocks, acts, token, out, steps);
+                token += 4;
+            }
             while token < tokens {
-                columns_of::<4, 1>(weights, rows, blocks, acts, token, out);
+                columns_of::<4, 1>(weights, rows, blocks, acts, token, out, steps);
                 token += 1;
             }
         }
@@ -265,19 +275,20 @@ mod avx512 {
         acts: &[Activation],
         first: usize,
         out: &mut [f32],
+        steps: (usize, usize),
     ) {
         let mut row = 0;
         // SAFETY: the rows of each tile exist, and the caller vouches for the rest.
         unsafe {
             while row + 2 * PAIRS <= rows {
                 let pairs = core::array::from_fn(|pair| [row + 2 * pair, row + 2 * pair + 1]);
-                tile::<PAIRS, TOKENS>(weights, pairs, blocks, acts, first, out);
+                tile::<PAIRS, TOKENS>(weights, pairs, blocks, acts, first, out, steps);
                 row += 2 * PAIRS;
             }
             while row < rows {
                 // A last odd row goes with itself, and its copy writes the same value.
                 let pair = [[row, (row + 1).min(rows - 1)]];
-                tile::<1, TOKENS>(weights, pair, blocks, acts, first, out);
+                tile::<1, TOKENS>(weights, pair, blocks, acts, first, out, steps);
                 row += 2;
             }
         }
@@ -296,6 +307,7 @@ mod avx512 {
         acts: &[Activation],
         first: usize,
         out: &mut [f32],
+        steps: (usize, usize),
     ) {
         // SAFETY: every load is inside a block of the matrix or of an activation; a prefetch
         // does not fault.
@@ -363,7 +375,7 @@ mod avx512 {
                     for (half, row) in pair.iter().enumerate() {
                         let mut eight = [0.0f32; 8];
                         eight.copy_from_slice(&sixteen[8 * half..8 * half + 8]);
-                        out[row * acts.len() + first + token] = reduce8(eight);
+                        out[row * steps.0 + (first + token) * steps.1] = reduce8(eight);
                     }
                 }
             }
@@ -419,10 +431,11 @@ pub fn matmul_with(
 ) -> Result<()> {
     validate(weights, rows, columns, acts, out)?;
     #[cfg(target_arch = "x86_64")]
-    if crate::matvec::select(path) == Path::Avx2 && avx512_detected() {
+    if acts.len() >= AVX512_TOKENS && crate::matvec::select(path) == Path::Avx2 && avx512_detected()
+    {
         // SAFETY: the features were just checked, and `validate` checked every length the
         // kernel reads and writes.
-        unsafe { avx512::matmul(weights, rows, columns, acts, out) };
+        unsafe { avx512::matmul(weights, rows, columns, acts, out, (acts.len(), 1)) };
         return Ok(());
     }
     #[cfg(target_arch = "x86_64")]
@@ -548,6 +561,17 @@ pub fn matmul_transposed(
     out: &mut [f32],
 ) -> Result<()> {
     validate(weights, rows, columns, acts, out)?;
+    #[cfg(target_arch = "x86_64")]
+    if acts.len() >= AVX512_TOKENS
+        && BATCH_SHAPE.load(Ordering::Relaxed) == DEFAULT_BATCH_SHAPE
+        && crate::matvec::select(crate::matvec::active()) == Path::Avx2
+        && avx512_detected()
+    {
+        // SAFETY: the features were just checked, `validate` checked the lengths, and `out`
+        // holds `rows * tokens` values, which is every index of the steps.
+        unsafe { avx512::matmul(weights, rows, columns, acts, out, (1, rows)) };
+        return Ok(());
+    }
     #[cfg(target_arch = "x86_64")]
     if acts.len() >= BATCH_TOKENS
         && BATCH_SHAPE.load(Ordering::Relaxed) == 6
@@ -1357,13 +1381,26 @@ mod tests {
         }
         let columns = 96;
         for rows in [1usize, 2, 3, 4, 7, 8, 9, 11, 16] {
-            for tokens in [1usize, 2, 7, 8, 9, 17] {
+            for tokens in [1usize, 2, 7, 8, 9, 12, 17] {
                 let weights = matrix(rows, columns);
                 let acts = activations(tokens, columns);
                 let mut fast = vec![0.0f32; rows * tokens];
                 let mut slow = vec![0.0f32; rows * tokens];
                 // SAFETY: detected above, and the lengths fit.
-                unsafe { avx512::matmul(&weights, rows, columns, &acts, &mut fast) };
+                unsafe { avx512::matmul(&weights, rows, columns, &acts, &mut fast, (tokens, 1)) };
+                let mut turned = vec![0.0f32; rows * tokens];
+                // SAFETY: as above.
+                unsafe {
+                    avx512::matmul(&weights, rows, columns, &acts, &mut turned, (1, rows));
+                }
+                for row in 0..rows {
+                    for token in 0..tokens {
+                        assert_eq!(
+                            turned[token * rows + row].to_bits(),
+                            fast[row * tokens + token].to_bits()
+                        );
+                    }
+                }
                 matmul_scalar(&weights, rows, columns, &acts, &mut slow).unwrap();
                 let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&fast), bits(&slow), "rows={rows} tokens={tokens}");
@@ -1398,7 +1435,14 @@ mod tests {
                             if avx512 {
                                 // SAFETY: detected above, and the lengths fit.
                                 unsafe {
-                                    avx512::matmul(&weights, rows, columns, &acts, &mut out);
+                                    avx512::matmul(
+                                        &weights,
+                                        rows,
+                                        columns,
+                                        &acts,
+                                        &mut out,
+                                        (tokens, 1),
+                                    );
                                 }
                             } else {
                                 // SAFETY: a processor with AVX-512 has AVX2, FMA and F16C.
