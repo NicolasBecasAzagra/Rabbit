@@ -210,7 +210,9 @@ address space go with it. The suite forks 600 times with a megabyte written in e
 Building it showed four faults that were there before (see the commit that fixes them): the
 worst made a process return into the code of its child.
 
-Not measured: the cost of a `fork`. Not built: `SA_RESTART`, so a call that a handler
+The cost of a `fork` was measured on 2026-12-24
+([data](../bench/results/fork-kvm-runners/README.md)): 9 to 47 times that of Linux,
+not profiled. Not built: `SA_RESTART`, so a call that a handler
 interrupts fails with `EINTR`; process groups and job control; `CLD_*` codes in the
 `siginfo` of `SIGCHLD`.
 
@@ -226,8 +228,9 @@ size is chosen and not derived from a bound on what the kernel can be made to ho
 
 ## What this does not show
 
-The dynamic program is linked against `musl`: `glibc` has not been tried, and neither has a
-userland of a distribution. The sections of this document are written in the order the work
+The dynamic program runs with the loader of `musl` and, since 2026-12-24, with that of `glibc`;
+CI runs the suite built against both and compares it with Linux. What `glibc` loads from files
+of a system (NSS, locales) was not tried, and neither was a userland of a distribution. The sections of this document are written in the order the work
 was done, so an earlier one may describe as missing what a later one builds.
 
 Dynamic linking (P6) and the shell suite (P7).

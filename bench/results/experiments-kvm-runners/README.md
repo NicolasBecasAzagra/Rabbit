@@ -17,6 +17,10 @@ The same figures of a physical Ryzen ([compare-kvm](../compare-kvm/README.md)) d
 
 ## The experiments
 
+The table below is of the kernel of the morning of 2026-12-24. The sessions of
+the afternoon, after the timers and large pages were fixed, are in
+`20261224-after/` and in the section "After the fixes".
+
 | hypothesis | metric | 9V45 | 7763 | verdict |
 |---|---|---|---|---|
 | the same binary writes faster on Rabbit | tokens per second | 0.94x | 0.91x | **loss** |
@@ -56,3 +60,21 @@ The headline of the project (1.29x to 1.52x as fast writing) was measured on the
 physical Ryzen. Here `rabbit-i8-b64` against llama.cpp on Linux wrote **0.99x** (9V45)
 and **1.23x** (7763) as fast, and read 1.03x and 1.01x. The claim holds for that machine
 and not for every processor. llama.cpp is built without AVX-512, and so is this row.
+
+## After the fixes
+
+Run [51591292753](https://github.com/NicolasBecasAzagra/Rabbit/actions/runs/51591292753)
+(`20261224-after/`), an AMD EPYC 9V45 and a 9V74. The kernel reads the APIC base
+once, leaves the PIT unrouted, stops the timer of an idle processor, maps
+anonymous memory in large pages and ends a `wait4` on time.
+
+| the same binary, Rabbit / Linux | 9V45 | 9V74 |
+|---|---|---|
+| writing | 0.98x (tie) | 0.97x (tie) |
+| reading the prompt | 1.00x (tie) | 1.01x (tie) |
+| p99 of a token | tie | tie |
+| program start to first token | 0.91x (win) | 0.94x (win) |
+| boot of the machine to the program | 1.27x longer | 1.27x longer |
+
+The longer boot was a self test of the kernel that waited in `hlt` for another
+processor, once per round: without the PIT each round lasted a millisecond.

@@ -376,6 +376,11 @@ crate with one function does not exist yet.
   - The slice is two milliseconds. A hundred hertz cannot express that, so
     the timer interrupt runs at a kilohertz and the slice counts those, while
     the hundred hertz tick the rest of the kernel uses stays where it was.
+    Once the processors are up, the local APIC timer of each gives that
+    interrupt and the PIT is left unrouted (it raises it only until then, or
+    on a machine whose ACPI tables do not describe the APICs). An idle
+    application processor stops its timer: work reaches it with an interrupt.
+    Under virtualisation every one of these interrupts is an exit of the guest.
   - The kernel measures its own tail: it times how long a woken thread waits
     before it runs, over a number of iterations, and reports the minimum, the
     median and the maximum. The median went from 2189 microseconds to 2. The
@@ -435,6 +440,11 @@ crate with one function does not exist yet.
   zeroes it and maps it as one leaf. `munmap` detects the large leaf and gives
   the block back at the right order. The kernel counts the large pages it
   mapped, so the effect is visible in the boot log instead of being invisible.
+  Since 2026-12-24 an anonymous range needs no advice, as with the transparent
+  large pages of Linux: a fault maps the 2 MiB around it when the mapping holds
+  them all and nothing there is mapped, while 256 MiB stay free, unless the
+  program said `MADV_NOHUGEPAGE`. `fork` splits them. `MADV_DONTNEED` gives
+  anonymous pages back, and they read as zeros again.
   The page tables are built on demand, so installing a large leaf never
   leaves an empty page table behind.
 - **File system (E1):** the root directory is the initramfs, and it is read

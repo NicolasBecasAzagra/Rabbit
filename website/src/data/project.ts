@@ -304,7 +304,7 @@ export const milestones: Milestone[] = [
     id: 'M26',
     name: 'Ordinary software',
     delivers:
-      'fork with copy on write, a descriptor table for each process and pipes that block, faults turned into signals, sigaltstack, and dynamic linking with the loader of musl. QEMU only; glibc and a distribution userland have not been tried.',
+      'fork with copy on write, a descriptor table for each process and pipes that block, faults turned into signals, sigaltstack, and dynamic linking with the loaders of musl and glibc. QEMU only; a distribution userland has not been tried.',
     state: 'done',
     exit: 'A static C program and a busybox shell script print the same in the guest and on Linux.',
     verification: 'make run-posix in CI, then diff with the output of the same files on the runner; docs/PROCESSES.md.',
