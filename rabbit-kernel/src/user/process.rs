@@ -190,6 +190,11 @@ pub fn thread_ended(status: u64) -> Option<usize> {
         slot.status.store(wait_status, Ordering::Release);
         slot.state.store(ZOMBIE, Ordering::Release);
         let _ = super::signal::send(parent - 1, SIGCHLD);
+        // A parent that waits on another processor stops in `hlt`: the
+        // interrupt ends it, and it looks again.
+        if crate::lapic::timer_active() {
+            crate::lapic::broadcast_ipi(crate::vectors::IPI_RESCHEDULE_VECTOR);
+        }
     }
     Some(owned)
 }
@@ -252,6 +257,16 @@ pub enum Reaped {
     Running,
     /// No child matches.
     None,
+}
+
+/// `true` when a child that [`reap`] would collect has ended.
+pub fn has_ended(pid: i64) -> bool {
+    let me = current_pid();
+    TABLE.iter().enumerate().skip(1).any(|(index, slot)| {
+        slot.parent.load(Ordering::Acquire) == me
+            && (pid <= 0 || index + 1 == pid as usize)
+            && slot.state.load(Ordering::Acquire) == ZOMBIE
+    })
 }
 
 /// Collect a zombie child: the one numbered `pid` when it is positive, any

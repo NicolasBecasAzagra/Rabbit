@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "posix.h"
@@ -249,8 +250,24 @@ static void shared_memory_child(void)
 	say("processes vfork status=%d parent saw=%d\n", status_of(child), seen);
 }
 
+// A short sleep is short: it is not rounded up to some longer period of the
+// kernel. The bound is wide, for an emulator on a shared machine.
+static void quick(void)
+{
+	struct timespec start, end, pause = { 0, 1000000 };
+	long elapsed;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (int round = 0; round < 50; round++)
+		nanosleep(&pause, 0);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+	say("processes fifty sleeps of 1 ms: whole=%d quick=%d\n", elapsed >= 50, elapsed < 350);
+}
+
 void processes(void)
 {
+	quick();
 	copies();
 	kernel_writes();
 	protections();
