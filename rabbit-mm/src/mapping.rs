@@ -57,6 +57,9 @@ pub struct Mapping {
     /// file mapping the large page is the archive itself where it is aligned to
     /// 2 MiB, and a block that holds a copy of the file data otherwise.
     pub huge: bool,
+    /// `true` when the program asked for no large pages with `madvise`:
+    /// without that advice an anonymous range gets them where it can.
+    pub small: bool,
     /// `true` when the anonymous memory holds the private copy of a file, so it
     /// cannot be thrown away and faulted in as zeros.
     pub copied: bool,
@@ -71,6 +74,7 @@ impl Mapping {
             protection,
             kind: MappingKind::Anonymous,
             huge: false,
+            small: false,
             copied: false,
         }
     }
@@ -83,6 +87,7 @@ impl Mapping {
             protection,
             kind: MappingKind::File { physical, offset },
             huge: false,
+            small: false,
             copied: false,
         }
     }
@@ -339,7 +344,11 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
         for slot in &mut self.slots {
             if let Some(mapping) = *slot {
                 if mapping.base >= base && mapping.end() <= end {
-                    *slot = Some(Mapping { huge, ..mapping });
+                    *slot = Some(Mapping {
+                        huge,
+                        small: !huge,
+                        ..mapping
+                    });
                 }
             }
         }
