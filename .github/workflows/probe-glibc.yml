@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Temporary probe, removed before the merge.
+name: Probe glibc
+on:
+  push:
+    branches: [feat/glibc-suite]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-linux-musl
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio busybox-static
+      - name: Run the suite with glibc on both kernels
+        run: |
+          suite="$HOME/.cache/rabbit/target/posix"
+          status=0
+          LIBC=glibc timeout 600 make run-posix || status=$?
+          (cd "$suite/root" && timeout 300 ../posix > ../linux-all.txt) || echo "linux status $?"
+          grep -o 'POSIX .*' "$suite/linux-all.txt" > "$suite/linux.txt"
+          diff "$suite/linux.txt" "$suite/rabbit.txt" || status=1
+          exit $status
+      - if: always()
+        run: cd "$HOME/.cache/rabbit/target/posix" && tar -cf "$RUNNER_TEMP/suite.tar" posix root linux.txt initramfs.cpio
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: glibc-suite
+          path: ${{ runner.temp }}/suite.tar

@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Build the programs of the POSIX suite against musl.
+# Build the programs of the POSIX suite against musl, or against glibc with
+# LIBC=glibc (Linux only: the compiler and the libraries are those of the host).
 #
 # Usage: rabbit-posix/build.sh OUTPUT_DIR
 #
@@ -18,6 +19,13 @@ out=$1
 mkdir -p "$out"
 flags="-O2 -Wall -Wextra -Werror -fno-stack-protector"
 
+glibc=
+if [ "${LIBC:-musl}" = glibc ]; then
+	glibc=yes
+	MUSL_CC=${GLIBC_CC:-gcc}
+	MUSL_SYSROOT=
+fi
+
 if [ -n "${MUSL_SYSROOT:-}" ]; then
 	lib=$MUSL_SYSROOT/usr/lib
 	for source in "$here"/*.c; do
@@ -32,6 +40,7 @@ else
 	${MUSL_CC:-musl-gcc} $flags -static -o "$out/posix" "$here"/*.c
 	loader=/lib/ld-musl-x86_64.so.1
 fi
+[ -n "$glibc" ] && loader=/lib64/ld-linux-x86-64.so.2
 
 root=$out/root
 rm -rf "$root"
@@ -57,7 +66,15 @@ else
 	${MUSL_CC:-musl-gcc} $flags -fPIE -pie -o "$root/dynamic" \
 		"$here/dynamic/main.c" "$root/lib/libgreet.so"
 fi
-cp "$loader" "$root/lib/ld-musl-x86_64.so.1"
+if [ -n "$glibc" ]; then
+	# The program names the loader by this path, and the loader looks for the C
+	# library in the directory of the architecture.
+	mkdir -p "$root/lib64" "$root/lib/x86_64-linux-gnu"
+	cp "$loader" "$root/lib64/ld-linux-x86-64.so.2"
+	cp "$($MUSL_CC -print-file-name=libc.so.6)" "$root/lib/x86_64-linux-gnu/libc.so.6"
+else
+	cp "$loader" "$root/lib/ld-musl-x86_64.so.1"
+fi
 cp "${BUSYBOX:-/bin/busybox}" "$root/busybox"
 chmod 755 "$root/busybox" "$root/dynamic"
 for applet in cat cut expr grep head ls mkdir mv printf rm rmdir sed seq sh sleep \
