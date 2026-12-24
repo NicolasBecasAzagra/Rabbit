@@ -1,0 +1,181 @@
+Rabbit: x86_64 kernel, M4b (SMP)
+[mm] kernel virtual: 0xffffffff80000000
+[mm] direct map: 0xffff888000000000
+MM DIRECTMAP OK
+[mem] initramfs moved from 0x771e0000 to 0x77000000, a 2 MiB boundary
+[boot] hvm_start_info at physical 0x00000000000021e0: version=1 flags=0x0 modules=1
+[mem] 10 memory map entries
+[mem] RAM 0x000000000000 - 0x00000009fc00 (639 KiB)
+[mem] RAM 0x000000100000 - 0x00007ffdf000 (2095996 KiB)
+[mem] total usable RAM: 2146954240 bytes (2047 MiB)
+MEM describable: 32768 MiB (8388608 frames)
+MEM managed: 2047 MiB
+MEM metadata: 524255 bytes (1 byte per frame)
+MEM managed frames: 524255
+MEM free frames: 487022
+MEM OK
+HEAP OK 10000
+[mm] device windows: up to 8192 GiB
+[user] initramfs: 1 module, 10 files, 14 entries
+[user] program: /bench (1146744 bytes)
+[user] entry at 0x400000
+[user] start at 0x42f670 (base + e_entry)
+[cpu] vendor: AuthenticAMD
+[pci] 00:00.0 8086:29c0 class 060000
+[pci] 00:01.0 1234:1111 class 030000
+[pci] 00:02.0 8086:10d3 class 020000
+[pci] 00:1f.0 8086:2918 class 060100
+[pci] 00:1f.2 8086:2922 class 010601
+[pci] 00:1f.3 8086:2930 class 0c0500
+[iommu] none described by the firmware
+[arch] GDT and TSS loaded
+[arch] IDT loaded
+[irq] PIC remapped, IRQ0 unmasked
+[irq] PIT programmed at 1000 Hz (100 Hz accounting tick)
+[time] TSC 2596 MHz
+[time] RTC 1798082443 seconds since 1970
+[random] ChaCha20 block matches RFC 8439
+[random] seeded from RDSEED
+[cpu] vector state: Xsave xcr0=0xe7
+[cpu] CR0.WP set
+[acpi] MADT: 2 processors (2 described), local APIC 0xfee00000, input output APIC 0xfec00000, timer GSI 2
+SMP cpu 1 CR0.WP set
+SMP cpu 1 up APIC 1
+SMP processors=2 boot=0 online=2
+SMP wake cpu=1 OK
+SMP syscall msrs cpu=1 OK
+T1 0
+T1 1
+T1 2
+T1 3
+T1 4
+T1 5
+T1 6
+T1 7
+T1 8
+T2 0
+T2 1
+T2 2
+T3 0
+T3 1
+T3 2
+T1 9
+T1 10
+T2 3
+T2 4
+T3 3
+T3 4
+T1 11
+T1 12
+T2 5
+T2 6
+T3 5
+T3 6
+T1 13
+T1 14
+T2 7
+T2 8
+T3 7
+T3 8
+T1 15
+T1 16
+T2 9
+T2 10
+T3 9
+T3 10
+T1 17
+T1 18
+T2 11
+T2 12
+T3 11
+T3 12
+T1 19
+T2 13
+T2 14
+T3 13
+T3 14
+T2 15
+T2 16
+T3 15
+T3 16
+T2 17
+T2 18
+T3 17
+T3 18
+T2 19
+T3 19
+SCHED wakeup us min=0 median=0 max=0
+SCHED slice us min=1998 median=1999 max=2002
+SCHED vector OK rounds=80
+SCHED burst OK threads=24 cpu=1
+SCHED futex-smp SKIP fewer-than-three-processors
+SMP TLB shootdown OK cpu=1
+SMP TLB lock wait OK cpu=1
+SMP VM remap OK
+SMP VM first touch 4k OK
+SMP VM first touch 2m OK
+SMP VM race OK rounds=200
+SMP VM protect OK
+SMP VM memory OK
+SMP SPACE OK
+SMP SPACE RELEASE OK
+[user] page table root: a private copy is loaded
+initramfs resolve: name=/model.safetensors found=none
+open failed: number=257 address=0x7fffeba8 error=-2 name=/model.safetensors
+open failed: number=2 path=0x7fffeba8 flags=0x88000 error=-2
+initramfs resolve: name=/model.gguf found=model.gguf
+initramfs resolve: name=/infer.path found=none
+open failed: number=257 address=0x1000070a0 error=-2 name=/infer.path
+INFER path_limit none
+INFER root source=guest path=/
+initramfs resolve: name=/config.json found=config.json
+initramfs resolve: name=/model.safetensors found=none
+open failed: number=257 address=0x1000072f0 error=-2 name=/model.safetensors
+initramfs resolve: name=/model.gguf found=model.gguf
+initramfs resolve: name=/model.gguf found=model.gguf
+initramfs resolve: name=/config.json found=config.json
+INFER config=/config.json gguf model, only prompt_ids, expected_tokens, new_tokens, threads, int8 and batch are read
+initramfs resolve: name=/generation_config.json found=none
+open failed: number=257 address=0x1000072f0 error=-2 name=/generation_config.json
+INFER int8=true batch=64
+initramfs resolve: name=/vocab.json found=vocab.json
+INFER model=/model.gguf weights=Q8B32 tensors=272
+INFER map huge=true bytes=144809984
+INFER source hidden_size=576(gguf) num_hidden_layers=30(gguf) num_attention_heads=9(gguf) num_key_value_heads=3(gguf) intermediate_size=1536(gguf) rms_norm_eps=0.00001(gguf) rope_theta=100000(gguf) vocab_size=49152(gguf) tie_word_embeddings=true(gguf) eos_token_id=0(gguf) rope_interleaved=true(gguf) prompt_ids=504,3575,282,4649,314,6403,1980,253,655,1604,3987,46477,24,94,727,33,28,216,34,28,216,35,28,216,36,28,216,37,28,504,2365,6354,16438,27003,690,260,23790,2767,30,378,2365,6354,16438,12615,36411,418,253,2779,282,788,216,33,41,38,41,28,2973,808,504(config) expected_tokens=none(default)
+INFER matmul kernel=avx2+fma
+INFER path avx2
+INFER dims hidden=576 layers=30 q_heads=9 kv_heads=3 head_dim=64 ffn=1536 vocab=49152 eps=0.00001 rope_theta=100000 rope=interleaved tie=true eos=0
+INFER prompt=59 tokens source=config
+INFER load_ms 60.911
+INFER load_split open_ms=16.835 model_ms=6.498 vocab_ms=5.447 total_ms=60.911
+INFER pin skipped by the config
+INFER decode_steps n=127 min_ms=6.140 p50_ms=6.554 p99_ms=7.215 max_ms=7.313
+INFER copies bytes=192168 calls=314
+INFER tokens 2365 6354 16438 27003 690 260 23790 2767 30 378 2365 6354 16438 12615 36411 418 253 2779 282 216 33 41 38 41 28 2973 808 30 378 2365 6354 16438 27003 690 260 23790 2767 30 378 2365 6354 16438 12615 36411 418 253 2779 282 216 33 41 38 41 28 2973 808 30 378 2365 6354 16438 27003 690 260 23790 2767 30 378 2365 6354 16438 12615 36411 418 253 2779 282 216 33 41 38 41 28 2973 808 30 378 2365 6354 16438 27003 690 260 23790 2767 30 378 2365 6354 16438 12615 36411 418 253 2779 282 216 33 41 38 41 28 2973 808 30 378 2365 6354 16438 27003 690 260 23790 2767 30 378 2365 6354
+INFER text  quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature of 1969, humans first. The quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature of 1969, humans first. The quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature of 1969, humans first. The quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature of 1969, humans first. The quick brown fox jumps over the lazy dog. The quick brown
+INFER full_text The capital of France isOnce upon a timedef fibonacci(n):1, 2, 3, 4, 5,The quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature ofIn 1969, humans firstThe quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature of 1969, humans first. The quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature of 1969, humans first. The quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature of 1969, humans first. The quick brown fox jumps over the lazy dog. The quick brown foxWater boils at a temperature of 1969, humans first. The quick brown fox jumps over the lazy dog. The quick brown
+INFER decode alphabet=byte-level outside_alphabet=0 utf8=valid full_utf8=valid
+INFER eos_reached=false
+INFER ttft_ms 136.477
+INFER tok_per_s 151.892
+INFER matmul macc=23371186176 flops=46742372352 seconds=0.856 macc_per_s=27303039632 flops_per_s=54606079263
+INFER OK
+[user] threads running at return: 0
+[user] mappings: 13 of 1024 slots in use
+[user] large pages mapped: 1
+[user] file page faults: 95 (69 large pages)
+[user] file large pages mapped in place: 69
+[user] file pages mapped in place by mlock: 0
+[user] pages mapped ahead of an anonymous fault: 6327
+[user] frames held in the allocation caches: 25
+[user] locked pages: 0 (0 bytes)
+[user] resident bytes: 146120704 (anonymous 1310720, copied file blocks 0, archive pages 144809984)
+[user] free memory: 1993240576 bytes
+USER OK exit=0
+SCHED OK
+EXCEPTION 0 DIV0 RIP=0xffffffff8003f852
+Rabbit: exception survived
+TICKS 100
+SMP heartbeat cpu0=1763 cpu1=1842
+SMP OK cpus=2
+Rabbit: boot OK

@@ -166,7 +166,7 @@ work.
 | An image to boot, with a store of models. Done in QEMU: an image with a partition table and an EFI partition that the firmware boots from a USB disk, a store on an NVMe disk with the hashes checked, and an update that leaves the store untouched (`make run-image`, `make run-store`, in CI); not done: a physical stick, a driver for USB, and copying a model onto the disk from Rabbit | [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37) |
 | A list of tested machines, and only tested ones. Done for what exists: [docs/HARDWARE.md](HARDWARE.md) has two rows, both virtual, each with its boot log, and a check in CI (`bench/matrix/check.py`) fails when a row has no log; a physical machine joins when #28 is done | [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) |
 | Processes, signals and dynamic linking, so ordinary software runs. Done in QEMU, in CI ([docs/PROCESSES.md](PROCESSES.md)): `fork` with copy on write, per process descriptors and blocking pipes, faults turned into signals, `sigaltstack`, and dynamic linking with the loader of `musl`; a suite run in the guest and natively on the runner, whose outputs are identical. Not shown: `glibc`, a distribution userland, the cost of a `fork`, a physical machine | [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16) |
-| AVX-512 (open). Done: the tests of the runtime on an arm64 runner, and a weekly workflow that rebuilds the real model files and compares them with llama.cpp | [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39), [#41](https://github.com/NicolasBecasAzagra/Rabbit/issues/41), [#42](https://github.com/NicolasBecasAzagra/Rabbit/issues/42) |
+| AVX-512, an arm64 runner and scheduled runs of the real model files. Done: the kernel keeps the AVX-512 state (tested under KVM in CI) and the runtime has an AVX-512 product, off by default because it was slower on Zen 4 | [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39), [#41](https://github.com/NicolasBecasAzagra/Rabbit/issues/41), [#42](https://github.com/NicolasBecasAzagra/Rabbit/issues/42) |
 
 ## Rules
 
@@ -179,6 +179,9 @@ work.
   is not where the speed is. The project then says so and keeps the trust goal.
   **This holds for writing** (2026-12-15: within 2%). The speed of our runtime is
   a matter of its own arithmetic, which is issue 59, not of the kernel.
+  On hosted runners with KVM (2026-12-24, [data](../bench/results/experiments-kvm-runners/README.md))
+  the same binary was 4% to 9% slower on Rabbit, and no experiment of issue 33 put
+  Rabbit ahead of Linux in both sessions: **no speed is claimed from the kernel.**
 * **Hardware is added only when it is tested.** "All hardware" is the last claim.
 
 ## Done so far
