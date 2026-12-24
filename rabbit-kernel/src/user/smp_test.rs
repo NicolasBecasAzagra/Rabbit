@@ -273,13 +273,16 @@ fn retired() -> bool {
 }
 
 /// Wait with interrupts enabled until the step counter reaches `step`.
+///
+/// It spins: the other processor only stores, so a `hlt` would last until the
+/// next tick, a millisecond for each of hundreds of steps.
 fn reached(step: u32) -> bool {
     let deadline = pit::ticks() + STEP_TICKS;
     while STEP.load(Ordering::Acquire) < step {
         if pit::ticks() >= deadline {
             return false;
         }
-        cpu::hlt();
+        core::hint::spin_loop();
     }
     true
 }
