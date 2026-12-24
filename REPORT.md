@@ -1119,11 +1119,20 @@ A static C program and a shell script print what they observe, in the guest and 
 runner, and CI asks that the two be identical. A review of that day found that a program could
 halt the machine by writing a reserved value into the vector state that `rt_sigreturn` loads;
 it was reproduced, then fixed, and a system call fuzzer was added, which finds nothing and
-would not have found this one. Not measured: the cost of a `fork`.
+would not have found this one. The cost of a `fork` is below, measured a day later.
 The frame of a handler was compared with mainline Linux: the
 same program run on both prints what its handler sees, and CI diffs the two outputs, which are
 identical (the layout of the saved vector registers is the kernel's own and is not compared).
 Plan and decisions: [docs/PROCESSES.md](docs/PROCESSES.md). All of it ran in QEMU only.
+
+## The cost of a `fork`
+
+The same static program on both kernels, KVM guests of hosted runners
+([data](bench/results/fork-kvm-runners/README.md)). The first run showed that
+`wait4` slept until the next tick of 10 ms: an empty `fork` took 9 994 us
+against 17.9 us on Linux. With that fixed it takes 262 to 425 us against 19 to
+49 us, and with 128 MiB in the parent 69 to 84 ms against 1.8 to 4 ms.
+**A `fork` is 9 to 47 times as slow on Rabbit.** It was not profiled.
 
 ## Where the operating system helps, on two hosted machines
 
@@ -1135,6 +1144,24 @@ first token from a cold start 5% and 12% later. The previous kernel gave the sam
 the changes of those days are not the cause, which was not looked for. Large pages
 brought the first token sooner inside Rabbit, which Linux has too. So the operating
 system is not where the speed is, and nothing here claims a speed from the kernel.
+
+**The cause was looked for the same day, and most of it removed**
+([timers](bench/results/timer-exits-runners/README.md),
+[the rest](bench/results/timer-exits-runners/causes/README.md)). Under nested
+virtualisation every exit of the guest is dear. Rabbit read `IA32_APIC_BASE` on
+every access to the APIC, took the interrupts of the PIT besides those of the
+APIC timer, and woke idle processors every millisecond: the three together were
+worth 5.5% of writing. Linux also maps anonymous memory in 2 MiB pages without
+being asked, which was worth 4% to 5% to Linux itself, and Rabbit now does too.
+What was tried and did nothing: x2APIC, and the two processors of the guest on
+two cores of the host. The tick of a millisecond of a busy processor is worth
+about 3% and was kept, because sleeps and time slices end on it.
+
+Two new sessions (EPYC 9V45 and 9V74) then gave, for the same binary, **0.98x
+and 0.97x writing and 1.00x and 1.01x reading, all four within the spread: a
+tie, and no win**. The first token after the program starts came 6% to 9%
+sooner on Rabbit. The boot of the machine got slower in those sessions because
+a self test waited for a tick once per round, which was fixed afterwards.
 
 The same sessions say that the figure for our runtime does not travel: against
 llama.cpp on Linux it wrote 0.99x and 1.23x as fast, not the 1.29x to 1.52x of the
