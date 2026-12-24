@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Experiments
+
+# Where the operating system can make inference faster (issue 33): llama.cpp on
+# mainline Linux and on Rabbit, and Rabbit with its own options, as guests of KVM
+# on one runner per session. Two sessions, so a result has to show twice. The
+# runner is shared and the guest is nested: the ratios inside one session are the
+# result, not the figures.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experiments.yml
+      - bench/compare/llama_bench.cpp
+      - bench/compare/verdicts.py
+
+permissions:
+  contents: read
+
+jobs:
+  session:
+    name: one session on one runner
+    strategy:
+      fail-fast: false
+      matrix:
+        session: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install the tools and open KVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio musl-tools flex bison libssl-dev libelf-dev bc cmake
+          sudo chmod 666 /dev/kvm
+
+      - name: Build Rabbit, mainline, llama.cpp and the model
+        run: |
+          make build
+          LINUX_TREE="$RUNNER_TEMP/linux" sh bench/prepare-mainline.sh "$RUNNER_TEMP/artifacts"
+          sh bench/compare/prepare-llama.sh "$RUNNER_TEMP/llama"
+          sh bench/compare/prepare-model.sh "$RUNNER_TEMP/llama" "$RUNNER_TEMP/model"
+
+      - name: Run the session
+        run: |
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          { date -u; uname -r; lscpu; qemu-system-x86_64 --version | head -1
+            git rev-parse HEAD; cat "$RUNNER_TEMP/artifacts/kernel-version.txt"; } > "$out/host-info.txt"
+          status=0
+          taskset -c 2,3 python3 bench/compare/compare.py \
+            --rabbit "$(make -s print-kernel-path)" --rabbit-elf rabbit-infer/rabbit-infer.elf \
+            --mainline "$RUNNER_TEMP/artifacts/vmlinux" --llama "$RUNNER_TEMP/llama/llama-bench.elf" \
+            --model-dir "$RUNNER_TEMP/model" --out "$out" --smp 2 --runs 7 --tokens 128 --cpu host \
+            --only llama-t1-mlock,rabbit-llama-t1-mlock,rabbit-i8-b64,rabbit-i8-b64-nopin,rabbit-i8-b64-4k \
+            || status=$?
+          python3 bench/compare/verdicts.py "$out/summary.csv" | tee "$out/verdicts.md"
+          { lscpu | grep -E '^Model name'; cat "$out/verdicts.md"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Keep the logs and tables
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-${{ matrix.session }}
+          path: ${{ runner.temp }}/out
