@@ -26,7 +26,7 @@
 //! to the even one. The generic version of `ggml-quants.c` takes `1 / scale`
 //! instead, which is not the arithmetic of the build the comparison uses.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::matvec::Path;
@@ -42,8 +42,8 @@ use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES}
 #[cfg(target_arch = "x86_64")]
 const BATCH_TOKENS: usize = 4;
 
-/// Tokens from which the AVX-512 kernel is used. With one token it was slower than the AVX2
-/// kernel (0.79x on a Xeon 8573C), with 8 and 64 faster (1.29x and 1.21x).
+/// Tokens from which the AVX-512 kernel is used when [`set_avx512`] asked for it: with one
+/// token it was slower than the AVX2 kernel on every processor measured.
 #[cfg(target_arch = "x86_64")]
 const AVX512_TOKENS: usize = 8;
 
@@ -74,6 +74,23 @@ const PREFETCH_BATCH: usize = 16;
 pub const DEFAULT_BATCH_SHAPE: usize = 6;
 
 static BATCH_SHAPE: AtomicUsize = AtomicUsize::new(DEFAULT_BATCH_SHAPE);
+
+/// Whether batches run on the AVX-512 kernel, see [`set_avx512`].
+static AVX512: AtomicBool = AtomicBool::new(false);
+
+/// Ask for the AVX-512 kernel for batches of eight tokens or more. It is off unless asked for:
+/// against AVX2, with 8 and 64 tokens, it was 1.29x and 1.21x as fast on a Xeon 8573C, 1.23x
+/// and 1.07x on an EPYC 9V45 (Zen 5), and 0.95x and 0.84x, slower, on an EPYC 9V74 (Zen 4).
+/// The bits are the same either way. Answers whether it is in use: not on a processor without
+/// AVX-512.
+pub fn set_avx512(on: bool) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let on = on && avx512_detected();
+    #[cfg(not(target_arch = "x86_64"))]
+    let on = on && false;
+    AVX512.store(on, Ordering::Relaxed);
+    on
+}
 
 /// Choose the shape of the batch kernel, see [`BATCH_SHAPE`]. Refuses a code
 /// that is not one of them.
@@ -431,7 +448,9 @@ pub fn matmul_with(
 ) -> Result<()> {
     validate(weights, rows, columns, acts, out)?;
     #[cfg(target_arch = "x86_64")]
-    if acts.len() >= AVX512_TOKENS && crate::matvec::select(path) == Path::Avx2 && avx512_detected()
+    if acts.len() >= AVX512_TOKENS
+        && AVX512.load(Ordering::Relaxed)
+        && crate::matvec::select(path) == Path::Avx2
     {
         // SAFETY: the features were just checked, and `validate` checked every length the
         // kernel reads and writes.
@@ -564,8 +583,8 @@ pub fn matmul_transposed(
     #[cfg(target_arch = "x86_64")]
     if acts.len() >= AVX512_TOKENS
         && BATCH_SHAPE.load(Ordering::Relaxed) == DEFAULT_BATCH_SHAPE
+        && AVX512.load(Ordering::Relaxed)
         && crate::matvec::select(crate::matvec::active()) == Path::Avx2
-        && avx512_detected()
     {
         // SAFETY: the features were just checked, `validate` checked the lengths, and `out`
         // holds `rows * tokens` values, which is every index of the steps.
