@@ -17,6 +17,10 @@ What the columns mean:
                weights included on both sides.
   first_ms     load_ms + ttft_ms: program start to the first token. This is
                the column that is comparable across the two.
+  boot_ms      QEMU started to the first line of the program, timed by the host:
+               the firmware of QEMU and the boot of the kernel.
+  power_ms     boot_ms + first_ms: from a cold start of the machine to the first
+               token (the machine is a virtual one).
   prefill_tps  prompt tokens over the time to the first token after the load.
   decode_tps   tokens after the first over their time.
   load_open_ms, load_model_ms, load_vocab_ms, load_total_ms
@@ -47,12 +51,12 @@ from run import peak_rss_kb, qemu_command  # noqa: E402
 
 COLUMNS = [
     "run", "config", "qemu_status", "ok", "prompt_tokens", "tokens", "agree_prefix",
-    "load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb", "tsc_mhz",
+    "load_ms", "first_ms", "boot_ms", "power_ms", "prefill_tps", "decode_tps", "peak_rss_mb", "tsc_mhz",
     "token_ids", "load_open_ms", "load_model_ms", "load_vocab_ms", "load_total_ms",
     "decode_p50_ms", "decode_p99_ms", "decode_max_ms", "copy_bytes", "file_faults",
     "file_large_pages", "file_in_place",
 ]
-METRICS = ["load_ms", "first_ms", "prefill_tps", "decode_tps", "peak_rss_mb",
+METRICS = ["load_ms", "first_ms", "boot_ms", "power_ms", "prefill_tps", "decode_tps", "peak_rss_mb",
            "load_open_ms", "load_model_ms", "load_vocab_ms", "load_total_ms",
            "decode_p50_ms", "decode_p99_ms", "decode_max_ms", "copy_bytes", "file_faults",
            "file_large_pages", "file_in_place"]
@@ -301,19 +305,33 @@ def build_initramfs(out: Path, elf: Path, files: dict[str, Path | str]) -> None:
     shutil.rmtree(stage)
 
 
-def boot(command: list[str], timeout: float) -> tuple[int | str, int]:
-    """Run one guest to its end. The second value is the peak RSS in KiB."""
+# The first line each program prints, with the time stamp mainline may put before it.
+PROGRAM_LINE = re.compile(rb"^(?:\[ *\d+\.\d+\] )?(?:INFER |LLAMA start)", re.M)
+
+
+def boot(command: list[str], timeout: float, log: Path | None = None) -> tuple[int | str, int, float | None]:
+    """Run one guest to its end. The second value is the peak RSS in KiB, the third
+    the milliseconds until the program of the guest printed to `log`."""
+    started = time.monotonic()
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL)
-    deadline = time.monotonic() + timeout
+    deadline = started + timeout
     peak = 0
+    appeared = None
     while process.poll() is None:
+        if log is not None and appeared is None:
+            try:
+                if PROGRAM_LINE.search(log.read_bytes()):
+                    appeared = 1000 * (time.monotonic() - started)
+            except FileNotFoundError:
+                pass
         if time.monotonic() > deadline:
             process.kill()
             process.wait()
-            return "timeout", peak
+            return "timeout", peak, appeared
         peak = max(peak, peak_rss_kb(process.pid))
-        time.sleep(0.05)
-    return process.returncode, peak
+        # Short while the boot is timed, then long enough not to disturb the guest.
+        time.sleep(0.005 if log is not None and appeared is None else 0.05)
+    return process.returncode, peak, appeared
 
 
 def main(argv: list[str]) -> int:
@@ -376,8 +394,12 @@ def main(argv: list[str]) -> int:
                 rabbit_cpios[name] if kernel == "rabbit" else llama_cpio,
                 log, args.accel, append, args.memory, str(args.smp), False, args.cpu,
             )
-            status, peak = boot(command, args.timeout)
+            status, peak, appeared = boot(command, args.timeout, log)
             row = parse_log(log.read_text(errors="replace"), kernel)
+            if appeared is not None:
+                row["boot_ms"] = f"{appeared:.1f}"
+                if row.get("first_ms"):
+                    row["power_ms"] = f"{appeared + float(row['first_ms']):.1f}"
             row.update(run=str(run), config=name, qemu_status=str(status),
                        peak_rss_mb=f"{peak / 1024:.1f}" if peak else "")
             rows.append(row)
