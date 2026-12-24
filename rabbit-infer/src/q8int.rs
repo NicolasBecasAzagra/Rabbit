@@ -203,6 +203,118 @@ impl Activation {
     }
 }
 
+/// Whether [`matmul_with`] runs its AVX-512 kernel on the AVX2 path: the processor has the
+/// foundation and the byte and word instructions, and the operating system keeps the state.
+#[cfg(target_arch = "x86_64")]
+pub fn avx512_detected() -> bool {
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("f16c")
+}
+
+/// The integer product on 512 bit registers: two rows share one register, the low half for one
+/// and the high half for the other, and each of their eight lanes adds its blocks in the order
+/// of [`matmul_scalar`], so the bits are the same.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use core::arch::x86_64::*;
+
+    use super::{half_to_f32, reduce8, Activation, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
+
+    /// # Safety
+    ///
+    /// The lengths were validated and [`super::avx512_detected`] holds.
+    #[target_feature(enable = "avx512f,avx512bw,f16c")]
+    pub(super) unsafe fn matmul(
+        weights: &[u8],
+        rows: usize,
+        columns: usize,
+        acts: &[Activation],
+        out: &mut [f32],
+    ) {
+        let blocks = columns / BLOCK;
+        let tokens = acts.len();
+        let mut row = 0;
+        while row < rows {
+            // A last odd row goes with itself, and its copy is not written.
+            let pair = [row, (row + 1).min(rows - 1)];
+            let mut token = 0;
+            // SAFETY: the rows and tokens of each tile exist, and the caller vouches for the
+            // rest.
+            unsafe {
+                while token + 8 <= tokens {
+                    tile::<8>(weights, pair, blocks, acts, token, out);
+                    token += 8;
+                }
+                while token < tokens {
+                    tile::<1>(weights, pair, blocks, acts, token, out);
+                    token += 1;
+                }
+            }
+            row += 2;
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As [`matmul`], with the rows of `pair` and `TOKENS` tokens from `first`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,f16c")]
+    unsafe fn tile<const TOKENS: usize>(
+        weights: &[u8],
+        pair: [usize; 2],
+        blocks: usize,
+        acts: &[Activation],
+        first: usize,
+        out: &mut [f32],
+    ) {
+        // SAFETY: every load is inside a block of the matrix or of an activation.
+        unsafe {
+            let ones = _mm512_set1_epi16(1);
+            let zero = _mm512_setzero_si512();
+            let mut lane = [_mm512_setzero_ps(); TOKENS];
+            for block in 0..blocks {
+                let start = pair.map(|row| {
+                    weights
+                        .as_ptr()
+                        .add((row * blocks + block) * Q8_BLOCK_BYTES)
+                });
+                let scale = start.map(|at| half_to_f32(u16::from_le_bytes([*at, *at.add(1)])));
+                let low = _mm256_loadu_si256(start[0].add(SCALE_BYTES).cast());
+                let high = _mm256_loadu_si256(start[1].add(SCALE_BYTES).cast());
+                let bytes = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+                // `|a| * (b with the sign of a)` is `a * b`, with the first operand unsigned.
+                let magnitude = _mm512_abs_epi8(bytes);
+                let negative = _mm512_movepi8_mask(bytes);
+                for (index, lane) in lane.iter_mut().enumerate() {
+                    let act = &acts[first + index];
+                    let other = _mm512_broadcast_i64x4(_mm256_loadu_si256(
+                        act.bytes().as_ptr().add(block * BLOCK).cast(),
+                    ));
+                    let signed = _mm512_mask_sub_epi8(other, negative, zero, other);
+                    let pairs = _mm512_maddubs_epi16(magnitude, signed);
+                    let sums = _mm512_cvtepi32_ps(_mm512_madd_epi16(ones, pairs));
+                    let both = scale.map(|scale| _mm256_set1_ps(scale * act.scales[block]));
+                    let both = _mm512_castpd_ps(_mm512_insertf64x4::<1>(
+                        _mm512_castpd256_pd512(_mm256_castps_pd(both[0])),
+                        _mm256_castps_pd(both[1]),
+                    ));
+                    *lane = _mm512_fmadd_ps(both, sums, *lane);
+                }
+            }
+            for (index, lane) in lane.iter().enumerate() {
+                let mut eight = [0.0f32; 16];
+                _mm512_storeu_ps(eight.as_mut_ptr(), *lane);
+                for (half, row) in pair.iter().enumerate() {
+                    let mut lanes = [0.0f32; 8];
+                    lanes.copy_from_slice(&eight[8 * half..8 * half + 8]);
+                    out[row * acts.len() + first + index] = reduce8(lanes);
+                }
+            }
+        }
+    }
+}
+
 /// Sum eight lanes with the fixed tree of the product.
 fn reduce8(lane: [f32; 8]) -> f32 {
     let t0 = lane[0] + lane[4];
@@ -250,6 +362,13 @@ pub fn matmul_with(
     out: &mut [f32],
 ) -> Result<()> {
     validate(weights, rows, columns, acts, out)?;
+    #[cfg(target_arch = "x86_64")]
+    if crate::matvec::select(path) == Path::Avx2 && avx512_detected() {
+        // SAFETY: the features were just checked, and `validate` checked every length the
+        // kernel reads and writes.
+        unsafe { avx512::matmul(weights, rows, columns, acts, out) };
+        return Ok(());
+    }
     #[cfg(target_arch = "x86_64")]
     if crate::matvec::select(path) == Path::Avx2 && std::is_x86_feature_detected!("f16c") {
         // SAFETY: `select` only returns this path when the processor reports
@@ -1171,6 +1290,86 @@ mod tests {
                 act
             })
             .collect()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx512_kernel_has_the_bits_of_the_scalar_one() {
+        if !avx512_detected() {
+            println!("AVX512 SKIPPED: the processor has none");
+            return;
+        }
+        let columns = 96;
+        for rows in [1usize, 2, 3, 7, 16] {
+            for tokens in [1usize, 2, 7, 8, 9, 17] {
+                let weights = matrix(rows, columns);
+                let acts = activations(tokens, columns);
+                let mut fast = vec![0.0f32; rows * tokens];
+                let mut slow = vec![0.0f32; rows * tokens];
+                // SAFETY: detected above, and the lengths fit.
+                unsafe { avx512::matmul(&weights, rows, columns, &acts, &mut fast) };
+                matmul_scalar(&weights, rows, columns, &acts, &mut slow).unwrap();
+                let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&fast), bits(&slow), "rows={rows} tokens={tokens}");
+            }
+        }
+        println!("AVX512 OK: the bits of the scalar kernel");
+    }
+
+    /// Not a check: the time of the two vector kernels on the same data, for the report.
+    /// `cargo test --release --lib -- --ignored --nocapture avx512_time`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "a measurement, run by name"]
+    fn avx512_time_against_avx2() {
+        if !avx512_detected() {
+            println!("AVX512 SKIPPED: the processor has none");
+            return;
+        }
+        // The shape of an intermediate layer of SmolLM2-135M.
+        let (rows, columns) = (1536, 576);
+        let weights = matrix(rows, columns);
+        for tokens in [1usize, 8, 64] {
+            let acts = activations(tokens, columns);
+            let mut out = vec![0.0f32; rows * tokens];
+            let rounds = 256 / tokens;
+            let mut time = |avx512: bool| {
+                // The best of five, so a pause of the machine does not count.
+                (0..5)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        for _ in 0..rounds {
+                            if avx512 {
+                                // SAFETY: detected above, and the lengths fit.
+                                unsafe {
+                                    avx512::matmul(&weights, rows, columns, &acts, &mut out);
+                                }
+                            } else {
+                                // SAFETY: a processor with AVX-512 has AVX2, FMA and F16C.
+                                unsafe {
+                                    if tokens >= BATCH_TOKENS {
+                                        x86::matmul_panel::<2, PREFETCH_BATCH>(
+                                            &weights, rows, columns, &acts, &mut out,
+                                        );
+                                    } else {
+                                        x86::matmul::<1, 1, PREFETCH_ONE_ROW>(
+                                            &weights, rows, columns, &acts, &mut out,
+                                        );
+                                    }
+                                }
+                            }
+                            std::hint::black_box(&mut out);
+                        }
+                        start.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let (avx2, avx512) = (time(false), time(true));
+            println!(
+                "AVX512 TIME rows={rows} columns={columns} tokens={tokens} avx2_s={avx2:.6} avx512_s={avx512:.6} avx2_over_avx512={:.2}",
+                avx2 / avx512
+            );
+        }
     }
 
     #[test]

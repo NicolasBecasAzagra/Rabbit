@@ -13,6 +13,7 @@ on:
       - .github/workflows/avx512.yml
       - bench/qemu-kvm.sh
       - rabbit-arch/**
+      - rabbit-infer/src/q8int.rs
       - rabbit-kernel/**
 
 permissions:
@@ -49,6 +50,20 @@ jobs:
           toolchain: nightly-2026-10-24
           components: rust-src, llvm-tools
           targets: x86_64-unknown-linux-musl
+
+      - name: The AVX-512 product of the runtime, bit for bit, and its time
+        if: steps.processor.outputs.avx512 == 'yes'
+        run: |
+          # On the runner itself (issue 39). The first run fails if a bit differs from
+          # the scalar kernel; the second only measures, one processor, one job.
+          set -o pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --release --manifest-path rabbit-infer/Cargo.toml --lib --target "$host" \
+            --target-dir "$RUNNER_TEMP/infer" avx512_kernel -- --nocapture | tee dots.log
+          grep -qF "AVX512 OK" dots.log
+          cargo test --release --manifest-path rabbit-infer/Cargo.toml --lib --target "$host" \
+            --target-dir "$RUNNER_TEMP/infer" avx512_time -- --ignored --nocapture | tee time.log
+          grep -F "AVX512 TIME" time.log | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install QEMU and open KVM
         if: steps.processor.outputs.avx512 == 'yes'
