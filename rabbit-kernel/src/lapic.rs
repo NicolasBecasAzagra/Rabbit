@@ -10,7 +10,7 @@
 //! `IA32_APIC_BASE` MSR names, usually `0xFEE0_0000`. The direct map covers it,
 //! so no page table change is needed.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_mm::{phys_to_virt, DIRECT_MAP_SPAN};
@@ -65,6 +65,12 @@ const ICR_STARTUP: u32 = 6 << 8;
 /// Timer divide configuration value for a divide by 16.
 const DIVIDE_BY_16: u32 = 0b011;
 
+/// Physical base of the register window, zero until it is read.
+///
+/// Reading `IA32_APIC_BASE` leaves the guest under virtualisation, and every
+/// register access needs the base. All processors have the same one.
+static BASE: AtomicU64 = AtomicU64::new(0);
+
 /// Local APIC timer ticks in one millisecond, zero before calibration.
 static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -90,12 +96,18 @@ fn write(offset: u32, value: u32) {
 
 /// Physical base of the register window.
 fn base() -> u64 {
+    let cached = BASE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
     let configured = cpu::read_msr(MSR_APIC_BASE) & APIC_BASE_MASK;
-    if configured == 0 {
+    let base = if configured == 0 {
         DEFAULT_APIC_BASE
     } else {
         configured
-    }
+    };
+    BASE.store(base, Ordering::Relaxed);
+    base
 }
 
 /// Enable the local APIC of the calling processor.
