@@ -9,5 +9,6 @@ void faults(void);
 void files(void);
 void processes(void);
 void fuzz(unsigned long long seed, int rounds);
+void hog(void);
 
 #endif

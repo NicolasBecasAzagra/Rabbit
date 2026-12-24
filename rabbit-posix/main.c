@@ -44,6 +44,11 @@ static void shell(void)
 
 int main(int argc, char **argv)
 {
+	// `hog`: use up the memory, then make the kernel allocate. In Rabbit only.
+	if (argc == 2 && !strcmp(argv[1], "hog")) {
+		hog();
+		return 0;
+	}
 	// `fuzz SEED ROUNDS`: random system calls, in Rabbit only.
 	if (argc == 4 && !strcmp(argv[1], "fuzz")) {
 		fuzz(strtoull(argv[2], 0, 10), atoi(argv[3]));

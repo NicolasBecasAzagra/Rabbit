@@ -134,7 +134,7 @@ impl AddressSpace {
         // stack of a thread never holds the tables.
         #[allow(clippy::declare_interior_mutable_const, clippy::large_const_arrays)]
         const EMPTY: AddressSpace = AddressSpace::new();
-        let frame = memory::with(|manager| manager.alloc_zeroed_frame()).flatten()?;
+        let frame = memory::with(|manager| manager.alloc_user_zeroed_frame()).flatten()?;
         let root = phys_to_virt(frame) as *mut u64;
         let boot = INITIAL.root();
         // SAFETY: `frame` just came out of the allocator and the direct map
@@ -146,15 +146,24 @@ impl AddressSpace {
                 root.add(index).write(boot.add(index).read_volatile());
             }
         }
-        let mut space = alloc::boxed::Box::<AddressSpace>::new_uninit();
-        // SAFETY: the constant is copied from static memory into the new block.
+        // The value is large (its tables), so the heap may have no run of pages for it: that is
+        // an error for the caller, not a panic. `release` gives it back as a `Box`.
+        let layout = core::alloc::Layout::new::<AddressSpace>();
+        // SAFETY: the layout is not zero sized.
+        let block = unsafe { alloc::alloc::alloc(layout) }.cast::<AddressSpace>();
+        if block.is_null() {
+            let _ = memory::with(|manager| manager.free_frame(frame));
+            return None;
+        }
+        // SAFETY: the block is new, sized and aligned for the value, and the constant is copied
+        // into it from static memory.
         let space = unsafe {
-            space.as_mut_ptr().write(EMPTY);
-            space.assume_init()
+            block.write(EMPTY);
+            &mut *block
         };
         space.root.store(root as u64, Ordering::Release);
         space.root_physical.store(frame, Ordering::Release);
-        Some(alloc::boxed::Box::leak(space))
+        Some(space)
     }
 
     /// Make the calling thread run in this space from now on.
@@ -307,7 +316,7 @@ pub fn use_private_root() -> bool {
     if space.cr3() != 0 {
         return true;
     }
-    let Some(frame) = memory::with(|manager| manager.alloc_frame()).flatten() else {
+    let Some(frame) = memory::with(|manager| manager.alloc_user_frame()).flatten() else {
         return false;
     };
     let copy = phys_to_virt(frame) as *mut u64;

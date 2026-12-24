@@ -813,6 +813,9 @@ jobs:
           for seed in 1 2 3; do
             timeout 600 make run-fuzz SEED="$seed"
           done
+          # A program takes all the memory it can and then asks for things the kernel
+          # needs memory of its own for. Errors are fine, a halted kernel is not.
+          timeout 600 make run-hog
 
       - name: The hardware matrix has a log for every row
         run: |

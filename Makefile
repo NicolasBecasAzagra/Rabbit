@@ -99,6 +99,22 @@ run-fuzz: build posix
 	grep -q "POSIX fuzz done" $(POSIX_DIR)/fuzz.log || { echo "the fuzzer did not finish"; exit 1; }; \
 	echo "fuzz OK seed=$(SEED) rounds=$(ROUNDS)"
 
+# A program that takes all the memory and then asks the kernel for things that need
+# memory of its own: the answers may be errors, the kernel must stay.
+run-hog: build posix
+	@mkdir -p $(POSIX_DIR)/tmp
+	@TMPDIR=$(POSIX_DIR)/tmp EXTRA_DIR=$(POSIX_DIR)/root \
+		sh bench/mkinitramfs.sh $(POSIX_DIR)/initramfs.cpio $(POSIX_DIR)/posix
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 256M \
+		-kernel $(KERNEL) -initrd $(POSIX_DIR)/initramfs.cpio -append "-- hog" \
+		-display none -monitor none -no-reboot \
+		-serial file:$(POSIX_DIR)/hog.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	grep -a "POSIX fuzz hog\|allocation FAILED" $(POSIX_DIR)/hog.log; \
+	[ $$status -eq 33 ] || { tail -30 $(POSIX_DIR)/hog.log; echo "unexpected QEMU exit status $$status"; exit 1; }; \
+	grep -q "POSIX fuzz hog done" $(POSIX_DIR)/hog.log || { echo "the program did not finish"; exit 1; }; \
+	echo "hog OK: the kernel answered errors with no memory left"
+
 # The network client is a third standard library program, built exactly like the
 # workload. The rig packs it into its own initramfs next to the configuration
 # that names the server, so the same bytes run on both kernels.
@@ -178,7 +194,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run posix run-posix run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-uefi-screen run-fuzz
+.PHONY: all build uefi run posix run-posix run-hog run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-uefi-screen run-fuzz
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:

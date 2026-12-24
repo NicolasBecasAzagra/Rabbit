@@ -182,7 +182,7 @@ fn load_segment(bytes: &[u8], header: &ProgramHeader, base: u64) -> Result<(), L
         let physical = match paging::frame_at(address) {
             Some(existing) => existing,
             None => {
-                let frame = crate::memory::with(|manager| manager.alloc_frame())
+                let frame = crate::memory::with(|manager| manager.alloc_user_frame())
                     .flatten()
                     .ok_or(LoadError::OutOfMemory)?;
                 // SAFETY: the allocator just handed this frame out and nothing
@@ -243,7 +243,7 @@ fn copy_program_headers(bytes: &[u8], elf: &Elf<'_>) -> Result<u64, LoadError> {
         .get(start..start + length)
         .ok_or(LoadError::Elf(ElfError::ProgramHeaderTableOutOfBounds))?;
 
-    let frame = crate::memory::with(|manager| manager.alloc_frame())
+    let frame = crate::memory::with(|manager| manager.alloc_user_frame())
         .flatten()
         .ok_or(LoadError::OutOfMemory)?;
     // SAFETY: the frame is freshly allocated, so zeroing it and then writing

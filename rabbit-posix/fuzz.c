@@ -8,11 +8,16 @@
 // runs inside Rabbit only, never on the Linux the suite is compared with.
 
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -148,4 +153,102 @@ void fuzz(unsigned long long seed, int rounds)
 		one_round(scratch);
 	}
 	say("fuzz done rounds=%d calls=%d\n", rounds, rounds * CALLS);
+}
+
+// Touch new memory until about `left` bytes are free.
+static void eat(unsigned long left)
+{
+	struct sysinfo info;
+
+	for (;;) {
+		if (sysinfo(&info))
+			return;
+		unsigned long free = info.freeram;
+
+		if (free <= left + 4096)
+			return;
+		unsigned long piece = free - left;
+
+		if (piece > (1u << 20))
+			piece = 1u << 20;
+		piece &= ~4095ul;
+		volatile char *block = mmap(0, piece, PROT_READ | PROT_WRITE,
+					    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (block == MAP_FAILED)
+			return;
+		for (unsigned long at = 0; at < piece; at += 4096)
+			block[at] = 1;
+	}
+}
+
+// What the kernel needs memory of its own for. Any of these may fail.
+static void ask(void)
+{
+	static char bytes[4096];
+	char name[32];
+	int ends[2];
+
+	for (int i = 0; i < 40; i++) {
+		if (!pipe(ends)) {
+			fcntl(ends[1], F_SETFL, O_NONBLOCK);
+			for (int k = 0; k < 16; k++)
+				if (write(ends[1], bytes, sizeof bytes) < 0)
+					break;
+		}
+		memcpy(name, "/hog-d0000", 11);
+		name[7] = '0' + i / 10;
+		name[8] = '0' + i % 10;
+		mkdir(name, 0700);
+		name[5] = 'f';
+		int file = open(name, O_CREAT | O_WRONLY, 0600);
+
+		if (file >= 0) {
+			for (int k = 0; k < 64; k++)
+				if (write(file, bytes, sizeof bytes) < 0)
+					break;
+		}
+		socket(AF_INET, SOCK_STREAM, 0);
+		int pid = fork();
+
+		if (pid == 0)
+			_exit(0);
+		if (pid > 0)
+			waitpid(pid, 0, 0);
+	}
+}
+
+// With almost no memory left, the kernel has to answer errors and stay up.
+void hog(void)
+{
+	static const unsigned long margins[] = {
+		4u << 20, 1u << 20, 256u << 10, 64u << 10, 16u << 10, 0,
+	};
+
+	for (unsigned i = 0; i < sizeof margins / sizeof margins[0]; i++) {
+		int status = 0;
+
+		struct sysinfo info;
+
+		sysinfo(&info);
+		// The kernel keeps an eighth of the memory, at most 32 MiB, for itself:
+		// the margins are above that, so the child gets to ask.
+		unsigned long reserve = info.totalram / 8;
+
+		if (reserve > (32u << 20))
+			reserve = 32u << 20;
+		say("fuzz hog margin=%lu\n", margins[i]);
+		int pid = fork();
+
+		if (pid == 0) {
+			eat(reserve + margins[i]);
+			ask();
+			_exit(0);
+		}
+		if (pid < 0 || waitpid(pid, &status, 0) != pid) {
+			say("fuzz hog no child\n");
+			exit(1);
+		}
+		say("fuzz hog child signaled=%d\n", !!WIFSIGNALED(status));
+	}
+	say("fuzz hog done\n");
 }

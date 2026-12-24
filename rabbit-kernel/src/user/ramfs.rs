@@ -18,7 +18,7 @@ use core::cell::UnsafeCell;
 
 use crate::sync::IrqSpinLock;
 
-use super::errno::{EFBIG, EINVAL, ENAMETOOLONG, ENOSPC};
+use super::errno::{EFBIG, EINVAL, ENAMETOOLONG, ENOMEM, ENOSPC};
 
 /// Most files the store keeps.
 pub const MAX_FILES: usize = 64;
@@ -197,6 +197,7 @@ pub fn write_at(slot: usize, offset: usize, bytes: &[u8]) -> Result<usize, i64> 
             return Err(ENOSPC);
         }
         if end > file.data.len() {
+            file.data.try_reserve(growth).map_err(|_| ENOMEM)?;
             file.data.resize(end, 0);
         }
         file.data[offset..end].copy_from_slice(bytes);

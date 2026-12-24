@@ -212,6 +212,16 @@ Not measured: the cost of a `fork`. Not built: `SA_RESTART`, so a call that a ha
 interrupts fails with `EINTR`; process groups and job control; `CLD_*` codes in the
 `siginfo` of `SIGCHLD`.
 
+## Running out of memory
+
+A program that took all the memory and then wrote to a file halted the machine: the kernel
+allocates for a program from a heap that panics when there is nothing left (reproduced with
+`make run-hog` before the fix). Now no program is given the last eighth of the memory (at most
+32 MiB), and the large allocations made for a program (the data of a file, the buffer of a
+pipe, the lists of a `fork`, a new address space) answer an error when they fail. What is not
+shown: the small allocations of the kernel are still infallible and rely on the reserve, whose
+size is chosen and not derived from a bound on what the kernel can be made to hold.
+
 ## What this does not show
 
 The dynamic program is linked against `musl`: `glibc` has not been tried, and neither has a

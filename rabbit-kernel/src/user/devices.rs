@@ -959,7 +959,8 @@ fn dma_alloc(handle: u64, bytes: u64) -> i64 {
     let Some(index) = open.buffers.iter().position(Option::is_none) else {
         return ENOSPC;
     };
-    let Some(physical) = memory::with(|manager| manager.alloc_zeroed_block(order)).flatten() else {
+    let Some(physical) = memory::with(|manager| manager.alloc_user_zeroed_block(order)).flatten()
+    else {
         return ENOMEM;
     };
     if iommu::map(open.id, physical, FRAME_SIZE << order).is_err() {
