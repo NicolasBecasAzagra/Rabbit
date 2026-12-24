@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Probe exits
+
+on:
+  push:
+    branches: ['probe/**']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        session: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-linux-musl
+      - name: Install the tools and open KVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio musl-tools flex bison libssl-dev libelf-dev bc cmake
+          sudo chmod 666 /dev/kvm
+      - name: Build the three kernels, mainline, llama.cpp and the model
+        run: |
+          mkdir -p "$RUNNER_TEMP/kernels"
+          for v in idle:c2dab7f x2apic:a28cd2c; do
+              name="${v%%:*}"
+              git checkout -q "${v#*:}"
+              make build
+              cp "$(make -s print-kernel-path)" "$RUNNER_TEMP/kernels/kernel-$name"
+              # The same kernel with a tick of 10 ms instead of one.
+              perl -pi -e 's/IRQ_HZ: u64 = 1_000;/IRQ_HZ: u64 = 100;/' rabbit-kernel/src/pit.rs
+              perl -pi -e 's/TIMER_COUNT\.store\(count,/TIMER_COUNT.store(count.saturating_mul(10),/' rabbit-kernel/src/lapic.rs
+              git diff --stat
+              make build
+              cp "$(make -s print-kernel-path)" "$RUNNER_TEMP/kernels/kernel-slow-$name"
+              git checkout -q -- rabbit-kernel
+          done
+          git checkout -q "$GITHUB_SHA"
+          LINUX_TREE="$RUNNER_TEMP/linux" sh bench/prepare-mainline.sh "$RUNNER_TEMP/artifacts"
+          sh bench/compare/prepare-llama.sh "$RUNNER_TEMP/llama"
+          sh bench/compare/prepare-model.sh "$RUNNER_TEMP/llama" "$RUNNER_TEMP/model"
+      - name: Measure
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          { uname -r; lscpu; lscpu -e; } | tee "$RUNNER_TEMP/out/host-info.txt"
+          sh bench/probe/exits.sh "$RUNNER_TEMP/kernels" "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP" "$RUNNER_TEMP/out"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.session }}
+          path: ${{ runner.temp }}/out

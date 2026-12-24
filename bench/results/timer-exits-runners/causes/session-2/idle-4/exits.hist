@@ -1,0 +1,26 @@
+# event histogram
+#
+# trigger info: hist:keys=exit_reason:vals=hitcount:sort=hitcount:size=512 [active]
+#
+
+{ exit_reason:        141 } hitcount:          2
+{ exit_reason:          0 } hitcount:          2
+{ exit_reason:        137 } hitcount:          2
+{ exit_reason:         16 } hitcount:          2
+{ exit_reason:          4 } hitcount:          4
+{ exit_reason:         20 } hitcount:          4
+{ exit_reason:         70 } hitcount:         11
+{ exit_reason:        100 } hitcount:         78
+{ exit_reason:        124 } hitcount:         79
+{ exit_reason:        119 } hitcount:        299
+{ exit_reason:        120 } hitcount:        314
+{ exit_reason:        114 } hitcount:        321
+{ exit_reason:        101 } hitcount:        546
+{ exit_reason:       1024 } hitcount:      20397
+{ exit_reason:        123 } hitcount:      38230
+{ exit_reason:         96 } hitcount:      50982
+
+Totals:
+    Hits: 111273
+    Entries: 16
+    Dropped: 0
