@@ -133,6 +133,7 @@ const MAP_ANONYMOUS: u64 = 0x20;
 
 const MADV_NORMAL: u64 = 0;
 const MADV_HUGEPAGE: u64 = 14;
+const MADV_NOHUGEPAGE: u64 = 15;
 
 /// Bytes one 2 MiB large page covers.
 const LARGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -370,6 +371,14 @@ fn exit_thread() -> ! {
     }
 }
 
+/// Keep a mapping on 4 KiB pages: a kernel with transparent large pages would
+/// otherwise measure something else. The large page cases advise the opposite.
+fn small_pages(address: u64, length: usize) {
+    // SAFETY: advice on a range this program just mapped. A refusal means the
+    // kernel has no large pages to give, which is what is asked for.
+    let _ = unsafe { syscall3(SYS_MADVISE, address, length as u64, MADV_NOHUGEPAGE) };
+}
+
 /// Map `length` anonymous bytes and return the base address.
 fn map(length: usize) -> Result<u64, i64> {
     // SAFETY: mmap takes six arguments; the descriptor is -1 because the
@@ -388,6 +397,7 @@ fn map(length: usize) -> Result<u64, i64> {
     if address < 0 {
         Err(address)
     } else {
+        small_pages(address as u64, length);
         Ok(address as u64)
     }
 }
@@ -410,6 +420,7 @@ fn map_at(address: u64, length: usize) -> Result<u64, i64> {
     if mapped < 0 {
         Err(mapped)
     } else {
+        small_pages(mapped as u64, length);
         Ok(mapped as u64)
     }
 }

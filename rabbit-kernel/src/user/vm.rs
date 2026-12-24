@@ -208,11 +208,12 @@ pub const MADV_HUGEPAGE: u64 = 14;
 /// `MADV_NOHUGEPAGE`: go back to 4 KiB pages in the range.
 const MADV_NOHUGEPAGE: u64 = 15;
 
-/// Free frames a copied file block has to leave behind, 256 MiB.
+/// Free frames a large page nobody depends on has to leave behind, 256 MiB.
 ///
-/// The copy only buys a large page: the archive already holds the bytes. The
-/// memory the program still has to allocate has no such second source.
-const FILE_COPY_RESERVE_FRAMES: usize = (256 << 20) / PAGE_SIZE as usize;
+/// A copied file block only buys a large page, the archive already holds the
+/// bytes, and so does a transparent one of anonymous memory: the memory the
+/// program still has to allocate comes first.
+const SPARE_FRAMES: usize = (256 << 20) / PAGE_SIZE as usize;
 
 /// Large pages the kernel mapped for anonymous memory since boot.
 static LARGE_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -725,7 +726,7 @@ pub fn mremap(
 /// the page directory entry is already in use. An anonymous chunk, and a file
 /// chunk the archive does not hold on a 2 MiB boundary, also needs a free 2 MiB
 /// block, and the copy of a file is refused when it would leave less than
-/// [`FILE_COPY_RESERVE_FRAMES`] free. Any other advice is accepted and ignored,
+/// [`SPARE_FRAMES`] free. Any other advice is accepted and ignored,
 /// so a program that only asks for an optimisation is not broken by the refusal.
 pub fn madvise(address: u64, length: u64, advice: u64) -> Result<(), i64> {
     if address == 0 || !address.is_multiple_of(PAGE_SIZE) {
@@ -1294,7 +1295,7 @@ fn map_file_large_page(mapping: &Mapping, address: u64) -> Option<()> {
     }
     let source = mapping.file_physical(address)?;
     let block = memory::with(|manager| {
-        let spare = manager.free_frames() >= FILE_COPY_RESERVE_FRAMES + (1 << LARGE_PAGE_ORDER);
+        let spare = manager.free_frames() >= SPARE_FRAMES + (1 << LARGE_PAGE_ORDER);
         spare
             .then(|| manager.alloc_user_block(LARGE_PAGE_ORDER))
             .flatten()
@@ -1397,14 +1398,25 @@ pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOut
         FILE_PAGE_FAULTS.fetch_add(1, Ordering::Relaxed);
         return PageFaultOutcome::Resolved;
     }
-    if mapping.huge
-        && address.is_multiple_of(LARGE_PAGE_SIZE)
-        && address + LARGE_PAGE_SIZE <= mapping.end()
+    // As Linux does with transparent large pages: the 2 MiB around the fault
+    // are mapped at once when the mapping holds all of them and nothing there
+    // is mapped yet. Without the advice of the program, only while memory is
+    // left to spare.
+    let chunk = address & !(LARGE_PAGE_SIZE - 1);
+    if !mapping.small
+        && chunk >= mapping.base
+        && chunk + LARGE_PAGE_SIZE <= mapping.end()
+        && paging::large_page_slot_free(chunk)
     {
-        let block =
-            memory::with(|manager| manager.alloc_user_zeroed_block(LARGE_PAGE_ORDER)).flatten();
+        let block = memory::with(|manager| {
+            let spare = manager.free_frames() >= SPARE_FRAMES + (1 << LARGE_PAGE_ORDER);
+            (mapping.huge || spare)
+                .then(|| manager.alloc_user_zeroed_block(LARGE_PAGE_ORDER))
+                .flatten()
+        })
+        .flatten();
         if let Some(block) = block {
-            if paging::map_large_page(address, block, mapping.is_writable()).is_some() {
+            if paging::map_large_page(chunk, block, mapping.is_writable()).is_some() {
                 LARGE_PAGES.fetch_add(1, Ordering::Relaxed);
                 rabbit_arch::cpu::invalidate_page(address);
                 return PageFaultOutcome::Resolved;
