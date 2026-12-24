@@ -68,7 +68,7 @@ def main(argv: list[str]) -> int:
             command = qemu_command(
                 args.qemu, args.rabbit, initramfs, log, args.accel,
                 f"-- {threads} {mode}", args.memory, str(threads), False, args.cpu)
-            status, _ = boot(command, args.timeout)
+            status, _, _ = boot(command, args.timeout)
             same = status == BOOT_OK and tokens(log) == expected
             failed += not same
             verdict = "same tokens" if same else "FAILED"

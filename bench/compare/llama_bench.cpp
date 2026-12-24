@@ -84,6 +84,9 @@ bool decode(llama_context * ctx, const std::vector<llama_token> & tokens, int po
 
 int run(int argc, char ** argv) {
     const Clock::time_point entered = Clock::now();
+    // The host times the boot up to this line (issue 33).
+    std::printf("LLAMA start\n");
+    std::fflush(stdout);
     if (argc < 3 || argc > 4) {
         std::fprintf(stderr, "usage: %s THREADS MODE [CONFIG]\n", argv[0]);
         return 2;
