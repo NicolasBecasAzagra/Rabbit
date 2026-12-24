@@ -223,6 +223,16 @@ mod imp {
         }
     }
 
+    /// Set the interrupt flag and stop, with no window in between: the flag
+    /// takes effect after the next instruction, so an interrupt that is pending
+    /// ends the `hlt` instead of arriving before it.
+    pub fn enable_interrupts_and_hlt() {
+        // SAFETY: as for `sti` and `hlt` on their own.
+        unsafe {
+            asm!("sti", "hlt", options(nomem, nostack));
+        }
+    }
+
     /// Stop this CPU forever.
     pub fn halt_loop() -> ! {
         loop {
@@ -322,6 +332,9 @@ mod imp {
     pub fn disable_interrupts() {}
 
     /// Host stub: does nothing.
+    pub fn enable_interrupts_and_hlt() {}
+
+    /// Host stub: does nothing.
     pub fn enable_interrupts() {}
 
     /// Host stub: spins forever.
@@ -333,7 +346,7 @@ mod imp {
 }
 
 pub use imp::{
-    cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, flush_tlb, halt_loop, hlt,
-    invalidate_page, read_cr2, read_cr3, read_msr, read_tsc, write_cr3, write_msr,
-    write_protect_on, Cpuid,
+    cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, enable_interrupts_and_hlt,
+    flush_tlb, halt_loop, hlt, invalidate_page, read_cr2, read_cr3, read_msr, read_tsc, write_cr3,
+    write_msr, write_protect_on, Cpuid,
 };

@@ -124,8 +124,20 @@ pub fn ap_start(index: usize) -> ! {
     processor.online.store(true, Ordering::Release);
 
     cpu::enable_interrupts();
-    loop {
+    // The boot processor waits for a first tick as the proof of life.
+    while processor.heartbeat.load(Ordering::Acquire) == 0 {
         cpu::hlt();
+    }
+    // An idle processor has nothing to count: work arrives with an interrupt
+    // from the processor that queued it, and [`schedule`] starts the timer
+    // again. A tick a millisecond would wake a virtual processor for nothing,
+    // and take the time of the other thread of its core.
+    loop {
+        cpu::disable_interrupts();
+        if !processor.tick_stopped.swap(true, Ordering::Relaxed) {
+            crate::lapic::stop_timer();
+        }
+        cpu::enable_interrupts_and_hlt();
     }
 }
 
@@ -526,6 +538,9 @@ pub fn schedule() {
     };
 
     if let Some(next) = next {
+        if processor.tick_stopped.swap(false, Ordering::Relaxed) {
+            crate::lapic::resume_timer();
+        }
         if current_slot.is_some() {
             thread::set_state(current, ThreadState::Runnable);
         }

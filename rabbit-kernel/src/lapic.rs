@@ -210,6 +210,16 @@ pub fn start_timer() -> bool {
     true
 }
 
+/// Stop the periodic timer of the calling processor until [`resume_timer`].
+pub fn stop_timer() {
+    write(REG_TIMER_INITIAL, 0);
+}
+
+/// Count again after [`stop_timer`]: the mode and the divider are kept.
+pub fn resume_timer() {
+    write(REG_TIMER_INITIAL, timer_count());
+}
+
 /// `true` when the local APIC timer drives preemption on the boot processor.
 pub fn timer_active() -> bool {
     TIMER_ACTIVE.load(Ordering::Acquire)
