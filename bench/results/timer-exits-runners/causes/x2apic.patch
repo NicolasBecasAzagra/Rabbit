@@ -1,0 +1,144 @@
+commit a28cd2c727fd13f701aff5f1c8aaba0e4adf005c
+Author: Nicolas Becas Azagra <NicolasBecasAzagra@users.noreply.github.com>
+Date:   Thu Dec 24 12:12:02 2026 +0100
+
+    exp: run the local APIC in x2APIC mode when the processor has it
+
+diff --git a/rabbit-kernel/src/lapic.rs b/rabbit-kernel/src/lapic.rs
+index 4cca6ac..8bb37ec 100644
+--- a/rabbit-kernel/src/lapic.rs
++++ b/rabbit-kernel/src/lapic.rs
+@@ -65,6 +65,16 @@ const ICR_STARTUP: u32 = 6 << 8;
+ /// Timer divide configuration value for a divide by 16.
+ const DIVIDE_BY_16: u32 = 0b011;
+ 
++/// `true` when the processors run their local APIC in x2APIC mode: the
++/// registers are MSRs, and under virtualisation a write of one is a much
++/// cheaper exit than a store into the memory window, which has to be decoded.
++static X2: AtomicBool = AtomicBool::new(false);
++
++/// First MSR of the x2APIC registers.
++const MSR_X2APIC: u32 = 0x800;
++/// CPUID leaf 1, ECX: the processor has x2APIC.
++const CPUID_X2APIC: u32 = 1 << 21;
++
+ /// Physical base of the register window, zero until it is read.
+ ///
+ /// Reading `IA32_APIC_BASE` leaves the guest under virtualisation, and every
+@@ -79,6 +89,9 @@ static TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+ 
+ /// Read one register of the local APIC.
+ fn read(offset: u32) -> u32 {
++    if X2.load(Ordering::Relaxed) {
++        return cpu::read_msr(MSR_X2APIC + (offset >> 4)) as u32;
++    }
+     let address = base() + u64::from(offset);
+     // SAFETY: `base` is the register window the firmware described, page
+     // aligned and inside the direct map. A 32-bit volatile read has no side
+@@ -88,6 +101,11 @@ fn read(offset: u32) -> u32 {
+ 
+ /// Write one register of the local APIC.
+ fn write(offset: u32, value: u32) {
++    if X2.load(Ordering::Relaxed) {
++        // SAFETY: the mode is on, so the register has its MSR.
++        unsafe { cpu::write_msr(MSR_X2APIC + (offset >> 4), u64::from(value)) };
++        return;
++    }
+     let address = base() + u64::from(offset);
+     // SAFETY: same window as [`read`]. The register accepts a full 32-bit
+     // value and the write is the only way to command the controller.
+@@ -134,6 +152,12 @@ pub fn init() {
+             (current & !(X2APIC_ENABLE | APIC_BASE_MASK)) | base | APIC_ENABLE,
+         );
+     }
++    if cpu::cpuid(1).ecx & CPUID_X2APIC != 0 {
++        // SAFETY: the processor has the mode, and the xAPIC is enabled, which
++        // is the state x2APIC is entered from.
++        unsafe { cpu::write_msr(MSR_APIC_BASE, cpu::read_msr(MSR_APIC_BASE) | X2APIC_ENABLE) };
++        X2.store(true, Ordering::Relaxed);
++    }
+ 
+     write(REG_TPR, 0);
+     let spurious = read(REG_SPURIOUS);
+@@ -158,6 +182,9 @@ pub fn init() {
+ 
+ /// Identifier of the local APIC of the calling processor.
+ pub fn id() -> u32 {
++    if X2.load(Ordering::Relaxed) {
++        return read(REG_ID);
++    }
+     read(REG_ID) >> 24
+ }
+ 
+@@ -227,6 +254,10 @@ pub fn timer_active() -> bool {
+ 
+ /// Wait until the interrupt command register accepts another command.
+ fn wait_for_delivery() {
++    // x2APIC has no delivery status: a write of the command is taken.
++    if X2.load(Ordering::Relaxed) {
++        return;
++    }
+     let mut spins = 0u32;
+     while read(REG_ICR_LOW) & ICR_DELIVERY_PENDING != 0 {
+         core::hint::spin_loop();
+@@ -237,22 +268,38 @@ fn wait_for_delivery() {
+     }
+ }
+ 
++/// Write the interrupt command register.
++fn command(destination: u32, low: u32) {
++    if X2.load(Ordering::Relaxed) {
++        let value = u64::from(destination) << 32 | u64::from(low);
++        // SAFETY: the mode is on, and 0x830 is the command register. The stores
++        // before it must be visible to the target, which this MSR write does not
++        // order by itself.
++        unsafe {
++            core::sync::atomic::fence(Ordering::SeqCst);
++            core::arch::asm!("lfence", options(nostack));
++            cpu::write_msr(MSR_X2APIC + (REG_ICR_LOW >> 4), value);
++        }
++        return;
++    }
++    write(REG_ICR_HIGH, destination << 24);
++    write(REG_ICR_LOW, low);
++}
++
+ /// Send one fixed vector to a processor.
+ pub fn send_ipi(destination: u32, vector: u8) {
+     // The command takes two registers, so an interrupt of this processor must
+     // not send one of its own between them.
+     let flags = sync::interrupt_save_disable();
+     wait_for_delivery();
+-    write(REG_ICR_HIGH, destination << 24);
+-    write(REG_ICR_LOW, u32::from(vector) | ICR_ASSERT);
++    command(destination, u32::from(vector) | ICR_ASSERT);
+     sync::interrupt_restore(flags);
+ }
+ 
+ /// Send an INIT inter processor interrupt to a processor.
+ pub fn send_init(destination: u32) {
+     wait_for_delivery();
+-    write(REG_ICR_HIGH, destination << 24);
+-    write(REG_ICR_LOW, ICR_INIT | ICR_ASSERT);
++    command(destination, ICR_INIT | ICR_ASSERT);
+ }
+ 
+ /// Send a start up inter processor interrupt to a processor.
+@@ -261,15 +308,13 @@ pub fn send_init(destination: u32) {
+ /// `page << 12` with `CS = page << 8`.
+ pub fn send_startup(destination: u32, page: u8) {
+     wait_for_delivery();
+-    write(REG_ICR_HIGH, destination << 24);
+-    write(REG_ICR_LOW, ICR_STARTUP | ICR_ASSERT | u32::from(page));
++    command(destination, ICR_STARTUP | ICR_ASSERT | u32::from(page));
+ }
+ 
+ /// Send one fixed vector to every processor except the caller.
+ pub fn broadcast_ipi(vector: u8) {
+     let flags = sync::interrupt_save_disable();
+     wait_for_delivery();
+-    write(REG_ICR_HIGH, 0);
+-    write(REG_ICR_LOW, u32::from(vector) | ICR_ASSERT | (3 << 18));
++    command(0, u32::from(vector) | ICR_ASSERT | (3 << 18));
+     sync::interrupt_restore(flags);
+ }
