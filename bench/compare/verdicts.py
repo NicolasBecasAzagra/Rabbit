@@ -26,6 +26,7 @@ EXPERIMENTS = [
      "power_ms", True),
     ("Rabbit: weights pinned before, first token", "rabbit-i8-b64", "rabbit-i8-b64-nopin",
      "first_ms", True),
+    ("Rabbit: large pages, first token", "rabbit-i8-b64", "rabbit-i8-b64-4k", "first_ms", True),
     ("Rabbit: large pages, writing", "rabbit-i8-b64", "rabbit-i8-b64-4k", "decode_tps", False),
     ("Rabbit: large pages, reading", "rabbit-i8-b64", "rabbit-i8-b64-4k", "prefill_tps", False),
 ]

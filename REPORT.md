@@ -1125,6 +1125,22 @@ same program run on both prints what its handler sees, and CI diffs the two outp
 identical (the layout of the saved vector registers is the kernel's own and is not compared).
 Plan and decisions: [docs/PROCESSES.md](docs/PROCESSES.md). All of it ran in QEMU only.
 
+## Where the operating system helps, on two hosted machines
+
+On 2026-12-24 the rig ran as KVM guests on two hosted runners (EPYC 9V45 and 7763),
+seven boots per row ([data](bench/results/experiments-kvm-runners/README.md)). **No
+experiment put Rabbit ahead of Linux beyond the spread in both.** The same llama.cpp
+binary wrote 0.91x and 0.94x as fast on Rabbit, read 0.92x and 0.96x, and reached the
+first token from a cold start 5% and 12% later. The previous kernel gave the same, so
+the changes of those days are not the cause, which was not looked for. Large pages
+brought the first token sooner inside Rabbit, which Linux has too. So the operating
+system is not where the speed is, and nothing here claims a speed from the kernel.
+
+The same sessions say that the figure for our runtime does not travel: against
+llama.cpp on Linux it wrote 0.99x and 1.23x as fast, not the 1.29x to 1.52x of the
+physical Ryzen below. The runners are shared and the guest is nested; only the ratios
+inside a session mean anything.
+
 ## Losses
 
 - **The thread workload was a loss and then became a win.** With eager
