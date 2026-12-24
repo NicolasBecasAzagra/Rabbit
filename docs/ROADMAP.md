@@ -182,7 +182,7 @@ work.
   On hosted runners with KVM (2026-12-24, [data](../bench/results/experiments-kvm-runners/README.md))
   the same binary was 4% to 9% slower on Rabbit, and no experiment of issue 33 put
   Rabbit ahead of Linux in both sessions. After the timers and large pages were
-  fixed it ties ([data](../bench/results/timer-exits-runners/README.md)): **no
+  fixed the difference is within the spread of the runs ([data](../bench/results/timer-exits-runners/README.md)): **no
   speed is claimed from the kernel.**
 * **Hardware is added only when it is tested.** "All hardware" is the last claim.
 
