@@ -5,7 +5,9 @@ Issue [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16). Written 202
 asks for", and this document says what that is and in which order to build it, so the
 work does not start from the hardest part.
 
-## Where the kernel is
+## Where the kernel was when this was written
+
+What is built since is in [What is built](#what-is-built-2026-12-23) and the sections after it.
 
 | | today |
 |---|---|
