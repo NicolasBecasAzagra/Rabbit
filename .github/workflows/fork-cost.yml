@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Fork cost
+
+# What a `fork` costs on mainline Linux and on Rabbit, as guests of KVM on one
+# runner per session. The runner is shared and the guest is nested: the ratios
+# inside one session are the result, not the figures.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/fork-cost.yml
+      - bench/fork/**
+
+permissions:
+  contents: read
+
+jobs:
+  session:
+    name: one session on one runner
+    strategy:
+      fail-fast: false
+      matrix:
+        session: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install the tools and open KVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio musl-tools flex bison libssl-dev libelf-dev bc
+          sudo chmod 666 /dev/kvm
+
+      - name: Build the kernels and the program
+        run: |
+          make build
+          LINUX_TREE="$RUNNER_TEMP/linux" sh bench/prepare-mainline.sh "$RUNNER_TEMP/artifacts"
+          musl-gcc -O2 -static -Wall -Wextra -Werror -o "$RUNNER_TEMP/fork_bench" bench/fork/fork_bench.c
+          sh bench/mkinitramfs.sh "$RUNNER_TEMP/fork.cpio" "$RUNNER_TEMP/fork_bench"
+
+      - name: Run the session
+        run: |
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          { date -u; uname -r; lscpu; qemu-system-x86_64 --version | head -1
+            git rev-parse HEAD; cat "$RUNNER_TEMP/artifacts/kernel-version.txt"; } > "$out/host-info.txt"
+          taskset -c 2,3 python3 bench/fork/run.py \
+            --rabbit "$(make -s print-kernel-path)" \
+            --mainline "$RUNNER_TEMP/artifacts/vmlinux" \
+            --initramfs "$RUNNER_TEMP/fork.cpio" --out "$out" > "$out/table.md"
+          { lscpu | grep -E '^Model name'; cat "$out/table.md"; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the logs and the table
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-${{ matrix.session }}
+          path: ${{ runner.temp }}/out
