@@ -10,15 +10,11 @@
 //! |--------|--------|
 //! | `0x00..0x1F` | CPU exceptions |
 //! | `0x20..0x2F` | 8259 PIC (legacy timer and device lines) |
-//! | `0x30` | PIT routed through the input output APIC |
 //! | `0x40` | local APIC timer of the running processor |
 //! | `0x50` | inter processor interrupt: reschedule |
 //! | `0x51` | inter processor interrupt: flush the translation cache |
 //! | `0x60..0x63` | message signalled interrupts of the devices a program has open |
 //! | `0xFF` | local APIC spurious interrupt |
-
-/// Vector the PIT uses when the input output APIC routes its line.
-pub const PIT_IOAPIC_VECTOR: u8 = 0x30;
 
 /// Vector of the local APIC timer that drives preemption.
 pub const LAPIC_TIMER_VECTOR: u8 = 0x40;

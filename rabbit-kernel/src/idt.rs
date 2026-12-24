@@ -13,9 +13,7 @@ use crate::lapic;
 use crate::pic;
 use crate::pit;
 use crate::user::vm::PageFaultOutcome;
-use crate::vectors::{
-    IPI_RESCHEDULE_VECTOR, IPI_TLB_VECTOR, LAPIC_TIMER_VECTOR, PIT_IOAPIC_VECTOR, SPURIOUS_VECTOR,
-};
+use crate::vectors::{IPI_RESCHEDULE_VECTOR, IPI_TLB_VECTOR, LAPIC_TIMER_VECTOR, SPURIOUS_VECTOR};
 
 const IDT_ENTRIES: usize = 256;
 const IDT_ENTRY_SIZE: usize = 16;
@@ -283,14 +281,6 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
             // translations are being dropped.
             unsafe { cpu::flush_tlb() };
         }
-        lapic::eoi();
-        return;
-    }
-
-    // The PIT keeps the accounting tick when the input output APIC carries its
-    // line, so the 8259 range is empty on those machines.
-    if vector == u64::from(PIT_IOAPIC_VECTOR) {
-        pit::record_tick();
         lapic::eoi();
         return;
     }

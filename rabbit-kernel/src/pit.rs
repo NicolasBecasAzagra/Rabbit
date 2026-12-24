@@ -7,7 +7,7 @@
 //! the scheduler can slice a tick into 1 ms quanta and a time slice can be
 //! shorter than a whole tick.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rabbit_arch::port;
 
@@ -44,6 +44,18 @@ const WAIT_POLLS: u32 = 10_000_000;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static QUANTA: AtomicU64 = AtomicU64::new(0);
+/// `true` when the local APIC timer of the boot processor counts the ticks.
+static APIC_COUNTS: AtomicBool = AtomicBool::new(false);
+
+/// Take the ticks from the local APIC timer, which runs at [`IRQ_HZ`] too.
+pub fn count_on_apic_timer() {
+    APIC_COUNTS.store(true, Ordering::Release);
+}
+
+/// `true` after [`count_on_apic_timer`].
+pub fn apic_timer_counts() -> bool {
+    APIC_COUNTS.load(Ordering::Acquire)
+}
 
 /// Program channel 0 to raise IRQ0 at [`IRQ_HZ`].
 pub fn init() {
