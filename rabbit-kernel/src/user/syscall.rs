@@ -2297,7 +2297,15 @@ fn sys_wait4(pid: u64, status: u64, options: u64) -> i64 {
                 if interrupted() {
                     return EINTR;
                 }
-                sleep_nanoseconds(1_000_000);
+                // The child runs now when it waits for this processor, and the
+                // interrupt that says it ended ends the `hlt` when it is on
+                // another one. Interrupts are masked up to the `hlt`, so that
+                // one cannot slip in before it.
+                crate::sched::yield_now();
+                if !super::process::has_ended(pid as i64) {
+                    cpu::enable_interrupts_and_hlt();
+                    cpu::disable_interrupts();
+                }
             }
         }
     }
@@ -2526,27 +2534,28 @@ fn sys_nanosleep(request: u64, remaining: u64) -> i64 {
     0
 }
 
-/// Sleep for `nanoseconds` with interrupts enabled.
+/// Wait for `nanoseconds`, or until a signal or the end of the program.
 ///
-/// A system call arrives with interrupts masked, but the CPU has to take timer
-/// interrupts for this to finish, so the flag is set for the wait and cleared
-/// again before the dispatcher returns. The interrupt frame is pushed on the
-/// current kernel stack, which is the stack the call already runs on.
+/// The end is read from the clock and not counted in ticks of 10 ms, so a short
+/// wait ends with the next interrupt of a millisecond after it.
 pub(super) fn sleep_nanoseconds(nanoseconds: u64) {
     if nanoseconds == 0 {
         return;
     }
-    let tick = 1_000_000_000 / pit::TICK_HZ;
-    let mut ticks = nanoseconds / tick;
-    if !nanoseconds.is_multiple_of(tick) {
-        ticks += 1;
+    let now = || {
+        let (seconds, rest) = clock_now();
+        seconds.saturating_mul(1_000_000_000).saturating_add(rest)
+    };
+    let until = now().saturating_add(nanoseconds);
+    while now() < until && !interrupted() {
+        // Another thread of this processor runs first. Only when this one is
+        // back, or alone, does the processor stop.
+        crate::sched::yield_now();
+        if now() < until {
+            cpu::enable_interrupts_and_hlt();
+            cpu::disable_interrupts();
+        }
     }
-    let target = pit::ticks() + ticks;
-    cpu::enable_interrupts();
-    while pit::ticks() < target && !interrupted() {
-        cpu::hlt();
-    }
-    cpu::disable_interrupts();
 }
 
 /// `getrusage`: report zeros, because no time is accounted per resource.
