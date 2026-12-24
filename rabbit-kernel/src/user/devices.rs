@@ -323,6 +323,11 @@ fn open(id: u64) -> i64 {
     if crate::pci::claimed(id) {
         return EBUSY;
     }
+    // Nor one the IOMMU cannot tell from another: its limits would be the other's too.
+    if iommu::shares_identifier(id) {
+        crate::kprintln!("DEVICE open id={id:04x} refused: it shares its requester identifier");
+        return ENODEV;
+    }
     // Only an endpoint (header type 0).
     match read_register(bus, device, function, HEADER_REGISTER) {
         Ok(header) if (header >> 16) & 0x7f == 0 => {}

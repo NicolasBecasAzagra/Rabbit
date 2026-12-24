@@ -194,7 +194,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run posix run-posix run-hog run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-uefi-screen run-fuzz
+.PHONY: all build uefi run posix run-posix run-hog run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -1086,6 +1086,26 @@ run-device-unity: build
 	grep -q "^DEVICE dma unmapped refused faults=0" $(DEVICE_DIR)/unity.log || \
 		{ echo "the copy from the range was still refused"; exit 1; }; \
 	echo "unity map honoured: the device reached the range (QEMU exit status $$status)"
+
+# A device whose accesses carry the identifier of another (an alias entry of IVHD): the unit
+# cannot limit it on its own, so no program gets it. QEMU writes no such entry, so a second
+# IVRS table with only that is handed over.
+run-device-alias: build
+	@mkdir -p $(DEVICE_DIR)
+	@TMPDIR=$(DEVICE_DIR) sh bench/mkinitramfs.sh $(DEVICE_DIR)/initramfs.cpio $(USERLAND_ELF)
+	@python3 bench/mkivmd.py $(DEVICE_DIR)/alias.bin 00:05.0 --alias 00:06.0
+	@$(QEMU) -M q35 -cpu Skylake-Client -m 512M -kernel $(KERNEL) -initrd $(DEVICE_DIR)/initramfs.cpio \
+		-append "-- --device-test 0x28" \
+		-device edu,addr=5,dma_mask=0xffffffff $(IOMMU_DEVICE) \
+		-acpitable file=$(DEVICE_DIR)/alias.bin \
+		-display none -monitor none -no-reboot \
+		-serial file:$(DEVICE_DIR)/alias.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; \
+	grep -q "\[iommu\] alias devices=0028-0028 source=0030" $(DEVICE_DIR)/alias.log || \
+		{ cat $(DEVICE_DIR)/alias.log; echo "the alias was not read"; exit 1; }; \
+	grep -q "^DEVICE open id=0028 refused: it shares its requester identifier" $(DEVICE_DIR)/alias.log || \
+		{ cat $(DEVICE_DIR)/alias.log; echo "a device that shares its identifier was handed out"; exit 1; }; \
+	echo "alias OK: the device that cannot be limited alone was refused"
 
 run-device: build
 	@mkdir -p $(DEVICE_DIR)
