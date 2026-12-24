@@ -11,6 +11,8 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "posix.h"
@@ -66,6 +68,17 @@ static void offsets(void)
 	close(file);
 	(void)!read(third, &three, 1);
 	say("files dup shares offset=%c%c%c from=%d\n", one, two, three, third);
+	// `pread` reads where it is told and leaves the shared offset alone.
+	one = two = 0;
+	long at = pread(third, &one, 1, 1);
+	long past = pread(third, &two, 1, 100);
+	say("files pread=%ld %c past=%ld offset=%ld\n", at, one, past, (long)lseek(third, 0, SEEK_CUR));
+	int ends[2];
+	if (pipe(ends) == 0) {
+		say("files pread pipe=%d\n", pread(ends[0], &one, 1, 0) == -1 ? errno : 0);
+		close(ends[0]);
+		close(ends[1]);
+	}
 	close(second);
 	close(third);
 	say("files closed twice refused=%d\n", close(third) == -1 && errno == EBADF);
@@ -154,8 +167,20 @@ static void waiting(void)
 	close(ends[0]);
 }
 
+// The raw call, which the `time` of glibc makes where there is no vDSO.
+static void seconds(void)
+{
+	long stored = 0, now = syscall(SYS_time, &stored);
+	struct timespec clock = { 0, 0 };
+
+	clock_gettime(CLOCK_REALTIME, &clock);
+	say("files time stored=%d agrees=%d\n", now > 0 && stored == now,
+	    clock.tv_sec - now >= 0 && clock.tv_sec - now <= 2);
+}
+
 void files(void)
 {
+	seconds();
 	offsets();
 	inherited();
 	flags();
