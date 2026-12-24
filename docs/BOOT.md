@@ -240,7 +240,8 @@ Limits of this first stage:
 
 - `0x100000..0x300000` and the page at `0x8000` must be free in the firmware
   memory map; otherwise the loader reports the error on COM1 and halts.
-- The only output is COM1 (`0x3F8`); there is no framebuffer.
+- The loader itself prints on COM1 (`0x3F8`) only; the kernel also writes on the screen
+  of the firmware ([The screen](#the-screen)).
 - The initramfs and the command line come from files on the boot volume; there
   is no other source (no network boot, no embedded archive).
 - It has only been tested with QEMU and OVMF: `make run-uefi-user` boots the user

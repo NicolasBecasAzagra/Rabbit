@@ -599,8 +599,8 @@ total, roughly 12 hours per week.
 4. Concurrency bugs once SMP arrives. Mitigation: lockdep-lite from M3, one CPU
    until M8.
 5. Burnout. Mitigation: visible weekly exit criteria, stop rules below.
-6. QEMU is not hardware. Bare metal is an explicit non-goal; all results are
-   labelled as QEMU results.
+6. QEMU is not hardware. No physical machine has booted Rabbit (issue 28), so every
+   result is labelled with the virtual machine it came from.
 
 ## Stop rules
 

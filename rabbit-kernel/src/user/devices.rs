@@ -821,8 +821,8 @@ fn capability(bus: u8, device: u8, function: u8, wanted: u32) -> Option<u8> {
 /// Point the message interrupt of the device at a vector of the kernel and turn it on.
 ///
 /// The address is the local APIC of the processor that asks, the data the vector of the slot, one
-/// vector, edge triggered. The device is already in its IOMMU domain; the interrupt does not go
-/// through the translation of memory, and this kernel does not turn interrupt remapping on.
+/// vector, edge triggered. The interrupt does not go through the translation of memory: the
+/// IOMMU remaps it through a table of its own, which lets this device raise this vector only.
 fn irq_enable(handle: u64) -> i64 {
     let owner = super::process::current_pid();
     // Held to the end: a close in the middle would leave a device that nobody has open with a
