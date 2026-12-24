@@ -13,7 +13,9 @@
 #include <unistd.h>
 
 #define PAGE 4096
+// Fewer rounds where one of them is long.
 #define ROUNDS 201
+#define LARGE_ROUNDS 31
 #define WARMUP 5
 
 static double now_us(void)
@@ -34,8 +36,9 @@ static int by_value(const void *a, const void *b)
 static int measure(char *area, long size, int writes)
 {
 	static double times[ROUNDS];
+	int rounds = size >= 64L << 20 ? LARGE_ROUNDS : ROUNDS;
 
-	for (int round = -WARMUP; round < ROUNDS; round++) {
+	for (int round = -WARMUP; round < rounds; round++) {
 		double start = now_us();
 		int status = 0;
 		pid_t child = fork();
@@ -51,9 +54,9 @@ static int measure(char *area, long size, int writes)
 		if (round >= 0)
 			times[round] = now_us() - start;
 	}
-	qsort(times, ROUNDS, sizeof times[0], by_value);
+	qsort(times, rounds, sizeof times[0], by_value);
 	printf("FORK mib=%ld writes=%d min_us=%.1f p50_us=%.1f p99_us=%.1f\n", size >> 20,
-	       writes, times[0], times[ROUNDS / 2], times[ROUNDS * 99 / 100]);
+	       writes, times[0], times[rounds / 2], times[rounds * 99 / 100]);
 	return 0;
 }
 
