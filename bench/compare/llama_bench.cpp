@@ -13,6 +13,7 @@
 // The prompt goes in as one batch, which is what llama.cpp does. It is built
 // against the llama.h of the commit pinned in bench/gguf/provenance.json.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -169,7 +170,11 @@ int run(int argc, char ** argv) {
     std::vector<llama_token> tokens;
     std::vector<llama_token> pending = prompt;
     int position = 0;
+    // The time of each token after the first, as rabbit-infer reports it (issue 33).
+    std::vector<double> step_ms;
+    step_ms.reserve((size_t) steps);
     while ((int) tokens.size() < steps) {
+        const Clock::time_point step_start = Clock::now();
         if (!decode(ctx, pending, position)) {
             std::fprintf(stderr, "llama_decode failed at token %zu\n", tokens.size());
             return 1;
@@ -180,6 +185,8 @@ int run(int argc, char ** argv) {
         tokens.push_back(next);
         if (tokens.size() == 1) {
             first = Clock::now();
+        } else {
+            step_ms.push_back(milliseconds(step_start, Clock::now()));
         }
         // The end of sequence id alone, which is where Rabbit stops too.
         if (next == llama_vocab_eos(vocab)) {
@@ -200,6 +207,15 @@ int run(int argc, char ** argv) {
     std::printf("LLAMA load_ms %.3f\n", milliseconds(entered, start));
     std::printf("LLAMA ttft_ms %.3f\n", milliseconds(start, first));
     std::printf("LLAMA tok_per_s %.3f\n", rate);
+    if (!step_ms.empty()) {
+        std::sort(step_ms.begin(), step_ms.end());
+        const auto rank = [&](size_t percent) {
+            const size_t at = (percent * step_ms.size() + 99) / 100;
+            return step_ms[(at > 0 ? at : 1) - 1];
+        };
+        std::printf("LLAMA decode_steps n=%zu min_ms=%.3f p50_ms=%.3f p99_ms=%.3f max_ms=%.3f\n",
+                    step_ms.size(), step_ms.front(), rank(50), rank(99), step_ms.back());
+    }
     std::printf("LLAMA maxrss_kb %ld\n", usage.ru_maxrss);
     std::printf("LLAMA tokens");
     for (llama_token id : tokens) {
