@@ -120,6 +120,8 @@ pub struct PerCpu {
     pub space: AtomicUsize,
     /// Slot of the process table of the thread that runs here.
     pub process: AtomicUsize,
+    /// `true` while the idle thread of this processor has its timer stopped.
+    pub tick_stopped: AtomicBool,
 }
 
 // SAFETY: the immutable fields are written once before the processor starts
@@ -190,6 +192,7 @@ impl PerCpu {
             slice: UnsafeCell::new(Slice::new(crate::sched::SLICE_TICKS)),
             space: AtomicUsize::new(0),
             process: AtomicUsize::new(0),
+            tick_stopped: AtomicBool::new(false),
         }
     }
 
