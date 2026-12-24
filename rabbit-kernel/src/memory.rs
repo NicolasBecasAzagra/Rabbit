@@ -206,6 +206,52 @@ impl MemoryManager {
         Some(frame)
     }
 
+    /// Frames no program is given. What the kernel allocates for a program (the data of a file
+    /// in memory, a pipe, its own records) comes from the heap, which panics when there is
+    /// nothing left, so a program that takes all it can must not take everything. An eighth of
+    /// the memory, at most 32 MiB.
+    fn kernel_reserve(&self) -> usize {
+        (self.managed_frames() / 8).min(32 << (20 - 12))
+    }
+
+    /// Whether `frames` frames can go to a program without eating into the reserve.
+    fn spare_for_user(&self, frames: usize) -> bool {
+        self.free_frames() >= self.kernel_reserve() + frames
+    }
+
+    /// [`MemoryManager::alloc_frame`] for a program: not from the reserve.
+    pub fn alloc_user_frame(&mut self) -> Option<u64> {
+        self.spare_for_user(1).then(|| self.alloc_frame()).flatten()
+    }
+
+    /// [`MemoryManager::alloc_zeroed_frame`] for a program.
+    pub fn alloc_user_zeroed_frame(&mut self) -> Option<u64> {
+        self.spare_for_user(1)
+            .then(|| self.alloc_zeroed_frame())
+            .flatten()
+    }
+
+    /// [`MemoryManager::alloc_block`] for a program.
+    pub fn alloc_user_block(&mut self, order: u8) -> Option<u64> {
+        self.spare_for_user(1 << order)
+            .then(|| self.alloc_block(order))
+            .flatten()
+    }
+
+    /// [`MemoryManager::alloc_zeroed_block`] for a program.
+    pub fn alloc_user_zeroed_block(&mut self, order: u8) -> Option<u64> {
+        self.spare_for_user(1 << order)
+            .then(|| self.alloc_zeroed_block(order))
+            .flatten()
+    }
+
+    /// [`MemoryManager::alloc_frame_run`] for a program.
+    pub fn alloc_user_frame_run(&mut self, order: u8) -> Option<u64> {
+        self.spare_for_user(1 << order)
+            .then(|| self.alloc_frame_run(order))
+            .flatten()
+    }
+
     /// Return a frame obtained from [`MemoryManager::alloc_frame`].
     pub fn free_frame(&mut self, physical: u64) -> Result<(), FrameError> {
         let frame = usize::try_from(physical / FRAME_SIZE as u64)
@@ -545,14 +591,14 @@ pub fn alloc_zeroed_frame_cached() -> Option<u64> {
     // so no other reference to it exists.
     let cache = unsafe { &mut *CACHES.0[index].get() };
     if cache.remaining == 0 {
-        match with(|manager| manager.alloc_frame_run(CACHE_ORDER)).flatten() {
+        match with(|manager| manager.alloc_user_frame_run(CACHE_ORDER)).flatten() {
             Some(base) => {
                 cache.next = base;
                 cache.remaining = 1 << CACHE_ORDER;
             }
             None => {
                 sync::interrupt_restore(flags);
-                return with(|manager| manager.alloc_zeroed_frame()).flatten();
+                return with(|manager| manager.alloc_user_zeroed_frame()).flatten();
             }
         }
     }

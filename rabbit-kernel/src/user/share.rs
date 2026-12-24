@@ -49,7 +49,7 @@ pub fn add(frame: u64) -> Option<()> {
     let index = usize::try_from(frame).ok()? / FRAME_SIZE;
     let slot = BLOCKS.get(index / PER_CHUNK)?;
     if slot.load(Ordering::Relaxed) == 0 {
-        let block = memory::with(|manager| manager.alloc_zeroed_block(CHUNK_ORDER))??;
+        let block = memory::with(|manager| manager.alloc_user_zeroed_block(CHUNK_ORDER))??;
         slot.store(block, Ordering::Relaxed);
     }
     let count = count(frame)?;

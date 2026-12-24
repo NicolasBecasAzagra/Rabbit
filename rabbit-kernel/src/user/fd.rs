@@ -48,7 +48,8 @@ use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
     EAGAIN, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENFILE, ENODEV,
-    ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS, ESPIPE,
+    ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS,
+    ESPIPE,
 };
 use super::process::MAX_PROCESSES;
 use super::ramfs;
@@ -1004,7 +1005,13 @@ pub fn dup_to(descriptor: u64, target: u64, close_on_exec: bool) -> i64 {
 pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
     // The buffer is allocated outside the lock, which the allocator is not to
     // be taken under.
-    let buffer = alloc::vec![0u8; PIPE_CAPACITY].into_boxed_slice();
+    // A request this large may fail with memory left but no run of pages: the program is told.
+    let mut buffer = alloc::vec::Vec::new();
+    buffer
+        .try_reserve_exact(PIPE_CAPACITY)
+        .map_err(|_| ENOMEM)?;
+    buffer.resize(PIPE_CAPACITY, 0u8);
+    let buffer = buffer.into_boxed_slice();
     let guard = lock();
     let pipe = guard
         .table

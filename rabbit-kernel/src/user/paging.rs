@@ -36,7 +36,7 @@ fn table_pointer(physical: u64) -> *mut u64 {
 
 /// Allocate a zeroed page table page and return its physical address.
 fn allocate_table() -> Option<u64> {
-    let frame = memory::with(|manager| manager.alloc_frame())??;
+    let frame = memory::with(|manager| manager.alloc_user_frame())??;
 
     // SAFETY: `frame` is a 4 KiB frame the allocator just removed from its
     // free lists, the direct map translates it, and no other reference to it
@@ -313,7 +313,12 @@ pub fn permits(address: u64, write: bool) -> bool {
 /// from every processor before it lets go of it.
 pub fn share_into(child: *mut u64) -> Option<()> {
     // The 2 MiB leaves over memory are split first: frames are shared one by one.
+    // These lists grow with the memory of the program: room is asked for first, so that a
+    // machine with none left answers the `fork` with an error.
+    let mut count = 0;
+    for_each_leaf(|_, _, _| count += 1);
     let mut large = alloc::vec::Vec::new();
+    large.try_reserve_exact(count).ok()?;
     for_each_leaf(|address, size, _| {
         if size == paging::LARGE_PAGE_SIZE
             && large_page_at(address).is_some_and(|block| !memory::is_archive(block))
@@ -326,7 +331,11 @@ pub fn share_into(child: *mut u64) -> Option<()> {
         pins::split_block(address, block);
     }
 
+    // Splitting made more of them.
+    let mut count = 0;
+    for_each_leaf(|_, _, _| count += 1);
     let mut leaves = alloc::vec::Vec::new();
+    leaves.try_reserve_exact(count).ok()?;
     for_each_leaf(|address, size, _| leaves.push((address, size)));
     for (address, size) in leaves {
         if size == paging::LARGE_PAGE_SIZE {
@@ -373,7 +382,7 @@ pub fn share_into(child: *mut u64) -> Option<()> {
 
 /// A new frame with the bytes of `frame`.
 fn copy_frame(frame: u64) -> Option<u64> {
-    let copy = memory::with(|manager| manager.alloc_frame())??;
+    let copy = memory::with(|manager| manager.alloc_user_frame())??;
     // SAFETY: both are frames the direct map translates, the new one has no other
     // reference, and they do not overlap.
     unsafe {
@@ -563,7 +572,7 @@ pub fn map_range(top: u64, pages: u64) -> Option<u64> {
     let base = top.checked_sub(pages.checked_mul(paging::PAGE_SIZE)?)?;
     for page in 0..pages {
         let address = base + page * paging::PAGE_SIZE;
-        let frame = memory::with(|manager| manager.alloc_frame())??;
+        let frame = memory::with(|manager| manager.alloc_user_frame())??;
         // SAFETY: the frame just came out of the allocator and nothing else
         // references it, so the zero fill is exclusive.
         unsafe {

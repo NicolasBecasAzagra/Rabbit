@@ -511,7 +511,7 @@ pub fn mmap(
 fn map_file_tail(address: u64, protection: u64, source: u64, filled: u64) -> Result<(), i64> {
     let record = Mapping::anonymous(address, PAGE_SIZE, protection);
     mappings::replace(address, PAGE_SIZE, record).map_err(|_| ENOMEM)?;
-    let frame = memory::with(|manager| manager.alloc_zeroed_frame())
+    let frame = memory::with(|manager| manager.alloc_user_zeroed_frame())
         .flatten()
         .ok_or(ENOMEM)?;
     // SAFETY: `source` starts the last `filled` bytes of the file inside the
@@ -1194,7 +1194,7 @@ fn map_file_large_page(mapping: &Mapping, address: u64) -> Option<()> {
     let block = memory::with(|manager| {
         let spare = manager.free_frames() >= FILE_COPY_RESERVE_FRAMES + (1 << LARGE_PAGE_ORDER);
         spare
-            .then(|| manager.alloc_block(LARGE_PAGE_ORDER))
+            .then(|| manager.alloc_user_block(LARGE_PAGE_ORDER))
             .flatten()
     })
     .flatten()?;
@@ -1299,7 +1299,8 @@ pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOut
         && address.is_multiple_of(LARGE_PAGE_SIZE)
         && address + LARGE_PAGE_SIZE <= mapping.end()
     {
-        let block = memory::with(|manager| manager.alloc_zeroed_block(LARGE_PAGE_ORDER)).flatten();
+        let block =
+            memory::with(|manager| manager.alloc_user_zeroed_block(LARGE_PAGE_ORDER)).flatten();
         if let Some(block) = block {
             if paging::map_large_page(address, block, mapping.is_writable()).is_some() {
                 LARGE_PAGES.fetch_add(1, Ordering::Relaxed);
@@ -1495,7 +1496,7 @@ fn map_region_eager(address: u64, length: u64) -> Result<(), i64> {
     };
     let mut page = address;
     while page < address + length {
-        let frame = memory::with(|manager| manager.alloc_zeroed_frame()).flatten();
+        let frame = memory::with(|manager| manager.alloc_user_zeroed_frame()).flatten();
         let Some(frame) = frame else {
             roll_back(page);
             return Err(ENOMEM);
