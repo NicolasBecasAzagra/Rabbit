@@ -57,6 +57,9 @@ pub struct Mapping {
     /// file mapping the large page is the archive itself where it is aligned to
     /// 2 MiB, and a block that holds a copy of the file data otherwise.
     pub huge: bool,
+    /// `true` when the anonymous memory holds the private copy of a file, so it
+    /// cannot be thrown away and faulted in as zeros.
+    pub copied: bool,
 }
 
 impl Mapping {
@@ -68,6 +71,7 @@ impl Mapping {
             protection,
             kind: MappingKind::Anonymous,
             huge: false,
+            copied: false,
         }
     }
 
@@ -79,6 +83,7 @@ impl Mapping {
             protection,
             kind: MappingKind::File { physical, offset },
             huge: false,
+            copied: false,
         }
     }
 
@@ -312,6 +317,18 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
     /// Set or clear the large page hint of every record of `[base, end)`.
     ///
     /// The range is split at both boundaries, so the hint covers exactly the
+    /// Mark the records of `[base, end)` as holding the copy of a file.
+    pub fn mark_copied(&mut self, base: u64, end: u64) -> Result<(), MappingError> {
+        self.split_at(base)?;
+        self.split_at(end)?;
+        for mapping in self.slots.iter_mut().flatten() {
+            if mapping.base >= base && mapping.end() <= end {
+                mapping.copied = true;
+            }
+        }
+        Ok(())
+    }
+
     /// records the program advised. The hint does not change the addresses.
     pub fn advise(&mut self, base: u64, end: u64, huge: bool) -> Result<(), MappingError> {
         if base >= end {
