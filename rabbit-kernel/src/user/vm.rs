@@ -199,6 +199,9 @@ pub const MAP_ANONYMOUS: u64 = 1 << 5;
 /// `MAP_FIXED_NOREPLACE`: like `MAP_FIXED`, but fail when something is mapped.
 pub const MAP_FIXED_NOREPLACE: u64 = 1 << 20;
 
+/// `MADV_DONTNEED`: forget what the range holds.
+const MADV_DONTNEED: u64 = 4;
+
 /// `MADV_HUGEPAGE`: prefer 2 MiB pages in the range.
 pub const MADV_HUGEPAGE: u64 = 14;
 
@@ -289,9 +292,9 @@ const fn page_up(address: u64) -> u64 {
 
 /// Remember the program break the loader handed over.
 pub fn set_break(address: u64) {
-    space::current()
-        .program_break
-        .store(address, Ordering::Release);
+    let space = space::current();
+    space.break_start.store(address, Ordering::Release);
+    space.program_break.store(address, Ordering::Release);
 }
 
 /// Current program break.
@@ -311,7 +314,7 @@ pub fn break_address() -> u64 {
 pub fn sys_brk(requested: u64) -> u64 {
     let guard = lock();
     let floor = break_address();
-    if requested == 0 || requested < floor {
+    if requested == 0 || requested < space::current().break_start.load(Ordering::Acquire) {
         return floor;
     }
     if requested == floor {
@@ -341,11 +344,15 @@ pub fn sys_brk(requested: u64) -> u64 {
             return floor;
         }
     } else if new_end < old_end {
-        // The break has no mapping record, so every page it holds is
-        // anonymous and the walk frees them all.
+        // The break has no record of its own. A `MAP_FIXED` mapping inside
+        // what is given back goes with it, as on Linux.
         let mut gather = Gather::new();
-        unmap_region(new_end, old_end - new_end, Backing::Anonymous, &mut gather);
+        unmap_region(new_end, old_end - new_end, Backing::Records, &mut gather);
+        let removed = mappings::remove(new_end, old_end - new_end);
         gather.flush();
+        if removed.is_err() {
+            return floor;
+        }
     }
 
     space::current()
@@ -509,7 +516,10 @@ pub fn mmap(
 /// the program owns. The caller holds the user memory lock and `address` has no
 /// translation.
 fn map_file_tail(address: u64, protection: u64, source: u64, filled: u64) -> Result<(), i64> {
-    let record = Mapping::anonymous(address, PAGE_SIZE, protection);
+    let record = Mapping {
+        copied: true,
+        ..Mapping::anonymous(address, PAGE_SIZE, protection)
+    };
     mappings::replace(address, PAGE_SIZE, record).map_err(|_| ENOMEM)?;
     let frame = memory::with(|manager| manager.alloc_user_zeroed_frame())
         .flatten()
@@ -551,6 +561,10 @@ fn private_copy(
     if !super::syscall::write_user_bytes(base, bytes) {
         let _ = munmap(base, length);
         return Err(ENOMEM);
+    }
+    {
+        let _guard = lock();
+        mappings::mark_copied(base, page_up(length)).map_err(|_| ENOMEM)?;
     }
     if protection != writable {
         mprotect(base, length, protection)?;
@@ -645,7 +659,10 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
     if address == 0 || !address.is_multiple_of(PAGE_SIZE) {
         return Err(EINVAL);
     }
-    if length == 0 || length > MMAP_LIMIT {
+    if length == 0 {
+        return Ok(());
+    }
+    if length > MMAP_LIMIT {
         return Err(EINVAL);
     }
     let end = address.checked_add(page_up(length)).ok_or(ENOMEM)?;
@@ -654,6 +671,9 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
     }
 
     let _guard = lock();
+    if !all_mapped(address, end) {
+        return Err(ENOMEM);
+    }
     split_partial_leaves(address, end)?;
 
     // Ranges outside the table belong to the image or to the break; their
@@ -714,12 +734,13 @@ pub fn madvise(address: u64, length: u64, advice: u64) -> Result<(), i64> {
     if length == 0 {
         return Ok(());
     }
-    let length = page_up(length);
-    if address
-        .checked_add(length)
-        .is_none_or(|end| end > USER_SPACE_END)
-    {
+    let length = page_up_checked(length).ok_or(EINVAL)?;
+    let end = address.checked_add(length).ok_or(EINVAL)?;
+    if end > USER_SPACE_END {
         return Err(EINVAL);
+    }
+    if advice == MADV_DONTNEED {
+        return discard(address, end);
     }
     let huge = match advice {
         MADV_HUGEPAGE => Some(true),
@@ -731,6 +752,87 @@ pub fn madvise(address: u64, length: u64, advice: u64) -> Result<(), i64> {
         mappings::advise(address, length, huge).map_err(|_| ENOMEM)?;
     }
     Ok(())
+}
+
+/// `MADV_DONTNEED`: the next touch of a private anonymous page finds zeros.
+///
+/// The pages of a mapping are given back and fault in again. Those of the program
+/// break have no record to fault from, so each gets a zeroed frame at once. A
+/// file mapping is read only and already holds what the file does. The private
+/// copy of a file is refused: it could not be read again. A hole in the range
+/// reports `ENOMEM` after the rest was done, as on Linux.
+fn discard(address: u64, end: u64) -> Result<(), i64> {
+    if end > MMAP_LIMIT {
+        return Err(ENOMEM);
+    }
+    let _guard = lock();
+    if pins::overlaps(address, end - address) {
+        return Err(EINVAL);
+    }
+    split_partial_leaves(address, end)?;
+    let space = space::current();
+    let heap = space.break_start.load(Ordering::Acquire)..break_address();
+    let mut gather = Gather::new();
+    let mut result = Ok(());
+    let mut page = address;
+    while page < end {
+        if let Some(mapping) = mappings::find(page) {
+            let stop = mapping.end().min(end);
+            if mapping.copied {
+                result = Err(EINVAL);
+                break;
+            }
+            if !mapping.is_file() {
+                unmap_region(page, stop - page, Backing::Anonymous, &mut gather);
+            }
+            page = stop;
+        } else if let Some(next) = skip_empty_span(page) {
+            result = Err(ENOMEM);
+            page = next;
+        } else {
+            if paging::frame_at(page).is_none() {
+                result = Err(ENOMEM);
+            } else if heap.contains(&page) {
+                if let Err(error) = renew_page(page, &mut gather) {
+                    result = Err(error);
+                    break;
+                }
+            }
+            page += PAGE_SIZE;
+        }
+    }
+    gather.flush();
+    result
+}
+
+/// Put a zeroed frame where the page of `address` is. The old one can be shared
+/// with another process since a `fork`, so it is not written to.
+fn renew_page(address: u64, gather: &mut Gather) -> Result<(), i64> {
+    let writable = paging::permits(address, true) || paging::is_copy_on_write(address);
+    let frame = memory::with(|manager| manager.alloc_user_zeroed_frame())
+        .flatten()
+        .ok_or(ENOMEM)?;
+    unmap_region(address, PAGE_SIZE, Backing::Anonymous, gather);
+    if paging::map_page(address, frame, writable).is_none() {
+        let _ = memory::with(|manager| manager.free_frame(frame));
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+
+/// `true` when every page of `[address, end)` is in a mapping or present.
+fn all_mapped(address: u64, end: u64) -> bool {
+    let mut page = address;
+    while page < end {
+        if let Some(mapping) = mappings::find(page) {
+            page = mapping.end();
+        } else if paging::frame_at(page).is_some() {
+            page += PAGE_SIZE;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// `mlock`: make a mapped range resident and pin its frames.

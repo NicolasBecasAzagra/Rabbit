@@ -55,6 +55,7 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	faults();
+	memory();
 	files();
 	processes();
 	shell();

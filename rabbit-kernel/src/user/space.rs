@@ -59,6 +59,8 @@ pub struct AddressSpace {
     pub next_mapping: AtomicU64,
     /// Current program break, set by the loader before the program starts.
     pub program_break: AtomicU64,
+    /// The break the loader handed over: `brk` does not go below it.
+    pub break_start: AtomicU64,
 }
 
 // SAFETY: the two tables are only reached through [`mappings`] and [`pins`],
@@ -77,6 +79,7 @@ impl AddressSpace {
             root_physical: AtomicU64::new(0),
             next_mapping: AtomicU64::new(MMAP_BASE),
             program_break: AtomicU64::new(0),
+            break_start: AtomicU64::new(0),
         }
     }
 
@@ -198,6 +201,10 @@ pub(crate) fn fork() -> Option<&'static AddressSpace> {
         }
         child.next_mapping.store(
             parent.next_mapping.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        child.break_start.store(
+            parent.break_start.load(Ordering::Acquire),
             Ordering::Release,
         );
         child.program_break.store(
