@@ -460,6 +460,9 @@ pub fn on_tick() {
     // processor, so this is the only access to its slice counter.
     let expired = unsafe { processor.slice_mut().tick() };
     if processor.index == 0 {
+        if crate::pit::apic_timer_counts() {
+            crate::pit::record_tick();
+        }
         crate::user::on_tick();
     }
     if expired {

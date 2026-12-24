@@ -40,9 +40,10 @@ use crate::ioapic;
 use crate::lapic;
 use crate::memory;
 use crate::percpu::{self, MAX_CPUS};
+use crate::pit;
 use crate::sched;
 use crate::thread;
-use crate::vectors::{IPI_TLB_VECTOR, PIT_IOAPIC_VECTOR};
+use crate::vectors::IPI_TLB_VECTOR;
 
 /// Physical address the trampoline is copied to.
 const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
@@ -180,16 +181,17 @@ pub fn init(rsdp_paddr: u64) -> usize {
     }
     percpu::this().heartbeat.store(0, Ordering::Release);
 
-    if !ioapic::init(ioapic_info.address, ioapic_info.gsi_base) {
+    if !ioapic::init(ioapic_info.address) {
         crate::kprintln!(
             "SMP processors=1 boot=0: the input output APIC at 0x{:x} is unusable",
             ioapic_info.address
         );
         return 1;
     }
-    let (level, low) = ioapic::mps_flags(info.timer_flags);
-    ioapic::route(info.timer_gsi, PIT_IOAPIC_VECTOR, boot_apic, level, low);
+    // PIT stays unrouted: a second interrupt a millisecond costs an exit of a
+    // virtual machine each time and tells nothing new.
     crate::pic::mask_all();
+    pit::count_on_apic_timer();
     crate::kprintln!(
         "[acpi] MADT: {} processors ({} described), local APIC 0x{:x}, input output APIC 0x{:x}, timer GSI {}",
         count,
