@@ -219,7 +219,10 @@ pub fn avx512_detected() -> bool {
 mod avx512 {
     use core::arch::x86_64::*;
 
-    use super::{half_to_f32, reduce8, Activation, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
+    use super::{reduce8, Activation, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
+
+    /// Blocks of the weights asked for ahead of their use.
+    const AHEAD: usize = 16;
 
     /// # Safety
     ///
@@ -234,81 +237,134 @@ mod avx512 {
     ) {
         let blocks = columns / BLOCK;
         let tokens = acts.len();
-        let mut row = 0;
-        while row < rows {
-            // A last odd row goes with itself, and its copy is not written.
-            let pair = [row, (row + 1).min(rows - 1)];
-            let mut token = 0;
-            // SAFETY: the rows and tokens of each tile exist, and the caller vouches for the
-            // rest.
-            unsafe {
-                while token + 8 <= tokens {
-                    tile::<8>(weights, pair, blocks, acts, token, out);
-                    token += 8;
-                }
-                while token < tokens {
-                    tile::<1>(weights, pair, blocks, acts, token, out);
-                    token += 1;
-                }
+        let mut token = 0;
+        // SAFETY: the rows and tokens of each tile exist, and the caller vouches for the rest.
+        unsafe {
+            while token + 8 <= tokens {
+                columns_of::<2, 8>(weights, rows, blocks, acts, token, out);
+                token += 8;
             }
-            row += 2;
+            while token < tokens {
+                columns_of::<4, 1>(weights, rows, blocks, acts, token, out);
+                token += 1;
+            }
         }
     }
 
+    /// All the rows for `TOKENS` tokens from `first`, `PAIRS` pairs of rows at a time.
+    ///
     /// # Safety
     ///
-    /// As [`matmul`], with the rows of `pair` and `TOKENS` tokens from `first`.
+    /// As [`matmul`], with the tokens in range.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,f16c")]
-    unsafe fn tile<const TOKENS: usize>(
+    unsafe fn columns_of<const PAIRS: usize, const TOKENS: usize>(
         weights: &[u8],
-        pair: [usize; 2],
+        rows: usize,
         blocks: usize,
         acts: &[Activation],
         first: usize,
         out: &mut [f32],
     ) {
-        // SAFETY: every load is inside a block of the matrix or of an activation.
+        let mut row = 0;
+        // SAFETY: the rows of each tile exist, and the caller vouches for the rest.
+        unsafe {
+            while row + 2 * PAIRS <= rows {
+                let pairs = core::array::from_fn(|pair| [row + 2 * pair, row + 2 * pair + 1]);
+                tile::<PAIRS, TOKENS>(weights, pairs, blocks, acts, first, out);
+                row += 2 * PAIRS;
+            }
+            while row < rows {
+                // A last odd row goes with itself, and its copy writes the same value.
+                let pair = [[row, (row + 1).min(rows - 1)]];
+                tile::<1, TOKENS>(weights, pair, blocks, acts, first, out);
+                row += 2;
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As [`matmul`], with the rows of `pairs` and `TOKENS` tokens from `first`. `PAIRS` is at
+    /// most four, so the scales of the rows fit one register of eight.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,f16c")]
+    unsafe fn tile<const PAIRS: usize, const TOKENS: usize>(
+        weights: &[u8],
+        pairs: [[usize; 2]; PAIRS],
+        blocks: usize,
+        acts: &[Activation],
+        first: usize,
+        out: &mut [f32],
+    ) {
+        // SAFETY: every load is inside a block of the matrix or of an activation; a prefetch
+        // does not fault.
         unsafe {
             let ones = _mm512_set1_epi16(1);
             let zero = _mm512_setzero_si512();
-            let mut lane = [_mm512_setzero_ps(); TOKENS];
+            let mut lane = [[_mm512_setzero_ps(); TOKENS]; PAIRS];
+            // For the pair `p`, the scale of its first row in the low eight lanes and of its
+            // second row in the high eight.
+            let spread: [__m512i; PAIRS] = core::array::from_fn(|pair| {
+                let low = 2 * pair as i32;
+                _mm512_mask_blend_epi32(0xff00, _mm512_set1_epi32(low), _mm512_set1_epi32(low + 1))
+            });
+            let act_bytes: [*const i8; TOKENS] =
+                core::array::from_fn(|token| acts[first + token].bytes().as_ptr());
+            let act_scales: [*const f32; TOKENS] =
+                core::array::from_fn(|token| acts[first + token].scales.as_ptr());
+            let start: [[*const u8; 2]; PAIRS] = pairs
+                .map(|pair| pair.map(|row| weights.as_ptr().add(row * blocks * Q8_BLOCK_BYTES)));
             for block in 0..blocks {
-                let start = pair.map(|row| {
-                    weights
-                        .as_ptr()
-                        .add((row * blocks + block) * Q8_BLOCK_BYTES)
+                let at = block * Q8_BLOCK_BYTES;
+                let mut halves = [0u16; 8];
+                for (pair, rows) in start.iter().enumerate() {
+                    for (half, row) in rows.iter().enumerate() {
+                        let here = row.add(at);
+                        halves[2 * pair + half] = u16::from_le_bytes([*here, *here.add(1)]);
+                        _mm_prefetch::<_MM_HINT_T0>(
+                            here.wrapping_add(AHEAD * Q8_BLOCK_BYTES).cast(),
+                        );
+                    }
+                }
+                let scales = _mm512_castps256_ps512(_mm256_cvtph_ps(_mm_loadu_si128(
+                    halves.as_ptr().cast(),
+                )));
+                let other: [__m512i; TOKENS] = core::array::from_fn(|token| {
+                    _mm512_broadcast_i64x4(_mm256_loadu_si256(
+                        act_bytes[token].add(block * BLOCK).cast(),
+                    ))
                 });
-                let scale = start.map(|at| half_to_f32(u16::from_le_bytes([*at, *at.add(1)])));
-                let low = _mm256_loadu_si256(start[0].add(SCALE_BYTES).cast());
-                let high = _mm256_loadu_si256(start[1].add(SCALE_BYTES).cast());
-                let bytes = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
-                // `|a| * (b with the sign of a)` is `a * b`, with the first operand unsigned.
-                let magnitude = _mm512_abs_epi8(bytes);
-                let negative = _mm512_movepi8_mask(bytes);
-                for (index, lane) in lane.iter_mut().enumerate() {
-                    let act = &acts[first + index];
-                    let other = _mm512_broadcast_i64x4(_mm256_loadu_si256(
-                        act.bytes().as_ptr().add(block * BLOCK).cast(),
-                    ));
-                    let signed = _mm512_mask_sub_epi8(other, negative, zero, other);
-                    let pairs = _mm512_maddubs_epi16(magnitude, signed);
-                    let sums = _mm512_cvtepi32_ps(_mm512_madd_epi16(ones, pairs));
-                    let both = scale.map(|scale| _mm256_set1_ps(scale * act.scales[block]));
-                    let both = _mm512_castpd_ps(_mm512_insertf64x4::<1>(
-                        _mm512_castpd256_pd512(_mm256_castps_pd(both[0])),
-                        _mm256_castps_pd(both[1]),
-                    ));
-                    *lane = _mm512_fmadd_ps(both, sums, *lane);
+                let other_scale: [__m512; TOKENS] =
+                    core::array::from_fn(|token| _mm512_set1_ps(*act_scales[token].add(block)));
+                for (pair, lane) in lane.iter_mut().enumerate() {
+                    let low = _mm256_loadu_si256(start[pair][0].add(at + SCALE_BYTES).cast());
+                    let high = _mm256_loadu_si256(start[pair][1].add(at + SCALE_BYTES).cast());
+                    let bytes = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+                    // `|a| * (b with the sign of a)` is `a * b`, the first operand unsigned.
+                    let magnitude = _mm512_abs_epi8(bytes);
+                    let negative = _mm512_movepi8_mask(bytes);
+                    let of_rows = _mm512_permutexvar_ps(spread[pair], scales);
+                    for (token, lane) in lane.iter_mut().enumerate() {
+                        let signed =
+                            _mm512_mask_sub_epi8(other[token], negative, zero, other[token]);
+                        let products = _mm512_maddubs_epi16(magnitude, signed);
+                        let sums = _mm512_cvtepi32_ps(_mm512_madd_epi16(ones, products));
+                        // The same product of the same two numbers as the scalar kernel.
+                        let both = _mm512_mul_ps(of_rows, other_scale[token]);
+                        *lane = _mm512_fmadd_ps(both, sums, *lane);
+                    }
                 }
             }
-            for (index, lane) in lane.iter().enumerate() {
-                let mut eight = [0.0f32; 16];
-                _mm512_storeu_ps(eight.as_mut_ptr(), *lane);
-                for (half, row) in pair.iter().enumerate() {
-                    let mut lanes = [0.0f32; 8];
-                    lanes.copy_from_slice(&eight[8 * half..8 * half + 8]);
-                    out[row * acts.len() + first + index] = reduce8(lanes);
+            for (pair, lane) in pairs.iter().zip(&lane) {
+                for (token, lane) in lane.iter().enumerate() {
+                    let mut sixteen = [0.0f32; 16];
+                    _mm512_storeu_ps(sixteen.as_mut_ptr(), *lane);
+                    for (half, row) in pair.iter().enumerate() {
+                        let mut eight = [0.0f32; 8];
+                        eight.copy_from_slice(&sixteen[8 * half..8 * half + 8]);
+                        out[row * acts.len() + first + token] = reduce8(eight);
+                    }
                 }
             }
         }
@@ -1300,7 +1356,7 @@ mod tests {
             return;
         }
         let columns = 96;
-        for rows in [1usize, 2, 3, 7, 16] {
+        for rows in [1usize, 2, 3, 4, 7, 8, 9, 11, 16] {
             for tokens in [1usize, 2, 7, 8, 9, 17] {
                 let weights = matrix(rows, columns);
                 let acts = activations(tokens, columns);
