@@ -85,6 +85,8 @@ const SYS_READ: u64 = 0;
 const SYS_OPEN: u64 = 2;
 /// `write` system call number.
 const SYS_WRITE: u64 = 1;
+/// `pread64`: `read` at an offset, which the loader of glibc uses.
+const SYS_PREAD64: u64 = 17;
 /// `readv`.
 const SYS_READV: u64 = 19;
 /// `writev`.
@@ -174,6 +176,8 @@ const SYS_REBOOT: u64 = 169;
 const SYS_READLINKAT: u64 = 267;
 /// `gettimeofday` system call number.
 const SYS_GETTIMEOFDAY: u64 = 96;
+/// `time`: glibc calls it where there is no vDSO.
+const SYS_TIME: u64 = 201;
 /// `getrusage` system call number.
 const SYS_GETRUSAGE: u64 = 98;
 /// `sysinfo` system call number.
@@ -518,6 +522,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
     let result = match number {
         SYS_READ => sys_read(argument1, argument2, argument3),
         SYS_WRITE => sys_write(argument1, argument2, argument3),
+        SYS_PREAD64 => sys_pread(argument1, argument2, argument3, argument4),
         SYS_READV => sys_readv(argument1, argument2, argument3),
         SYS_WRITEV => sys_writev(argument1, argument2, argument3),
         SYS_OPEN => sys_open(argument1, argument2),
@@ -596,6 +601,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_UNAME => sys_uname(argument1),
         SYS_CLOCK_GETTIME => sys_clock_gettime(argument1, argument2),
         SYS_GETTIMEOFDAY => sys_gettimeofday(argument1, argument2),
+        SYS_TIME => sys_time(argument1),
         SYS_GETRANDOM => sys_getrandom(argument1, argument2),
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
         SYS_RABBIT_DEVICE => super::devices::call(
@@ -945,6 +951,23 @@ fn sys_read(descriptor: u64, address: u64, length: u64) -> i64 {
     let mut bounce = [0u8; BOUNCE];
     let count = length.min(BOUNCE);
     let read = fd::read(descriptor, &mut bounce[..count]);
+    if read > 0 && !copy_out(address, &bounce[..read as usize]) {
+        return EFAULT;
+    }
+    read
+}
+
+/// `pread64`: as [`sys_read`], from an offset of the file.
+fn sys_pread(descriptor: u64, address: u64, length: u64, offset: u64) -> i64 {
+    let Some(length) = user_range_writable(address, length.min(BOUNCE as u64)) else {
+        return EFAULT;
+    };
+    if i64::try_from(offset).is_err() {
+        return EINVAL;
+    }
+    let mut bounce = [0u8; BOUNCE];
+    let count = length.min(BOUNCE);
+    let read = fd::read_at(descriptor, &mut bounce[..count], offset);
     if read > 0 && !copy_out(address, &bounce[..read as usize]) {
         return EFAULT;
     }
@@ -1815,6 +1838,15 @@ fn sys_gettimeofday(timeval: u64, timezone: u64) -> i64 {
         return EFAULT;
     }
     0
+}
+
+/// `time`: the seconds of the wall clock, stored at `address` too when it is not zero.
+fn sys_time(address: u64) -> i64 {
+    let seconds = crate::clock::wall_now().0 as i64;
+    if address != 0 && !write_user_bytes(address, &seconds.to_le_bytes()) {
+        return EFAULT;
+    }
+    seconds
 }
 
 /// Seconds and nanoseconds since boot from the wall clock.

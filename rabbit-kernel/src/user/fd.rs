@@ -842,6 +842,41 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
     }
 }
 
+/// `pread64`: read from `offset` of a file and leave the offset of the
+/// descriptor where it was. Only what can seek can be read this way.
+pub fn read_at(descriptor: u64, buffer: &mut [u8], offset: u64) -> i64 {
+    let guard = lock();
+    let Some(kind) = guard.table.kind(descriptor) else {
+        return EBADF;
+    };
+    let Ok(start) = usize::try_from(offset) else {
+        return EINVAL;
+    };
+    match kind {
+        Kind::File(file) => {
+            let rest = file.entry.data().get(start..).unwrap_or(&[]);
+            let count = rest.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&rest[..count]);
+            i64::try_from(count).unwrap_or(i64::MAX)
+        }
+        Kind::Ram(handle) if handle.read => {
+            let count = ramfs::read_at(handle.slot, start, buffer);
+            i64::try_from(count).unwrap_or(i64::MAX)
+        }
+        Kind::Ram(_) => EBADF,
+        Kind::Disk(handle) => {
+            // As in `read`: the controller is waited for without the table lock.
+            drop(guard);
+            match super::disk::read_at(&handle.file, offset, buffer) {
+                Ok(count) => i64::try_from(count).unwrap_or(i64::MAX),
+                Err(_) => EIO,
+            }
+        }
+        Kind::Dir(_) => EISDIR,
+        _ => ESPIPE,
+    }
+}
+
 /// `lseek`: move the offset of a file descriptor.
 ///
 /// Only archive entries can seek; the console, `/dev/null` and the pipes report

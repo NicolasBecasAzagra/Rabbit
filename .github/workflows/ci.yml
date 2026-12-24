@@ -807,6 +807,16 @@ jobs:
           cat "$suite/linux.txt"
           diff "$suite/linux.txt" "$suite/rabbit.txt"
 
+      - name: The same suite built against glibc
+        run: |
+          # The same programs with the C library of the runner: static and, for
+          # the dynamic one, with its loader and libc.so.6 in the archive.
+          suite="$HOME/.cache/rabbit/target/posix"
+          LIBC=glibc timeout 600 make run-posix || { cat "$suite/serial.log"; exit 1; }
+          (cd "$suite/root" && timeout 300 ../posix > ../linux-all.txt) || { cat "$suite/linux-all.txt"; exit 1; }
+          grep -o 'POSIX .*' "$suite/linux-all.txt" > "$suite/linux.txt"
+          diff "$suite/linux.txt" "$suite/rabbit.txt"
+
       - name: Random system calls must not bring the kernel down
         run: |
           # Forked children call with arguments on the edges (rabbit-posix/fuzz.c), on
