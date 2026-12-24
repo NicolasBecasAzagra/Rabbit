@@ -801,7 +801,7 @@ jobs:
           # guest and natively on the runner, from the same files, and the two
           # outputs have to be identical.
           suite="$HOME/.cache/rabbit/target/posix"
-          timeout 600 make run-posix || { cat "$suite/serial.log"; exit 1; }
+          timeout 600 make run-posix QEMU="python3 bench/qemu-watch.py 300" || { cat "$suite/serial.log"; exit 1; }
           (cd "$suite/root" && timeout 300 ../posix > ../linux-all.txt) || { cat "$suite/linux-all.txt"; exit 1; }
           grep -o 'POSIX .*' "$suite/linux-all.txt" > "$suite/linux.txt"
           cat "$suite/linux.txt"
@@ -812,7 +812,7 @@ jobs:
           # The same programs with the C library of the runner: static and, for
           # the dynamic one, with its loader and libc.so.6 in the archive.
           suite="$HOME/.cache/rabbit/target/posix"
-          LIBC=glibc timeout 600 make run-posix || { cat "$suite/serial.log"; exit 1; }
+          LIBC=glibc timeout 600 make run-posix QEMU="python3 bench/qemu-watch.py 300" || { cat "$suite/serial.log"; exit 1; }
           (cd "$suite/root" && timeout 300 ../posix > ../linux-all.txt) || { cat "$suite/linux-all.txt"; exit 1; }
           grep -o 'POSIX .*' "$suite/linux-all.txt" > "$suite/linux.txt"
           diff "$suite/linux.txt" "$suite/rabbit.txt"
