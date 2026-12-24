@@ -1163,6 +1163,15 @@ tie, and no win**. The first token after the program starts came 6% to 9%
 sooner on Rabbit. The boot of the machine got slower in those sessions because
 a self test waited for a tick once per round, which was fixed afterwards.
 
+With that fixed, two more sessions fell on Intel processors (Xeon 8573C and
+6973P). Writing was 0.94x and 0.92x and reading 0.98x and 0.99x, inside the
+spread of the runs but with the medians of writing still behind, and the p99 of
+a token lost by 7% in one of them. Rabbit reached the program sooner in both
+(0.82x and 0.89x of the time of Linux) and the first token from a cold start too
+(0.85x and 0.91x). **So the gap is closed on the AMD runners and narrowed, not
+proven closed, on the Intel ones**, which had not been measured before the
+fixes.
+
 The same sessions say that the figure for our runtime does not travel: against
 llama.cpp on Linux it wrote 0.99x and 1.23x as fast, not the 1.29x to 1.52x of the
 physical Ryzen below. The runners are shared and the guest is nested; only the ratios

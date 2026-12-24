@@ -78,3 +78,19 @@ anonymous memory in large pages and ends a `wait4` on time.
 
 The longer boot was a self test of the kernel that waited in `hlt` for another
 processor, once per round: without the PIT each round lasted a millisecond.
+
+With that self test fixed, run
+[51600019762](https://github.com/NicolasBecasAzagra/Rabbit/actions/runs/51600019762)
+(`20261224-intel/`) fell on an Intel Xeon 8573C and a 6973P:
+
+| the same binary, Rabbit / Linux | 8573C | 6973P |
+|---|---|---|
+| writing | 0.94x (tie) | 0.92x (tie) |
+| reading the prompt | 0.98x (tie) | 0.99x (tie) |
+| p99 of a token | tie | 1.07x (loss) |
+| program start to first token | tie | tie |
+| boot of the machine to the program | 0.82x (win) | 0.89x (win) |
+| cold start to the first token | 0.85x (win) | 0.91x (win) |
+
+The Intel processors were not measured before the fixes, so these sessions do
+not say how much of their gap the fixes removed.
