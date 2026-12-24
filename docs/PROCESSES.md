@@ -233,4 +233,12 @@ CI runs the suite built against both and compares it with Linux. What `glibc` lo
 of a system (NSS, locales) was not tried, and neither was a userland of a distribution. The sections of this document are written in the order the work
 was done, so an earlier one may describe as missing what a later one builds.
 
+**One hang, not explained.** On 2026-12-24 a boot of the glibc suite in CI (run
+[51611454555](https://github.com/NicolasBecasAzagra/Rabbit/actions/runs/51611454555))
+stopped printing where the script kills a `sleep 30`, until the job killed it ten
+minutes later. The same commit passed when it was run again, 612 runs of the
+suite in CI and 160 on another machine did not repeat it, and no cause is known.
+CI now runs the suite under `bench/qemu-watch.py`, which says where the
+processors are when a boot does not end.
+
 Dynamic linking (P6) and the shell suite (P7).
