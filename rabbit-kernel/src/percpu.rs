@@ -122,6 +122,10 @@ pub struct PerCpu {
     pub process: AtomicUsize,
     /// `true` while the idle thread of this processor has its timer stopped.
     pub tick_stopped: AtomicBool,
+    /// Top level page table this processor has loaded or is about to load, zero
+    /// while it has not said. A shootdown skips a processor that has another
+    /// one: it flushes when it loads the one that was edited.
+    pub root: AtomicU64,
 }
 
 // SAFETY: the immutable fields are written once before the processor starts
@@ -193,6 +197,7 @@ impl PerCpu {
             space: AtomicUsize::new(0),
             process: AtomicUsize::new(0),
             tick_stopped: AtomicBool::new(false),
+            root: AtomicU64::new(0),
         }
     }
 

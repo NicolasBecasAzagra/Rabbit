@@ -514,6 +514,14 @@ pub(crate) fn space(id: usize) -> Option<usize> {
     slots.get(id)?.as_ref().map(|thread| thread.space)
 }
 
+/// Page table the switch to thread `id` loads, zero when it keeps the one there.
+pub(crate) fn root(id: usize) -> Option<u64> {
+    let _guard = TABLE_LOCK.lock();
+    // SAFETY: the lock excludes every other table access.
+    let slots = unsafe { table() };
+    slots.get(id)?.as_ref().map(|thread| thread.context.cr3)
+}
+
 /// Make thread `id` run in the space at `space`, whose root is `cr3`. The switch
 /// loads the root the next time the thread is scheduled.
 pub(crate) fn set_space(id: usize, space: usize, cr3: u64) {

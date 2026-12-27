@@ -21,8 +21,9 @@
 //!
 //! ## Who is interrupted
 //!
-//! Only processors that have run user code. While that is one processor,
-//! nothing is sent and nothing is waited for.
+//! Only processors that have run user code and have the edited page table
+//! loaded. A program that runs on one processor therefore sends nothing when
+//! its memory changes: another processor flushes when it loads the table.
 
 use core::fmt::Write as _;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
@@ -90,8 +91,10 @@ pub fn service_pending() -> bool {
     }
     let retired = RETIRED.load(Ordering::Relaxed);
     if retired != 0 && cpu::read_cr3() == retired {
+        let replacement = REPLACEMENT.load(Ordering::Relaxed);
+        percpu::this().root.store(replacement, Ordering::SeqCst);
         // SAFETY: the replacement maps the kernel as every root does.
-        unsafe { cpu::write_cr3(REPLACEMENT.load(Ordering::Relaxed)) };
+        unsafe { cpu::write_cr3(replacement) };
     }
     let start = START.load(Ordering::Relaxed);
     let end = END.load(Ordering::Relaxed);
@@ -118,15 +121,23 @@ const ACKNOWLEDGE_SECONDS: u64 = 5;
 /// The caller holds the user memory lock and has already edited the page tables
 /// and dropped its own translations.
 pub fn shootdown(start: u64, end: u64) {
-    request(start, end, 0, 0);
+    // The table that was edited. A zero means there is only the one of the
+    // boot, which every processor shares.
+    request(start, end, crate::user::space::cr3(), 0, 0);
 }
 
 /// A shootdown that can also take a root away, see [`retire_root`].
-fn request(start: u64, end: u64, retired: u64, replacement: u64) {
+fn request(start: u64, end: u64, root: u64, retired: u64, replacement: u64) {
     // The page table stores have to be visible before the mask is read, or a
     // processor that joins now could be left with what it cached before them.
     fence(Ordering::SeqCst);
-    let targets = USERS.load(Ordering::SeqCst) & !(1 << percpu::this().index);
+    let mut targets = USERS.load(Ordering::SeqCst) & !(1 << percpu::this().index);
+    for index in 0..MAX_CPUS {
+        let loaded = percpu::get(index).map_or(0, |cpu| cpu.root.load(Ordering::SeqCst));
+        if root != 0 && loaded != 0 && loaded != root {
+            targets &= !(1 << index);
+        }
+    }
     if targets == 0 {
         return;
     }
@@ -175,7 +186,7 @@ pub fn retire_root(root: u64, replacement: u64) {
     if root == 0 || replacement == 0 {
         return;
     }
-    request(0, rabbit_elf::USER_SPACE_END, root, replacement);
+    request(0, rabbit_elf::USER_SPACE_END, root, root, replacement);
 }
 
 /// Report a processor that did not answer in time and leave QEMU.
