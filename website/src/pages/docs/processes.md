@@ -217,7 +217,7 @@ worst made a process return into the code of its child.
 
 The cost of a `fork` was measured on 2026-12-24
 ([data](https://github.com/NicolasBecasAzagra/Rabbit/blob/main/bench/results/fork-kvm-runners/README.md)): 9 to 47 times that of Linux,
-not profiled. Not built: `SA_RESTART`, so a call that a handler
+not profiled then. Two costs of it were removed on 2026-12-27: 0.9 to 8.5 times now. Not built: `SA_RESTART`, so a call that a handler
 interrupts fails with `EINTR`; process groups and job control; `CLD_*` codes in the
 `siginfo` of `SIGCHLD`.
 
@@ -237,5 +237,13 @@ The dynamic program runs with the loader of `musl` and, since 2026-12-24, with t
 CI runs the suite built against both and compares it with Linux. What `glibc` loads from files
 of a system (NSS, locales) was not tried, and neither was a userland of a distribution. The sections of this document are written in the order the work
 was done, so an earlier one may describe as missing what a later one builds.
+
+**One hang, not explained.** On 2026-12-24 a boot of the glibc suite in CI (run
+[51611454555](https://github.com/NicolasBecasAzagra/Rabbit/actions/runs/51611454555))
+stopped printing where the script kills a `sleep 30`, until the job killed it ten
+minutes later. The same commit passed when it was run again, 612 runs of the
+suite in CI and 160 on another machine did not repeat it, and no cause is known.
+CI now runs the suite under `bench/qemu-watch.py`, which says where the
+processors are when a boot does not end.
 
 Dynamic linking (P6) and the shell suite (P7).

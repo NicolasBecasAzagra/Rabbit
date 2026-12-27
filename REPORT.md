@@ -1134,6 +1134,36 @@ against 17.9 us on Linux. With that fixed it takes 262 to 425 us against 19 to
 49 us, and with 128 MiB in the parent 69 to 84 ms against 1.8 to 4 ms.
 **A `fork` is 9 to 47 times as slow on Rabbit.** It was not profiled.
 
+**Two costs were then removed** (same data folder, `after-shootdown/`): a scan
+of the empty table of pins for every page, and an interrupt of the other
+processors on every copy on write fault. On the same model of processor an empty
+`fork` went from 262 to 86 us and 128 MiB with every page written by the child
+from 523 to 41 ms. Against Linux it is now 0.9x to 8.5x, at parity when the
+child writes all of the memory.
+
+## What protects the memory
+
+Built on 2026-12-27 and 28, after a test showed that data and the stack could be
+executed, code written and a `PROT_NONE` page read:
+
+| | now |
+|---|---|
+| a program executes data, its stack or a mapping without `PROT_EXEC` | `SIGSEGV` (`EFER.NXE`) |
+| a program writes into its code | `SIGSEGV` |
+| a program, or the kernel for it, reads a `PROT_NONE` page | `SIGSEGV`, `EFAULT` |
+| the kernel has a page it can both write and execute | none; counted at every boot and checked in CI (769 leaves before) |
+| the kernel executes a user page | refused (SMEP) |
+| a program reads where the descriptor tables are | refused where the processor has UMIP |
+| addresses of a program | code (position independent), interpreter, stack, mappings and break move for each program |
+
+The first four lines and the last are compared with Linux by the POSIX suite. It
+also showed that the random generator was seeded after the first program was
+loaded, so the stack canary of that program came from bytes without a hardware
+seed. **Not there:** SMAP, separate page tables for the kernel (KPTI, left out on
+purpose), an address of the kernel that moves, and the direct map still reaches
+the frames of the kernel code with write access. None of this was audited or
+attacked by anyone else.
+
 ## Where the operating system helps, on two hosted machines
 
 On 2026-12-24 the rig ran as KVM guests on two hosted runners (EPYC 9V45 and 7763),

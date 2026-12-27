@@ -1,7 +1,9 @@
 # Security policy
 
-Rabbit is a research kernel. It is not hardened, it has not been audited, and
-it is not meant to run anything you cannot afford to lose. The documents say it
+Rabbit is a research kernel. It has the basic protections of memory (no
+execution of data, no page of the kernel writable and executable, SMEP, moved
+addresses of programs), it has not been audited, and it is not meant to run
+anything you cannot afford to lose. The documents say it
 plainly: [docs/BENCHMARKING.md](docs/BENCHMARKING.md) lists "more secure" and
 "production ready" among the claims that are not made.
 
@@ -42,8 +44,9 @@ report is credited there unless you prefer otherwise.
 
 ## Out of scope
 
-- Missing mitigations that the documents already name as absent, such as page
-  table isolation, which Rabbit leaves out on purpose.
+- Missing mitigations that the documents already name as absent: page table
+  isolation, which Rabbit leaves out on purpose, SMAP and an address of the
+  kernel that moves.
 - Anything that needs a hypervisor or a host you do not control to be hostile
   to itself.
 - The benchmark numbers. A flaw in the method is welcome as an issue.
