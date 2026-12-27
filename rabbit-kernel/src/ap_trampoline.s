@@ -61,10 +61,18 @@ ap_pm32:
     movl %eax, %cr0
     fninit
 
-    /* EFER.LME. */
+    /* EFER.LME, and NXE where the processor has it: the tables of the kernel
+     * carry the bit, which is reserved without it. */
+    movl $0x80000001, %eax
+    cpuid
+    movl %edx, %ebx
     movl $0xc0000080, %ecx
     rdmsr
     orl $(1 << 8), %eax
+    testl $(1 << 20), %ebx
+    jz 3f
+    orl $(1 << 11), %eax
+3:
     wrmsr
 
     /* Paging and write protect on, as on the boot processor: the CPU is now in

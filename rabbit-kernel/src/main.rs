@@ -63,6 +63,7 @@ mod user;
 mod vectors;
 mod virtio;
 mod virtio_modern;
+mod wx;
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -358,6 +359,9 @@ unsafe extern "C" fn _start(
         user::use_no_execute();
     }
     kprintln!("[cpu] NX={}", u8::from(no_execute));
+    wx::protect(no_execute);
+    let (both, executable) = wx::count();
+    kprintln!("[mm] kernel pages writable and executable: {both} of {executable} executable");
 
     let program = match user::initramfs::find(boot_info.modules().len(), boot_info.modules()) {
         Some(initramfs) => {
