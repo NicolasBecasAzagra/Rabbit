@@ -34,6 +34,7 @@ mod disk;
 mod errno;
 mod fd;
 pub(crate) mod futex;
+mod layout;
 mod loader;
 mod mappings;
 mod paging;
@@ -117,6 +118,13 @@ pub fn embedded_size() -> usize {
     EMBEDDED.len()
 }
 
+/// The first program break of `image`: a random gap after its end, as Linux
+/// leaves one.
+fn initial_break(image: &loader::Image) -> u64 {
+    let end = image.break_address();
+    end.next_multiple_of(rabbit_mm::paging::PAGE_SIZE) + layout::slide(layout::BREAK_BITS)
+}
+
 /// Load the embedded program into the user half and build its stack.
 pub fn load() -> Result<Program, UserError> {
     load_program(EMBEDDED, &[])
@@ -137,17 +145,27 @@ fn load_with(
     arguments: &[&[u8]],
     environment: &[&[u8]],
 ) -> Result<Program, UserError> {
-    let image = loader::load(bytes).map_err(UserError::Load)?;
+    let image = loader::load_at(
+        bytes,
+        loader::LOAD_BASE + layout::slide(layout::PROGRAM_BITS),
+    )
+    .map_err(UserError::Load)?;
     let interpreter = match rabbit_elf::Elf::parse(bytes)
         .ok()
         .and_then(|elf| elf.interpreter())
     {
         Some(path) => {
             let bytes = initramfs::resolve_program(path).ok_or(UserError::NoInterpreter)?;
-            Some(loader::load_at(bytes, loader::INTERPRETER_BASE).map_err(UserError::Load)?)
+            let base = loader::INTERPRETER_BASE + layout::slide(layout::INTERPRETER_BITS);
+            Some(loader::load_at(bytes, base).map_err(UserError::Load)?)
         }
         None => None,
     };
+    // Before the program maps anything: its mappings start somewhere of their own.
+    space::current().next_mapping.store(
+        space::MMAP_BASE + layout::slide(layout::MAPPINGS_BITS),
+        core::sync::atomic::Ordering::Release,
+    );
     let loaded = stack::Loaded {
         program: &image,
         interpreter_base: interpreter.as_ref().map_or(0, loader::Image::load_base),
@@ -173,7 +191,7 @@ pub(crate) fn exec_into(
     environment: &[&[u8]],
 ) -> Result<UserStart, UserError> {
     let program = load_with(bytes, arguments, environment)?;
-    syscall::set_break(program.image.break_address());
+    syscall::set_break(initial_break(&program.image));
     Ok(UserStart {
         rip: program.start,
         rsp: program.stack,
@@ -269,7 +287,7 @@ pub(crate) fn syscall_msrs_programmed() -> bool {
 /// enabled again before returning, because the boot thread continues with the
 /// timer driven checks.
 pub fn run(program: &Program) -> u64 {
-    syscall::set_break(program.image.break_address());
+    syscall::set_break(initial_break(&program.image));
     // The boot thread starts without thread local storage; `arch_prctl` moves
     // the base once the program asks for it.
     syscall::load_fs_base(0);

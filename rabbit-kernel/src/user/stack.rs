@@ -18,7 +18,8 @@ use rabbit_mm::mapping::{Mapping, PROT_READ, PROT_WRITE};
 use super::loader::Image;
 use super::{mappings, paging};
 
-/// Address one past the last byte of the user stack.
+/// Highest address one past the last byte of the user stack can be: each program
+/// gets one a random distance below it.
 pub const STACK_TOP: u64 = 0x0000_0000_8000_0000;
 
 /// Pages reserved for the user stack, 256 KiB.
@@ -98,27 +99,29 @@ pub fn build(
     arguments: &[&[u8]],
     environment: &[&[u8]],
 ) -> Result<u64, StackError> {
-    paging::map_range(STACK_TOP, STACK_PAGES).ok_or(StackError::OutOfMemory)?;
+    let top = STACK_TOP - super::layout::slide(super::layout::STACK_BITS);
+    paging::map_range(top, STACK_PAGES).ok_or(StackError::OutOfMemory)?;
     mappings::record(Mapping::anonymous(
-        STACK_TOP - STACK_LIMIT,
+        top - STACK_LIMIT,
         STACK_LIMIT,
         PROT_READ | PROT_WRITE,
     ))
     .map_err(|_| StackError::OutOfMemory)?;
     let arguments = &arguments[..arguments.len().min(MAX_ARGUMENTS)];
     let environment = &environment[..environment.len().min(MAX_ARGUMENTS)];
-    Ok(write_block(loaded, random, arguments, environment))
+    Ok(write_block(top, loaded, random, arguments, environment))
 }
 
 /// Fill the mapped stack pages with the argument block and return the pointer.
 fn write_block(
+    top: u64,
     loaded: &Loaded<'_>,
     random: [u8; RANDOM_SIZE],
     arguments: &[&[u8]],
     environment: &[&[u8]],
 ) -> u64 {
     let image = loaded.program;
-    let mut cursor = STACK_TOP - RANDOM_SIZE as u64;
+    let mut cursor = top - RANDOM_SIZE as u64;
 
     // The random bytes first: they stay at a fixed, 16 byte aligned address.
     write_bytes(cursor, &random);

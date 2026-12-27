@@ -7,6 +7,8 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <sys/wait.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -55,6 +57,46 @@ static __attribute__((noinline)) int answer(void)
 	return 42;
 }
 
+// Three runs of one program: what each of the five places was in one of them is
+// not what it was in all of them.
+static void placed_at_random(void)
+{
+	static const char *const places[] = { "code", "stack", "mapping", "heap", "library" };
+	unsigned long seen[3][5] = { 0 };
+	int differs[5] = { 0 }, ran = 0;
+
+	for (int run = 0; run < 3; run++) {
+		char line[200] = { 0 };
+		char *arguments[] = { "dynamic", "addresses", 0 };
+		char *environment[] = { "LD_LIBRARY_PATH=lib", 0 };
+		int ends[2], status = -1;
+		long got, total = 0;
+		pid_t child;
+
+		if (pipe(ends))
+			return;
+		child = fork();
+		if (child == 0) {
+			dup2(ends[1], 1);
+			close(ends[0]);
+			execve("dynamic", arguments, environment);
+			_exit(127);
+		}
+		close(ends[1]);
+		while ((got = read(ends[0], line + total, sizeof line - 1 - total)) > 0)
+			total += got;
+		close(ends[0]);
+		waitpid(child, &status, 0);
+		ran += status == 0 && sscanf(line, "%lx %lx %lx %lx %lx", &seen[run][0], &seen[run][1],
+					     &seen[run][2], &seen[run][3], &seen[run][4]) == 5;
+	}
+	for (int place = 0; place < 5; place++)
+		differs[place] = seen[0][place] != seen[1][place] || seen[0][place] != seen[2][place];
+	say("protect runs=%d\n", ran);
+	for (int place = 0; place < 5; place++)
+		say("protect %s moves=%d\n", places[place], differs[place]);
+}
+
 void page_protections(void)
 {
 	struct sigaction action;
@@ -93,4 +135,5 @@ void page_protections(void)
 	say("protect reserved opened=%d\n", faults_with(store, page));
 	munmap(page, PAGE);
 	signal(SIGSEGV, SIG_DFL);
+	placed_at_random();
 }
