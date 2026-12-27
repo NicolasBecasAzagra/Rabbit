@@ -474,8 +474,9 @@ crate with one function does not exist yet.
     message and exit status 41, never a hang and never a panic.
   - `munmap` removes the record and gives back the frames that were actually
     faulted in, by walking the page tables of the range.
-  - `mremap` is not supported and returns `EINVAL`. The program break keeps
-    its eager behaviour.
+  - `mremap` shrinks a mapping in place and grows an anonymous one by moving
+    its pages to new addresses, copying nothing. It never grows in place, and
+    `MREMAP_FIXED` is not there. The program break keeps its eager behaviour.
 - **Current limits.** The frame metadata is one byte per frame, and it is
   carved out of the physical memory it describes: the kernel takes it from the
   top of the highest RAM region that can hold it, clear of the low megabyte,

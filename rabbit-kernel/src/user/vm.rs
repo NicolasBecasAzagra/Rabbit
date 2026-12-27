@@ -46,8 +46,8 @@
 //! call.
 //!
 //! The program break keeps its eager behaviour: `brk` maps and unmaps its
-//! frames directly, without a record in the mapping table. `mremap` is not
-//! supported and rejects with `EINVAL`; no program of this milestone needs it.
+//! frames directly, without a record in the mapping table. [`mremap`] resizes
+//! mappings, not the break.
 //!
 //! ## Layout
 //!
@@ -93,7 +93,7 @@ use rabbit_mm::paging::{LARGE_PAGE_SIZE, PAGE_SIZE};
 use rabbit_mm::pin::Pin;
 use rabbit_mm::{phys_to_virt, LARGE_PAGE_ORDER};
 
-use super::errno::{EEXIST, EINVAL, ENODEV, ENOMEM, EROFS};
+use super::errno::{EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EROFS};
 use super::{fd, mappings, paging, pins, share, space};
 use crate::memory;
 use crate::percpu;
@@ -705,19 +705,107 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// `mremap`: not supported.
+/// `MREMAP_MAYMOVE`: the mapping may get another address.
+const MREMAP_MAYMOVE: u64 = 1;
+
+/// `mremap`: change the length of a mapping, or of part of one.
 ///
-/// Resizing a mapping would have to move the records and the present frames,
-/// and no program of this milestone asks for it. The call reports `EINVAL`, so
-/// a program sees an explicit refusal instead of a silent wrong resizing.
+/// A shorter one gives its tail back. A longer one moves, when the program lets
+/// it, to addresses of its own, and takes its pages with it: nothing is copied.
+/// It never grows where it is, so without `MREMAP_MAYMOVE` it answers `ENOMEM`,
+/// as Linux does when the addresses after it are taken. A file mapping does not
+/// grow, a pinned range does not move and `MREMAP_FIXED` is not there.
 pub fn mremap(
-    _address: u64,
-    _old_length: u64,
-    _new_length: u64,
-    _flags: u64,
+    address: u64,
+    old_length: u64,
+    new_length: u64,
+    flags: u64,
     _new_address: u64,
 ) -> Result<u64, i64> {
-    Err(EINVAL)
+    if !address.is_multiple_of(PAGE_SIZE)
+        || address == 0
+        || old_length == 0
+        || new_length == 0
+        || flags & !MREMAP_MAYMOVE != 0
+    {
+        return Err(EINVAL);
+    }
+    let old = checked_length(old_length)?;
+    let new = checked_length(new_length)?;
+    let end = address.checked_add(old).ok_or(EINVAL)?;
+    if end > USER_SPACE_END {
+        return Err(EINVAL);
+    }
+    let _guard = lock();
+    let Some(mapping) = mappings::find(address).filter(|mapping| mapping.end() >= end) else {
+        return Err(EFAULT);
+    };
+    if new == old {
+        return Ok(address);
+    }
+    if new < old {
+        split_partial_leaves(address + new, end)?;
+        let mut gather = Gather::new();
+        unmap_region(address + new, old - new, Backing::Records, &mut gather);
+        let removed = mappings::remove(address + new, old - new);
+        gather.flush();
+        removed.map_err(|_| ENOMEM)?;
+        return Ok(address);
+    }
+    if flags & MREMAP_MAYMOVE == 0 {
+        return Err(ENOMEM);
+    }
+    if mapping.is_file() || pins::overlaps(address, old) {
+        return Err(EINVAL);
+    }
+    // Pages are moved one by one, so the large ones are cut first.
+    let mut chunk = address & !(LARGE_PAGE_SIZE - 1);
+    while chunk < end {
+        if paging::large_page_at(chunk).is_some() {
+            paging::split_large_page(chunk).ok_or(ENOMEM)?;
+            tlb::shootdown(chunk, chunk + PAGE_SIZE);
+        }
+        chunk += LARGE_PAGE_SIZE;
+    }
+    let base = allocate_address(new, None)?;
+    mappings::record(Mapping {
+        base,
+        length: new,
+        ..mapping
+    })
+    .map_err(|_| ENOMEM)?;
+    if !move_pages(address, base, old) {
+        let _ = mappings::remove(base, new);
+        return Err(ENOMEM);
+    }
+    let removed = mappings::remove(address, old);
+    tlb::shootdown(address, end);
+    removed.map_err(|_| ENOMEM)?;
+    Ok(base)
+}
+
+/// Move every page of `[from, from + length)` to the same offset from `to`.
+/// `false` when a table could not be made: the pages are back where they were.
+fn move_pages(from: u64, to: u64, length: u64) -> bool {
+    let mut offset = 0;
+    while offset < length {
+        if let Some(next) = skip_empty_span(from + offset) {
+            offset = next - from;
+            continue;
+        }
+        if paging::move_page(from + offset, to + offset).is_none() {
+            let mut back = 0;
+            while back < offset {
+                // The tables of the old place are still there, so this cannot fail.
+                let _ = paging::move_page(to + back, from + back);
+                back += PAGE_SIZE;
+            }
+            tlb::shootdown(to, to + length);
+            return false;
+        }
+        offset += PAGE_SIZE;
+    }
+    true
 }
 
 /// `madvise`: record or clear the large page hint of a range.
