@@ -745,7 +745,7 @@ pub fn kernel_virtual_base() -> u64 {
 /// such a hole, so their windows are installed here with the same large page
 /// the direct map uses for RAM.
 pub fn map_mmio(physical: u64) -> bool {
-    map_window(physical, 0x83)
+    map_window(physical, 0x83 | crate::wx::data_bits())
 }
 
 /// Map one 2 MiB window of device registers: like [`map_mmio`], but with write
@@ -753,7 +753,10 @@ pub fn map_mmio(physical: u64) -> bool {
 /// and a write is not held back (PCI Express devices need it; the interrupt
 /// controllers of the machine are on the older path).
 pub fn map_mmio_uncached(physical: u64) -> bool {
-    map_window(physical, 0x83 | (1 << 3) | (1 << 4))
+    map_window(
+        physical,
+        0x83 | (1 << 3) | (1 << 4) | crate::wx::data_bits(),
+    )
 }
 
 /// Top level entries of the page table the direct map and its extension take: the entry of the

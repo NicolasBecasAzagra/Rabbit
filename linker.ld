@@ -35,6 +35,10 @@ SECTIONS
         *(.text .text.*)
     } :text
 
+    /* The code ends on a page of its own, so that it alone stays executable. */
+    . = ALIGN(4096);
+    __text_end__ = .;
+
     .rodata : AT(ADDR(.rodata) - KERNEL_VIRTUAL_BASE + KERNEL_PHYSICAL_BASE) ALIGN(16)
     {
         *(.rodata .rodata.*)
@@ -51,6 +55,10 @@ SECTIONS
     {
         KEEP(*(.note.Xen))
     } :note
+
+    /* What is written starts on a page of its own: the ones before it are read only. */
+    . = ALIGN(4096);
+    __data_start__ = .;
 
     .data : AT(ADDR(.data) - KERNEL_VIRTUAL_BASE + KERNEL_PHYSICAL_BASE) ALIGN(16)
     {
