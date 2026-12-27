@@ -101,6 +101,14 @@ pub fn now() -> (u64, u64) {
     (seconds, nanoseconds)
 }
 
+/// [`now`] as one count of nanoseconds, for deadlines.
+pub fn uptime_nanoseconds() -> u64 {
+    let (seconds, nanoseconds) = now();
+    seconds
+        .saturating_mul(NANOS_PER_SECOND as u64)
+        .saturating_add(nanoseconds)
+}
+
 /// Remember that the wall clock read `unix_seconds` just now.
 pub fn set_wall(unix_seconds: u64) {
     let (uptime, _) = now();
