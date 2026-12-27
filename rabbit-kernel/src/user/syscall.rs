@@ -79,6 +79,9 @@ const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
 /// Mask that selects the operation and hides the private and clock flags.
 const FUTEX_OPERATION_MASK: u64 = 0x7f;
+/// The deadline of `FUTEX_WAIT_BITSET` is read on the wall clock, not on the
+/// monotonic one.
+const FUTEX_CLOCK_REALTIME: u64 = 256;
 
 /// `read` system call number.
 const SYS_READ: u64 = 0;
@@ -661,7 +664,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_SETSOCKOPT => sys_setsockopt(argument1),
         SYS_SHUTDOWN => sys_shutdown(argument1, argument2),
         SYS_NANOSLEEP => sys_nanosleep(argument1, argument2),
-        SYS_CLOCK_NANOSLEEP => sys_nanosleep(argument3, argument4),
+        SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(argument1, argument2, argument3, argument4),
         SYS_GETRUSAGE => sys_getrusage(argument2),
         SYS_SYSINFO => sys_sysinfo(argument1),
         SYS_MEMBARRIER => 0,
@@ -1853,6 +1856,18 @@ fn clock_now() -> (u64, u64) {
     crate::clock::now()
 }
 
+/// Nanoseconds of the wall clock, or of the monotonic one.
+fn nanoseconds_on(wall: bool) -> u64 {
+    let (seconds, nanoseconds) = if wall {
+        crate::clock::wall_now()
+    } else {
+        clock_now()
+    };
+    seconds
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nanoseconds)
+}
+
 /// `getrandom`: fill the user buffer from the pseudo random generator.
 fn sys_getrandom(buffer: u64, length: u64) -> i64 {
     let Some(length) = user_range(buffer, length) else {
@@ -1911,6 +1926,15 @@ fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
             };
             let Ok(expected) = u32::try_from(expected) else {
                 return EINVAL;
+            };
+            // `FUTEX_WAIT` takes how long to wait, `FUTEX_WAIT_BITSET` the
+            // time at which to stop: `glibc` and the Rust standard library
+            // wait that way.
+            let timeout = match operation & FUTEX_OPERATION_MASK {
+                FUTEX_WAIT_BITSET => timeout.map(|deadline| {
+                    deadline.saturating_sub(nanoseconds_on(operation & FUTEX_CLOCK_REALTIME != 0))
+                }),
+                _ => timeout,
             };
             futex::wait(address, expected, timeout)
         }
@@ -2514,6 +2538,29 @@ fn sys_tgkill(tgid: u64, tid: u64, signal: u64) -> i64 {
 /// `tkill`: `tgkill` without the thread group, what `raise` of musl calls.
 fn sys_tkill(tid: u64, signal: u64) -> i64 {
     sys_tgkill(super::process::current_pid() as u64, tid, signal)
+}
+
+/// `clock_nanosleep`: with `TIMER_ABSTIME` the request is the time of `clock`
+/// at which to wake, and without it how long to sleep, as for `nanosleep`.
+fn sys_clock_nanosleep(clock: u64, flags: u64, request: u64, remaining: u64) -> i64 {
+    const TIMER_ABSTIME: u64 = 1;
+    if flags & TIMER_ABSTIME == 0 {
+        return sys_nanosleep(request, remaining);
+    }
+    let deadline = match user_timeout(request) {
+        Ok(Some(deadline)) => deadline,
+        Ok(None) => return EFAULT,
+        Err(error) => return error,
+    };
+    // `CLOCK_REALTIME` and its coarse twin are the wall clock, as in
+    // `clock_gettime`. Nothing is left to write back: the deadline stands.
+    let now = nanoseconds_on(matches!(clock, 0 | 5));
+    sleep_nanoseconds(deadline.saturating_sub(now));
+    if interrupted() {
+        EINTR
+    } else {
+        0
+    }
 }
 
 /// `nanosleep` and `clock_nanosleep`: wait for the requested duration.
