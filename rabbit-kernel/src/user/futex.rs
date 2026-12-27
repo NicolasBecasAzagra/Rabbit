@@ -26,7 +26,7 @@ use core::sync::atomic::Ordering;
 use rabbit_arch::cpu;
 use rabbit_sched::MAX_THREADS;
 
-use crate::pit;
+use crate::clock;
 use crate::sched;
 use crate::sync::{self, IrqSpinLock};
 
@@ -47,7 +47,7 @@ struct Waiter {
     thread: u64,
     /// Absolute timer tick at which the wait gives up, zero for no timeout.
     deadline: u64,
-    /// The timer reached `deadline` and the waiter must report `ETIMEDOUT`.
+    /// The clock reached `deadline` and the waiter must report `ETIMEDOUT`.
     expired: bool,
     /// A slot that is in use.
     active: bool,
@@ -120,7 +120,11 @@ fn wait_inner(
 
     let thread = sched::current_token();
     let deadline = match timeout {
-        Some(nanoseconds) => pit::ticks() + ticks_for(nanoseconds),
+        // Read from the clock: a count of 10 ms ticks would round a short
+        // wait up to the next one.
+        Some(nanoseconds) => clock::uptime_nanoseconds()
+            .saturating_add(nanoseconds)
+            .max(1),
         None => 0,
     };
 
@@ -242,12 +246,9 @@ pub fn on_tick() {
         // SAFETY: the guard owns the table lock and the borrow ends before a
         // woken thread runs.
         let waiters = unsafe { table() };
+        let now = clock::uptime_nanoseconds();
         for waiter in waiters.iter_mut() {
-            if waiter.active
-                && !waiter.expired
-                && waiter.deadline != 0
-                && pit::ticks() >= waiter.deadline
-            {
+            if waiter.active && !waiter.expired && waiter.deadline != 0 && now >= waiter.deadline {
                 waiter.expired = true;
                 tokens[expired] = waiter.thread;
                 expired += 1;
@@ -327,19 +328,4 @@ fn read_word(address: u64) -> Option<u32> {
         return Some(unsafe { (address as *const u32).read_volatile() });
     }
     syscall::read_user_u32(address)
-}
-
-/// Timer ticks that cover `nanoseconds`, rounded up.
-///
-/// The PIT resolution is 10 ms, so a shorter timeout still waits for one tick
-/// instead of returning immediately: a zero timeout has already been handled
-/// by the caller as "do not wait".
-fn ticks_for(nanoseconds: u64) -> u64 {
-    let tick = 1_000_000_000 / pit::TICK_HZ;
-    let ticks = nanoseconds / tick;
-    if nanoseconds.is_multiple_of(tick) {
-        ticks.max(1)
-    } else {
-        ticks + 1
-    }
 }

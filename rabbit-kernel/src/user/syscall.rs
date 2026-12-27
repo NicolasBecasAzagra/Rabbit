@@ -995,13 +995,12 @@ fn sys_getdents64(descriptor: u64, address: u64, length: u64) -> i64 {
 /// `poll` and `ppoll`: wait until a descriptor is ready, for at most
 /// `timeout` nanoseconds, or for ever with `None`.
 fn sys_poll(descriptors: u64, count: u64, timeout: Option<u64>) -> i64 {
-    let tick = 1_000_000_000 / pit::TICK_HZ;
-    let deadline = timeout.map(|limit| pit::ticks() + limit.div_ceil(tick));
+    let deadline = timeout.map(|limit| crate::clock::uptime_nanoseconds().saturating_add(limit));
     loop {
         let ready = poll_once(descriptors, count);
         if ready != 0
             || count == 0 && timeout.is_none()
-            || deadline.is_some_and(|deadline| pit::ticks() >= deadline)
+            || deadline.is_some_and(|deadline| crate::clock::uptime_nanoseconds() >= deadline)
         {
             return ready;
         }

@@ -3,6 +3,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -263,6 +264,37 @@ static void quick(void)
 	clock_gettime(CLOCK_MONOTONIC, &end);
 	elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
 	say("processes fifty sleeps of 1 ms: whole=%d quick=%d\n", elapsed >= 50, elapsed < 350);
+
+	// The same with a timeout of `poll` and of a condition, which a futex waits for.
+	pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_cond_t never = PTHREAD_COND_INITIALIZER;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (int round = 0; round < 50; round++)
+		poll(0, 0, 1);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+	say("processes fifty polls of 1 ms: whole=%d quick=%d\n", elapsed >= 50, elapsed < 350);
+
+	int timed_out = 0;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	pthread_mutex_lock(&lock);
+	for (int round = 0; round < 50; round++) {
+		struct timespec until;
+
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_nsec += 1000000;
+		if (until.tv_nsec >= 1000000000) {
+			until.tv_sec++;
+			until.tv_nsec -= 1000000000;
+		}
+		timed_out += pthread_cond_timedwait(&never, &lock, &until) == ETIMEDOUT;
+	}
+	pthread_mutex_unlock(&lock);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+	say("processes fifty timed waits of 1 ms: timed out=%d quick=%d\n", timed_out, elapsed < 350);
 }
 
 void processes(void)
