@@ -59,6 +59,10 @@ pub const DEVICE: u64 = 1 << 10;
 /// space maps the same frame, and a write gives the writer a copy.
 pub const COPY_ON_WRITE: u64 = 1 << 11;
 
+/// Entry flag: nothing is executed from the page. The processor honours it only
+/// with `EFER.NXE`; without it the bit is reserved and must stay clear.
+pub const NO_EXECUTE: u64 = 1 << 63;
+
 /// Entry flags that make an access reach the device: write through and cache disable.
 pub const UNCACHED: u64 = (1 << 3) | (1 << 4);
 

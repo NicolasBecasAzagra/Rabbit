@@ -16,13 +16,68 @@
 //! when the range was marked with `madvise(MADV_HUGEPAGE)`. The tables are
 //! created on demand, so an `mmap` that is never touched takes no frame.
 
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 
+use rabbit_mm::mapping::{PROT_EXEC, PROT_WRITE};
 use rabbit_mm::paging;
 use rabbit_mm::{phys_to_virt, FRAME_SIZE, LARGE_PAGE_ORDER};
 
 use super::{pins, share, space};
 use crate::memory;
+
+/// [`paging::NO_EXECUTE`] once the processors honour it, zero until then.
+static NO_EXECUTE: AtomicU64 = AtomicU64::new(0);
+
+/// The processors have `EFER.NXE` set: entries forbid execution from here on.
+pub fn use_no_execute() {
+    NO_EXECUTE.store(paging::NO_EXECUTE, Ordering::Release);
+}
+
+/// `entry` with what `protection` (the `PROT_*` bits) takes away besides
+/// writing: execution, and with no bit at all the access of ring 3. The page
+/// stays in the table, so its frame is kept for when the access comes back.
+fn restrict(entry: u64, protection: u64) -> u64 {
+    let mut entry = entry & !(paging::NO_EXECUTE | paging::USER);
+    if protection != 0 {
+        entry |= paging::USER;
+    }
+    if protection & PROT_EXEC == 0 {
+        entry |= NO_EXECUTE.load(Ordering::Acquire);
+    }
+    entry
+}
+
+/// The entry that maps `address`, a page or a 2 MiB leaf.
+fn mapped_entry(address: u64) -> Option<u64> {
+    let large = directory_entry(address)
+        .map(|directory| read_entry(directory, 0))
+        .filter(|entry| entry & paging::LARGE_PAGE != 0);
+    large
+        .or_else(|| leaf_entry(address).map(|table| read_entry(table, 0)))
+        .filter(|entry| entry & paging::PRESENT != 0)
+}
+
+/// `true` when the page of `address` is there but the program may not touch it
+/// (`PROT_NONE`). The kernel could, so it asks before it copies.
+pub fn is_hidden(address: u64) -> bool {
+    mapped_entry(address).is_some_and(|entry| entry & paging::USER == 0)
+}
+
+/// The `PROT_*` bits the page of `address` has now, when it is mapped.
+pub fn protection_of(address: u64) -> Option<u64> {
+    let entry = mapped_entry(address)?;
+    if entry & paging::USER == 0 {
+        return Some(0);
+    }
+    let mut protection = rabbit_mm::mapping::PROT_READ;
+    if entry & (paging::WRITABLE | paging::COPY_ON_WRITE) != 0 {
+        protection |= PROT_WRITE;
+    }
+    if entry & paging::NO_EXECUTE == 0 {
+        protection |= PROT_EXEC;
+    }
+    Some(protection)
+}
 
 /// Physical address an entry points at.
 fn entry_address(entry: u64) -> u64 {
@@ -266,7 +321,9 @@ pub fn unmap(address: u64) -> Option<Unmapped> {
 pub fn split_large_page(address: u64) -> Option<u64> {
     let block = large_page_at(address)?;
     let directory = directory_entry(address)?;
-    let writable = read_entry(directory, 0) & paging::WRITABLE != 0;
+    let large = read_entry(directory, 0);
+    let writable = large & paging::WRITABLE != 0;
+    let kept = large & (paging::USER | paging::NO_EXECUTE);
     let fresh = allocate_table()?;
     let mark = if memory::is_archive(block) {
         0
@@ -281,7 +338,7 @@ pub fn split_large_page(address: u64) -> Option<u64> {
     let table = table_pointer(fresh);
     for index in 0..paging::ENTRIES {
         let physical = block + index as u64 * paging::PAGE_SIZE;
-        let entry = paging::user_page_entry(physical, writable) | mark;
+        let entry = paging::user_page_entry(physical, writable) & !paging::USER | kept | mark;
         write_entry(table, index, entry);
     }
     write_entry(directory, 0, paging::user_table_entry(fresh));
@@ -291,15 +348,17 @@ pub fn split_large_page(address: u64) -> Option<u64> {
 
 /// `true` when the leaf that maps `address` lets ring 3 make the access.
 pub fn permits(address: u64, write: bool) -> bool {
-    let large = directory_entry(address)
-        .map(|directory| read_entry(directory, 0))
-        .filter(|entry| entry & paging::LARGE_PAGE != 0);
-    let Some(entry) = large.or_else(|| leaf_entry(address).map(|table| read_entry(table, 0)))
-    else {
+    let Some(entry) = mapped_entry(address) else {
         return false;
     };
-    let needed = paging::PRESENT | paging::USER | if write { paging::WRITABLE } else { 0 };
+    let needed = paging::USER | if write { paging::WRITABLE } else { 0 };
     entry & needed == needed
+}
+
+/// `true` when ring 3 can execute from the page of `address`.
+pub fn executes(address: u64) -> bool {
+    mapped_entry(address)
+        .is_some_and(|entry| entry & paging::USER != 0 && entry & paging::NO_EXECUTE == 0)
 }
 
 /// Give `child`, the root of an empty address space, the memory of the current
@@ -438,21 +497,20 @@ pub fn break_copy_on_write(address: u64) -> Broken {
     broken
 }
 
-/// Make a mapped user page writable or read only.
+/// Give a mapped user page the protection `protection` asks for.
 ///
 /// Returns `true` when the entry changed: `false` when the address is not
-/// mapped or already had that protection. Every user page of this
-/// milestone is present and reachable from ring 3; only the writable bit and
-/// the executable state change here, and x86-64 has no executable bit without
-/// `EFER.NXE`, so a non executable page stays readable and executable.
-pub fn set_writable(address: u64, writable: bool) -> bool {
+/// mapped or already had that protection.
+pub fn set_protection(address: u64, protection: u64) -> bool {
+    let writable = protection & PROT_WRITE != 0;
     if let Some(directory) = directory_entry(address) {
         let entry = read_entry(directory, 0);
         if entry & paging::PRESENT != 0 && entry & paging::LARGE_PAGE != 0 {
+            let plain = restrict(entry, protection) & !paging::WRITABLE;
             let updated = if writable {
-                entry | paging::WRITABLE
+                plain | paging::WRITABLE
             } else {
-                entry & !paging::WRITABLE
+                plain
             };
             write_entry(directory, 0, updated);
             rabbit_arch::cpu::invalidate_page(address & !(paging::LARGE_PAGE_SIZE - 1));
@@ -466,7 +524,7 @@ pub fn set_writable(address: u64, writable: bool) -> bool {
     if entry & paging::PRESENT == 0 {
         return false;
     }
-    let plain = entry & !(paging::WRITABLE | paging::COPY_ON_WRITE);
+    let plain = restrict(entry, protection) & !(paging::WRITABLE | paging::COPY_ON_WRITE);
     let updated = if !writable {
         plain
     } else if share::is_shared(entry_address(entry)) {
@@ -484,7 +542,7 @@ pub fn set_writable(address: u64, writable: bool) -> bool {
 ///
 /// Intermediate tables are created on demand. Returns `None` when a frame for
 /// a table page cannot be allocated or when `physical` is not page aligned.
-pub fn map_page(address: u64, physical: u64, writable: bool) -> Option<()> {
+pub fn map_page(address: u64, physical: u64, protection: u64) -> Option<()> {
     if !physical.is_multiple_of(paging::PAGE_SIZE) {
         return None;
     }
@@ -497,7 +555,10 @@ pub fn map_page(address: u64, physical: u64, writable: bool) -> Option<()> {
     write_entry(
         table,
         indices.table,
-        paging::user_page_entry(physical, writable),
+        restrict(
+            paging::user_page_entry(physical, protection & PROT_WRITE != 0),
+            protection,
+        ),
     );
     Some(())
 }
@@ -512,7 +573,8 @@ pub fn map_device_page(address: u64, physical: u64) -> Option<()> {
     for index in [indices.pml4, indices.pdpt, indices.directory] {
         table = next_table(table, index)?;
     }
-    write_entry(table, indices.table, paging::device_page_entry(physical));
+    let entry = paging::device_page_entry(physical) | NO_EXECUTE.load(Ordering::Acquire);
+    write_entry(table, indices.table, entry);
     Some(())
 }
 
@@ -542,7 +604,7 @@ pub fn large_page_slot_free(address: u64) -> bool {
 /// faulted 4 KiB pages is left alone and the caller falls back to the small
 /// page path. Returns `None` when the address or the physical block is not
 /// 2 MiB aligned, or when the tables cannot be created.
-pub fn map_large_page(address: u64, physical: u64, writable: bool) -> Option<()> {
+pub fn map_large_page(address: u64, physical: u64, protection: u64) -> Option<()> {
     if !address.is_multiple_of(paging::LARGE_PAGE_SIZE)
         || !physical.is_multiple_of(paging::LARGE_PAGE_SIZE)
     {
@@ -557,7 +619,11 @@ pub fn map_large_page(address: u64, physical: u64, writable: bool) -> Option<()>
     if read_entry(table, indices.directory) & paging::PRESENT != 0 {
         return None;
     }
-    let entry = paging::user_large_page_entry(physical, writable)?;
+    let writable = protection & PROT_WRITE != 0;
+    let entry = restrict(
+        paging::user_large_page_entry(physical, writable)?,
+        protection,
+    );
     write_entry(table, indices.directory, entry);
     rabbit_arch::cpu::invalidate_page(address);
     Some(())
@@ -578,7 +644,7 @@ pub fn map_range(top: u64, pages: u64) -> Option<u64> {
         unsafe {
             core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, FRAME_SIZE);
         }
-        map_page(address, frame, true)?;
+        map_page(address, frame, rabbit_mm::mapping::PROT_READ | PROT_WRITE)?;
     }
     Some(base)
 }

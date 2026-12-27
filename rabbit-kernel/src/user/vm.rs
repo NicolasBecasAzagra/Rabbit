@@ -88,7 +88,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use rabbit_elf::USER_SPACE_END;
 use rabbit_mm::ahead::Stream;
-use rabbit_mm::mapping::{Mapping, PROT_READ, PROT_WRITE};
+use rabbit_mm::mapping::{Mapping, PROT_EXEC, PROT_READ, PROT_WRITE};
 use rabbit_mm::paging::{LARGE_PAGE_SIZE, PAGE_SIZE};
 use rabbit_mm::pin::Pin;
 use rabbit_mm::{phys_to_virt, LARGE_PAGE_ORDER};
@@ -257,6 +257,9 @@ pub const PAGE_FAULT_PROTECTION: u64 = 1 << 0;
 
 /// Page fault error code: the faulting access was a write.
 pub const PAGE_FAULT_WRITE: u64 = 1 << 1;
+
+/// Page fault error code: the faulting access was the fetch of an instruction.
+pub const PAGE_FAULT_FETCH: u64 = 1 << 4;
 
 /// What the page fault handler did with an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,7 +539,7 @@ fn map_file_tail(address: u64, protection: u64, source: u64, filled: u64) -> Res
             filled as usize,
         );
     }
-    if paging::map_page(address, frame, false).is_none() {
+    if paging::map_page(address, frame, protection & !PROT_WRITE).is_none() {
         let _ = memory::with(|manager| manager.free_frame(frame));
         return Err(ENOMEM);
     }
@@ -652,10 +655,9 @@ pub fn munmap(address: u64, length: u64) -> Result<(), i64> {
 /// `mprotect`: change the protection of a range of mapped pages.
 ///
 /// The record carries the protection used by the next fault, and the pages that
-/// are already present are updated in place. The user half has no execute bit
-/// without `EFER.NXE`, so `PROT_EXEC` and `PROT_READ` only require the page to
-/// exist. `PROT_NONE` is not honoured: the page stays readable, which is what a
-/// freestanding loader without execute protection can promise.
+/// are already present are updated in place. A page without `PROT_EXEC` cannot
+/// be executed from, and a `PROT_NONE` page keeps its frame but no longer
+/// answers ring 3 nor the copies of the kernel.
 pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
     if address == 0 || !address.is_multiple_of(PAGE_SIZE) {
         return Err(EINVAL);
@@ -685,7 +687,6 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
         Err(_) => return Err(ENOMEM),
     }
 
-    let writable = protection & PROT_WRITE != 0;
     let mut page = address;
     let mut changed = false;
     while page < end {
@@ -695,7 +696,7 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
         }
         // A page that was never faulted has no entry to update; the record now
         // carries the new protection and the fault handler will use it.
-        changed |= paging::set_writable(page, writable);
+        changed |= paging::set_protection(page, protection);
         page += PAGE_SIZE;
     }
     if changed {
@@ -809,12 +810,12 @@ fn discard(address: u64, end: u64) -> Result<(), i64> {
 /// Put a zeroed frame where the page of `address` is. The old one can be shared
 /// with another process since a `fork`, so it is not written to.
 fn renew_page(address: u64, gather: &mut Gather) -> Result<(), i64> {
-    let writable = paging::permits(address, true) || paging::is_copy_on_write(address);
+    let protection = paging::protection_of(address).ok_or(ENOMEM)?;
     let frame = memory::with(|manager| manager.alloc_user_zeroed_frame())
         .flatten()
         .ok_or(ENOMEM)?;
     unmap_region(address, PAGE_SIZE, Backing::Anonymous, gather);
-    if paging::map_page(address, frame, writable).is_none() {
+    if paging::map_page(address, frame, protection).is_none() {
         let _ = memory::with(|manager| manager.free_frame(frame));
         return Err(ENOMEM);
     }
@@ -1186,7 +1187,8 @@ fn pin_unit(address: u64, unit: &LockUnit, generation: u32) -> Result<(), i64> {
                     let Some(physical) = mapping.file_physical(page) else {
                         return Err(ENOMEM);
                     };
-                    if paging::map_page(page, physical, false).is_none() {
+                    if paging::map_page(page, physical, mapping.protection & !PROT_WRITE).is_none()
+                    {
                         return Err(ENOMEM);
                     }
                     mapped += 1;
@@ -1274,7 +1276,7 @@ fn map_file_in_place(mapping: &Mapping, address: u64) -> Option<()> {
     if !source.is_multiple_of(LARGE_PAGE_SIZE) {
         return None;
     }
-    paging::map_large_page(address, source, false)?;
+    paging::map_large_page(address, source, mapping.protection & !PROT_WRITE)?;
     FILE_LARGE_IN_PLACE.fetch_add(1, Ordering::Relaxed);
     Some(())
 }
@@ -1313,7 +1315,7 @@ fn map_file_large_page(mapping: &Mapping, address: u64) -> Option<()> {
             LARGE_PAGE_SIZE as usize,
         );
     }
-    if paging::map_large_page(address, block, false).is_some() {
+    if paging::map_large_page(address, block, mapping.protection & !PROT_WRITE).is_some() {
         return Some(());
     }
     let _ = memory::with(|manager| manager.free_block(block, LARGE_PAGE_ORDER));
@@ -1351,7 +1353,10 @@ pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOut
     // Another thread may have mapped the page, or widened its protection,
     // between the fault and the lock, and a processor may still hold the
     // narrower translation. The access then only has to run again.
-    if paging::permits(address, error & PAGE_FAULT_WRITE != 0) {
+    let fetch = error & PAGE_FAULT_FETCH != 0;
+    if paging::permits(address, error & PAGE_FAULT_WRITE != 0)
+        && (!fetch || paging::executes(address))
+    {
         rabbit_arch::cpu::invalidate_page(address);
         return PageFaultOutcome::Resolved;
     }
@@ -1367,7 +1372,10 @@ pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOut
     let Some(mapping) = mappings::find(address) else {
         return PageFaultOutcome::Unmapped;
     };
-    if error & PAGE_FAULT_WRITE != 0 && !mapping.is_writable() {
+    if error & PAGE_FAULT_WRITE != 0 && !mapping.is_writable()
+        || fetch && mapping.protection & PROT_EXEC == 0
+        || mapping.protection == 0
+    {
         return PageFaultOutcome::Protection;
     }
     lap.mark(crate::profile::Phase::Lookup);
@@ -1390,7 +1398,7 @@ pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOut
         let Some(physical) = mapping.file_physical(address) else {
             return PageFaultOutcome::Protection;
         };
-        if paging::map_page(address, physical, false).is_none() {
+        if paging::map_page(address, physical, mapping.protection & !PROT_WRITE).is_none() {
             return PageFaultOutcome::OutOfMemory;
         }
         // No invalidation: the fault was a not present entry, and a processor
@@ -1416,7 +1424,7 @@ pub(crate) fn handle_page_fault_locked(address: u64, error: u64) -> PageFaultOut
         })
         .flatten();
         if let Some(block) = block {
-            if paging::map_large_page(chunk, block, mapping.is_writable()).is_some() {
+            if paging::map_large_page(chunk, block, mapping.protection).is_some() {
                 LARGE_PAGES.fetch_add(1, Ordering::Relaxed);
                 rabbit_arch::cpu::invalidate_page(address);
                 return PageFaultOutcome::Resolved;
@@ -1457,7 +1465,6 @@ fn map_anonymous_run(
     address: u64,
     lap: &mut crate::profile::Lap,
 ) -> PageFaultOutcome {
-    let writable = mapping.is_writable();
     // SAFETY: the entry belongs to this processor and interrupts are disabled,
     // so no other reference to it exists.
     let stream = unsafe { &mut *STREAMS.0[percpu::this().index].get() };
@@ -1476,7 +1483,7 @@ fn map_anonymous_run(
             break;
         };
         lap.mark(crate::profile::Phase::Alloc);
-        if paging::map_page(page, frame, writable).is_none() {
+        if paging::map_page(page, frame, mapping.protection).is_none() {
             let _ = memory::with(|manager| manager.free_frame(frame));
             if mapped == 0 {
                 return PageFaultOutcome::OutOfMemory;
@@ -1615,7 +1622,7 @@ fn map_region_eager(address: u64, length: u64) -> Result<(), i64> {
             roll_back(page);
             return Err(ENOMEM);
         };
-        if paging::map_page(page, frame, true).is_none() {
+        if paging::map_page(page, frame, PROT_READ | PROT_WRITE).is_none() {
             let _ = memory::with(|manager| manager.free_frame(frame));
             roll_back(page);
             return Err(ENOMEM);

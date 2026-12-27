@@ -173,6 +173,21 @@ mod imp {
         (wanted & CR4_SMEP != 0, wanted & CR4_UMIP != 0)
     }
 
+    /// Set `EFER.NXE` on the calling processor, so that a page table entry can
+    /// forbid execution. `false` when the processor has no such bit.
+    pub fn enable_no_execute() -> bool {
+        const EFER: u32 = 0xc000_0080;
+        const EFER_NXE: u64 = 1 << 11;
+        if super::cpuid(0x8000_0000).eax < 0x8000_0001
+            || super::cpuid(0x8000_0001).edx & (1 << 20) == 0
+        {
+            return false;
+        }
+        // SAFETY: EFER exists in long mode, and the processor reports the bit.
+        unsafe { super::write_msr(EFER, super::read_msr(EFER) | EFER_NXE) };
+        true
+    }
+
     /// Read CR3, the physical address of the top level page table.
     pub fn read_cr3() -> u64 {
         let value: u64;
@@ -355,6 +370,11 @@ mod imp {
     }
 
     /// Host stub: nothing is on.
+    pub fn enable_no_execute() -> bool {
+        false
+    }
+
+    /// Host stub: nothing is on.
     pub fn protect_supervisor() -> (bool, bool) {
         (false, false)
     }
@@ -380,6 +400,6 @@ mod imp {
 
 pub use imp::{
     cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, enable_interrupts_and_hlt,
-    flush_tlb, halt_loop, hlt, invalidate_page, protect_supervisor, read_cr2, read_cr3, read_msr,
-    read_tsc, write_cr3, write_msr, write_protect_on, Cpuid,
+    enable_no_execute, flush_tlb, halt_loop, hlt, invalidate_page, protect_supervisor, read_cr2,
+    read_cr3, read_msr, read_tsc, write_cr3, write_msr, write_protect_on, Cpuid,
 };

@@ -535,6 +535,8 @@ pub extern "C" fn ap_main(index: u64) -> ! {
     }
     crate::kprintln!("SMP cpu {} CR0.WP set", index);
     let (smep, umip) = cpu::protect_supervisor();
+    // Before this processor reads a table of a program that has the bit set.
+    cpu::enable_no_execute();
     crate::kprintln!(
         "SMP cpu {} SMEP={} UMIP={}",
         index,

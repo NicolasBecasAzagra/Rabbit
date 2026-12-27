@@ -351,6 +351,14 @@ unsafe extern "C" fn _start(
     // image stops the boot before the threads start. An initramfs handed over
     // as a PVH module wins over the embedded copy; without one the embedded
     // program keeps the old path, including its boot log.
+    // Before the first page of a program is mapped: an entry that forbids
+    // execution is only valid once the processor honours the bit.
+    let no_execute = rabbit_arch::cpu::enable_no_execute();
+    if no_execute {
+        user::use_no_execute();
+    }
+    kprintln!("[cpu] NX={}", u8::from(no_execute));
+
     let program = match user::initramfs::find(boot_info.modules().len(), boot_info.modules()) {
         Some(initramfs) => {
             let modules = initramfs.module_count();
