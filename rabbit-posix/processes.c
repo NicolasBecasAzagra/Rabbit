@@ -251,6 +251,11 @@ static void shared_memory_child(void)
 	say("processes vfork status=%d parent saw=%d\n", status_of(child), seen);
 }
 
+// Of `linux/futex.h`, which a `musl` built by hand does not carry.
+#define FUTEX_WAIT_BITSET 9
+#define FUTEX_CLOCK_REALTIME 256
+#define FUTEX_BITSET_MATCH_ANY 0xffffffffu
+
 // A short sleep is short: it is not rounded up to some longer period of the
 // kernel. The bound is wide, for an emulator on a shared machine.
 static void quick(void)
@@ -295,6 +300,50 @@ static void quick(void)
 	clock_gettime(CLOCK_MONOTONIC, &end);
 	elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
 	say("processes fifty timed waits of 1 ms: timed out=%d quick=%d\n", timed_out, elapsed < 350);
+
+	// The raw call, the same with every C library: the deadline is a time and
+	// not a duration, on either clock, and one already past ends at once.
+	uint32_t word = 0;
+	static const struct { clockid_t clock; int flag; } clocks[] = {
+		{ CLOCK_MONOTONIC, 0 }, { CLOCK_REALTIME, FUTEX_CLOCK_REALTIME },
+	};
+
+	for (int which = 0; which < 2; which++) {
+		struct timespec until, past = { 0, 0 };
+		long result;
+
+		clock_gettime(clocks[which].clock, &start);
+		until = start;
+		until.tv_nsec += 20000000;
+		if (until.tv_nsec >= 1000000000) {
+			until.tv_sec++;
+			until.tv_nsec -= 1000000000;
+		}
+		result = syscall(SYS_futex, &word, FUTEX_WAIT_BITSET | clocks[which].flag, 0,
+				 &until, 0, FUTEX_BITSET_MATCH_ANY);
+		int error = result < 0 ? errno : 0;
+
+		clock_gettime(clocks[which].clock, &end);
+		elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+		say("processes deadline clock=%d errno=%d waited=%d\n", which, error,
+		    elapsed >= 20 && elapsed < 500);
+		result = syscall(SYS_futex, &word, FUTEX_WAIT_BITSET | clocks[which].flag, 0,
+				 &past, 0, FUTEX_BITSET_MATCH_ANY);
+		say("processes deadline past errno=%d\n", result < 0 ? errno : 0);
+
+		clock_gettime(clocks[which].clock, &start);
+		until = start;
+		until.tv_nsec += 20000000;
+		if (until.tv_nsec >= 1000000000) {
+			until.tv_sec++;
+			until.tv_nsec -= 1000000000;
+		}
+		error = clock_nanosleep(clocks[which].clock, TIMER_ABSTIME, &until, 0);
+		clock_gettime(clocks[which].clock, &end);
+		elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+		say("processes sleep until clock=%d error=%d slept=%d\n", which, error,
+		    elapsed >= 20 && elapsed < 500);
+	}
 }
 
 void processes(void)
