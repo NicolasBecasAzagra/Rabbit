@@ -145,6 +145,34 @@ mod imp {
         value & (1 << 16) != 0
     }
 
+    /// Turn on, where the processor has them, the two protections that cost
+    /// nothing: SMEP, so that ring 0 cannot execute a user page, and UMIP, so
+    /// that a program cannot read where the descriptor tables are. Returns
+    /// which of the two are on, for the calling processor.
+    pub fn protect_supervisor() -> (bool, bool) {
+        const CR4_UMIP: u64 = 1 << 11;
+        const CR4_SMEP: u64 = 1 << 20;
+        if super::cpuid(0).eax < 7 {
+            return (false, false);
+        }
+        let leaf = super::cpuid_subleaf(7, 0);
+        let mut wanted = 0;
+        if leaf.ebx & (1 << 7) != 0 {
+            wanted |= CR4_SMEP;
+        }
+        if leaf.ecx & (1 << 2) != 0 {
+            wanted |= CR4_UMIP;
+        }
+        let cr4: u64;
+        // SAFETY: the bits set are those the processor reports. The kernel never
+        // executes a user page and never runs `sgdt` or `sidt` in ring 3.
+        unsafe {
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            asm!("mov cr4, {}", in(reg) cr4 | wanted, options(nostack, preserves_flags));
+        }
+        (wanted & CR4_SMEP != 0, wanted & CR4_UMIP != 0)
+    }
+
     /// Read CR3, the physical address of the top level page table.
     pub fn read_cr3() -> u64 {
         let value: u64;
@@ -326,6 +354,11 @@ mod imp {
         true
     }
 
+    /// Host stub: nothing is on.
+    pub fn protect_supervisor() -> (bool, bool) {
+        (false, false)
+    }
+
     pub fn hlt() {}
 
     /// Host stub: does nothing.
@@ -347,6 +380,6 @@ mod imp {
 
 pub use imp::{
     cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, enable_interrupts_and_hlt,
-    flush_tlb, halt_loop, hlt, invalidate_page, read_cr2, read_cr3, read_msr, read_tsc, write_cr3,
-    write_msr, write_protect_on, Cpuid,
+    flush_tlb, halt_loop, hlt, invalidate_page, protect_supervisor, read_cr2, read_cr3, read_msr,
+    read_tsc, write_cr3, write_msr, write_protect_on, Cpuid,
 };

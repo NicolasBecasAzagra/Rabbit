@@ -500,6 +500,8 @@ unsafe extern "C" fn _start(
         rabbit_arch::cpu::halt_loop();
     }
     kprintln!("[cpu] CR0.WP set");
+    let (smep, umip) = rabbit_arch::cpu::protect_supervisor();
+    kprintln!("[cpu] SMEP={} UMIP={}", u8::from(smep), u8::from(umip));
 
     sched::init();
 
