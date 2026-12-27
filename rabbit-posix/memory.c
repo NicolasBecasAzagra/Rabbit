@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "posix.h"
@@ -78,6 +79,50 @@ static void large(void)
 	munmap(map, size);
 }
 
+// `mremap`, which `realloc` of glibc uses for large blocks.
+static void moved(void)
+{
+	long size = 3 * 1024 * 1024, offset, wrong = 0, dirty = 0;
+	char *area = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	char *bigger, *smaller;
+	int status = -1;
+	pid_t child;
+
+	for (offset = 0; offset < size; offset += PAGE)
+		area[offset] = (char)(offset / PAGE);
+	// Growing where the rest of the mapping is in the way needs a move.
+	say("mremap in the way=%d\n",
+	    mremap(area, PAGE, 2 * PAGE, 0) == MAP_FAILED ? errno : 0);
+	bigger = mremap(area, size, 3 * size, MREMAP_MAYMOVE);
+	if (bigger == MAP_FAILED) {
+		say("mremap grow errno=%d\n", errno);
+		return;
+	}
+	for (offset = 0; offset < size; offset += PAGE)
+		wrong += bigger[offset] != (char)(offset / PAGE);
+	for (; offset < 3 * size; offset += PAGE)
+		dirty += bigger[offset] != 0;
+	say("mremap grow wrong=%ld dirty=%ld\n", wrong, dirty);
+	// A child moves its copy and writes to it: the parent keeps its own.
+	child = fork();
+	if (child == 0) {
+		char *mine = mremap(bigger, 3 * size, 4 * size, MREMAP_MAYMOVE);
+
+		if (mine == MAP_FAILED || mine[PAGE] != 1)
+			_exit(1);
+		mine[PAGE] = 9;
+		_exit(mine[PAGE] == 9 ? 0 : 2);
+	}
+	waitpid(child, &status, 0);
+	say("mremap in a child=%d parent keeps=%d\n", status, bigger[PAGE]);
+	smaller = mremap(bigger, 3 * size, PAGE, 0);
+	say("mremap shrink in place=%d kept=%d\n", smaller == bigger, bigger[0]);
+	say("mremap shrunk tail=%d\n", madvise(bigger + PAGE, PAGE, MADV_DONTNEED) ? errno : 0);
+	munmap(bigger, PAGE);
+	say("mremap of nothing=%d\n",
+	    mremap(bigger, PAGE, 2 * PAGE, MREMAP_MAYMOVE) == MAP_FAILED ? errno : 0);
+}
+
 static void empty_mprotect(void)
 {
 	void *area = mmap(0, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -92,5 +137,6 @@ void memory(void)
 	brk_shrinks();
 	dontneed();
 	large();
+	moved();
 	empty_mprotect();
 }

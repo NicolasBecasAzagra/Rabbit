@@ -309,6 +309,29 @@ pub fn unmap(address: u64) -> Option<Unmapped> {
     })
 }
 
+/// Move the 4 KiB leaf of `from`, with all its bits, to `to`, where nothing is
+/// mapped. `None` when there is no frame for a table, with nothing changed;
+/// `Some(false)` when `from` has no page. The caller holds the user memory lock
+/// and drops the old translation from the other processors.
+pub fn move_page(from: u64, to: u64) -> Option<bool> {
+    let Some(source) = leaf_entry(from) else {
+        return Some(false);
+    };
+    let entry = read_entry(source, 0);
+    if entry & paging::PRESENT == 0 {
+        return Some(false);
+    }
+    let indices = paging::Indices::of(to);
+    let mut table = space::current().root();
+    for index in [indices.pml4, indices.pdpt, indices.directory] {
+        table = next_table(table, index)?;
+    }
+    write_entry(table, indices.table, entry);
+    write_entry(source, 0, 0);
+    rabbit_arch::cpu::invalidate_page(from);
+    Some(true)
+}
+
 /// Replace the 2 MiB leaf that maps `address` with 4 KiB leaves of the same
 /// frames and protection, and return the physical base of the block.
 ///
