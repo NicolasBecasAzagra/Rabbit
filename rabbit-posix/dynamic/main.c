@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 const char *greet(int index);
@@ -27,6 +29,18 @@ int main(int argc, char **argv)
 	pthread_t thread;
 	int seen = 0;
 	void *handle;
+
+	// `addresses`: where this run of the program was put, for the suite to
+	// compare with other runs. Code, stack, a mapping, the break, a library.
+	if (argc == 2 && !strcmp(argv[1], "addresses")) {
+		int here;
+		void *map = mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+		printf("%lx %lx %lx %lx %lx\n", (unsigned long)main, (unsigned long)&here,
+		       (unsigned long)map, (unsigned long)syscall(SYS_brk, 0),
+		       (unsigned long)greet);
+		return 0;
+	}
 
 	printf("POSIX dynamic argc=%d argv0=%s variable=%s\n", argc, argv[0],
 	       getenv("SUITE") ? getenv("SUITE") : "none");

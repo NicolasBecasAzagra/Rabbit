@@ -359,6 +359,10 @@ unsafe extern "C" fn _start(
     }
     kprintln!("[cpu] NX={}", u8::from(no_execute));
 
+    // Before the first program is loaded: its addresses and the bytes its
+    // stack canary comes from are drawn from the generator.
+    random::init();
+
     let program = match user::initramfs::find(boot_info.modules().len(), boot_info.modules()) {
         Some(initramfs) => {
             let modules = initramfs.module_count();
@@ -491,7 +495,6 @@ unsafe extern "C" fn _start(
         }
         None => kprintln!("[time] RTC has no date: CLOCK_REALTIME counts from boot"),
     }
-    random::init();
 
     // Enable the vector state before any thread exists, and before the other
     // processors start, because they copy what the boot processor chose.

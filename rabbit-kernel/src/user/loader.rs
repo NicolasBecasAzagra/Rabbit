@@ -29,7 +29,8 @@ use rabbit_mm::phys_to_virt;
 
 use super::paging;
 
-/// Address a position independent image is loaded at.
+/// Lowest address a position independent image is loaded at; each program gets
+/// one a random distance above it.
 ///
 /// The same value the previous `ET_EXEC` images were linked at, so the log and
 /// the debugger keep showing the same picture. The image is well below the
@@ -105,12 +106,8 @@ pub enum LoadError {
     ProgramHeadersTooLarge,
 }
 
-/// Load every `PT_LOAD` segment of `bytes` into the user half.
-pub fn load(bytes: &[u8]) -> Result<Image, LoadError> {
-    load_at(bytes, LOAD_BASE)
-}
-
-/// [`load`] with the base a position independent image goes to.
+/// Load every `PT_LOAD` segment of `bytes` into the user half, at `independent`
+/// when the image can go anywhere.
 pub fn load_at(bytes: &[u8], independent: u64) -> Result<Image, LoadError> {
     let elf = Elf::parse(bytes).map_err(LoadError::Elf)?;
     let base = if elf.is_position_independent() {
