@@ -546,6 +546,11 @@ pub fn schedule() {
         }
         thread::set_state(next, ThreadState::Running);
         thread::set_on_cpu(next, Some(processor.index));
+        // Said before the switch loads it, so that a shootdown that does not
+        // see it yet edited the tables before this processor reads them.
+        if let Some(root) = thread::root(next).filter(|root| *root != 0) {
+            processor.root.store(root, Ordering::SeqCst);
+        }
         processor.current.store(next, Ordering::Release);
         processor
             .space

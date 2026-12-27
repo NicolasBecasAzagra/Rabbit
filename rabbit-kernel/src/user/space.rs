@@ -181,6 +181,9 @@ impl AddressSpace {
         crate::percpu::this()
             .space
             .store(self as *const Self as usize, Ordering::Release);
+        crate::percpu::this()
+            .root
+            .store(self.cr3(), Ordering::SeqCst);
         // SAFETY: the root has the kernel half of the one that is loaded.
         unsafe { cpu::write_cr3(self.cr3()) };
         crate::sync::interrupt_restore(flags);
@@ -341,6 +344,7 @@ pub fn use_private_root() -> bool {
     // SAFETY: the copy has every entry of the table that is loaded now, so the
     // code, the stack and the direct map are mapped in it.
     unsafe { cpu::write_cr3(frame) };
+    crate::percpu::this().root.store(frame, Ordering::SeqCst);
     // The calling thread names the root too: a thread that names none keeps the
     // one that is loaded, which after a switch is the one of another process.
     if let Some(id) = crate::sched::current_id() {
