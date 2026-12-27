@@ -45,7 +45,7 @@ struct Waiter {
     space: usize,
     /// Thread token reported by [`crate::sched::current_token`].
     thread: u64,
-    /// Absolute timer tick at which the wait gives up, zero for no timeout.
+    /// Uptime in nanoseconds at which the wait gives up, zero for no timeout.
     deadline: u64,
     /// The clock reached `deadline` and the waiter must report `ETIMEDOUT`.
     expired: bool,
