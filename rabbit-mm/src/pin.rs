@@ -106,6 +106,9 @@ pub enum PinError {
 pub struct PinTable<const CAPACITY: usize> {
     slots: [Option<Pin>; CAPACITY],
     next_generation: u32,
+    /// One past the last slot in use. A scan stops there: `fork` and every
+    /// unmap ask about each page, and most programs pin little or nothing.
+    end: usize,
 }
 
 impl<const CAPACITY: usize> Default for PinTable<CAPACITY> {
@@ -120,6 +123,19 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
         Self {
             slots: [None; CAPACITY],
             next_generation: 0,
+            end: 0,
+        }
+    }
+
+    /// The slots up to the last one in use.
+    fn used(&self) -> &[Option<Pin>] {
+        &self.slots[..self.end]
+    }
+
+    /// Give up the empty slots at the end after a removal.
+    fn trim(&mut self) {
+        while self.end > 0 && self.slots[self.end - 1].is_none() {
+            self.end -= 1;
         }
     }
 
@@ -130,12 +146,12 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
 
     /// Number of slots in use.
     pub fn count(&self) -> usize {
-        self.slots.iter().flatten().count()
+        self.used().iter().flatten().count()
     }
 
     /// Pin that contains `address`, if any.
     pub fn find(&self, address: u64) -> Option<Pin> {
-        self.slots
+        self.used()
             .iter()
             .flatten()
             .copied()
@@ -147,7 +163,7 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
         let Some(end) = base.checked_add(length) else {
             return false;
         };
-        self.slots
+        self.used()
             .iter()
             .flatten()
             .any(|pin| pin.base <= base && end <= pin.end())
@@ -156,7 +172,7 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
     /// `true` when any pin overlaps `[base, base + length)`.
     pub fn overlaps(&self, base: u64, length: u64) -> bool {
         let end = base.saturating_add(length);
-        self.slots
+        self.used()
             .iter()
             .flatten()
             .any(|pin| pin.base < end && base < pin.end())
@@ -164,7 +180,7 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
 
     /// `true` when any pin holds a frame overlapping `[physical, physical + size)`.
     pub fn holds_physical(&self, physical: u64, size: u64) -> bool {
-        self.slots
+        self.used()
             .iter()
             .flatten()
             .any(|pin| pin.overlaps_physical(physical, size))
@@ -175,10 +191,11 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
         if pin.length == 0 || pin.base.checked_add(pin.length).is_none() {
             return Err(PinError::InvalidRange);
         }
-        let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) else {
+        let Some(index) = self.slots.iter().position(|slot| slot.is_none()) else {
             return Err(PinError::Full);
         };
-        *slot = Some(pin);
+        self.slots[index] = Some(pin);
+        self.end = self.end.max(index + 1);
         Ok(())
     }
 
@@ -207,6 +224,7 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
 
         if base <= pin.base && pin_end <= end {
             self.slots[index] = None;
+            self.trim();
             return Ok(Some(pin));
         }
         if pin.base < base && end < pin_end {
@@ -215,6 +233,7 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
             };
             self.slots[index] = Some(pin.part(pin.base, base));
             self.slots[free] = Some(pin.part(end, pin_end));
+            self.end = self.end.max(free + 1);
             return Ok(Some(pin.part(base, end)));
         }
         if pin.base < base {
@@ -269,21 +288,23 @@ impl<const CAPACITY: usize> PinTable<CAPACITY> {
                 *slot = None;
             }
         }
+        self.trim();
     }
 
     /// Number of pages every pin covers together.
     pub fn locked_pages(&self) -> u64 {
-        self.slots.iter().flatten().map(|pin| pin.pages()).sum()
+        self.used().iter().flatten().map(|pin| pin.pages()).sum()
     }
 
     /// Number of bytes every pin covers together.
     pub fn locked_bytes(&self) -> u64 {
-        self.slots.iter().flatten().map(|pin| pin.length).sum()
+        self.used().iter().flatten().map(|pin| pin.length).sum()
     }
 
     /// Drop every pin.
     pub fn clear(&mut self) {
         self.slots = [None; CAPACITY];
+        self.end = 0;
     }
 }
 
@@ -326,6 +347,28 @@ mod tests {
             owned: false,
             generation: 0,
         }
+    }
+
+    /// Scans stop at the last slot in use, so removals must not hide a pin
+    /// that sits after a freed one.
+    #[test]
+    fn a_pin_past_a_freed_slot_is_still_found() {
+        let mut table = PinTable::<4>::new();
+        let first = table.begin();
+        table
+            .insert(Pin {
+                generation: first,
+                ..page(0x1000, 0x10_0000)
+            })
+            .expect("pin fits");
+        table.insert(page(0x2000, 0x20_0000)).expect("pin fits");
+        table.discard(first);
+        assert_eq!(table.count(), 1);
+        assert!(table.holds_physical(0x20_0000, PAGE_SIZE));
+        table.claim(0x2000, 0x3000).expect("claim");
+        assert!(!table.holds_physical(0x20_0000, PAGE_SIZE));
+        table.insert(page(0x3000, 0x30_0000)).expect("pin fits");
+        assert!(table.covers(0x3000, PAGE_SIZE));
     }
 
     #[test]
