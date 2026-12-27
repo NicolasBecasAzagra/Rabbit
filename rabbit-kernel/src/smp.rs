@@ -534,6 +534,13 @@ pub extern "C" fn ap_main(index: u64) -> ! {
         cpu::halt_loop();
     }
     crate::kprintln!("SMP cpu {} CR0.WP set", index);
+    let (smep, umip) = cpu::protect_supervisor();
+    crate::kprintln!(
+        "SMP cpu {} SMEP={} UMIP={}",
+        index,
+        u8::from(smep),
+        u8::from(umip)
+    );
     crate::kprintln!("SMP cpu {} up APIC {}", index, lapic::id());
     sched::ap_start(index)
 }
