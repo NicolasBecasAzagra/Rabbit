@@ -23,6 +23,9 @@ pub const PROT_READ: u64 = 1 << 0;
 /// Protection bit that allows a write. It matches the Linux `PROT_WRITE`.
 pub const PROT_WRITE: u64 = 1 << 1;
 
+/// `PROT_EXEC`: the pages may be executed.
+pub const PROT_EXEC: u64 = 1 << 2;
+
 /// What backs a user mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappingKind {

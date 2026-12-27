@@ -320,13 +320,16 @@ fn stale_translation_test() -> bool {
     let (Some(first), Some(second)) = (frame_holding(FIRST), frame_holding(SECOND)) else {
         return false;
     };
-    if paging::map_page(BASE, first, true).is_none() || !start(reader) || !reached(1) {
+    if paging::map_page(BASE, first, PROT_READ | PROT_WRITE).is_none()
+        || !start(reader)
+        || !reached(1)
+    {
         crate::kprintln!("SMP TLB shootdown FAILED: setup");
         return false;
     }
     let guard = vm::lock();
     let _ = paging::unmap(BASE);
-    let repointed = paging::map_page(BASE, second, true).is_some();
+    let repointed = paging::map_page(BASE, second, PROT_READ | PROT_WRITE).is_some();
     tlb::shootdown(BASE, BASE + PAGE_SIZE);
     drop(guard);
     STEP.store(2, Ordering::Release);

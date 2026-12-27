@@ -243,6 +243,11 @@ pub(crate) fn install_user_stack(stack: u64) {
     syscall::install_user_stack(stack);
 }
 
+/// The processors have `EFER.NXE` set: pages can forbid execution.
+pub(crate) fn use_no_execute() {
+    paging::use_no_execute();
+}
+
 /// Enable the system call instructions on the calling processor.
 pub(crate) fn init_cpu() {
     syscall::init_cpu();

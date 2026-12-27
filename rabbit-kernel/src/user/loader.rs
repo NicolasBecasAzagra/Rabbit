@@ -23,6 +23,7 @@
 use core::ptr::copy_nonoverlapping;
 
 use rabbit_elf::{Elf, ElfError, ProgramHeader, USER_SPACE_END};
+use rabbit_mm::mapping::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use rabbit_mm::paging::PAGE_SIZE;
 use rabbit_mm::phys_to_virt;
 
@@ -137,6 +138,7 @@ pub fn load_at(bytes: &[u8], independent: u64) -> Result<Image, LoadError> {
     if loads == 0 {
         return Err(LoadError::NoLoadableSegment);
     }
+    protect_segments(&elf, base);
 
     let program_headers = if elf.is_position_independent() {
         // The table is mapped by the first segment. Reporting a copy would
@@ -170,6 +172,39 @@ pub fn load_at(bytes: &[u8], independent: u64) -> Result<Image, LoadError> {
     })
 }
 
+/// Give the pages of the loaded segments the protection the image asks for.
+///
+/// They are all writable while they are filled. A page that two segments share
+/// gets what either of them needs.
+fn protect_segments(elf: &Elf<'_>, base: u64) {
+    let segments = || {
+        elf.program_headers()
+            .filter(|header| header.is_load() && header.memsz != 0)
+    };
+    for header in segments() {
+        let mut page = (header.vaddr + base) & !(PAGE_SIZE - 1);
+        while page < header.vaddr + base + header.memsz {
+            let mut protection = 0;
+            for other in segments() {
+                let (start, end) = (other.vaddr + base, other.vaddr + base + other.memsz);
+                if start < page + PAGE_SIZE && page < end {
+                    // The flags of a segment are execute, write and read, in
+                    // that order from bit 0: the mirror of the `PROT_*` bits.
+                    protection |= PROT_READ;
+                    if other.flags & 2 != 0 {
+                        protection |= PROT_WRITE;
+                    }
+                    if other.flags & 1 != 0 {
+                        protection |= PROT_EXEC;
+                    }
+                }
+            }
+            paging::set_protection(page, protection);
+            page += PAGE_SIZE;
+        }
+    }
+}
+
 /// Map and fill the pages of one loadable segment at `base`.
 fn load_segment(bytes: &[u8], header: &ProgramHeader, base: u64) -> Result<(), LoadError> {
     let vaddr = header.vaddr + base;
@@ -191,7 +226,8 @@ fn load_segment(bytes: &[u8], header: &ProgramHeader, base: u64) -> Result<(), L
                 unsafe {
                     core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, PAGE_SIZE as usize);
                 }
-                paging::map_page(address, frame, true).ok_or(LoadError::OutOfMemory)?;
+                paging::map_page(address, frame, PROT_READ | PROT_WRITE)
+                    .ok_or(LoadError::OutOfMemory)?;
                 frame
             }
         };
@@ -253,6 +289,6 @@ fn copy_program_headers(bytes: &[u8], elf: &Elf<'_>) -> Result<u64, LoadError> {
         core::ptr::write_bytes(destination, 0, PAGE_SIZE as usize);
         copy_nonoverlapping(source.as_ptr(), destination, length);
     }
-    paging::map_page(PROGRAM_HEADER_PAGE, frame, true).ok_or(LoadError::OutOfMemory)?;
+    paging::map_page(PROGRAM_HEADER_PAGE, frame, PROT_READ).ok_or(LoadError::OutOfMemory)?;
     Ok(PROGRAM_HEADER_PAGE)
 }

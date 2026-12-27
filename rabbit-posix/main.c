@@ -56,6 +56,7 @@ int main(int argc, char **argv)
 	}
 	faults();
 	memory();
+	page_protections();
 	files();
 	processes();
 	shell();

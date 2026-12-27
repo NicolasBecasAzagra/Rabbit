@@ -2592,12 +2592,25 @@ pub(super) fn copy_in(address: u64, out: &mut [u8]) -> bool {
     if out.is_empty() {
         return true;
     }
-    if !user_span(address, out.len()) {
+    if !user_span(address, out.len()) || hides(address, out.len()) {
         return false;
     }
     // SAFETY: `out` is a kernel buffer of its length and the user end is inside
     // the user half; a fault on it is recovered by the fixup.
     unsafe { crate::fault::copy_user(out.as_mut_ptr(), address as *const u8, out.len()) }
+}
+
+/// `true` when a page of the range is one the program may not touch: ring 0
+/// could read it all the same, so it has to be asked.
+fn hides(address: u64, length: usize) -> bool {
+    let mut page = address & !(PAGE_SIZE - 1);
+    while page < address + length as u64 {
+        if paging::is_hidden(page) {
+            return true;
+        }
+        page += PAGE_SIZE;
+    }
+    false
 }
 
 /// Copy `bytes` into user memory. `false` when a page of the range is not there
@@ -2606,7 +2619,7 @@ pub(super) fn copy_out(address: u64, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
-    if !user_span(address, bytes.len()) {
+    if !user_span(address, bytes.len()) || hides(address, bytes.len()) {
         return false;
     }
     // SAFETY: as `copy_in`, the other way round.
@@ -2750,6 +2763,9 @@ fn user_range(address: u64, length: u64) -> Option<usize> {
     let mut page = address & !(PAGE_SIZE - 1);
     while page < end {
         paging::frame_at(page)?;
+        if paging::is_hidden(page) {
+            return None;
+        }
         page += PAGE_SIZE;
     }
     usize::try_from(length).ok()
