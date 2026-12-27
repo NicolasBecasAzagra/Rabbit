@@ -212,7 +212,7 @@ worst made a process return into the code of its child.
 
 The cost of a `fork` was measured on 2026-12-24
 ([data](../bench/results/fork-kvm-runners/README.md)): 9 to 47 times that of Linux,
-not profiled. Not built: `SA_RESTART`, so a call that a handler
+not profiled then. Two costs of it were removed on 2026-12-27: 0.9 to 8.5 times now. Not built: `SA_RESTART`, so a call that a handler
 interrupts fails with `EINTR`; process groups and job control; `CLD_*` codes in the
 `siginfo` of `SIGCHLD`.
 

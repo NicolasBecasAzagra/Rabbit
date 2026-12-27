@@ -94,7 +94,8 @@ to write the tokens of llama.cpp.
 ### 2. An agent you can trust
 
 Started early, with the owner's agreement, because it needs no server; step 1 is
-closed. This bent the rule below that work of a later step waits, and it is
+closed. Added on 2026-12-28: the protections of memory, of the programs and of
+the kernel ([report](../REPORT.md#what-protects-the-memory)). This bent the rule below that work of a later step waits, and it is
 written here so that it is not lost. Done: #66, #24, #21, #22, #23, #25, #15 and
 #19; #18 is done over standard input and output.
 
