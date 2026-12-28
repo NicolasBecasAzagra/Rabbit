@@ -1234,11 +1234,16 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
             handle.file.size,
             DISK_INODE + handle.file.start,
         ),
-        Kind::Ram(handle) => (
-            S_IFREG | 0o644,
-            ramfs::size(handle.slot) as u64,
-            STORE_INODE + handle.slot as u64,
-        ),
+        Kind::Ram(handle) => {
+            let mut block = stat_block(
+                S_IFREG | 0o644,
+                1,
+                ramfs::size(handle.slot) as u64,
+                STORE_INODE + handle.slot as u64,
+            );
+            put_times(&mut block, ramfs::times(handle.slot));
+            return Ok(block);
+        }
         Kind::Dir(handle) => (
             S_IFDIR | 0o755,
             0,
@@ -1332,15 +1337,14 @@ pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
     if let Ok(key) = ramfs::key(path) {
         if let Some(slot) = ramfs::find(&key) {
             let size = ramfs::size(slot) as u64;
-            return Ok(stat_block(
-                S_IFREG | 0o644,
-                1,
-                size,
-                STORE_INODE + slot as u64,
-            ));
+            let mut block = stat_block(S_IFREG | 0o644, 1, size, STORE_INODE + slot as u64);
+            put_times(&mut block, ramfs::times(slot));
+            return Ok(block);
         }
         if ramfs::is_directory(&key) {
-            return Ok(stat_block(S_IFDIR | 0o755, 2, 0, directory_inode(&key)));
+            let mut block = stat_block(S_IFDIR | 0o755, 2, 0, directory_inode(&key));
+            put_times(&mut block, ramfs::times_of(&key));
+            return Ok(block);
         }
     }
     if super::disk::is_mounted_path(path) {
@@ -1405,6 +1409,57 @@ fn stat_block(mode: u32, links: u64, size: u64, inode: u64) -> [u8; STAT_SIZE] {
     buffer[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
     buffer[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes()); // st_blocks
     buffer
+}
+
+/// Put the times of a file of the store in its `struct stat`. What has none
+/// keeps zeros.
+fn put_times(block: &mut [u8; STAT_SIZE], times: Option<ramfs::Times>) {
+    let Some(times) = times else {
+        return;
+    };
+    for (at, (seconds, nanoseconds)) in [
+        (72, times.accessed),
+        (88, times.modified),
+        (104, times.changed),
+    ] {
+        block[at..at + 8].copy_from_slice(&seconds.to_le_bytes());
+        block[at + 8..at + 16].copy_from_slice(&nanoseconds.to_le_bytes());
+    }
+}
+
+/// `utimensat` of a path: set the times of what the program made. The archive
+/// and the disk are read only.
+pub fn set_times(path: &[u8], accessed: Option<ramfs::Time>, modified: Option<ramfs::Time>) -> i64 {
+    let Ok(key) = ramfs::key(path) else {
+        return ENOENT;
+    };
+    if let Some(slot) = ramfs::slot_of(&key) {
+        ramfs::set_times(slot, accessed, modified);
+        return 0;
+    }
+    if stat_path(path, false).is_ok() {
+        EROFS
+    } else {
+        ENOENT
+    }
+}
+
+/// `futimens`: the same for an open file.
+pub fn set_descriptor_times(
+    descriptor: u64,
+    accessed: Option<ramfs::Time>,
+    modified: Option<ramfs::Time>,
+) -> i64 {
+    match lock().table.kind(descriptor) {
+        None => EBADF,
+        Some(Kind::Ram(handle)) => {
+            ramfs::set_times(handle.slot, accessed, modified);
+            0
+        }
+        Some(Kind::File(_) | Kind::Disk(_)) => EROFS,
+        // A directory of the archive, a pipe and the console keep no times.
+        Some(_) => EINVAL,
+    }
 }
 
 /// `true` when a read of `descriptor` can return data now.
