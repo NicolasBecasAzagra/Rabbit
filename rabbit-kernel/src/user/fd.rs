@@ -56,13 +56,32 @@ use super::procfs;
 use super::ramfs;
 
 /// Number of descriptors of a process.
-const MAX_DESCRIPTORS: usize = 64;
+pub const MAX_DESCRIPTORS: usize = 256;
 
-/// Number of open files of all the processes together.
-const MAX_FILES: usize = 128;
+/// Number of open files of all the processes together: a descriptor keeps the
+/// index of one, plus one, in a byte.
+const MAX_FILES: usize = 255;
 
 /// Number of pipes at once.
-const MAX_PIPES: usize = 16;
+const MAX_PIPES: usize = 64;
+
+/// One bit for each descriptor of a process.
+#[derive(Clone, Copy)]
+struct Bits([u64; MAX_DESCRIPTORS / 64]);
+
+impl Bits {
+    const NONE: Self = Self([0; MAX_DESCRIPTORS / 64]);
+
+    fn has(&self, descriptor: usize) -> bool {
+        self.0[descriptor / 64] & (1 << (descriptor % 64)) != 0
+    }
+
+    fn set(&mut self, descriptor: usize, on: bool) {
+        let word = &mut self.0[descriptor / 64];
+        *word &= !(1 << (descriptor % 64));
+        *word |= u64::from(on) << (descriptor % 64);
+    }
+}
 
 /// Capacity of one pipe buffer.
 const PIPE_CAPACITY: usize = 64 * 1024;
@@ -239,7 +258,7 @@ struct Table {
     /// zero for a free descriptor.
     descriptors: [[u8; MAX_DESCRIPTORS]; MAX_PROCESSES],
     /// For each process, a bit for each descriptor that `execve` closes.
-    close_on_exec: [u64; MAX_PROCESSES],
+    close_on_exec: [Bits; MAX_PROCESSES],
     pipes: [Option<Pipe>; MAX_PIPES],
 }
 
@@ -273,7 +292,7 @@ impl Table {
         Self {
             files,
             descriptors,
-            close_on_exec: [0; MAX_PROCESSES],
+            close_on_exec: [Bits::NONE; MAX_PROCESSES],
             pipes: [const { None }; MAX_PIPES],
         }
     }
@@ -312,8 +331,7 @@ impl Table {
     fn attach(&mut self, descriptor: usize, file: usize, close_on_exec: bool) {
         let slot = super::process::current_slot();
         self.descriptors[slot][descriptor] = file as u8 + 1;
-        self.close_on_exec[slot] &= !(1 << descriptor);
-        self.close_on_exec[slot] |= u64::from(close_on_exec) << descriptor;
+        self.close_on_exec[slot].set(descriptor, close_on_exec);
         if let Some(open) = &mut self.files[file] {
             open.references += 1;
         }
@@ -369,7 +387,7 @@ impl Table {
     /// Close a descriptor of the process in `slot`, if it is open.
     fn detach(&mut self, slot: usize, descriptor: usize) -> Option<Release> {
         let entry = core::mem::take(&mut self.descriptors[slot][descriptor]);
-        self.close_on_exec[slot] &= !(1 << descriptor);
+        self.close_on_exec[slot].set(descriptor, false);
         let file = usize::from(entry).checked_sub(1)?;
         Some(self.drop_reference(file))
     }
@@ -421,7 +439,7 @@ pub fn close_all(slot: usize, only_on_exec: bool) {
     for descriptor in 0..MAX_DESCRIPTORS {
         let release = {
             let guard = lock();
-            if only_on_exec && guard.table.close_on_exec[slot] & (1 << descriptor) == 0 {
+            if only_on_exec && !guard.table.close_on_exec[slot].has(descriptor) {
                 continue;
             }
             guard.table.detach(slot, descriptor)
@@ -1230,14 +1248,11 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
             };
             let slot = super::process::current_slot();
             // `file_index` took it, so the number is in the table.
-            let bit = 1u64 << descriptor;
             match command {
-                F_GETFD => i64::from(guard.table.close_on_exec[slot] & bit != 0),
+                F_GETFD => i64::from(guard.table.close_on_exec[slot].has(descriptor as usize)),
                 F_SETFD => {
-                    guard.table.close_on_exec[slot] &= !bit;
-                    if argument & FD_CLOEXEC != 0 {
-                        guard.table.close_on_exec[slot] |= bit;
-                    }
+                    guard.table.close_on_exec[slot]
+                        .set(descriptor as usize, argument & FD_CLOEXEC != 0);
                     0
                 }
                 F_SETFL => {
