@@ -64,6 +64,14 @@ const EFER_SYSCALL_ENABLE: u64 = 1 << 0;
 /// `RFLAGS.IF`: mask interrupts while a system call runs.
 const RFLAGS_INTERRUPT_FLAG: u64 = 1 << 9;
 
+/// The flags `syscall` clears on entry: trap, interrupt, direction, I/O
+/// privilege, nested task and alignment check. A program sets all of these but
+/// the interrupt and privilege ones as it likes, and the kernel must not run
+/// with them: the compiled copies assume the direction flag is clear, a trap
+/// flag raises a debug exception in ring 0 and a nested task flag makes `iretq`
+/// fault.
+const SYSCALL_CLEARS: u64 = 0x100 | RFLAGS_INTERRUPT_FLAG | 0x400 | 0x3000 | 0x4000 | 0x4_0000;
+
 /// `arch_prctl` operation: set the thread local storage base.
 const ARCH_SET_FS: u64 = 0x1002;
 /// `arch_prctl` operation: read the thread local storage base.
@@ -435,7 +443,7 @@ pub fn init_cpu() {
         cpu::write_msr(MSR_EFER, efer | EFER_SYSCALL_ENABLE);
         cpu::write_msr(MSR_STAR, STAR);
         cpu::write_msr(MSR_LSTAR, entry);
-        cpu::write_msr(MSR_SFMASK, RFLAGS_INTERRUPT_FLAG);
+        cpu::write_msr(MSR_SFMASK, SYSCALL_CLEARS);
     }
 }
 
@@ -445,7 +453,7 @@ pub fn msrs_programmed() -> bool {
     cpu::read_msr(MSR_EFER) & EFER_SYSCALL_ENABLE != 0
         && cpu::read_msr(MSR_STAR) == STAR
         && cpu::read_msr(MSR_LSTAR) == rabbit_syscall_entry as *const () as u64
-        && cpu::read_msr(MSR_SFMASK) == RFLAGS_INTERRUPT_FLAG
+        && cpu::read_msr(MSR_SFMASK) == SYSCALL_CLEARS
 }
 
 /// Address of the per-CPU block, for a new user thread's initial GS state.

@@ -11,6 +11,10 @@
 #include <sys/wait.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "posix.h"
@@ -97,6 +101,74 @@ static void placed_at_random(void)
 		say("protect %s moves=%d\n", places[place], differs[place]);
 }
 
+// A system call made with flags of the program's own in RFLAGS, which are put
+// back to zero after it. The kernel must not run with them: a set direction
+// flag turns its copies backwards, a trap flag stops it after one instruction
+// and a nested task flag makes its return from an interrupt a fault.
+static long flagged(unsigned long flags, long number, long first, long second)
+{
+	long result;
+
+	__asm__ volatile("subq $128, %%rsp\n\t"
+			 "pushfq\n\t"
+			 "orq %[flags], (%%rsp)\n\t"
+			 "popfq\n\t"
+			 "syscall\n\t"
+			 "pushfq\n\t"
+			 "andq $~0x44500, (%%rsp)\n\t"
+			 "popfq\n\t"
+			 "addq $128, %%rsp"
+			 : "=a"(result)
+			 : "a"(number), "D"(first), "S"(second), [flags] "r"(flags)
+			 : "rcx", "r11", "memory");
+	return result;
+}
+
+// Stop stepping: the trap is taken in the program, after the call.
+static void stop_stepping(int signal, siginfo_t *info, void *context)
+{
+	(void)signal;
+	(void)info;
+	((ucontext_t *)context)->uc_mcontext.gregs[REG_EFL] &= ~0x100L;
+}
+
+static void kernel_flags(void)
+{
+	static const struct {
+		const char *name;
+		unsigned long bits;
+	} flags[] = { { "direction", 0x400 }, { "trap", 0x100 }, { "nested task", 0x4000 },
+		      { "alignment", 0x40000 } };
+
+	for (unsigned which = 0; which < sizeof flags / sizeof flags[0]; which++) {
+		int status = 0;
+		pid_t child = fork();
+
+		if (child == 0) {
+			struct sigaction action;
+			struct stat plain, with;
+			struct timespec pause = { 0, 30000000 };
+			const char *path = "./././suite.sh";
+			int good;
+
+			memset(&action, 0, sizeof action);
+			action.sa_sigaction = stop_stepping;
+			action.sa_flags = SA_SIGINFO;
+			sigaction(SIGTRAP, &action, 0);
+			memset(&with, 0, sizeof with);
+			good = !stat(path, &plain);
+			good &= !flagged(flags[which].bits, SYS_stat, (long)path, (long)&with);
+			good &= plain.st_size == with.st_size && plain.st_ino == with.st_ino;
+			// One that waits, so the kernel is interrupted and switches.
+			good &= !flagged(flags[which].bits, SYS_nanosleep, (long)&pause, 0);
+			_exit(good ? 0 : 1);
+		}
+		(void)!waitpid(child, &status, 0);
+		say("protect %s flag in a call=%d\n", flags[which].name,
+		    WIFEXITED(status) && !WEXITSTATUS(status));
+	}
+}
+
 void page_protections(void)
 {
 	struct sigaction action;
@@ -136,4 +208,5 @@ void page_protections(void)
 	munmap(page, PAGE);
 	signal(SIGSEGV, SIG_DFL);
 	placed_at_random();
+	kernel_flags();
 }

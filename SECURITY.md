@@ -11,6 +11,10 @@ That does not make a report less useful. A memory safety bug in the kernel, a
 way out of the guest, or a way to make the agent run a tool it did not declare
 is exactly what this project wants to hear about.
 
+Until 2026-12-28 a program without any privilege could halt the machine: `syscall`
+did not clear its trap flag, which raised a debug exception in ring 0. It now
+clears the flags Linux clears, and the POSIX suite makes calls with them set.
+
 ## Supported versions
 
 Only the `main` branch. There are no releases that receive fixes on their own.
