@@ -341,10 +341,11 @@ pub enum SignalError {
     NotAllowed,
 }
 
-/// End the process `pid` with `signal`, which no handler can catch yet: its
-/// threads stop at their next system call or interrupt. A process may signal
-/// itself and its children, and nothing else; the first process cannot be
-/// ended by a signal.
+/// Send `signal` to the process `pid`. With a handler it waits for it; else it
+/// ends the process, whose threads stop at their next system call or interrupt.
+/// A process may signal itself, its children and, when no policy is installed,
+/// its parent: under a policy a program must not end the one that watches it.
+/// The first process cannot be ended by a signal.
 pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
     let me = current_pid();
     let index = pid.checked_sub(1).ok_or(SignalError::NoProcess)?;
@@ -353,7 +354,8 @@ pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
     if !is_first && slot.state.load(Ordering::Acquire) != RUNNING {
         return Err(SignalError::NoProcess);
     }
-    if pid != me && slot.parent.load(Ordering::Acquire) != me {
+    let parent = !super::policy::is_installed() && pid == current_ppid();
+    if pid != me && !parent && slot.parent.load(Ordering::Acquire) != me {
         return Err(SignalError::NotAllowed);
     }
     if signal == 0 {
