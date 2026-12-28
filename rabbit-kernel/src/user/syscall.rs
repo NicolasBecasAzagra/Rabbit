@@ -275,6 +275,8 @@ const SYS_LCHOWN: u64 = 94;
 const SYS_FCHOWNAT: u64 = 260;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_GETPGRP: u64 = 111;
+const SYS_SELECT: u64 = 23;
+const SYS_PSELECT6: u64 = 270;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_UNLINKAT: u64 = 263;
 const SYS_RENAMEAT: u64 = 264;
@@ -629,6 +631,15 @@ pub extern "C" fn rabbit_syscall_dispatch(
             owner_of(argument3, argument4),
         ),
         SYS_GETPGRP => 1,
+        // A `timeval` counts microseconds, a `timespec` nanoseconds.
+        SYS_SELECT => sys_select(
+            argument1,
+            [argument2, argument3, argument4],
+            argument5,
+            1000,
+        ),
+        // As for `ppoll`, the signal mask of the sixth argument is not applied.
+        SYS_PSELECT6 => sys_select(argument1, [argument2, argument3, argument4], argument5, 1),
         SYS_IOCTL => sys_ioctl(argument1),
         SYS_FCNTL if matches!(argument2, F_GETLK | F_SETLK | F_SETLKW) => {
             sys_record_lock(argument1, argument2, argument3)
@@ -1192,6 +1203,101 @@ fn poll_once(descriptors: u64, count: u64) -> i64 {
         }
     }
     ready
+}
+
+/// Words of the largest descriptor set looked at.
+const SET_WORDS: usize = fd::MAX_DESCRIPTORS / 64;
+
+/// `select` and `pselect6`: `sets` are the descriptors to read, to write and to
+/// watch for exceptions, of which there are none here. `timeout` holds seconds
+/// and then a fraction of `unit` nanoseconds each, and gets what was left.
+fn sys_select(count: u64, sets: [u64; 3], timeout: u64, unit: u64) -> i64 {
+    if (count as i32) < 0 {
+        return EINVAL;
+    }
+    // Linux looks no further than the descriptors a process has.
+    let count = (count as u32 as usize).min(fd::MAX_DESCRIPTORS);
+    let words = count.div_ceil(64);
+    let mut asked = [[0u64; SET_WORDS]; 3];
+    for (set, &address) in asked.iter_mut().zip(&sets) {
+        for (index, word) in set.iter_mut().enumerate().take(words) {
+            if address == 0 {
+                break;
+            }
+            let Some(value) = read_user::<u64>(address + 8 * index as u64) else {
+                return EFAULT;
+            };
+            // Bits past `count` are not asked about.
+            let past = (index + 1) * 64 - count.min((index + 1) * 64);
+            *word = value & (u64::MAX >> past);
+        }
+    }
+    let limit = if timeout == 0 {
+        None
+    } else {
+        let Some([seconds, fraction]) = read_user::<[i64; 2]>(timeout) else {
+            return EFAULT;
+        };
+        if seconds < 0 || fraction < 0 {
+            return EINVAL;
+        }
+        Some(
+            (seconds as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add((fraction as u64).saturating_mul(unit)),
+        )
+    };
+    let deadline = limit.map(|limit| crate::clock::uptime_nanoseconds().saturating_add(limit));
+    loop {
+        let mut found = [[0u64; SET_WORDS]; 3];
+        let mut ready = 0;
+        for descriptor in 0..count {
+            let (word, bit) = (descriptor / 64, 1u64 << (descriptor % 64));
+            if (asked[0][word] | asked[1][word] | asked[2][word]) & bit == 0 {
+                continue;
+            }
+            let number = descriptor as u64;
+            if !fd::is_open(number) {
+                return EBADF;
+            }
+            // The end of a pipe, or a pipe nobody reads, does not block either.
+            let broken = fd::hangup(number) != 0;
+            if asked[0][word] & bit != 0 && (broken || fd::readable(number)) {
+                found[0][word] |= bit;
+                ready += 1;
+            }
+            if asked[1][word] & bit != 0 && (broken || fd::writable(number)) {
+                found[1][word] |= bit;
+                ready += 1;
+            }
+        }
+        let now = crate::clock::uptime_nanoseconds();
+        if ready != 0 || deadline.is_some_and(|deadline| now >= deadline) {
+            for (set, &address) in found.iter().zip(&sets) {
+                for (index, word) in set.iter().enumerate().take(words) {
+                    if address != 0
+                        && !write_user_bytes(address + 8 * index as u64, &word.to_le_bytes())
+                    {
+                        return EFAULT;
+                    }
+                }
+            }
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_sub(now);
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&(left / 1_000_000_000).to_le_bytes());
+                bytes[8..].copy_from_slice(&(left % 1_000_000_000 / unit).to_le_bytes());
+                if !write_user_bytes(timeout, &bytes) {
+                    return EFAULT;
+                }
+            }
+            return ready;
+        }
+        if interrupted() {
+            return EINTR;
+        }
+        sleep_nanoseconds(1_000_000);
+    }
 }
 
 /// `socket`: create one internet socket.
