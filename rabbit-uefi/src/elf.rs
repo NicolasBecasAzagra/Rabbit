@@ -9,9 +9,9 @@
 
 /// Lowest physical address a segment may load at: the kernel starts at 1 MiB.
 pub const LOAD_MIN: u64 = 0x10_0000;
-/// End of the window a segment must stay in: the image fits in the 2 MiB the
-/// kernel maps with 4 KiB pages, so it ends before 3 MiB.
-pub const LOAD_MAX: u64 = 0x30_0000;
+/// End of the window a segment must stay in: the image fits in the 4 MiB the
+/// kernel maps with 4 KiB pages, as `linker.ld` checks, so it ends before 5 MiB.
+pub const LOAD_MAX: u64 = 0x50_0000;
 /// Size of a page, to which the end of the image is rounded.
 pub const PAGE_SIZE: u64 = 4096;
 /// Most `PT_LOAD` segments accepted; the kernel has two.
@@ -181,7 +181,7 @@ pub fn parse(image: &[u8]) -> Result<Image, &'static str> {
             .checked_add(mem_size)
             .ok_or("kernel segment wraps the address space")?;
         if paddr < LOAD_MIN || end > LOAD_MAX {
-            return Err("kernel segment is outside 0x100000..0x300000");
+            return Err("kernel segment is outside 0x100000..0x500000");
         }
         let overlaps = out.segments().iter().any(|accepted| {
             // Accepted segments were bounds checked, so this cannot overflow.
@@ -428,9 +428,16 @@ mod tests {
     }
 
     #[test]
+    fn the_window_is_the_one_the_linker_checks() {
+        let script = include_str!("../../linker.ld");
+        let limit = std::format!("KERNEL_PHYSICAL_BASE + {:#x},", LOAD_MAX - LOAD_MIN);
+        assert!(script.contains(&limit), "linker.ld does not check {limit}");
+    }
+
+    #[test]
     fn segments_outside_the_window_are_rejected() {
         let notes = xen_note(&(BASE as u32).to_le_bytes());
-        let outside = "kernel segment is outside 0x100000..0x300000";
+        let outside = "kernel segment is outside 0x100000..0x500000";
         for (paddr, mem_size) in [
             (BASE - 0x1000, 0x2000),
             (LOAD_MAX - 0x1000, 0x2000),

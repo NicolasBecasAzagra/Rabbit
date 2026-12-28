@@ -238,7 +238,7 @@ entry as the QEMU handover:
 
 Limits of this first stage:
 
-- `0x100000..0x300000` and the page at `0x8000` must be free in the firmware
+- `0x100000..0x500000` and the page at `0x8000` must be free in the firmware
   memory map; otherwise the loader reports the error on COM1 and halts.
 - The loader itself prints on COM1 (`0x3F8`) only; the kernel also writes on the screen
   of the firmware ([The screen](#the-screen)).
