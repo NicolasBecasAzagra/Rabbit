@@ -20,6 +20,7 @@
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "posix.h"
@@ -31,11 +32,12 @@
 // 231, 435), signal others (62, 200, 234), stop the machine (169) or replace the
 // policy the parent needs to go on (500).
 static const int calls[] = {
-	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 24, 25, 28,
-	32, 33, 35, 39, 41, 42, 43, 44, 45, 48, 49, 50, 51, 54, 59, 61, 63, 72, 79, 80, 82, 83,
-	84, 87, 89, 95, 96, 98, 99, 102, 104, 107, 108, 110, 111, 130, 131, 149, 150, 157, 158,
-	162, 186, 202, 204, 217, 218, 221, 228, 230, 257, 258, 262, 263, 264, 267, 269, 271,
-	273, 288, 292, 293, 302, 309, 316, 318, 324, 332, 334, 439, 501,
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
+	25, 28, 32, 33, 35, 39, 41, 42, 43, 44, 45, 48, 49, 50, 51, 54, 59, 61, 63, 72, 74,
+	75, 76, 77, 79, 80, 82, 83, 84, 87, 89, 90, 91, 92, 93, 94, 95, 96, 98, 99, 102, 104,
+	107, 108, 110, 111, 130, 131, 149, 150, 157, 158, 162, 186, 202, 204, 217, 218, 221,
+	228, 230, 257, 258, 260, 262, 263, 264, 267, 268, 269, 271, 273, 280, 288, 292, 293,
+	302, 309, 316, 318, 324, 332, 334, 439, 501,
 };
 
 static uint64_t state;
@@ -71,22 +73,47 @@ static uint64_t value(const unsigned char *scratch)
 	}
 }
 
-static long raw(long number, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
+// `flags` are set in RFLAGS for the call alone: the kernel must not run with them.
+static long raw(long number, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f,
+		uint64_t flags)
 {
 	register uint64_t r10 __asm__("r10") = d;
 	register uint64_t r8 __asm__("r8") = e;
 	register uint64_t r9 __asm__("r9") = f;
 	long result;
 
-	__asm__ volatile("syscall"
+	__asm__ volatile("subq $128, %%rsp\n\t"
+			 "pushfq\n\t"
+			 "orq %[flags], (%%rsp)\n\t"
+			 "popfq\n\t"
+			 "syscall\n\t"
+			 "pushfq\n\t"
+			 "andq $~0x44500, (%%rsp)\n\t"
+			 "popfq\n\t"
+			 "addq $128, %%rsp"
 			 : "=a"(result)
-			 : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+			 : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9),
+			   [flags] "r"(flags)
 			 : "rcx", "r11", "memory");
 	return result;
 }
 
+// The trap flag stops the program after the call: put it down and go on.
+static void stop_stepping(int signal, siginfo_t *info, void *context)
+{
+	(void)signal;
+	(void)info;
+	((ucontext_t *)context)->uc_mcontext.gregs[REG_EFL] &= ~0x100L;
+}
+
 static void child(unsigned char *scratch)
 {
+	struct sigaction trap;
+
+	memset(&trap, 0, sizeof trap);
+	trap.sa_sigaction = stop_stepping;
+	trap.sa_flags = SA_SIGINFO;
+	sigaction(SIGTRAP, &trap, 0);
 	// The console stays out of reach: what a child writes is noise.
 	close(0);
 	close(1);
@@ -100,10 +127,14 @@ static void child(unsigned char *scratch)
 		}
 		long number = calls[next() % (sizeof calls / sizeof calls[0])];
 
+		// One call in eight with the flags a program may set: trap,
+		// direction, nested task and alignment check.
+		uint64_t flags = next() % 8 ? 0 : next() & 0x44500;
+
 		raw(number, value(scratch), value(scratch), value(scratch), value(scratch),
-		    value(scratch), value(scratch));
+		    value(scratch), value(scratch), flags);
 	}
-	raw(231, 0, 0, 0, 0, 0, 0);
+	raw(231, 0, 0, 0, 0, 0, 0, 0);
 }
 
 static long long milliseconds(void)
