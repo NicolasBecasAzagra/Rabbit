@@ -209,6 +209,10 @@ struct DirHandle {
 enum Kind {
     /// A file of the writable store.
     Ram(RamHandle),
+    /// `/dev/zero`: reads give zeros and writes are discarded.
+    Zero,
+    /// `/dev/urandom` and `/dev/random`: reads give random bytes.
+    Random,
     /// A file of `/proc`, with where the next read starts.
     Proc(procfs::File, usize),
     /// A directory, listed by `getdents64`.
@@ -218,7 +222,7 @@ enum Kind {
     Console(u32),
     /// `/dev/null`: writes are discarded and reads report end of file. The
     /// stored mode is what `fstat` reports.
-    Null(u32),
+    Null,
     /// Read end of a pipe.
     PipeRead(usize),
     /// Write end of a pipe.
@@ -467,6 +471,17 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
         return ENOENT;
     };
 
+    // The devices are the kernel's: they are there whatever the archive holds.
+    if let Some(device) = device(&key) {
+        if flags & O_DIRECTORY != 0 {
+            return ENOTDIR;
+        }
+        if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+            return EEXIST;
+        }
+        return install_descriptor(device.0, flags);
+    }
+
     match procfs::lookup(&key) {
         procfs::Lookup::Elsewhere => {}
         procfs::Lookup::Directory if write => return EISDIR,
@@ -531,7 +546,7 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
                 } else if entry.is_character_device() {
                     match entry.normalized_name() {
                         Some("dev/console") => Kind::Console(entry.mode()),
-                        Some("dev/null") => Kind::Null(entry.mode()),
+                        Some("dev/null") => Kind::Null,
                         _ => return ENODEV,
                     }
                 } else {
@@ -706,7 +721,9 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
                 }
                 i64::try_from(bytes.len()).unwrap_or(i64::MAX)
             }
-            Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+            Kind::Null | Kind::Zero | Kind::Random => {
+                i64::try_from(bytes.len()).unwrap_or(i64::MAX)
+            }
             Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) | Kind::Proc(..) => {
                 EBADF
             }
@@ -804,7 +821,15 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
         };
         let kind = file.kind;
         return match kind {
-            Kind::Console(_) | Kind::Null(_) => 0,
+            Kind::Console(_) | Kind::Null => 0,
+            Kind::Zero => {
+                buffer.fill(0);
+                i64::try_from(buffer.len()).unwrap_or(i64::MAX)
+            }
+            Kind::Random => {
+                random(buffer);
+                i64::try_from(buffer.len()).unwrap_or(i64::MAX)
+            }
             Kind::PipeWrite(_) => EBADF,
             Kind::Dir(_) => EISDIR,
             Kind::Ram(mut handle) => {
@@ -968,7 +993,7 @@ pub fn write_at(descriptor: u64, bytes: &[u8], offset: u64) -> i64 {
                 Err(error) => error,
             }
         }
-        Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+        Kind::Null | Kind::Zero | Kind::Random => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
         Kind::Console(_) | Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::Socket(_) => ESPIPE,
         _ => EBADF,
     }
@@ -1290,7 +1315,9 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
                         Kind::PipeWrite(_) => O_WRONLY,
                         Kind::Socket(_) => 2,
                         Kind::Console(_)
-                        | Kind::Null(_)
+                        | Kind::Null
+                        | Kind::Zero
+                        | Kind::Random
                         | Kind::File(_)
                         | Kind::Disk(_)
                         | Kind::Dir(_)
@@ -1313,7 +1340,10 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         return Err(EBADF);
     };
     let (mode, size, inode) = match kind {
-        Kind::Console(mode) | Kind::Null(mode) => (mode, 0, 1),
+        Kind::Null => return Ok(device_block(1 << 8 | 3)),
+        Kind::Zero => return Ok(device_block(1 << 8 | 5)),
+        Kind::Random => return Ok(device_block(1 << 8 | 9)),
+        Kind::Console(mode) => (mode, 0, 1),
         Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => (S_IFIFO | 0o600, 0, 2 + pipe as u64),
         Kind::Proc(..) => (S_IFREG | 0o444, 0, PROC_INODE),
         Kind::File(file) => (
@@ -1427,6 +1457,9 @@ pub fn rename(from: &[u8], to: &[u8]) -> i64 {
 /// entry reports `ENOENT`, exactly like `openat`.
 pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
     if let Ok(key) = ramfs::key(path) {
+        if let Some((_, number)) = device(&key) {
+            return Ok(device_block(number));
+        }
         match procfs::lookup(&key) {
             procfs::Lookup::Elsewhere => {}
             procfs::Lookup::Directory => {
@@ -1535,6 +1568,35 @@ fn stat_block(mode: u32, links: u64, size: u64, inode: u64) -> [u8; STAT_SIZE] {
     buffer[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
     buffer[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes()); // st_blocks
     buffer
+}
+
+/// The device a key names, with its number as Linux gives it.
+fn device(key: &[u8]) -> Option<(Kind, u64)> {
+    let (kind, minor) = match key {
+        b"dev/null" => (Kind::Null, 3),
+        b"dev/zero" => (Kind::Zero, 5),
+        b"dev/random" => (Kind::Random, 8),
+        b"dev/urandom" => (Kind::Random, 9),
+        // Major 5, the terminals.
+        b"dev/console" => return Some((Kind::Console(S_IFCHR | 0o600), 5 << 8 | 1)),
+        _ => return None,
+    };
+    // Major 1, the memory devices.
+    Some((kind, 1 << 8 | minor))
+}
+
+/// The `struct stat` of one of those devices.
+fn device_block(number: u64) -> [u8; STAT_SIZE] {
+    let mut block = stat_block(S_IFCHR | 0o666, 1, 0, number);
+    block[40..48].copy_from_slice(&number.to_le_bytes()); // st_rdev
+    block
+}
+
+/// Fill `bytes` with what a read of `/dev/urandom` gives.
+fn random(bytes: &mut [u8]) {
+    for chunk in bytes.chunks_mut(256) {
+        crate::random::fill(chunk);
+    }
 }
 
 /// Put what the store keeps about `slot` in its `struct stat`, whose mode holds
@@ -1670,11 +1732,13 @@ pub fn readable(descriptor: u64) -> bool {
     match kind {
         Some(
             Kind::Console(_)
-            | Kind::Null(_)
+            | Kind::Null
             | Kind::File(_)
             | Kind::Disk(_)
             | Kind::Ram(_)
             | Kind::Proc(..)
+            | Kind::Zero
+            | Kind::Random
             | Kind::Dir(_),
         ) => true,
         Some(Kind::PipeRead(index)) => {
@@ -1697,7 +1761,7 @@ pub fn writable(descriptor: u64) -> bool {
         guard.table.kind(descriptor)
     };
     match kind {
-        Some(Kind::Console(_) | Kind::Null(_)) => true,
+        Some(Kind::Console(_) | Kind::Null | Kind::Zero | Kind::Random) => true,
         Some(Kind::PipeWrite(index)) => {
             let guard = lock();
             guard.table.pipes[index]
