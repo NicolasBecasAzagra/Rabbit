@@ -29,6 +29,18 @@ pub const MAX_TOTAL_BYTES: usize = 8 << 20;
 /// Longest normalized path.
 pub const MAX_NAME: usize = 255;
 
+/// Seconds since 1970 and nanoseconds.
+pub type Time = (u64, u64);
+
+/// When a file was read, written and last changed. Reading does not move the
+/// first one, as on a file system mounted `noatime`.
+#[derive(Clone, Copy)]
+pub struct Times {
+    pub accessed: Time,
+    pub modified: Time,
+    pub changed: Time,
+}
+
 /// One file.
 struct RamFile {
     /// Normalized path, without a leading slash.
@@ -41,6 +53,15 @@ struct RamFile {
     open: u32,
     /// Removed: no name finds it, and it goes when the last open file does.
     removed: bool,
+    times: Times,
+}
+
+impl RamFile {
+    /// The contents are about to differ.
+    fn wrote(&mut self) {
+        self.times.modified = crate::clock::wall_now();
+        self.times.changed = self.times.modified;
+    }
 }
 
 /// The files, by slot. A removed file leaves `None`, so the slot of the others
@@ -123,6 +144,7 @@ fn add(key: &[u8], directory: bool) -> Result<usize, i64> {
     if key.is_empty() {
         return Err(EINVAL);
     }
+    let now = crate::clock::wall_now();
     with_store(|store| {
         let file = RamFile {
             name: key.to_vec(),
@@ -130,6 +152,11 @@ fn add(key: &[u8], directory: bool) -> Result<usize, i64> {
             directory,
             open: 0,
             removed: false,
+            times: Times {
+                accessed: now,
+                modified: now,
+                changed: now,
+            },
         };
         if let Some(slot) = store.files.iter().position(Option::is_none) {
             store.files[slot] = Some(file);
@@ -148,6 +175,7 @@ pub fn truncate(slot: usize) {
     with_store(|store| {
         if let Some(Some(file)) = store.files.get_mut(slot) {
             file.data = Vec::new();
+            file.wrote();
         }
     });
 }
@@ -159,6 +187,7 @@ pub fn resize(slot: usize, length: usize) -> Result<(), i64> {
         Some(Some(file)) if length <= file.data.len() => {
             file.data.truncate(length);
             file.data.shrink_to_fit();
+            file.wrote();
             true
         }
         _ => false,
@@ -175,6 +204,48 @@ pub fn size(slot: usize) -> usize {
         Some(Some(file)) => file.data.len(),
         _ => 0,
     })
+}
+
+/// The times of the file in `slot`.
+pub fn times(slot: usize) -> Option<Times> {
+    with_store(|store| match store.files.get(slot) {
+        Some(Some(file)) => Some(file.times),
+        _ => None,
+    })
+}
+
+/// The times of the file or made directory named `key`.
+pub fn times_of(key: &[u8]) -> Option<Times> {
+    with_store(|store| {
+        store
+            .files
+            .iter()
+            .flatten()
+            .find(|file| !file.removed && file.name == key)
+            .map(|file| file.times)
+    })
+}
+
+/// The slot of the file or made directory named `key`.
+pub fn slot_of(key: &[u8]) -> Option<usize> {
+    with_store(|store| {
+        store.files.iter().position(|file| {
+            file.as_ref()
+                .is_some_and(|file| !file.removed && file.name == key)
+        })
+    })
+}
+
+/// Set the access and modification times of `slot`; `None` keeps the one there.
+pub fn set_times(slot: usize, accessed: Option<Time>, modified: Option<Time>) {
+    let now = crate::clock::wall_now();
+    with_store(|store| {
+        if let Some(Some(file)) = store.files.get_mut(slot) {
+            file.times.accessed = accessed.unwrap_or(file.times.accessed);
+            file.times.modified = modified.unwrap_or(file.times.modified);
+            file.times.changed = now;
+        }
+    });
 }
 
 /// Copy up to `out.len()` bytes of the file in `slot` from `offset`, and say how
@@ -218,6 +289,7 @@ pub fn write_at(slot: usize, offset: usize, bytes: &[u8]) -> Result<usize, i64> 
             file.data.resize(end, 0);
         }
         file.data[offset..end].copy_from_slice(bytes);
+        file.wrote();
         Ok(bytes.len())
     })
 }

@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <sys/syscall.h>
@@ -236,6 +237,64 @@ static void changes(void)
 	unlink("posix.tmp");
 }
 
+static struct stat about(const char *path)
+{
+	struct stat found;
+
+	memset(&found, 0, sizeof found);
+	(void)!stat(path, &found);
+	return found;
+}
+
+static int recent(time_t when)
+{
+	time_t now = time(0);
+
+	return when > now - 5 && when < now + 5;
+}
+
+// When a file was written, which is what a build compares.
+static void times_of_files(void)
+{
+	static const struct timespec old[2] = { { 1000000000, 111 }, { 1200000000, 222 } };
+	struct timespec some[2] = { { 0, UTIME_OMIT }, { 1300000000, 333 } };
+	int file = open("posix.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);
+	struct stat found = about("posix.tmp");
+
+	say("files new file written recently=%d accessed recently=%d\n", recent(found.st_mtime),
+	    recent(found.st_atime));
+	say("files utimensat=%d\n", failed(utimensat(AT_FDCWD, "posix.tmp", old, 0)));
+	found = about("posix.tmp");
+	say("files times read back %ld.%ld %ld.%ld changed recently=%d\n", (long)found.st_atim.tv_sec,
+	    found.st_atim.tv_nsec, (long)found.st_mtim.tv_sec, found.st_mtim.tv_nsec,
+	    recent(found.st_ctime));
+	say("files utimensat omit=%d\n", failed(utimensat(AT_FDCWD, "posix.tmp", some, 0)));
+	found = about("posix.tmp");
+	say("files omitted kept=%ld set=%ld\n", (long)found.st_atime, (long)found.st_mtime);
+
+	(void)!write(file, "x", 1);
+	say("files write moves the time=%d\n", recent(about("posix.tmp").st_mtime));
+	say("files futimens=%d\n", failed(futimens(file, old)));
+	(void)!fstat(file, &found);
+	say("files fstat time=%ld\n", (long)found.st_mtime);
+	(void)!ftruncate(file, 0);
+	say("files ftruncate moves the time=%d\n", recent(about("posix.tmp").st_mtime));
+	(void)!futimens(file, old);
+	say("files utimensat now=%d\n", failed(utimensat(AT_FDCWD, "posix.tmp", 0, 0)));
+	say("files now is recent=%d\n", recent(about("posix.tmp").st_mtime));
+
+	some[1].tv_nsec = 1000000000;
+	say("files utimensat bad nanoseconds=%d\n", failed(utimensat(AT_FDCWD, "posix.tmp", some, 0)));
+	say("files utimensat missing=%d\n", failed(utimensat(AT_FDCWD, "posix.none", old, 0)));
+	close(file);
+	unlink("posix.tmp");
+
+	(void)!mkdir("posix.dir", 0700);
+	say("files directory utimensat=%d\n", failed(utimensat(AT_FDCWD, "posix.dir", old, 0)));
+	say("files directory time=%ld\n", (long)about("posix.dir").st_mtime);
+	rmdir("posix.dir");
+}
+
 void files(void)
 {
 	seconds();
@@ -244,4 +303,5 @@ void files(void)
 	flags();
 	waiting();
 	changes();
+	times_of_files();
 }

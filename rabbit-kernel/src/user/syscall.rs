@@ -178,6 +178,7 @@ const SYS_GETCWD: u64 = 79;
 const SYS_READLINK: u64 = 89;
 /// `sync` system call number.
 const SYS_SYNC: u64 = 162;
+const SYS_UTIMENSAT: u64 = 280;
 /// `reboot` system call number.
 const SYS_REBOOT: u64 = 169;
 /// `readlinkat` system call number.
@@ -543,6 +544,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
             Err(_) => EINVAL,
         },
         SYS_FSYNC | SYS_FDATASYNC => fd::sync(argument1),
+        SYS_UTIMENSAT => sys_utimensat(argument1, argument2, argument3, argument4),
         SYS_READV => sys_readv(argument1, argument2, argument3),
         SYS_WRITEV => sys_writev(argument1, argument2, argument3),
         SYS_OPEN => sys_open(argument1, argument2),
@@ -1774,6 +1776,42 @@ fn sys_rename(from_dirfd: u64, from: u64, to_dirfd: u64, to: u64) -> i64 {
     sys_change_path(from_dirfd, from, |from| {
         sys_change_path(to_dirfd, to, |to| fd::rename(from, to))
     })
+}
+
+/// `tv_nsec` of a time that is "now", and of one that stays as it is.
+const UTIME_NOW: i64 = (1 << 30) - 1;
+const UTIME_OMIT: i64 = (1 << 30) - 2;
+
+/// `utimensat`: set when a file was read and written. Without a path it is the
+/// open file `dirfd`, which is how `futimens` calls it.
+fn sys_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
+    if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+        return EINVAL;
+    }
+    let now = crate::clock::wall_now();
+    let mut chosen = [Some(now), Some(now)];
+    if times != 0 {
+        let Some(given) = read_user::<[[i64; 2]; 2]>(times) else {
+            return EFAULT;
+        };
+        for (time, [seconds, nanoseconds]) in chosen.iter_mut().zip(given) {
+            *time = match nanoseconds {
+                UTIME_NOW => Some(now),
+                UTIME_OMIT => None,
+                0..=999_999_999 => Some((seconds as u64, nanoseconds as u64)),
+                _ => return EINVAL,
+            };
+        }
+    }
+    let [accessed, modified] = chosen;
+    // Nothing to set, and Linux does not look the file up then.
+    if accessed.is_none() && modified.is_none() {
+        return 0;
+    }
+    if path == 0 {
+        return fd::set_descriptor_times(dirfd, accessed, modified);
+    }
+    sys_change_path(dirfd, path, |path| fd::set_times(path, accessed, modified))
 }
 
 /// `access`: whether the path is there and may be read.
