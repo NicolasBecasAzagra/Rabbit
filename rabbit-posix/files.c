@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
@@ -707,6 +708,20 @@ static void many_files(void)
 	say("files made at once=%d read back=%d\n", made, right);
 }
 
+// A server holds a socket for each client.
+static void many_sockets(void)
+{
+	int held[30][2], made = 0;
+
+	for (int i = 0; i < 30; i++) {
+		held[i][0] = socket(AF_INET, SOCK_STREAM, 0);
+		made += held[i][0] >= 0;
+	}
+	for (int i = 0; i < 30; i++)
+		close(held[i][0]);
+	say("files sockets at once=%d\n", made);
+}
+
 void files(void)
 {
 	seconds();
@@ -722,4 +737,5 @@ void files(void)
 	links();
 	many_open();
 	many_files();
+	many_sockets();
 }
