@@ -120,11 +120,11 @@ Rabbit refuses the `connect`, the `sendto` and the `newfstatat` of those cases
 with the policy of its kernel, and no path of the 1554 of the enumerated family
 outside the read root is allowed on either side. Read it with its limits:
 
-- **22 of the 47 raw calls of the compromised binary are system calls that
-  Rabbit does not implement.** They count as missing, not as protection: only
-  13 are refusals by the policy. These are the figures of the comparison of
-  2026-12-19 ([data](bench/results/policy/README.md)); Rabbit has gained calls
-  since, and the comparison was not run again.
+- **Some of the 47 raw calls of the compromised binary are system calls that
+  Rabbit does not implement.** They count as missing, not as protection. On
+  2026-12-19 they were 22, and 13 were refusals by the policy; on 2026-12-28 they
+  are 8, and 28 are refusals
+  ([data](bench/results/policy/ci-runner-2026-12-28/README.md)).
 - The UDP port rows depend on the kernel version. The rows about the destination
   address do not, because Landlock names ports and no addresses.
 - It is not the first work on policies for the tools of agents, and it runs on
