@@ -40,8 +40,11 @@
     .set DIRECT_MAP_DIRECTORIES, 32
     .set DIRECT_MAP_MAX, DIRECT_MAP_DIRECTORIES * 0x40000000
 
-    /* Pages of final page tables: PML4 + kernel PDPT/PD/PT + direct PDPT + PDs. */
-    .set TABLE_PAGES, 5 + DIRECT_MAP_DIRECTORIES
+    /* Page tables of 4 KiB pages that map the image: 2 MiB each. */
+    .set KERNEL_PAGE_TABLES, 2
+
+    /* Pages of final page tables: PML4 + kernel PDPT/PD/PTs + direct PDPT + PDs. */
+    .set TABLE_PAGES, 4 + KERNEL_PAGE_TABLES + DIRECT_MAP_DIRECTORIES
 
     .section .text.entry, "ax", @progbits
     .code32
@@ -252,7 +255,11 @@ switch_to_higher_half:
     leaq mm_pdpt_kernel(%rip), %rdx
     movq %rax, (%rdx,%rcx,8)
 
-    /* PD[kernel] -> 4 KiB page table for the first 2 MiB of the image. */
+    /*
+     * PD[kernel...] -> the page tables of the image. The image starts at 1 MiB,
+     * which is not 2 MiB aligned, so it cannot be mapped with 2 MiB pages and
+     * is mapped whole with 4 KiB ones. linker.ld checks that it fits.
+     */
     movabsq $KERNEL_VIRTUAL_BASE, %rax
     movq %rax, %rcx
     shrq $21, %rcx
@@ -260,13 +267,15 @@ switch_to_higher_half:
     leaq mm_pt_kernel(%rip), %rax
     orq $0x3, %rax
     leaq mm_pd_kernel(%rip), %rdx
+    movl $KERNEL_PAGE_TABLES, %r8d
+5:
     movq %rax, (%rdx,%rcx,8)
+    addq $4096, %rax
+    incl %ecx
+    decl %r8d
+    jnz 5b
 
-    /*
-     * The image starts at 1 MiB, which is not 2 MiB aligned, so the first
-     * 2 MiB of the kernel half is mapped with 4 KiB pages: the page table
-     * covers physical 0x100000 to 0x300000.
-     */
+    /* The tables follow each other, so one loop fills them all. */
     leaq mm_pt_kernel(%rip), %rdi
     movl $KERNEL_PHYSICAL_BASE, %r8d
     xorl %ecx, %ecx
@@ -276,30 +285,8 @@ switch_to_higher_half:
     movq %rax, (%rdi,%rcx,8)
     addq $4096, %r8
     incl %ecx
-    cmpl $512, %ecx
+    cmpl $(512 * KERNEL_PAGE_TABLES), %ecx
     jb 6b
-
-    /*
-     * The rest of the image uses 2 MiB pages, which require a 2 MiB aligned
-     * physical address: r8 is at 0x300000 after the loop above. The loop
-     * covers the image rounded up to a 2 MiB boundary.
-     */
-    leaq mm_pd_kernel(%rip), %rdi
-    movl $1, %ecx
-    movabsq $__kernel_physical_end__, %rdx
-    addq $0x1fffff, %rdx
-    andq $-0x200000, %rdx
-8:
-    cmpq %rdx, %r8
-    jae 9f
-    movq %r8, %rax
-    orq $0x83, %rax
-    movq %rax, (%rdi,%rcx,8)
-    addq $0x200000, %r8
-    incl %ecx
-    cmpl $512, %ecx
-    jb 8b
-9:
 
     /* Keep the unclamped highest RAM end for the Rust refusal check, then
      * limit the mapping to the page directories this file reserves. */
@@ -439,7 +426,7 @@ mm_pdpt_kernel:
 mm_pd_kernel:
     .skip 4096
 mm_pt_kernel:
-    .skip 4096
+    .skip 4096 * KERNEL_PAGE_TABLES
     .global mm_pdpt_direct
 mm_pdpt_direct:
     .skip 4096

@@ -391,7 +391,7 @@ run-infer: infer-initramfs build
 	if [ $$status -eq 33 ]; then \
 		echo "boot OK (QEMU exit status 33)"; \
 	else \
-		echo "unexpected QEMU exit status $$status"; exit $$status; \
+		echo "unexpected QEMU exit status $$status"; exit 1; \
 	fi
 
 # The runtime with a Qwen3 model root in the Q8 format, which `make quantize`
@@ -746,7 +746,7 @@ run-uefi: uefi
 	if [ $$status -eq 33 ]; then \
 		echo "boot OK through UEFI (QEMU exit status 33)"; \
 	else \
-		echo "unexpected QEMU exit status $$status"; exit $$status; \
+		echo "unexpected QEMU exit status $$status"; exit 1; \
 	fi
 
 # The console on the screen (issue 26): a UEFI boot whose picture is read back.
@@ -920,7 +920,7 @@ run-smp: build
 	if [ $$status -eq 33 ]; then \
 		echo "boot OK with $(SMP) processors (QEMU exit status 33)"; \
 	else \
-		echo "unexpected QEMU exit status $$status"; exit $$status; \
+		echo "unexpected QEMU exit status $$status"; exit 1; \
 	fi
 
 # The user program from an initramfs on several processors, each one emulated on
@@ -967,7 +967,7 @@ run: build
 	if [ $$status -eq 33 ]; then \
 		echo "boot OK (QEMU exit status 33)"; \
 	else \
-		echo "unexpected QEMU exit status $$status"; exit $$status; \
+		echo "unexpected QEMU exit status $$status"; exit 1; \
 	fi
 
 # Boot with the IOMMU of AMD that QEMU emulates (issue 34, step M1/M2 groundwork): the kernel has to find
