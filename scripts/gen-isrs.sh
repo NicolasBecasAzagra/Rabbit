@@ -71,6 +71,11 @@ HEADER
     .type isr_common, @function
 isr_common:
     cld
+    /* The gate keeps the program's alignment check flag, which lifts SMAP. */
+    cmpb $0, rabbit_smap(%rip)
+    je 1f
+    clac
+1:
 
     /* Save the interrupted context in the InterruptFrame layout. */
     pushq %rax

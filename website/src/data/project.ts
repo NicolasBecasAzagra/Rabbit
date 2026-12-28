@@ -313,7 +313,7 @@ export const milestones: Milestone[] = [
     id: 'M28',
     name: 'Memory protections',
     delivers:
-      'Data cannot be executed, code cannot be written, PROT_NONE holds, no page of the kernel is both writable and executable, SMEP and UMIP where the processor has them, and the addresses of each program move. QEMU only; not audited.',
+      'Data cannot be executed, code cannot be written, PROT_NONE holds, no page of the kernel is both writable and executable, SMEP, SMAP and UMIP where the processor has them, and the addresses of each program move. QEMU only; not audited.',
     state: 'done',
     exit: 'A program that tries each of those is stopped, as on Linux, and the kernel counts no writable and executable page.',
     verification: 'make run-posix in CI, then diff with Linux; the boot log line of the kernel pages, checked in CI.',

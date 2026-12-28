@@ -1162,13 +1162,15 @@ executed, code written and a `PROT_NONE` page read:
 | a program, or the kernel for it, reads a `PROT_NONE` page | `SIGSEGV`, `EFAULT` |
 | the kernel has a page it can both write and execute | none; counted at every boot and checked in CI (769 leaves before) |
 | the kernel executes a user page | refused (SMEP) |
+| the kernel reads or writes a user page outside its copies | the machine stops with a report (SMAP, since 2026-12-28) |
 | a program reads where the descriptor tables are | refused where the processor has UMIP |
 | addresses of a program | code (position independent), interpreter, stack, mappings and break move for each program |
 
 The first four lines and the last are compared with Linux by the POSIX suite. It
 also showed that the random generator was seeded after the first program was
 loaded, so the stack canary of that program came from bytes without a hardware
-seed. **Not there:** SMAP, separate page tables for the kernel (KPTI, left out on
+seed. SMAP was checked by removing one of the places that lift it: the boot
+stopped with that report. **Not there:** separate page tables for the kernel (KPTI, left out on
 purpose), an address of the kernel that moves, and the direct map still reaches
 the frames of the kernel code with write access. None of this was audited or
 attacked by anyone else.
