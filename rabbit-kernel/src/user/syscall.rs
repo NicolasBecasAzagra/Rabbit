@@ -736,14 +736,35 @@ pub extern "C" fn rabbit_syscall_dispatch(
         }
     };
     stop_if_exiting();
-    deliver_signal(result)
+    let restart = (result == EINTR && restarts(number, argument4)).then_some(number);
+    deliver_signal(result, restart)
+}
+
+/// The calls that Linux runs again after a handler that asked with
+/// `SA_RESTART`. Those that wait for a time, `poll` and the sleeps, are not
+/// among them.
+fn restarts(number: u64, argument4: u64) -> bool {
+    matches!(
+        number,
+        SYS_READ
+            | SYS_WRITE
+            | SYS_READV
+            | SYS_WRITEV
+            | SYS_WAIT4
+            | SYS_ACCEPT
+            | SYS_ACCEPT4
+            | SYS_CONNECT
+            | SYS_RECVFROM
+            | SYS_SENDTO
+            | SYS_IOCTL
+    ) || (number == SYS_FUTEX && argument4 == 0)
 }
 
 /// Run the handler of a pending signal before the thread goes back to ring 3.
 ///
 /// The registers are the ones the stub saved; the handler gets its own, and the
 /// result of the call is kept in the frame the handler returns through.
-fn deliver_signal(result: i64) -> i64 {
+fn deliver_signal(result: i64, restart: Option<u64>) -> i64 {
     if !super::signal::deliverable() {
         return result;
     }
@@ -774,7 +795,7 @@ fn deliver_signal(result: i64) -> i64 {
         rflags: read(13),
         rsp: user_stack(),
     };
-    if !super::signal::deliver(&mut regs) {
+    if !super::signal::deliver(&mut regs, restart) {
         return result;
     }
     // SAFETY: as above.
