@@ -588,17 +588,12 @@ fn allocate_address(length: u64, file_offset: Option<u64>) -> Result<u64, i64> {
     // Where this program's mappings begin: its own for each, at random.
     let mut from = space::current().next_mapping.load(Ordering::Acquire);
     loop {
-        let skip = file_offset.map_or(0, |offset| {
-            offset.wrapping_sub(from) & (LARGE_PAGE_SIZE - 1)
+        let base = mappings::first_fit(from, length, |at| {
+            at + file_offset.map_or(0, |offset| offset.wrapping_sub(at) & (LARGE_PAGE_SIZE - 1))
         });
-        let base = from.checked_add(skip).ok_or(ENOMEM)?;
         let end = base.checked_add(length).ok_or(ENOMEM)?;
         if end > MMAP_LIMIT {
             return Err(ENOMEM);
-        }
-        if let Some(after) = mappings::end_of_overlap(base, length) {
-            from = page_up(after);
-            continue;
         }
         // The registers of a device have no record, only their pages.
         match first_present(base, end) {

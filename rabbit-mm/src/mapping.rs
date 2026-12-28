@@ -214,15 +214,37 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
             .any(|mapping| mapping.length != 0 && mapping.base < end && base < mapping.end())
     }
 
-    /// The end of one record that overlaps `[base, base + length)`, or `None`
-    /// when the range is free: where to look next for room.
-    pub fn end_of_overlap(&self, base: u64, length: u64) -> Option<u64> {
-        let end = base.saturating_add(length);
-        self.slots
-            .iter()
-            .flatten()
-            .find(|mapping| mapping.length != 0 && mapping.base < end && base < mapping.end())
-            .map(Mapping::end)
+    /// The lowest address at or above `from` where `length` bytes overlap no
+    /// record. `align` moves a candidate up to where the caller can use it.
+    ///
+    /// One sweep over the records in order of address: the cost grows with the
+    /// number of records and not with its square. `scratch` holds them sorted.
+    pub fn first_fit(
+        &self,
+        from: u64,
+        length: u64,
+        scratch: &mut [(u64, u64); CAPACITY],
+        align: impl Fn(u64) -> u64,
+    ) -> u64 {
+        let mut count = 0;
+        for mapping in self.slots.iter().flatten() {
+            if mapping.length != 0 && mapping.end() > from {
+                scratch[count] = (mapping.base, mapping.end());
+                count += 1;
+            }
+        }
+        let records = &mut scratch[..count];
+        records.sort_unstable();
+        let mut candidate = align(from);
+        for &(base, end) in records.iter() {
+            if base >= candidate.saturating_add(length) {
+                break;
+            }
+            if end > candidate {
+                candidate = align(end);
+            }
+        }
+        candidate
     }
 
     /// Add a record.

@@ -725,12 +725,27 @@ fn a_device_page_is_uncached_writable_and_marked() {
 }
 
 #[test]
-fn an_overlap_names_where_to_look_next() {
+fn the_first_fit_is_the_lowest_room() {
     let mut table = crate::mapping::MappingTable::<4>::new();
-    let mapping = crate::mapping::Mapping::anonymous(0x10_0000, 0x3000, 3);
-    table.insert(mapping).expect("room");
-    assert_eq!(table.end_of_overlap(0xf_f000, 0x1000), None);
-    assert_eq!(table.end_of_overlap(0xf_f000, 0x2000), Some(0x10_3000));
-    assert_eq!(table.end_of_overlap(0x10_2000, 0x1000), Some(0x10_3000));
-    assert_eq!(table.end_of_overlap(0x10_3000, 0x1000), None);
+    // Out of order, as removals and reuse leave them.
+    for (base, length) in [
+        (0x10_8000, 0x1000),
+        (0x10_0000, 0x3000),
+        (0x10_4000, 0x2000),
+    ] {
+        table
+            .insert(crate::mapping::Mapping::anonymous(base, length, 3))
+            .expect("room");
+    }
+    let mut scratch = [(0, 0); 4];
+    let mut fit = |from, length| table.first_fit(from, length, &mut scratch, |at| at);
+    assert_eq!(fit(0xf_0000, 0x1000), 0xf_0000);
+    assert_eq!(fit(0x10_0000, 0x1000), 0x10_3000);
+    assert_eq!(fit(0x10_0000, 0x2000), 0x10_6000);
+    assert_eq!(fit(0x10_0000, 0x3000), 0x10_9000);
+    assert_eq!(fit(0x10_4800, 0x1000), 0x10_6000);
+    let aligned = table.first_fit(0x10_0000, 0x1000, &mut scratch, |at| {
+        at.next_multiple_of(0x8000)
+    });
+    assert_eq!(aligned, 0x11_0000);
 }
