@@ -50,6 +50,7 @@ mod stack;
 mod syscall;
 pub(crate) mod vm;
 
+mod alarm;
 pub mod initramfs;
 mod locks;
 
@@ -233,6 +234,7 @@ pub fn load_base(program: &Program) -> u64 {
 pub(crate) fn on_tick() {
     futex::on_tick();
     devices::on_tick();
+    alarm::on_tick();
 }
 
 /// Stop the calling user thread if its program is exiting.

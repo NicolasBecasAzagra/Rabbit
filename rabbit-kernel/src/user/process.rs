@@ -158,6 +158,8 @@ pub fn create() -> Option<usize> {
             super::fd::inherit(current_slot(), index);
             super::cwd::inherit(current_slot(), index);
             super::procfs::inherit(current_slot(), index);
+            // A new process has no timer of its own yet.
+            super::alarm::set(index, 0, 0);
             slot.parent.store(parent, Ordering::Release);
             return Some(index);
         }
@@ -204,6 +206,7 @@ pub fn thread_ended(status: u64) -> Option<usize> {
     super::fd::close_all(index, false);
     // The devices the process had open go with it.
     super::devices::release_all(index + 1);
+    super::alarm::set(index, 0, 0);
     // Taken now: once the slot is free another processor can fill it.
     let owned = slot.owned_space.swap(0, Ordering::AcqRel);
     orphan_children(index + 1);
@@ -341,6 +344,20 @@ pub enum SignalError {
     NoProcess,
     /// The target is not the caller or one of its children.
     NotAllowed,
+}
+
+/// A signal the kernel itself sends to the process in `slot`, if it is running.
+pub fn raise(slot: usize, signal: u64) {
+    let Some(entry) = TABLE.get(slot) else {
+        return;
+    };
+    if slot != 0 && entry.state.load(Ordering::Acquire) != RUNNING {
+        return;
+    }
+    // The first process is ended by no signal.
+    if super::signal::send(slot, signal) == super::signal::Fate::Ends && slot != 0 {
+        end_slot(entry, signal);
+    }
 }
 
 /// Send `signal` to the process `pid`. With a handler it waits for it; else it

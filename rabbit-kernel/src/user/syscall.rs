@@ -275,6 +275,9 @@ const SYS_LCHOWN: u64 = 94;
 const SYS_FCHOWNAT: u64 = 260;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_GETPGRP: u64 = 111;
+const SYS_GETITIMER: u64 = 36;
+const SYS_ALARM: u64 = 37;
+const SYS_SETITIMER: u64 = 38;
 const SYS_SELECT: u64 = 23;
 const SYS_PSELECT6: u64 = 270;
 const SYS_MKDIRAT: u64 = 258;
@@ -631,6 +634,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
             owner_of(argument3, argument4),
         ),
         SYS_GETPGRP => 1,
+        SYS_ALARM => sys_alarm(argument1),
+        SYS_GETITIMER => sys_getitimer(argument1, argument2),
+        SYS_SETITIMER => sys_setitimer(argument1, argument2, argument3),
         // A `timeval` counts microseconds, a `timespec` nanoseconds.
         SYS_SELECT => sys_select(
             argument1,
@@ -1203,6 +1209,76 @@ fn poll_once(descriptors: u64, count: u64) -> i64 {
         }
     }
     ready
+}
+
+const ITIMER_REAL: u64 = 0;
+
+/// `alarm`: `SIGALRM` after `seconds`, or none with zero. Returns the seconds
+/// that were left of the one before, rounded and at least one.
+fn sys_alarm(seconds: u64) -> i64 {
+    let value = u64::from(seconds as u32).saturating_mul(1_000_000_000);
+    let (left, _) = super::alarm::set(super::process::current_slot(), value, 0);
+    match left {
+        0 => 0,
+        left => ((left.saturating_add(500_000_000) / 1_000_000_000) as i64).max(1),
+    }
+}
+
+/// Write a `struct itimerval`: the interval and what is left, each in seconds
+/// and microseconds.
+fn write_timer(address: u64, (left, interval): (u64, u64)) -> i64 {
+    let mut bytes = [0u8; 32];
+    let words = [interval, left].map(|nanoseconds| {
+        let microseconds = nanoseconds.div_ceil(1000);
+        [microseconds / 1_000_000, microseconds % 1_000_000]
+    });
+    for (slot, word) in bytes
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(words.as_flattened())
+    {
+        *slot = word.to_le_bytes();
+    }
+    if write_user_bytes(address, &bytes) {
+        0
+    } else {
+        EFAULT
+    }
+}
+
+fn sys_getitimer(which: u64, address: u64) -> i64 {
+    if which != ITIMER_REAL {
+        return EINVAL;
+    }
+    write_timer(address, super::alarm::read(super::process::current_slot()))
+}
+
+fn sys_setitimer(which: u64, new: u64, old: u64) -> i64 {
+    if which != ITIMER_REAL {
+        return EINVAL;
+    }
+    let mut times = [0u64; 2];
+    if new != 0 {
+        let Some(given) = read_user::<[[i64; 2]; 2]>(new) else {
+            return EFAULT;
+        };
+        for (time, [seconds, microseconds]) in times.iter_mut().zip(given) {
+            if seconds < 0 || !(0..1_000_000).contains(&microseconds) {
+                return EINVAL;
+            }
+            *time = (seconds as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(microseconds as u64 * 1000);
+        }
+    }
+    let [interval, value] = times;
+    let before = super::alarm::set(super::process::current_slot(), value, interval);
+    if old == 0 {
+        0
+    } else {
+        write_timer(old, before)
+    }
 }
 
 /// Words of the largest descriptor set looked at.
