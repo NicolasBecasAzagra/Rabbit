@@ -2,14 +2,15 @@
 //! Size-class kernel heap on top of the physical frame allocator.
 //!
 //! Requests up to [`MAX_SMALL`] bytes are served from the size classes in
-//! [`SIZE_CLASSES`]; larger requests take `2^n` whole frames. The free lists
-//! and the block descriptors live inside this structure, never in the memory
-//! the heap hands out, because the allocator cannot allocate its own
-//! bookkeeping.
+//! [`SIZE_CLASSES`]; larger requests take `2^n` whole frames. The slab
+//! descriptors live in a table the owner of the heap provides, never in the
+//! memory the heap hands out.
 //!
-//! Each class owns up to [`MAX_SLABS`] one-frame slabs carved into blocks of
-//! the class size. When the last live block of a class is freed, its slabs go
-//! back to the frame allocator, so an idle heap holds no frames at all.
+//! A slab is one frame carved into blocks of one class, with a bit per block.
+//! The descriptors of the table are shared by all classes, so a class grows
+//! for as long as there are frames and descriptors. A slab goes back to the
+//! frame allocator when its last block is freed, so an idle heap holds no
+//! frames at all.
 //!
 //! A frame index is not a virtual address: the kernel runs from the higher
 //! half, so every frame is turned into a pointer with [`crate::phys_to_virt`]
@@ -35,79 +36,46 @@ pub const MIN_ALIGN: usize = 16;
 /// Number of size classes.
 pub const CLASS_COUNT: usize = SIZE_CLASSES.len();
 
-/// Number of one-frame slabs a single class can own.
-pub const MAX_SLABS: usize = 4;
+/// Buckets of the table that finds the slab of a frame.
+const BUCKETS: usize = 1024;
 
-/// Sentinel for "no node" and "no slab".
-const NO_NODE: u16 = u16::MAX;
+/// Words of the block bitmap: the smallest class has the most blocks.
+const BITMAP_WORDS: usize = (FRAME_SIZE / SIZE_CLASSES[0]).div_ceil(64);
 
-/// Blocks carved from one slab of each class.
-const BLOCKS_PER_SLAB: [usize; CLASS_COUNT] = {
-    let mut blocks = [0; CLASS_COUNT];
-    let mut class = 0;
-    while class < CLASS_COUNT {
-        blocks[class] = FRAME_SIZE / SIZE_CLASSES[class];
-        class += 1;
-    }
-    blocks
-};
+/// A link to a slab descriptor: its index plus one, so that zero means none
+/// and an empty heap is all zeros, which keeps it out of the kernel image.
+type Link = u16;
 
-/// Block descriptors available to each class.
-const NODES_PER_CLASS: [usize; CLASS_COUNT] = {
-    let mut nodes = [0; CLASS_COUNT];
-    let mut class = 0;
-    while class < CLASS_COUNT {
-        nodes[class] = MAX_SLABS * BLOCKS_PER_SLAB[class];
-        class += 1;
-    }
-    nodes
-};
-
-/// Index of the first descriptor of each class inside the flat node array.
-const NODE_BASE: [usize; CLASS_COUNT] = {
-    let mut base = [0; CLASS_COUNT];
-    let mut class = 1;
-    while class < CLASS_COUNT {
-        base[class] = base[class - 1] + NODES_PER_CLASS[class - 1];
-        class += 1;
-    }
-    base
-};
-
-/// Total number of block descriptors.
-const TOTAL_NODES: usize = NODE_BASE[CLASS_COUNT - 1] + NODES_PER_CLASS[CLASS_COUNT - 1];
-
-/// Initial slot pool head of every class.
-const SLOT_HEADS: [u16; CLASS_COUNT] = {
-    let mut heads = [0; CLASS_COUNT];
-    let mut class = 0;
-    while class < CLASS_COUNT {
-        heads[class] = NODE_BASE[class] as u16;
-        class += 1;
-    }
-    heads
-};
-
-/// Initial number of parked descriptors of every class.
-const FREE_SLOTS: [u16; CLASS_COUNT] = {
-    let mut slots = [0; CLASS_COUNT];
-    let mut class = 0;
-    while class < CLASS_COUNT {
-        slots[class] = NODES_PER_CLASS[class] as u16;
-        class += 1;
-    }
-    slots
-};
-
-/// One descriptor of a free block.
-///
-/// A descriptor is either attached to a free block, in which case `addr` is the
-/// block address, or parked in the slot pool of its class, in which case only
-/// `next` matters.
+/// The descriptor of one slab.
 #[derive(Clone, Copy)]
-struct Node {
-    addr: usize,
-    next: u16,
+pub struct Slab {
+    /// Frame the blocks are carved from: 32 bits reach 16 TiB.
+    frame: u32,
+    /// One bit per block, set while the block is handed out.
+    used: [u64; BITMAP_WORDS],
+    /// Blocks handed out.
+    live: u16,
+    /// Class of the blocks.
+    class: u8,
+    /// Neighbours in the list of slabs of the class that have a free block.
+    /// `next` also chains the descriptors that are not in use.
+    next: Link,
+    previous: Link,
+    /// Next slab in the same bucket.
+    hash_next: Link,
+}
+
+impl Slab {
+    /// A descriptor no slab has taken yet: what a new table is filled with.
+    pub const UNUSED: Self = Self {
+        frame: 0,
+        used: [0; BITMAP_WORDS],
+        live: 0,
+        class: 0,
+        next: 0,
+        previous: 0,
+        hash_next: 0,
+    };
 }
 
 /// Reason why a heap operation was rejected.
@@ -120,62 +88,46 @@ pub enum HeapError {
     /// The pointer is not aligned to [`MIN_ALIGN`] or, for a large block, not
     /// aligned to a frame.
     Misaligned,
-    /// The class has no live blocks, so the block was already released.
+    /// The block is not handed out, so it was already released.
     DoubleFree,
     /// The frame allocator rejected the block.
     Frame(FrameError),
 }
 
-/// A size-class heap with static bookkeeping.
+/// A size-class heap whose bookkeeping is outside the memory it hands out.
 pub struct SizeClassHeap {
-    /// Block descriptors, grouped per class.
-    nodes: [Node; TOTAL_NODES],
-    /// Head of the free block list of each class.
-    free_heads: [u16; CLASS_COUNT],
-    /// Head of the free descriptor list of each class.
-    slot_heads: [u16; CLASS_COUNT],
-    /// Number of descriptors parked in the slot pool of each class.
-    free_slots: [u16; CLASS_COUNT],
-    /// Head frame of every slab owned by each class.
-    slab_bases: [[usize; MAX_SLABS]; CLASS_COUNT],
-    /// Number of slabs owned by each class.
-    slab_counts: [u8; CLASS_COUNT],
-    /// Number of blocks handed out and not yet released, per class.
-    live: [usize; CLASS_COUNT],
+    /// Slab descriptors, none until [`SizeClassHeap::set_slab_table`].
+    slabs: &'static mut [Slab],
+    /// Slabs with a free block, per class.
+    partial: [Link; CLASS_COUNT],
+    /// The slab of a frame, found through the frame number.
+    buckets: [Link; BUCKETS],
+    /// Descriptors given back.
+    unused: Link,
+    /// Descriptors never used yet are the ones from this index on.
+    fresh: usize,
 }
 
 impl SizeClassHeap {
-    /// Create an empty heap. The caller has to provide frames to grow it.
+    /// Create an empty heap. The caller has to provide a table of descriptors
+    /// before the first small block, and frames to grow it.
     pub const fn new() -> Self {
-        let mut nodes = [Node {
-            addr: 0,
-            next: NO_NODE,
-        }; TOTAL_NODES];
-        let mut class = 0;
-        while class < CLASS_COUNT {
-            let base = NODE_BASE[class];
-            let count = NODES_PER_CLASS[class];
-            let mut index = 0;
-            while index < count {
-                let next = if index + 1 < count {
-                    (base + index + 1) as u16
-                } else {
-                    NO_NODE
-                };
-                nodes[base + index] = Node { addr: 0, next };
-                index += 1;
-            }
-            class += 1;
-        }
-
         Self {
-            nodes,
-            free_heads: [NO_NODE; CLASS_COUNT],
-            slot_heads: SLOT_HEADS,
-            free_slots: FREE_SLOTS,
-            slab_bases: [[0; MAX_SLABS]; CLASS_COUNT],
-            slab_counts: [0; CLASS_COUNT],
-            live: [0; CLASS_COUNT],
+            slabs: &mut [],
+            partial: [0; CLASS_COUNT],
+            buckets: [0; BUCKETS],
+            unused: 0,
+            fresh: 0,
+        }
+    }
+
+    /// Give the heap its descriptors: each one is a frame of small blocks, so
+    /// the length bounds the small blocks of all classes together. A heap takes
+    /// one table, before its first small block; a second one is ignored.
+    pub fn set_slab_table(&mut self, table: &'static mut [Slab]) {
+        if self.slabs.is_empty() {
+            let usable = table.len().min(usize::from(Link::MAX));
+            self.slabs = &mut table[..usable];
         }
     }
 
@@ -192,24 +144,27 @@ impl SizeClassHeap {
             None => return self.alloc_large(frames, size),
         };
 
-        if self.free_heads[class] == NO_NODE {
+        if self.partial[class] == 0 {
             self.grow(frames, class).ok()?;
         }
+        let link = self.partial[class];
+        let slab = self.slab_mut(link)?;
+        let (word, bits) = slab
+            .used
+            .iter()
+            .enumerate()
+            .find(|(_, bits)| **bits != u64::MAX)?;
+        let bit = bits.trailing_ones() as usize;
+        slab.used[word] |= 1 << bit;
+        slab.live += 1;
+        let full = usize::from(slab.live) == FRAME_SIZE / SIZE_CLASSES[class];
+        let address =
+            frame_address(slab.frame as usize) as usize + (word * 64 + bit) * SIZE_CLASSES[class];
+        if full {
+            self.unlink(link, class);
+        }
 
-        let head = self.free_heads[class];
-        let node = *self.nodes.get(usize::from(head))?;
-        self.free_heads[class] = node.next;
-
-        // The descriptor is free again while the block is handed out.
-        let next_slot = self.slot_heads[class];
-        let slot = self.nodes.get_mut(usize::from(head))?;
-        slot.addr = 0;
-        slot.next = next_slot;
-        self.slot_heads[class] = head;
-        self.free_slots[class] += 1;
-        self.live[class] += 1;
-
-        NonNull::new(node.addr as *mut u8)
+        NonNull::new(address as *mut u8)
     }
 
     /// Release a block obtained from [`SizeClassHeap::alloc`].
@@ -234,25 +189,33 @@ impl SizeClassHeap {
             None => return self.dealloc_large(frames, addr, size),
         };
 
-        // Every block of a class is released in the same order, so a release
-        // with no live block left can only be a double free.
-        let live = self.live[class];
-        if live == 0 {
+        let physical = virt_to_phys(addr as u64).ok_or(HeapError::Misaligned)?;
+        let frame = (physical / FRAME_SIZE as u64) as usize;
+        // A frame with no slab was given back when its last block was freed.
+        let link = self.find(frame).ok_or(HeapError::DoubleFree)?;
+        let offset = addr % FRAME_SIZE;
+        let slab = self.slab_mut(link).ok_or(HeapError::DoubleFree)?;
+        if usize::from(slab.class) != class || !offset.is_multiple_of(SIZE_CLASSES[class]) {
+            return Err(HeapError::Misaligned);
+        }
+        let index = offset / SIZE_CLASSES[class];
+        let (word, mask) = (index / 64, 1u64 << (index % 64));
+        if slab.used[word] & mask == 0 {
             return Err(HeapError::DoubleFree);
         }
-        let slot = self.take_slot(class).ok_or(HeapError::OutOfMemory)?;
-        let next = self.free_heads[class];
-        let node = self
-            .nodes
-            .get_mut(usize::from(slot))
-            .ok_or(HeapError::OutOfMemory)?;
-        node.addr = addr;
-        node.next = next;
-        self.free_heads[class] = slot;
-        self.live[class] = live - 1;
+        let was_full = usize::from(slab.live) == FRAME_SIZE / SIZE_CLASSES[class];
+        slab.used[word] &= !mask;
+        slab.live -= 1;
+        let empty = slab.live == 0;
 
-        if self.live[class] == 0 {
-            self.release_class(frames, class)?;
+        if empty {
+            if !was_full {
+                self.unlink(link, class);
+            }
+            self.forget(link, frame);
+            frames.free_frames(frame, 0).map_err(HeapError::Frame)?;
+        } else if was_full {
+            self.link_partial(link, class);
         }
         Ok(())
     }
@@ -287,78 +250,108 @@ impl SizeClassHeap {
             .map_err(HeapError::Frame)
     }
 
-    /// Add one slab to `class`, carving it into class-sized blocks.
+    /// Add one empty slab to `class`.
     fn grow<F: FrameSource>(&mut self, frames: &mut F, class: usize) -> Result<(), HeapError> {
-        let slabs = usize::from(self.slab_counts[class]);
-        if slabs >= MAX_SLABS {
+        if self.unused == 0 && self.fresh == self.slabs.len() {
             return Err(HeapError::OutOfMemory);
         }
-        let blocks = BLOCKS_PER_SLAB[class];
-        if usize::from(self.free_slots[class]) < blocks {
-            return Err(HeapError::OutOfMemory);
-        }
-
         let frame = frames.alloc_frames(0).ok_or(HeapError::OutOfMemory)?;
-        let base = frame_address(frame) as usize;
-        let stride = SIZE_CLASSES[class];
-        for index in 0..blocks {
-            let slot = self.take_slot(class).ok_or(HeapError::OutOfMemory)?;
-            let next = self.free_heads[class];
-            if let Some(node) = self.nodes.get_mut(usize::from(slot)) {
-                node.addr = base + index * stride;
-                node.next = next;
-            }
-            self.free_heads[class] = slot;
+        if frame == 0 {
+            let _ = frames.free_frames(frame, 0);
+            return Err(HeapError::OutOfMemory);
         }
+        let link = if self.unused != 0 {
+            let link = self.unused;
+            self.unused = self.slab_mut(link).map_or(0, |slab| slab.next);
+            link
+        } else {
+            self.fresh += 1;
+            self.fresh as Link
+        };
 
-        self.slab_bases[class][slabs] = frame;
-        self.slab_counts[class] = (slabs + 1) as u8;
+        let bucket = frame % BUCKETS;
+        let hash_next = self.buckets[bucket];
+        if let Some(slab) = self.slab_mut(link) {
+            *slab = Slab::UNUSED;
+            slab.frame = frame as u32;
+            slab.class = class as u8;
+            slab.hash_next = hash_next;
+            // The bits past the last block are never free.
+            for block in FRAME_SIZE / SIZE_CLASSES[class]..BITMAP_WORDS * 64 {
+                slab.used[block / 64] |= 1 << (block % 64);
+            }
+        }
+        self.buckets[bucket] = link;
+        self.link_partial(link, class);
         Ok(())
     }
 
-    /// Give every slab of `class` back to the frame allocator and reset it.
-    fn release_class<F: FrameSource>(
-        &mut self,
-        frames: &mut F,
-        class: usize,
-    ) -> Result<(), HeapError> {
-        let slabs = usize::from(self.slab_counts[class]);
-        for frame in self.slab_bases[class].iter().take(slabs) {
-            frames.free_frames(*frame, 0).map_err(HeapError::Frame)?;
-        }
-        self.slab_counts[class] = 0;
-        self.free_heads[class] = NO_NODE;
-
-        // No live block and an empty free list: every descriptor of the class
-        // is parked again.
-        let base = NODE_BASE[class];
-        let count = NODES_PER_CLASS[class];
-        for index in 0..count {
-            let next = if index + 1 < count {
-                (base + index + 1) as u16
-            } else {
-                NO_NODE
-            };
-            if let Some(node) = self.nodes.get_mut(base + index) {
-                node.addr = 0;
-                node.next = next;
-            }
-        }
-        self.slot_heads[class] = base as u16;
-        self.free_slots[class] = count as u16;
-        Ok(())
+    fn slab_mut(&mut self, link: Link) -> Option<&mut Slab> {
+        self.slabs.get_mut(usize::from(link).checked_sub(1)?)
     }
 
-    /// Take a descriptor from the slot pool of `class`.
-    fn take_slot(&mut self, class: usize) -> Option<u16> {
-        let slot = self.slot_heads[class];
-        if slot == NO_NODE {
-            return None;
+    /// The slab carved from `frame`.
+    fn find(&mut self, frame: usize) -> Option<Link> {
+        let mut link = self.buckets[frame % BUCKETS];
+        while link != 0 {
+            let slab = self.slab_mut(link)?;
+            if slab.frame as usize == frame {
+                return Some(link);
+            }
+            link = slab.hash_next;
         }
-        let next = self.nodes.get(usize::from(slot))?.next;
-        self.slot_heads[class] = next;
-        self.free_slots[class] -= 1;
-        Some(slot)
+        None
+    }
+
+    /// Put a slab at the head of the list of its class.
+    fn link_partial(&mut self, link: Link, class: usize) {
+        let head = self.partial[class];
+        if let Some(slab) = self.slab_mut(link) {
+            slab.next = head;
+            slab.previous = 0;
+        }
+        if let Some(slab) = self.slab_mut(head) {
+            slab.previous = link;
+        }
+        self.partial[class] = link;
+    }
+
+    /// Take a slab out of the list of its class.
+    fn unlink(&mut self, link: Link, class: usize) {
+        let Some(&mut Slab { next, previous, .. }) = self.slab_mut(link) else {
+            return;
+        };
+        match self.slab_mut(previous) {
+            Some(slab) => slab.next = next,
+            None => self.partial[class] = next,
+        }
+        if let Some(slab) = self.slab_mut(next) {
+            slab.previous = previous;
+        }
+    }
+
+    /// Take a slab out of its bucket and keep its descriptor for later.
+    fn forget(&mut self, link: Link, frame: usize) {
+        let bucket = frame % BUCKETS;
+        let after = self.slab_mut(link).map_or(0, |slab| slab.hash_next);
+        if self.buckets[bucket] == link {
+            self.buckets[bucket] = after;
+        } else {
+            let mut previous = self.buckets[bucket];
+            while let Some(slab) = self.slab_mut(previous) {
+                if slab.hash_next == link {
+                    slab.hash_next = after;
+                    break;
+                }
+                previous = slab.hash_next;
+            }
+        }
+        let unused = self.unused;
+        if let Some(slab) = self.slab_mut(link) {
+            *slab = Slab::UNUSED;
+            slab.next = unused;
+        }
+        self.unused = link;
     }
 }
 

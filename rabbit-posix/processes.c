@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -346,6 +347,34 @@ static void quick(void)
 	}
 }
 
+// Running one program after another costs nothing that stays: the kernel gives
+// back what it copied of the arguments. They are long, so that a kernel that
+// kept them would lose far more than the free memory of a machine moves by.
+static void run_again(void)
+{
+	static char argument[4000];
+	char *arguments[] = { "true", argument, argument, argument, argument, 0 };
+	char *environment[] = { 0 };
+	struct sysinfo before, after;
+	int ran = 0;
+
+	memset(argument, 'a', sizeof argument - 1);
+	sysinfo(&before);
+	for (int round = 0; round < 1000; round++) {
+		pid_t child = fork();
+
+		if (child == 0) {
+			execve("busybox", arguments, environment);
+			_exit(127);
+		}
+		ran += status_of(child) == 0;
+	}
+	sysinfo(&after);
+	long lost = ((long)before.freeram - (long)after.freeram) * (long)before.mem_unit;
+
+	say("processes run again=%d memory kept=%d\n", ran, lost > 8 << 20);
+}
+
 void processes(void)
 {
 	quick();
@@ -358,4 +387,5 @@ void processes(void)
 	child_signal();
 	shared_memory_child();
 	many();
+	run_again();
 }

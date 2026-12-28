@@ -411,9 +411,11 @@ crate with one function does not exist yet.
   block, or never released. The stored order of an allocated block is what
   makes a double free and a free with the wrong order detectable instead of
   silently corrupting the free lists. On top of it, a size class heap with
-  the classes 16, 32, 64, 128, 256, 512 and 1024 bytes, each class owning up
-  to four one-frame slabs that go back to the frame allocator when the last
-  live block is freed. Requests above 1024 bytes take `2^n` whole frames.
+  the classes 16, 32, 64, 128, 256, 512 and 1024 bytes. A slab is one frame
+  with a bit per block, described in a table the kernel takes from the frames at
+  boot (512 KiB, shared by all classes), and it goes back to the frame
+  allocator when its last block is freed. A second release of a block is
+  rejected. Requests above 1024 bytes take `2^n` whole frames.
 - **Reserved memory:** the first MiB (real mode structures, firmware data,
   null page), the kernel image itself, the boot page tables and the boot
   stack are reserved before any frame is released. Frames that are not backed

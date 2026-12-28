@@ -2,7 +2,7 @@
 //! Host unit tests for the buddy allocator and the size-class heap.
 
 use crate::buddy::BuddyAllocator;
-use crate::heap::{HeapError, SizeClassHeap, MAX_SMALL, SIZE_CLASSES};
+use crate::heap::{HeapError, SizeClassHeap, Slab, MAX_SMALL, SIZE_CLASSES};
 use crate::paging::{
     directories_for, entry, large_page_entry, large_pages_for, user_large_page_entry,
     user_page_entry, user_table_entry, Indices, ACCESSED, DIRECTORY_SPAN, DIRTY, LARGE_PAGE,
@@ -283,7 +283,30 @@ fn heap(frames: usize) -> (SizeClassHeap, BuddyAllocator<VecStore>) {
     frames_allocator
         .release_range(1, frames)
         .expect("release the frame range");
-    (SizeClassHeap::new(), frames_allocator)
+    (heap_with_slabs(64), frames_allocator)
+}
+
+fn heap_with_slabs(slabs: usize) -> SizeClassHeap {
+    let mut heap = SizeClassHeap::new();
+    heap.set_slab_table(vec![Slab::UNUSED; slabs].leak());
+    heap
+}
+
+#[test]
+fn the_slab_table_bounds_the_small_blocks() {
+    let (_, mut frames) = heap(8);
+    let mut heap = heap_with_slabs(2);
+    let blocks: Vec<_> = (0..(2 * FRAME_SIZE / 1024))
+        .map(|_| heap.alloc(&mut frames, 1024).expect("two slabs"))
+        .collect();
+    assert!(heap.alloc(&mut frames, 1024).is_none());
+    assert!(heap.alloc(&mut frames, 16).is_none());
+    // A descriptor given back serves any class.
+    for ptr in &blocks[..FRAME_SIZE / 1024] {
+        heap.dealloc(&mut frames, *ptr, 1024)
+            .expect("block was allocated");
+    }
+    assert!(heap.alloc(&mut frames, 16).is_some());
 }
 
 #[test]
@@ -341,6 +364,67 @@ fn blocks_are_reused_after_a_free() {
         .expect("block was allocated");
     let second = heap.alloc(&mut frames, 64).expect("heap has a frame");
     assert_eq!(first, second);
+}
+
+#[test]
+fn a_class_is_bounded_by_memory_and_not_by_a_fixed_count() {
+    let (mut heap, mut frames) = heap(64);
+    let baseline = frames.free_frames();
+    let blocks: Vec<_> = (0..600)
+        .map(|index| {
+            heap.alloc(&mut frames, 256)
+                .unwrap_or_else(|| panic!("block {index} with memory to spare"))
+        })
+        .collect();
+
+    let mut addresses: Vec<_> = blocks.iter().map(|ptr| ptr.as_ptr() as usize).collect();
+    addresses.sort_unstable();
+    for pair in addresses.windows(2) {
+        assert!(pair[0] + 256 <= pair[1], "blocks overlap");
+    }
+
+    // Free every other block first, so that slabs empty in the second pass.
+    for ptr in blocks
+        .iter()
+        .step_by(2)
+        .chain(blocks.iter().skip(1).step_by(2))
+    {
+        heap.dealloc(&mut frames, *ptr, 256)
+            .expect("block was allocated");
+    }
+    assert_eq!(frames.free_frames(), baseline);
+}
+
+#[test]
+fn an_empty_slab_goes_back_while_its_class_is_still_in_use() {
+    let (mut heap, mut frames) = heap(8);
+    let baseline = frames.free_frames();
+    let blocks: Vec<_> = (0..(2 * FRAME_SIZE / 1024))
+        .map(|_| heap.alloc(&mut frames, 1024).expect("heap has a frame"))
+        .collect();
+    assert_eq!(frames.free_frames(), baseline - 2);
+    for ptr in &blocks[..FRAME_SIZE / 1024] {
+        heap.dealloc(&mut frames, *ptr, 1024)
+            .expect("block was allocated");
+    }
+    assert_eq!(frames.free_frames(), baseline - 1);
+    for ptr in &blocks[FRAME_SIZE / 1024..] {
+        heap.dealloc(&mut frames, *ptr, 1024)
+            .expect("block was allocated");
+    }
+}
+
+#[test]
+fn a_double_free_is_seen_while_other_blocks_live() {
+    let (mut heap, mut frames) = heap(8);
+    let first = heap.alloc(&mut frames, 32).expect("heap has a frame");
+    let _second = heap.alloc(&mut frames, 32).expect("heap has a frame");
+    heap.dealloc(&mut frames, first, 32)
+        .expect("block was allocated");
+    assert_eq!(
+        heap.dealloc(&mut frames, first, 32),
+        Err(HeapError::DoubleFree)
+    );
 }
 
 #[test]
