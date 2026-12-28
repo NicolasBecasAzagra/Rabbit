@@ -28,7 +28,7 @@
 ///
 /// The kernel reserves one idle slot per processor, so the bound leaves room
 /// for the boot thread, the idle threads of every processor and the workloads.
-pub const MAX_THREADS: usize = 32;
+pub const MAX_THREADS: usize = 128;
 
 /// Scheduling priority of one thread.
 ///
