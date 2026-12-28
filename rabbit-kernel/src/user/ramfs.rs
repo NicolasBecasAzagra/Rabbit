@@ -21,7 +21,7 @@ use crate::sync::IrqSpinLock;
 use super::errno::{EFBIG, EINVAL, ELOOP, ENAMETOOLONG, ENOMEM, ENOSPC};
 
 /// Most files the store keeps.
-pub const MAX_FILES: usize = 64;
+pub const MAX_FILES: usize = 1024;
 /// Largest file.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// Most bytes in all the files.

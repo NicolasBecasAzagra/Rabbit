@@ -679,6 +679,34 @@ static void many_open(void)
 	unlink("posix.tmp");
 }
 
+// A build or an unpacked archive makes files by the hundred.
+static void many_files(void)
+{
+	char name[32];
+	int made = 0, right = 0;
+
+	for (int i = 0; i < 500; i++) {
+		snprintf(name, sizeof name, "posix.many.%d", i);
+		int file = open(name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+
+		if (file < 0)
+			continue;
+		made += write(file, &i, sizeof i) == sizeof i;
+		close(file);
+	}
+	for (int i = 0; i < 500; i++) {
+		int value = -1;
+
+		snprintf(name, sizeof name, "posix.many.%d", i);
+		int file = open(name, O_RDONLY);
+
+		right += file >= 0 && read(file, &value, sizeof value) == sizeof value && value == i;
+		close(file);
+		unlink(name);
+	}
+	say("files made at once=%d read back=%d\n", made, right);
+}
+
 void files(void)
 {
 	seconds();
@@ -693,4 +721,5 @@ void files(void)
 	processes_report();
 	links();
 	many_open();
+	many_files();
 }
