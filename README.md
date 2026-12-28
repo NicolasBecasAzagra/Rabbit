@@ -185,6 +185,8 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | M25 | Processes: a table with `wait4`, `clone` of a process (`CLONE_VFORK`), an address space and a page table root for each program that is given back when it ends, `execve` under a policy that lists the programs, `kill`, and signal handlers with the Linux frame (QEMU) | done |
 | M26 | Ordinary software: `fork` with copy on write, per process descriptors and blocking pipes, faults turned into signals, `sigaltstack`, and dynamic linking with the loader of `musl`; a suite whose output is the same in the guest and on Linux (QEMU) | done |
 | M27 | Groundwork for real hardware, in QEMU only: PCI behind bridges, the unity maps of the IVRS table, interrupt remapping, a modern virtio-net driver behind the IOMMU, and the console on the screen of a UEFI boot | done |
+| M28 | Memory protections: data cannot be executed, code cannot be written, `PROT_NONE` holds, no page of the kernel is writable and executable, SMEP and UMIP, and the addresses of each program move (QEMU; not audited) | done |
+| M29 | Running real programs, found with `busybox` in the guest: the kernel heap has no fixed cap per size, `execve` keeps nothing, and files can be shortened, dated and given permissions (QEMU) | done |
 
 </details>
 
