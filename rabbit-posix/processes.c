@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -532,11 +533,79 @@ static void many_at_once(void)
 	say("processes threads at once=%d\n", made);
 }
 
+static volatile sig_atomic_t alarms;
+
+static void count_alarm(int signal)
+{
+	(void)signal;
+	alarms++;
+}
+
+// The timer that interrupts a call that would wait for too long.
+static void timers(void)
+{
+	struct sigaction action, before;
+	struct itimerval every = { { 0, 20000 }, { 0, 20000 } }, off = { { 0, 0 }, { 0, 0 } }, old;
+	struct timespec long_one = { 3, 0 }, a_while = { 0, 200000000 };
+	int status = 0, ends[2];
+	char byte;
+	pid_t child;
+
+	memset(&action, 0, sizeof action);
+	action.sa_handler = count_alarm;
+	sigaction(SIGALRM, &action, &before);
+
+	unsigned none = alarm(5);
+	unsigned left = alarm(1);
+
+	say("processes alarm none before=%u left=%u\n", none, left);
+	alarms = 0;
+	(void)!pipe(ends);
+	long result = read(ends[0], &byte, 1);
+	int error = result < 0 ? errno : 0;
+
+	say("processes alarm interrupts=%d handled=%d gone=%u\n", error == EINTR, alarms == 1,
+	    alarm(0));
+
+	alarms = 0;
+	say("processes setitimer=%d\n", setitimer(ITIMER_REAL, &every, 0));
+	for (int tries = 0; tries < 100 && alarms < 3; tries++)
+		nanosleep(&a_while, 0);
+	getitimer(ITIMER_REAL, &old);
+	say("processes timer repeats=%d interval=%ld running=%d\n", alarms >= 3,
+	    (long)old.it_interval.tv_usec, old.it_value.tv_usec > 0 || old.it_value.tv_sec > 0);
+	setitimer(ITIMER_REAL, &off, &old);
+	say("processes timer old interval=%ld\n", (long)old.it_interval.tv_usec);
+	alarms = 0;
+	nanosleep(&a_while, 0);
+	say("processes timer off=%d\n", alarms == 0);
+
+	// Not handed on to a child, and it ends one that does not handle it.
+	alarm(100);
+	child = fork();
+	if (child == 0) {
+		unsigned left = alarm(0);
+
+		signal(SIGALRM, SIG_DFL);
+		alarm(1);
+		nanosleep(&long_one, 0);
+		_exit(left ? 2 : 1);
+	}
+	while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+		;
+	say("processes child ended by its alarm=%d parent keeps=%d\n",
+	    WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM, alarm(0) > 90);
+	close(ends[0]);
+	close(ends[1]);
+	sigaction(SIGALRM, &before, 0);
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
 	restarted(0, "plain");
 	to_the_parent();
+	timers();
 	many_at_once();
 	quick();
 	copies();
