@@ -275,6 +275,7 @@ const SYS_LCHOWN: u64 = 94;
 const SYS_FCHOWNAT: u64 = 260;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_GETPGRP: u64 = 111;
+const SYS_SOCKETPAIR: u64 = 53;
 const SYS_GETITIMER: u64 = 36;
 const SYS_ALARM: u64 = 37;
 const SYS_SETITIMER: u64 = 38;
@@ -718,6 +719,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETCWD => sys_getcwd(argument1, argument2),
         SYS_PIPE => sys_pipe2(argument1, 0),
         SYS_PIPE2 => sys_pipe2(argument1, argument2),
+        SYS_SOCKETPAIR => sys_socketpair(argument1, argument2, argument3, argument4),
         SYS_DUP => fd::dup(argument1, 0, false),
         SYS_DUP2 => fd::dup_to(argument1, argument2, false),
         SYS_DUP3 => {
@@ -1376,6 +1378,44 @@ fn sys_select(count: u64, sets: [u64; 3], timeout: u64, unit: u64) -> i64 {
     }
 }
 
+const AF_UNIX: u64 = 1;
+
+/// `socketpair`: a pair of connected local stream sockets, the only kind of
+/// local socket there is. Like a pipe it reaches nobody else, so no policy is
+/// asked.
+fn sys_socketpair(domain: u64, socket_type: u64, protocol: u64, descriptors: u64) -> i64 {
+    if domain != AF_UNIX {
+        // As Linux answers for a family that has no pairs.
+        return if domain == u64::from(AF_INET) {
+            EOPNOTSUPP
+        } else {
+            EAFNOSUPPORT
+        };
+    }
+    if protocol != 0 && protocol != AF_UNIX {
+        return EPROTONOSUPPORT;
+    }
+    if socket_type & SOCK_TYPE_MASK != u64::from(SOCK_STREAM) {
+        return EOPNOTSUPP;
+    }
+    if user_range_writable(descriptors, 8).is_none() {
+        return EFAULT;
+    }
+    match fd::pair(socket_type & (fd::O_NONBLOCK | fd::O_CLOEXEC)) {
+        Ok((one, other)) => {
+            let mut bytes = [0u8; 8];
+            bytes[..4].copy_from_slice(&(one as u32).to_le_bytes());
+            bytes[4..].copy_from_slice(&(other as u32).to_le_bytes());
+            if write_user_bytes(descriptors, &bytes) {
+                0
+            } else {
+                EFAULT
+            }
+        }
+        Err(error) => error,
+    }
+}
+
 /// `socket`: create one internet socket.
 ///
 /// The kernel has one address family and two socket types: a datagram socket
@@ -1457,6 +1497,15 @@ fn sys_sendto(
     address: u64,
     address_length: u64,
 ) -> i64 {
+    // The two ends of a `socketpair` are connected: there is nowhere else to
+    // send to.
+    if fd::is_pair(descriptor) {
+        return if address == 0 {
+            sys_write(descriptor, buffer, length)
+        } else {
+            EISCONN
+        };
+    }
     let mut bounce = [0u8; BOUNCE];
     let requested = usize::try_from(length).unwrap_or(usize::MAX);
     let count = requested.min(BOUNCE);
@@ -1531,6 +1580,9 @@ fn sys_recvfrom(
     address: u64,
     address_length: u64,
 ) -> i64 {
+    if fd::is_pair(descriptor) {
+        return sys_read(descriptor, buffer, length);
+    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,

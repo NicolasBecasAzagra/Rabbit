@@ -929,6 +929,41 @@ static void selecting(void)
 	say("files select closed=%d errno=%d\n", count, count < 0 ? errno : 0);
 }
 
+// Two connected local sockets: each reads what the other writes.
+static void socket_pairs(void)
+{
+	int ends[2], status = 0;
+	char got[16] = { 0 };
+	struct stat found;
+	pid_t child;
+
+	signal(SIGPIPE, SIG_IGN);
+	say("files socketpair=%d\n", failed(socketpair(AF_UNIX, SOCK_STREAM, 0, ends)));
+	child = fork();
+	if (child == 0) {
+		char byte[4] = { 0 };
+
+		close(ends[0]);
+		if (read(ends[1], byte, 4) != 4)
+			_exit(1);
+		_exit(send(ends[1], "pong", 4, 0) == 4 && !memcmp(byte, "ping", 4) ? 0 : 2);
+	}
+	close(ends[1]);
+	(void)!write(ends[0], "ping", 4);
+	say("files pair answer=%ld %.4s\n", (long)recv(ends[0], got, 4, 0), got);
+	(void)!waitpid(child, &status, 0);
+	say("files pair child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+	memset(&found, 0, sizeof found);
+	(void)!fstat(ends[0], &found);
+	say("files pair is a socket=%d seek=%d\n", S_ISSOCK(found.st_mode),
+	    lseek(ends[0], 0, SEEK_CUR) < 0 ? errno : 0);
+	say("files pair at the end=%ld\n", (long)read(ends[0], got, 4));
+	say("files pair write to nobody=%d\n", failed(write(ends[0], "x", 1)));
+	close(ends[0]);
+	say("files pair of the internet=%d\n", failed(socketpair(AF_INET, SOCK_STREAM, 0, ends)));
+	signal(SIGPIPE, SIG_DFL);
+}
+
 void files(void)
 {
 	seconds();
@@ -949,4 +984,5 @@ void files(void)
 	devices();
 	record_locks();
 	selecting();
+	socket_pairs();
 }

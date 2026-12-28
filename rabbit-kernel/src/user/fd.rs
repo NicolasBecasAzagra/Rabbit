@@ -225,6 +225,8 @@ enum Kind {
     Null,
     /// Read end of a pipe.
     PipeRead(usize),
+    /// One end of a `socketpair`: the pipe it reads and the pipe it writes.
+    Pair(usize, usize),
     /// Write end of a pipe.
     PipeWrite(usize),
     /// One file of the initramfs archive.
@@ -365,6 +367,20 @@ impl Table {
         }
     }
 
+    /// Nobody holds the writing or the reading side of a pipe any more.
+    fn close_side(&mut self, pipe: usize, write: bool) {
+        if let Some(state) = &mut self.pipes[pipe] {
+            if write {
+                state.write_open = false;
+            } else {
+                state.read_open = false;
+            }
+            if !state.read_open && !state.write_open {
+                self.pipes[pipe] = None;
+            }
+        }
+    }
+
     /// Drop one reference to an open file.
     fn drop_reference(&mut self, index: usize) -> Release {
         let Some(file) = &mut self.files[index] else {
@@ -379,17 +395,11 @@ impl Table {
         match kind {
             Kind::Socket(socket) => return Release(Some(socket)),
             Kind::Ram(handle) => ramfs::closed(handle.slot),
-            Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => {
-                if let Some(state) = &mut self.pipes[pipe] {
-                    if matches!(kind, Kind::PipeRead(_)) {
-                        state.read_open = false;
-                    } else {
-                        state.write_open = false;
-                    }
-                    if !state.read_open && !state.write_open {
-                        self.pipes[pipe] = None;
-                    }
-                }
+            Kind::PipeRead(pipe) => self.close_side(pipe, false),
+            Kind::PipeWrite(pipe) => self.close_side(pipe, true),
+            Kind::Pair(reads, writes) => {
+                self.close_side(reads, false);
+                self.close_side(writes, true);
             }
             _ => {}
         }
@@ -771,7 +781,7 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
                     Err(error) => super::syscall::socket_errno(error),
                 }
             }
-            Kind::PipeWrite(index) => {
+            Kind::PipeWrite(index) | Kind::Pair(_, index) => {
                 if bytes.is_empty() {
                     return 0;
                 }
@@ -870,7 +880,7 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
                     Err(error) => super::syscall::socket_errno(error),
                 }
             }
-            Kind::PipeRead(pipe_index) => {
+            Kind::PipeRead(pipe_index) | Kind::Pair(pipe_index, _) => {
                 let Some(pipe) = &mut guard.table.pipes[pipe_index] else {
                     return EBADF;
                 };
@@ -1003,7 +1013,11 @@ pub fn write_at(descriptor: u64, bytes: &[u8], offset: u64) -> i64 {
             }
         }
         Kind::Null | Kind::Zero | Kind::Random => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-        Kind::Console(_) | Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::Socket(_) => ESPIPE,
+        Kind::Console(_)
+        | Kind::PipeRead(_)
+        | Kind::PipeWrite(_)
+        | Kind::Pair(..)
+        | Kind::Socket(_) => ESPIPE,
         _ => EBADF,
     }
 }
@@ -1202,6 +1216,52 @@ pub fn is_own_file(descriptor: u64) -> Result<bool, i64> {
     }
 }
 
+/// Whether `descriptor` is an end of a `socketpair`.
+pub fn is_pair(descriptor: u64) -> bool {
+    matches!(lock().table.kind(descriptor), Some(Kind::Pair(..)))
+}
+
+/// `socketpair`: two connected local stream sockets, which are two pipes, one
+/// for each way. Returns the two descriptors.
+pub fn pair(flags: u64) -> Result<(u64, u64), i64> {
+    let (first, second) = (new_pipe()?, new_pipe()?);
+    let guard = lock();
+    let mut free = guard
+        .table
+        .pipes
+        .iter()
+        .enumerate()
+        .filter(|(_, pipe)| pipe.is_none())
+        .map(|(index, _)| index);
+    let (there, back) = match (free.next(), free.next()) {
+        (Some(there), Some(back)) => (there, back),
+        _ => return Err(ENFILE),
+    };
+    drop(free);
+    guard.table.pipes[there] = Some(first);
+    guard.table.pipes[back] = Some(second);
+    let one = match guard.table.open(Kind::Pair(there, back), flags) {
+        Ok(one) => one,
+        Err(error) => {
+            guard.table.pipes[there] = None;
+            guard.table.pipes[back] = None;
+            return Err(error);
+        }
+    };
+    match guard.table.open(Kind::Pair(back, there), flags) {
+        Ok(other) => Ok((one as u64, other as u64)),
+        Err(error) => {
+            // Closing the first end frees neither pipe: the other end is not
+            // there to close its side of them.
+            let slot = super::process::current_slot();
+            let _ = guard.table.detach(slot, one);
+            guard.table.pipes[there] = None;
+            guard.table.pipes[back] = None;
+            Err(error)
+        }
+    }
+}
+
 /// `close`: release one descriptor.
 ///
 /// What it named is released only when no descriptor of any process names it
@@ -1278,10 +1338,8 @@ pub fn dup_to(descriptor: u64, target: u64, close_on_exec: bool) -> i64 {
     i64::try_from(target).unwrap_or(i64::MAX)
 }
 
-/// `pipe2`: create a pipe and return its read and write descriptors.
-pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
-    // The buffer is allocated outside the lock, which the allocator is not to
-    // be taken under.
+/// An empty pipe. Its buffer is taken before the table is locked.
+fn new_pipe() -> Result<Pipe, i64> {
     // A request this large may fail with memory left but no run of pages: the program is told.
     let mut buffer = alloc::vec::Vec::new();
     buffer
@@ -1289,6 +1347,20 @@ pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
         .map_err(|_| ENOMEM)?;
     buffer.resize(PIPE_CAPACITY, 0u8);
     let buffer = buffer.into_boxed_slice();
+    Ok(Pipe {
+        buffer,
+        read: 0,
+        length: 0,
+        read_open: true,
+        write_open: true,
+    })
+}
+
+/// `pipe2`: create a pipe and return its read and write descriptors.
+pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
+    // The buffer is allocated outside the lock, which the allocator is not to
+    // be taken under.
+    let made = new_pipe()?;
     let guard = lock();
     let pipe = guard
         .table
@@ -1296,13 +1368,7 @@ pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
         .iter()
         .position(Option::is_none)
         .ok_or(ENFILE)?;
-    guard.table.pipes[pipe] = Some(Pipe {
-        buffer,
-        read: 0,
-        length: 0,
-        read_open: true,
-        write_open: true,
-    });
+    guard.table.pipes[pipe] = Some(made);
     let read = match guard.table.open(Kind::PipeRead(pipe), flags) {
         Ok(read) => read,
         Err(error) => {
@@ -1364,6 +1430,7 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
                             access | if handle.append { O_APPEND } else { 0 }
                         }
                         Kind::PipeWrite(_) => O_WRONLY,
+                        Kind::Pair(..) => 2,
                         Kind::Socket(_) => 2,
                         Kind::Console(_)
                         | Kind::Null
@@ -1396,6 +1463,7 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         Kind::Random => return Ok(device_block(1 << 8 | 9)),
         Kind::Console(mode) => (mode, 0, 1),
         Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => (S_IFIFO | 0o600, 0, 2 + pipe as u64),
+        Kind::Pair(reads, _) => (S_IFSOCK | 0o600, 0, 2 + reads as u64),
         Kind::Proc(..) => (S_IFREG | 0o444, 0, PROC_INODE),
         Kind::File(file) => (
             file.entry.mode(),
@@ -1792,7 +1860,7 @@ pub fn readable(descriptor: u64) -> bool {
             | Kind::Random
             | Kind::Dir(_),
         ) => true,
-        Some(Kind::PipeRead(index)) => {
+        Some(Kind::PipeRead(index) | Kind::Pair(index, _)) => {
             let guard = lock();
             // Data, or the end of it.
             guard.table.pipes[index]
@@ -1813,7 +1881,7 @@ pub fn writable(descriptor: u64) -> bool {
     };
     match kind {
         Some(Kind::Console(_) | Kind::Null | Kind::Zero | Kind::Random) => true,
-        Some(Kind::PipeWrite(index)) => {
+        Some(Kind::PipeWrite(index) | Kind::Pair(_, index)) => {
             let guard = lock();
             guard.table.pipes[index]
                 .as_ref()
@@ -1847,6 +1915,8 @@ pub fn hangup(descriptor: u64) -> i16 {
     match kind {
         Kind::PipeRead(index) if gone(index, true) => 0x10,
         Kind::PipeWrite(index) if gone(index, false) => 0x08,
+        // The other end closed: both ways are over.
+        Kind::Pair(reads, _) if gone(reads, true) => 0x10,
         _ => 0,
     }
 }
