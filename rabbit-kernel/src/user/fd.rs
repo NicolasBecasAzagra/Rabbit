@@ -227,6 +227,8 @@ enum Kind {
     PipeRead(usize),
     /// One end of a `socketpair`: the pipe it reads and the pipe it writes.
     Pair(usize, usize),
+    /// A set of descriptors to wait on.
+    Epoll(usize),
     /// Write end of a pipe.
     PipeWrite(usize),
     /// One file of the initramfs archive.
@@ -392,9 +394,11 @@ impl Table {
         }
         let kind = file.kind;
         self.files[index] = None;
+        super::epoll::forget(index);
         match kind {
             Kind::Socket(socket) => return Release(Some(socket)),
             Kind::Ram(handle) => ramfs::closed(handle.slot),
+            Kind::Epoll(set) => super::epoll::destroy(set),
             Kind::PipeRead(pipe) => self.close_side(pipe, false),
             Kind::PipeWrite(pipe) => self.close_side(pipe, true),
             Kind::Pair(reads, writes) => {
@@ -746,6 +750,7 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
             Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) | Kind::Proc(..) => {
                 EBADF
             }
+            Kind::Epoll(_) => EINVAL,
             Kind::Ram(mut handle) => {
                 if !handle.write {
                     return EBADF;
@@ -850,6 +855,7 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
                 i64::try_from(buffer.len()).unwrap_or(i64::MAX)
             }
             Kind::PipeWrite(_) => EBADF,
+            Kind::Epoll(_) => EINVAL,
             Kind::Dir(_) => EISDIR,
             Kind::Ram(mut handle) => {
                 if !handle.read {
@@ -1430,7 +1436,7 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
                             access | if handle.append { O_APPEND } else { 0 }
                         }
                         Kind::PipeWrite(_) => O_WRONLY,
-                        Kind::Pair(..) => 2,
+                        Kind::Pair(..) | Kind::Epoll(_) => 2,
                         Kind::Socket(_) => 2,
                         Kind::Console(_)
                         | Kind::Null
@@ -1464,6 +1470,8 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         Kind::Console(mode) => (mode, 0, 1),
         Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => (S_IFIFO | 0o600, 0, 2 + pipe as u64),
         Kind::Pair(reads, _) => (S_IFSOCK | 0o600, 0, 2 + reads as u64),
+        // No kind of file, as Linux says of one.
+        Kind::Epoll(set) => (0o600, 0, 48 + set as u64),
         Kind::Proc(..) => (S_IFREG | 0o444, 0, PROC_INODE),
         Kind::File(file) => (
             file.entry.mode(),
@@ -1844,10 +1852,11 @@ pub fn set_descriptor_times(
 /// after that lock is gone: the socket path polls the card, which must not
 /// happen with the table locked.
 pub fn readable(descriptor: u64) -> bool {
-    let kind = {
-        let guard = lock();
-        guard.table.kind(descriptor)
-    };
+    let kind = lock().table.kind(descriptor);
+    readable_kind(kind)
+}
+
+fn readable_kind(kind: Option<Kind>) -> bool {
     match kind {
         Some(
             Kind::Console(_)
@@ -1867,7 +1876,8 @@ pub fn readable(descriptor: u64) -> bool {
                 .as_ref()
                 .is_none_or(|pipe| pipe.length > 0 || !pipe.write_open)
         }
-        Some(Kind::PipeWrite(_)) => false,
+        // A set is not waited on by another here.
+        Some(Kind::PipeWrite(_) | Kind::Epoll(_)) => false,
         Some(Kind::Socket(index)) => net::socket_readable(index),
         None => false,
     }
@@ -1875,10 +1885,11 @@ pub fn readable(descriptor: u64) -> bool {
 
 /// `true` when a write of `descriptor` can make progress now.
 pub fn writable(descriptor: u64) -> bool {
-    let kind = {
-        let guard = lock();
-        guard.table.kind(descriptor)
-    };
+    let kind = lock().table.kind(descriptor);
+    writable_kind(kind)
+}
+
+fn writable_kind(kind: Option<Kind>) -> bool {
     match kind {
         Some(Kind::Console(_) | Kind::Null | Kind::Zero | Kind::Random) => true,
         Some(Kind::PipeWrite(index) | Kind::Pair(_, index)) => {
@@ -1888,9 +1899,14 @@ pub fn writable(descriptor: u64) -> bool {
                 .is_none_or(|pipe| pipe.length < PIPE_CAPACITY || !pipe.read_open)
         }
         Some(Kind::Ram(handle)) => handle.write,
-        Some(Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) | Kind::Proc(..)) => {
-            false
-        }
+        Some(
+            Kind::PipeRead(_)
+            | Kind::File(_)
+            | Kind::Disk(_)
+            | Kind::Dir(_)
+            | Kind::Proc(..)
+            | Kind::Epoll(_),
+        ) => false,
         Some(Kind::Socket(index)) => net::socket_writable(index),
         None => false,
     }
@@ -1899,10 +1915,15 @@ pub fn writable(descriptor: u64) -> bool {
 /// `POLLHUP` for a pipe nobody writes to any more, `POLLERR` for one nobody
 /// reads, and nothing for the rest.
 pub fn hangup(descriptor: u64) -> i16 {
-    let guard = lock();
-    let Some(kind) = guard.table.kind(descriptor) else {
+    let kind = lock().table.kind(descriptor);
+    hangup_kind(kind)
+}
+
+fn hangup_kind(kind: Option<Kind>) -> i16 {
+    let Some(kind) = kind else {
         return 0;
     };
+    let guard = lock();
     let gone = |index: usize, write: bool| {
         guard.table.pipes[index].as_ref().is_some_and(|pipe| {
             !if write {
@@ -1918,6 +1939,69 @@ pub fn hangup(descriptor: u64) -> i16 {
         // The other end closed: both ways are over.
         Kind::Pair(reads, _) if gone(reads, true) => 0x10,
         _ => 0,
+    }
+}
+
+/// The open file a descriptor of the running process names.
+pub fn file_of(descriptor: u64) -> Option<usize> {
+    lock().table.file_index(descriptor)
+}
+
+/// What the open file `file` is ready for, as the bits of `poll`, which those of
+/// `epoll` share: to read, to write, an error and a hang up.
+pub fn ready_of_file(file: usize) -> u32 {
+    let kind = lock().table.files[file].map(|open| open.kind);
+    let mut ready = hangup_kind(kind) as u32;
+    // The end of an empty pipe is a hang up and no data, as Linux says it; a
+    // read does not wait either way.
+    let ended = match kind {
+        Some(Kind::PipeRead(pipe)) => lock().table.pipes[pipe]
+            .as_ref()
+            .is_some_and(|pipe| pipe.length == 0 && !pipe.write_open),
+        _ => false,
+    };
+    if readable_kind(kind) && !ended {
+        ready |= 0x001;
+    }
+    if writable_kind(kind) {
+        ready |= 0x004;
+    }
+    ready
+}
+
+/// What `epoll_ctl` may watch: what can make a program wait.
+pub fn can_wait(descriptor: u64) -> Result<bool, i64> {
+    match lock().table.kind(descriptor) {
+        None => Err(EBADF),
+        Some(
+            Kind::PipeRead(_)
+            | Kind::PipeWrite(_)
+            | Kind::Pair(..)
+            | Kind::Socket(_)
+            | Kind::Console(_),
+        ) => Ok(true),
+        Some(_) => Ok(false),
+    }
+}
+
+/// A new descriptor for the set `set`.
+pub fn epoll(set: usize, flags: u64) -> i64 {
+    let result = lock().table.open(Kind::Epoll(set), flags);
+    match result {
+        Ok(descriptor) => descriptor as i64,
+        Err(error) => {
+            super::epoll::destroy(set);
+            error
+        }
+    }
+}
+
+/// The set a descriptor names.
+pub fn epoll_of(descriptor: u64) -> Result<usize, i64> {
+    match lock().table.kind(descriptor) {
+        None => Err(EBADF),
+        Some(Kind::Epoll(set)) => Ok(set),
+        Some(_) => Err(EINVAL),
     }
 }
 

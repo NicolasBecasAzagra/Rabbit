@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -964,6 +965,58 @@ static void socket_pairs(void)
 	signal(SIGPIPE, SIG_DFL);
 }
 
+static int watch(int set, int operation, int file, uint32_t events, uint64_t data)
+{
+	struct epoll_event event = { .events = events, .data.u64 = data };
+
+	return epoll_ctl(set, operation, file, &event) ? errno : 0;
+}
+
+// How a server waits for many at once.
+static void waiting_on_many(void)
+{
+	int set = epoll_create1(EPOLL_CLOEXEC);
+	int ends[2], other[2], file;
+	struct epoll_event got[4];
+	int count;
+	char byte;
+
+	(void)!pipe(ends);
+	(void)!pipe(other);
+	say("files epoll add=%d twice=%d\n", watch(set, EPOLL_CTL_ADD, ends[0], EPOLLIN, 7),
+	    watch(set, EPOLL_CTL_ADD, ends[0], EPOLLIN, 7));
+	watch(set, EPOLL_CTL_ADD, other[0], EPOLLIN, 9);
+	say("files epoll nothing=%d\n", epoll_wait(set, got, 4, 20));
+	(void)!write(ends[1], "x", 1);
+	count = epoll_wait(set, got, 4, -1);
+	say("files epoll one=%d events=%x data=%llu again=%d\n", count, got[0].events,
+	    (unsigned long long)got[0].data.u64, epoll_wait(set, got, 4, 0));
+
+	say("files epoll once=%d\n", watch(set, EPOLL_CTL_MOD, ends[0], EPOLLIN | EPOLLONESHOT, 8));
+	count = epoll_wait(set, got, 4, 0);
+	say("files epoll oneshot first=%d second=%d\n", count, epoll_wait(set, got, 4, 0));
+	(void)!read(ends[0], &byte, 1);
+
+	close(other[1]);
+	count = epoll_wait(set, got, 4, -1);
+	say("files epoll hang up=%d events=%x data=%llu\n", count, got[0].events,
+	    (unsigned long long)got[0].data.u64);
+	// A file closed by everyone leaves the set.
+	close(other[0]);
+	say("files epoll after the close=%d\n", epoll_wait(set, got, 4, 0));
+	say("files epoll remove=%d again=%d\n", watch(set, EPOLL_CTL_DEL, ends[0], 0, 0),
+	    watch(set, EPOLL_CTL_DEL, ends[0], 0, 0));
+	file = open("posix.tmp", O_RDWR | O_CREAT, 0600);
+	say("files epoll of a file=%d of itself=%d maxevents=%d\n",
+	    watch(set, EPOLL_CTL_ADD, file, EPOLLIN, 1), watch(set, EPOLL_CTL_ADD, set, EPOLLIN, 1),
+	    failed(epoll_wait(set, got, 0, 0)));
+	close(file);
+	unlink("posix.tmp");
+	close(ends[0]);
+	close(ends[1]);
+	close(set);
+}
+
 void files(void)
 {
 	seconds();
@@ -985,4 +1038,5 @@ void files(void)
 	record_locks();
 	selecting();
 	socket_pairs();
+	waiting_on_many();
 }

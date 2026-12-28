@@ -275,6 +275,11 @@ const SYS_LCHOWN: u64 = 94;
 const SYS_FCHOWNAT: u64 = 260;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_GETPGRP: u64 = 111;
+const SYS_EPOLL_CREATE: u64 = 213;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_CTL: u64 = 233;
+const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_SOCKETPAIR: u64 = 53;
 const SYS_GETITIMER: u64 = 36;
 const SYS_ALARM: u64 = 37;
@@ -635,6 +640,15 @@ pub extern "C" fn rabbit_syscall_dispatch(
             owner_of(argument3, argument4),
         ),
         SYS_GETPGRP => 1,
+        // The size says nothing, and must still be positive.
+        SYS_EPOLL_CREATE if (argument1 as i32) <= 0 => EINVAL,
+        SYS_EPOLL_CREATE => sys_epoll_create(0),
+        SYS_EPOLL_CREATE1 => sys_epoll_create(argument1),
+        SYS_EPOLL_CTL => sys_epoll_ctl(argument1, argument2, argument3, argument4),
+        // As for `ppoll`, the signal mask of `epoll_pwait` is not applied.
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+            sys_epoll_wait(argument1, argument2, argument3, argument4)
+        }
         SYS_ALARM => sys_alarm(argument1),
         SYS_GETITIMER => sys_getitimer(argument1, argument2),
         SYS_SETITIMER => sys_setitimer(argument1, argument2, argument3),
@@ -1413,6 +1427,133 @@ fn sys_socketpair(domain: u64, socket_type: u64, protocol: u64, descriptors: u64
             }
         }
         Err(error) => error,
+    }
+}
+
+const EPOLL_CTL_ADD: u64 = 1;
+const EPOLL_CTL_DEL: u64 = 2;
+const EPOLL_CTL_MOD: u64 = 3;
+const EPOLLERR: u32 = 0x008;
+const EPOLLHUP: u32 = 0x010;
+const EPOLLONESHOT: u32 = 1 << 30;
+const EPOLLET: u32 = 1 << 31;
+/// Bytes of a `struct epoll_event`, which is packed on this architecture.
+const EPOLL_EVENT: u64 = 12;
+
+fn sys_epoll_create(flags: u64) -> i64 {
+    if flags & !fd::O_CLOEXEC != 0 {
+        return EINVAL;
+    }
+    match super::epoll::create() {
+        Some(set) => fd::epoll(set, flags),
+        None => ENFILE,
+    }
+}
+
+fn sys_epoll_ctl(epoll: u64, operation: u64, descriptor: u64, event: u64) -> i64 {
+    use super::epoll::{self, Entry, Refused};
+
+    let set = match fd::epoll_of(epoll) {
+        Ok(set) => set,
+        Err(error) => return error,
+    };
+    let waits = match fd::can_wait(descriptor) {
+        Ok(waits) => waits,
+        // A set is not watched by another, nor by itself.
+        Err(error) => return error,
+    };
+    if fd::epoll_of(descriptor).is_ok() {
+        return EINVAL;
+    }
+    if !waits {
+        return EPERM;
+    }
+    let Some(file) = fd::file_of(descriptor) else {
+        return EBADF;
+    };
+    let mut entry = Entry {
+        descriptor,
+        file,
+        events: 0,
+        data: 0,
+        spent: false,
+    };
+    if operation != EPOLL_CTL_DEL {
+        let Some(words) = read_user::<[u32; 3]>(event) else {
+            return EFAULT;
+        };
+        if words[0] & EPOLLET != 0 {
+            return EINVAL;
+        }
+        // An error and a hang up are reported whether asked for or not.
+        entry.events = words[0] | EPOLLERR | EPOLLHUP;
+        entry.data = u64::from(words[1]) | u64::from(words[2]) << 32;
+    }
+    let done = match operation {
+        EPOLL_CTL_ADD => epoll::add(set, entry),
+        EPOLL_CTL_MOD => epoll::change(set, entry, true),
+        EPOLL_CTL_DEL => epoll::change(set, entry, false),
+        _ => return EINVAL,
+    };
+    match done {
+        Ok(()) => 0,
+        Err(Refused::Exists) => EEXIST,
+        Err(Refused::Missing) => ENOENT,
+        Err(Refused::Full) => ENOSPC,
+    }
+}
+
+fn sys_epoll_wait(epoll: u64, events: u64, most: u64, timeout: u64) -> i64 {
+    use super::epoll;
+
+    let set = match fd::epoll_of(epoll) {
+        Ok(set) => set,
+        Err(error) => return error,
+    };
+    let most = most as i32;
+    if most <= 0 {
+        return EINVAL;
+    }
+    let most = (most as usize).min(epoll::ENTRIES);
+    if user_range_writable(events, most as u64 * EPOLL_EVENT).is_none() {
+        return EFAULT;
+    }
+    let deadline = u64::try_from(timeout as i32)
+        .ok()
+        .map(|ms| crate::clock::uptime_nanoseconds().saturating_add(ms * 1_000_000));
+    loop {
+        let mut found = 0;
+        for position in 0..epoll::ENTRIES {
+            if found == most {
+                break;
+            }
+            let Some(entry) = epoll::entry(set, position) else {
+                continue;
+            };
+            let ready = fd::ready_of_file(entry.file) & entry.events;
+            if entry.spent || ready == 0 {
+                continue;
+            }
+            let mut bytes = [0u8; EPOLL_EVENT as usize];
+            bytes[..4].copy_from_slice(&ready.to_le_bytes());
+            bytes[4..].copy_from_slice(&entry.data.to_le_bytes());
+            if !write_user_bytes(events + found as u64 * EPOLL_EVENT, &bytes) {
+                return EFAULT;
+            }
+            if entry.events & EPOLLONESHOT != 0 {
+                epoll::spend(set, position);
+            }
+            found += 1;
+        }
+        if found != 0
+            || deadline.is_some_and(|deadline| crate::clock::uptime_nanoseconds() >= deadline)
+        {
+            return found as i64;
+        }
+        if interrupted() {
+            return EINTR;
+        }
+        sleep_nanoseconds(1_000_000);
     }
 }
 
