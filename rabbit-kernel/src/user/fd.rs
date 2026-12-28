@@ -1141,6 +1141,16 @@ pub fn file_backing(descriptor: u64) -> Result<(u64, u64), i64> {
     Ok((physical, data.len() as u64))
 }
 
+/// Whether `descriptor` is a file of the writable store, open for reading.
+pub fn is_own_file(descriptor: u64) -> Result<bool, i64> {
+    match lock().table.kind(descriptor) {
+        None => Err(EBADF),
+        Some(Kind::Ram(handle)) if handle.read => Ok(true),
+        Some(Kind::Ram(_)) => Err(EACCES),
+        Some(_) => Ok(false),
+    }
+}
+
 /// `close`: release one descriptor.
 ///
 /// What it named is released only when no descriptor of any process names it
