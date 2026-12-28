@@ -54,6 +54,17 @@ struct RamFile {
     /// Removed: no name finds it, and it goes when the last open file does.
     removed: bool,
     times: Times,
+    owner: Owner,
+}
+
+/// Who a file belongs to and what each may do with it. Every program runs as
+/// root, so the bits are kept and reported, and deny nothing.
+#[derive(Clone, Copy)]
+pub struct Owner {
+    /// The permission bits, with set-user-id, set-group-id and sticky.
+    pub mode: u32,
+    pub user: u32,
+    pub group: u32,
 }
 
 impl RamFile {
@@ -135,12 +146,12 @@ pub fn find(key: &[u8]) -> Option<usize> {
 
 /// Create an empty file named `key` and return its slot. A name that exists is
 /// not created again: the caller looked it up first.
-pub fn create(key: &[u8]) -> Result<usize, i64> {
-    add(key, false)
+pub fn create(key: &[u8], mode: u32) -> Result<usize, i64> {
+    add(key, false, mode)
 }
 
 /// A file or a directory named `key`, in a free slot.
-fn add(key: &[u8], directory: bool) -> Result<usize, i64> {
+fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
     if key.is_empty() {
         return Err(EINVAL);
     }
@@ -152,6 +163,11 @@ fn add(key: &[u8], directory: bool) -> Result<usize, i64> {
             directory,
             open: 0,
             removed: false,
+            owner: Owner {
+                mode,
+                user: 0,
+                group: 0,
+            },
             times: Times {
                 accessed: now,
                 modified: now,
@@ -206,23 +222,49 @@ pub fn size(slot: usize) -> usize {
     })
 }
 
+/// The owner and permissions of the file or made directory in `slot`.
+pub fn owner(slot: usize) -> Option<Owner> {
+    with_store(|store| match store.files.get(slot) {
+        Some(Some(file)) => Some(file.owner),
+        _ => None,
+    })
+}
+
+/// Set the permission bits of `slot`.
+pub fn set_mode(slot: usize, mode: u32) {
+    let now = crate::clock::wall_now();
+    with_store(|store| {
+        if let Some(Some(file)) = store.files.get_mut(slot) {
+            file.owner.mode = mode & 0o7777;
+            file.times.changed = now;
+        }
+    });
+}
+
+/// Set who `slot` belongs to; `None` keeps the one there. As on Linux, a file
+/// that changes hands stops running as its owner or group.
+pub fn set_owner(slot: usize, user: Option<u32>, group: Option<u32>) {
+    let now = crate::clock::wall_now();
+    with_store(|store| {
+        if let Some(Some(file)) = store.files.get_mut(slot) {
+            file.owner.user = user.unwrap_or(file.owner.user);
+            file.owner.group = group.unwrap_or(file.owner.group);
+            if !file.directory {
+                file.owner.mode &= !0o4000;
+                if file.owner.mode & 0o010 != 0 {
+                    file.owner.mode &= !0o2000;
+                }
+            }
+            file.times.changed = now;
+        }
+    });
+}
+
 /// The times of the file in `slot`.
 pub fn times(slot: usize) -> Option<Times> {
     with_store(|store| match store.files.get(slot) {
         Some(Some(file)) => Some(file.times),
         _ => None,
-    })
-}
-
-/// The times of the file or made directory named `key`.
-pub fn times_of(key: &[u8]) -> Option<Times> {
-    with_store(|store| {
-        store
-            .files
-            .iter()
-            .flatten()
-            .find(|file| !file.removed && file.name == key)
-            .map(|file| file.times)
     })
 }
 
@@ -320,8 +362,8 @@ pub fn closed(slot: usize) {
 
 /// Make the directory `key`. The caller checked that the name is free and that
 /// its parent is a directory.
-pub fn make_directory(key: &[u8]) -> Result<(), i64> {
-    add(key, true).map(|_| ())
+pub fn make_directory(key: &[u8], mode: u32) -> Result<(), i64> {
+    add(key, true, mode).map(|_| ())
 }
 
 /// Whether the store holds `key`: a file (`false`) or a made directory.

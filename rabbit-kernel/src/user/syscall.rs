@@ -257,6 +257,13 @@ const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
 const SYS_UNLINK: u64 = 87;
 const SYS_UMASK: u64 = 95;
+const SYS_CHMOD: u64 = 90;
+const SYS_FCHMOD: u64 = 91;
+const SYS_CHOWN: u64 = 92;
+const SYS_FCHOWN: u64 = 93;
+const SYS_LCHOWN: u64 = 94;
+const SYS_FCHOWNAT: u64 = 260;
+const SYS_FCHMODAT: u64 = 268;
 const SYS_GETPGRP: u64 = 111;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_UNLINKAT: u64 = 263;
@@ -547,8 +554,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_UTIMENSAT => sys_utimensat(argument1, argument2, argument3, argument4),
         SYS_READV => sys_readv(argument1, argument2, argument3),
         SYS_WRITEV => sys_writev(argument1, argument2, argument3),
-        SYS_OPEN => sys_open(argument1, argument2),
-        SYS_OPENAT => sys_openat(argument1, argument2, argument3),
+        SYS_OPEN => sys_open(argument1, argument2, argument3),
+        SYS_OPENAT => sys_openat(argument1, argument2, argument3, argument4),
         SYS_CLOSE => fd::close(argument1),
         SYS_FSTAT => sys_fstat(argument1, argument2),
         SYS_LSEEK => fd::seek(argument1, argument2 as i64, argument3),
@@ -573,8 +580,12 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_STAT => sys_newfstatat(AT_FDCWD as u64, argument1, argument2, 0),
         SYS_LSTAT => sys_newfstatat(AT_FDCWD as u64, argument1, argument2, AT_SYMLINK_NOFOLLOW),
         SYS_CHDIR => sys_chdir(argument1),
-        SYS_MKDIR => sys_change_path(AT_FDCWD as u64, argument1, fd::make_directory),
-        SYS_MKDIRAT => sys_change_path(argument1, argument2, fd::make_directory),
+        SYS_MKDIR => sys_change_path(AT_FDCWD as u64, argument1, |path| {
+            fd::make_directory(path, argument2 as u32)
+        }),
+        SYS_MKDIRAT => sys_change_path(argument1, argument2, |path| {
+            fd::make_directory(path, argument3 as u32)
+        }),
         SYS_RMDIR => sys_change_path(AT_FDCWD as u64, argument1, |path| fd::remove(path, true)),
         SYS_UNLINK => sys_change_path(AT_FDCWD as u64, argument1, |path| fd::remove(path, false)),
         SYS_UNLINKAT => sys_change_path(argument1, argument2, |path| {
@@ -586,7 +597,16 @@ pub extern "C" fn rabbit_syscall_dispatch(
         }
         SYS_ACCESS => sys_access(AT_FDCWD as u64, argument1),
         SYS_FACCESSAT | SYS_FACCESSAT2 => sys_access(argument1, argument2),
-        SYS_UMASK => 0o22,
+        SYS_UMASK => i64::from(super::cwd::set_mask(argument1 as u32)),
+        SYS_CHMOD => sys_change(AT_FDCWD as u64, argument1, mode_of(argument2)),
+        SYS_FCHMODAT => sys_change(argument1, argument2, mode_of(argument3)),
+        SYS_FCHMOD => fd::change_descriptor(argument1, mode_of(argument2)),
+        // Nothing the program made is a link, so `lchown` is `chown`.
+        SYS_CHOWN | SYS_LCHOWN => {
+            sys_change(AT_FDCWD as u64, argument1, owner_of(argument2, argument3))
+        }
+        SYS_FCHOWN => fd::change_descriptor(argument1, owner_of(argument2, argument3)),
+        SYS_FCHOWNAT => sys_change(argument1, argument2, owner_of(argument3, argument4)),
         SYS_GETPGRP => 1,
         SYS_IOCTL => sys_ioctl(argument1),
         SYS_FCNTL => fd::fcntl(argument1, argument2, argument3),
@@ -894,8 +914,8 @@ fn sys_readv(descriptor: u64, vector: u64, count: u64) -> i64 {
 ///
 /// The old call takes the path and the flags, and the working directory is
 /// the root of the archive. The mode is ignored: nothing can be created.
-fn sys_open(path: u64, flags: u64) -> i64 {
-    let result = sys_openat(AT_FDCWD as u64, path, flags);
+fn sys_open(path: u64, flags: u64, permissions: u64) -> i64 {
+    let result = sys_openat(AT_FDCWD as u64, path, flags, permissions);
     if result < 0 {
         crate::kprintln!("open failed: number=2 path={path:#x} flags={flags:#x} error={result}");
     }
@@ -909,7 +929,7 @@ fn sys_open(path: u64, flags: u64) -> i64 {
 /// The old `open` call is the same one with the working directory, and a
 /// program that uses the standard library asks for it: without it the call
 /// answers ENOSYS and the program cannot read a file.
-fn sys_openat(dirfd: u64, address: u64, flags: u64) -> i64 {
+fn sys_openat(dirfd: u64, address: u64, flags: u64, permissions: u64) -> i64 {
     // The program can rewrite its path while the kernel works, so the path is
     // copied into the kernel once, byte by byte, and the policy and the file
     // system only ever see the copy. With a policy installed they see the
@@ -931,7 +951,7 @@ fn sys_openat(dirfd: u64, address: u64, flags: u64) -> i64 {
         }
         Err(error) => return error,
     };
-    let result = fd::open(path, flags);
+    let result = fd::open(path, flags, permissions as u32);
     if result < 0 {
         // The name is in the log: a program that opens a file that is there
         // and does not find it needs to know which name it asked for. The
@@ -1812,6 +1832,21 @@ fn sys_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
         return fd::set_descriptor_times(dirfd, accessed, modified);
     }
     sys_change_path(dirfd, path, |path| fd::set_times(path, accessed, modified))
+}
+
+fn mode_of(mode: u64) -> fd::Change {
+    fd::Change::Mode(mode as u32)
+}
+
+/// The ids of `chown`, where all ones keeps the one there.
+fn owner_of(user: u64, group: u64) -> fd::Change {
+    let given = |id: u64| Some(id as u32).filter(|&id| id != u32::MAX);
+    fd::Change::Owner(given(user), given(group))
+}
+
+/// `chmod` and `chown` of a path: both need the right to write it.
+fn sys_change(dirfd: u64, path: u64, change: fd::Change) -> i64 {
+    sys_change_path(dirfd, path, |path| fd::change(path, change))
 }
 
 /// `access`: whether the path is there and may be read.

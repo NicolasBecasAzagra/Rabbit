@@ -432,7 +432,7 @@ pub fn close_all(slot: usize, only_on_exec: bool) {
 /// that climbs above the archive root is rejected the same way. The two
 /// character devices the archive carries keep their console and null
 /// behaviour; any other device node reports `ENODEV`.
-pub fn open(path: &[u8], flags: u64) -> i64 {
+pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
     let mode = flags & O_ACCMODE;
     let write = mode != 0;
     if super::disk::is_mounted_path(path) {
@@ -506,7 +506,7 @@ pub fn open(path: &[u8], flags: u64) -> i64 {
                 if !ramfs::is_directory(ramfs::parent(&key)) {
                     return ENOENT;
                 }
-                let slot = match ramfs::create(&key) {
+                let slot = match ramfs::create(&key, permissions & 0o7777 & !super::cwd::mask()) {
                     Ok(slot) => slot,
                     Err(error) => return error,
                 };
@@ -1236,12 +1236,12 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         ),
         Kind::Ram(handle) => {
             let mut block = stat_block(
-                S_IFREG | 0o644,
+                S_IFREG,
                 1,
                 ramfs::size(handle.slot) as u64,
                 STORE_INODE + handle.slot as u64,
             );
-            put_times(&mut block, ramfs::times(handle.slot));
+            put_store(&mut block, handle.slot);
             return Ok(block);
         }
         Kind::Dir(handle) => (
@@ -1265,7 +1265,7 @@ pub fn directory_of(descriptor: u64) -> Result<Vec<u8>, i64> {
 }
 
 /// `mkdir` in the writable store.
-pub fn make_directory(path: &[u8]) -> i64 {
+pub fn make_directory(path: &[u8], permissions: u32) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
@@ -1275,7 +1275,7 @@ pub fn make_directory(path: &[u8]) -> i64 {
     if !ramfs::is_directory(ramfs::parent(&key)) {
         return ENOENT;
     }
-    match ramfs::make_directory(&key) {
+    match ramfs::make_directory(&key, permissions & 0o1777 & !super::cwd::mask()) {
         Ok(()) => 0,
         Err(error) => error,
     }
@@ -1337,13 +1337,19 @@ pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
     if let Ok(key) = ramfs::key(path) {
         if let Some(slot) = ramfs::find(&key) {
             let size = ramfs::size(slot) as u64;
-            let mut block = stat_block(S_IFREG | 0o644, 1, size, STORE_INODE + slot as u64);
-            put_times(&mut block, ramfs::times(slot));
+            let mut block = stat_block(S_IFREG, 1, size, STORE_INODE + slot as u64);
+            put_store(&mut block, slot);
             return Ok(block);
         }
         if ramfs::is_directory(&key) {
-            let mut block = stat_block(S_IFDIR | 0o755, 2, 0, directory_inode(&key));
-            put_times(&mut block, ramfs::times_of(&key));
+            // One the program made has its own permissions; one that is only
+            // part of a name has the usual ones.
+            let made = ramfs::slot_of(&key);
+            let usual = if made.is_some() { 0 } else { 0o755 };
+            let mut block = stat_block(S_IFDIR | usual, 2, 0, directory_inode(&key));
+            if let Some(slot) = made {
+                put_store(&mut block, slot);
+            }
             return Ok(block);
         }
     }
@@ -1411,12 +1417,16 @@ fn stat_block(mode: u32, links: u64, size: u64, inode: u64) -> [u8; STAT_SIZE] {
     buffer
 }
 
-/// Put the times of a file of the store in its `struct stat`. What has none
-/// keeps zeros.
-fn put_times(block: &mut [u8; STAT_SIZE], times: Option<ramfs::Times>) {
-    let Some(times) = times else {
+/// Put what the store keeps about `slot` in its `struct stat`, whose mode holds
+/// the kind of file only.
+fn put_store(block: &mut [u8; STAT_SIZE], slot: usize) {
+    let (Some(owner), Some(times)) = (ramfs::owner(slot), ramfs::times(slot)) else {
         return;
     };
+    block[24] |= owner.mode as u8;
+    block[25] |= (owner.mode >> 8) as u8;
+    block[28..32].copy_from_slice(&owner.user.to_le_bytes());
+    block[32..36].copy_from_slice(&owner.group.to_le_bytes());
     for (at, (seconds, nanoseconds)) in [
         (72, times.accessed),
         (88, times.modified),
@@ -1424,6 +1434,49 @@ fn put_times(block: &mut [u8; STAT_SIZE], times: Option<ramfs::Times>) {
     ] {
         block[at..at + 8].copy_from_slice(&seconds.to_le_bytes());
         block[at + 8..at + 16].copy_from_slice(&nanoseconds.to_le_bytes());
+    }
+}
+
+/// What `chmod` and `chown` change.
+#[derive(Clone, Copy)]
+pub enum Change {
+    Mode(u32),
+    Owner(Option<u32>, Option<u32>),
+}
+
+fn apply(slot: usize, change: Change) {
+    match change {
+        Change::Mode(mode) => ramfs::set_mode(slot, mode),
+        Change::Owner(user, group) => ramfs::set_owner(slot, user, group),
+    }
+}
+
+/// `chmod` or `chown` of a path.
+pub fn change(path: &[u8], change: Change) -> i64 {
+    let Ok(key) = ramfs::key(path) else {
+        return ENOENT;
+    };
+    if let Some(slot) = ramfs::slot_of(&key) {
+        apply(slot, change);
+        return 0;
+    }
+    if stat_path(path, false).is_ok() {
+        EROFS
+    } else {
+        ENOENT
+    }
+}
+
+/// `fchmod` or `fchown`.
+pub fn change_descriptor(descriptor: u64, change: Change) -> i64 {
+    match lock().table.kind(descriptor) {
+        None => EBADF,
+        Some(Kind::Ram(handle)) => {
+            apply(handle.slot, change);
+            0
+        }
+        Some(Kind::File(_) | Kind::Disk(_)) => EROFS,
+        Some(_) => EINVAL,
     }
 }
 

@@ -295,6 +295,54 @@ static void times_of_files(void)
 	rmdir("posix.dir");
 }
 
+static unsigned mode_of(const char *path)
+{
+	return about(path).st_mode & 07777;
+}
+
+// Who a file belongs to and its permissions. The suite runs as root in Rabbit
+// and as a user on Linux, so it only gives a file to itself.
+static void owners(void)
+{
+	mode_t before = umask(027);
+	int file = open("posix.tmp", O_RDWR | O_CREAT | O_TRUNC, 0666);
+	struct stat found;
+	pid_t child;
+	int status = 0;
+
+	say("files created mode=%o\n", mode_of("posix.tmp"));
+	close(open("posix.tmp", O_RDWR | O_CREAT, 0600));
+	say("files open again keeps mode=%o\n", mode_of("posix.tmp"));
+	found = about("posix.tmp");
+	say("files mine user=%d group=%d\n", found.st_uid == getuid(), found.st_gid == getgid());
+
+	say("files chmod=%d mode=%o\n", failed(chmod("posix.tmp", 04755)), mode_of("posix.tmp"));
+	say("files chown to nobody new=%d\n", failed(chown("posix.tmp", -1, -1)));
+	say("files chown to myself=%d\n", failed(chown("posix.tmp", getuid(), getgid())));
+	say("files chown takes set user id mode=%o\n", mode_of("posix.tmp"));
+	say("files fchmod=%d\n", failed(fchmod(file, 0600)));
+	(void)!fstat(file, &found);
+	say("files fstat mode=%o\n", found.st_mode & 07777);
+	say("files fchown=%d\n", failed(fchown(file, getuid(), getgid())));
+	say("files chmod missing=%d chown missing=%d\n", failed(chmod("posix.none", 0600)),
+	    failed(chown("posix.none", getuid(), getgid())));
+
+	(void)!mkdir("posix.dir", 0777);
+	say("files directory mode=%o\n", mode_of("posix.dir"));
+	say("files directory chmod=%d mode=%o\n", failed(chmod("posix.dir", 0700)),
+	    mode_of("posix.dir"));
+	rmdir("posix.dir");
+
+	child = fork();
+	if (child == 0)
+		_exit(umask(0) == 027 ? 0 : 1);
+	(void)!waitpid(child, &status, 0);
+	say("files child has the umask=%d parent keeps it=%o\n", WIFEXITED(status) && !WEXITSTATUS(status),
+	    (unsigned)umask(before));
+	close(file);
+	unlink("posix.tmp");
+}
+
 void files(void)
 {
 	seconds();
@@ -304,4 +352,5 @@ void files(void)
 	waiting();
 	changes();
 	times_of_files();
+	owners();
 }
