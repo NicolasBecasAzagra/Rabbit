@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo};
 use rabbit_mm::buddy::BuddyAllocator;
-use rabbit_mm::heap::{HeapError, SizeClassHeap, MIN_ALIGN, SIZE_CLASSES};
+use rabbit_mm::heap::{HeapError, SizeClassHeap, Slab, MIN_ALIGN, SIZE_CLASSES};
 use rabbit_mm::paging::LARGE_PAGE_SIZE;
 use rabbit_mm::store::SliceStore;
 use rabbit_mm::{phys_to_virt, FrameError, DIRECT_MAP_SPAN, FRAME_SIZE};
@@ -71,8 +71,12 @@ extern "C" {
     static mm_pml4: u8;
 }
 
-/// The heap bookkeeping. It is a static so that the allocator never stores its
-/// own free lists in the memory it hands out.
+/// Order of the run of frames that holds the slab descriptors of the heap: 512 KiB,
+/// enough for more small blocks than the reserve of [`MemoryManager::kernel_reserve`].
+const SLAB_TABLE_ORDER: u8 = 7;
+
+/// The heap bookkeeping. Its slab descriptors are frames of their own, taken by
+/// [`init`]: as a static they would not fit in the kernel image.
 struct HeapCell(UnsafeCell<SizeClassHeap>);
 
 // SAFETY: the cell is only reached through the global manager, which grants
@@ -519,6 +523,21 @@ pub fn init(boot_info: &BootInfo<'_>) -> Result<(), MemoryError> {
     // SAFETY: the heap cell is aliased here for the first and only time, and
     // the manager keeps that exclusive reference for the rest of the boot.
     let heap = unsafe { &mut *HEAP.0.get() };
+    let table = frames
+        .allocate(SLAB_TABLE_ORDER)
+        .map_err(MemoryError::Frames)?;
+    let table = phys_to_virt(table as u64 * FRAME_SIZE as u64) as *mut Slab;
+    let slabs = (FRAME_SIZE << SLAB_TABLE_ORDER) / core::mem::size_of::<Slab>();
+    // SAFETY: the run was just removed from the free lists and is never given
+    // back, the direct map translates it, it is aligned to its own size, and
+    // every descriptor is written before the slice is made.
+    let table = unsafe {
+        for index in 0..slabs {
+            table.add(index).write(Slab::UNUSED);
+        }
+        core::slice::from_raw_parts_mut(table, slabs)
+    };
+    heap.set_slab_table(table);
     let manager = MemoryManager { frames, heap };
 
     // SAFETY: the manager slot is empty during boot and is written once, after

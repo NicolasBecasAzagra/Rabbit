@@ -2222,39 +2222,45 @@ fn copy_user_strings(address: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>
 }
 
 /// `execve`: replace the program of the process with one from the archive.
+fn sys_execve(path: u64, argv: u64, envp: u64) -> i64 {
+    match replace_program(path, argv, envp) {
+        // Entering never returns, so it happens here, where nothing is left to
+        // free: what the load allocated was dropped with its function.
+        Ok(start) => super::enter_thread(start),
+        Err(error) => error,
+    }
+}
+
+/// Load the program `execve` asks for in place of the one of the process, and
+/// return where it starts.
 ///
 /// The new program is loaded into an address space of its own, so the old one,
 /// which a child made by `clone` shares with its parent, is left as it was. Only
 /// a process with one thread can do it. The space a process made by an earlier
 /// `execve` or by `fork` is given back here, and the one it has when it ends is
 /// given back then.
-fn sys_execve(path: u64, argv: u64, envp: u64) -> i64 {
+fn replace_program(path: u64, argv: u64, envp: u64) -> Result<super::UserStart, i64> {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
     let path = match copy_user_path(path, &mut copy) {
-        UserPath::Unreadable => return EFAULT,
+        UserPath::Unreadable => return Err(EFAULT),
         UserPath::TooLong => {
-            if let Err(error) = policy::check_long_path() {
-                return error;
-            }
-            return ENOENT;
+            policy::check_long_path()?;
+            return Err(ENOENT);
         }
-        UserPath::Copied(length) => match policy::check_exec(&copy[..length], &mut normalized) {
-            Ok(path) => path,
-            Err(error) => return error,
-        },
+        UserPath::Copied(length) => policy::check_exec(&copy[..length], &mut normalized)?,
     };
     let Some(bytes) = super::initramfs::resolve_program(path) else {
-        return ENOENT;
+        return Err(ENOENT);
     };
     // After the policy: a program that may not read the file learns the same
     // whatever its threads do.
     if !super::process::is_single_thread() {
-        return EAGAIN;
+        return Err(EAGAIN);
     }
     let (arguments, environment) = match (copy_user_strings(argv), copy_user_strings(envp)) {
         (Ok(arguments), Ok(environment)) => (arguments, environment),
-        (Err(error), _) | (_, Err(error)) => return error,
+        (Err(error), _) | (_, Err(error)) => return Err(error),
     };
     let views: alloc::vec::Vec<&[u8]> = arguments.iter().map(alloc::vec::Vec::as_slice).collect();
     let variables: alloc::vec::Vec<&[u8]> =
@@ -2262,7 +2268,7 @@ fn sys_execve(path: u64, argv: u64, envp: u64) -> i64 {
 
     let old = super::space::current();
     let Some(new) = super::space::AddressSpace::create() else {
-        return ENOMEM;
+        return Err(ENOMEM);
     };
     new.enter();
     match super::exec_into(bytes, &views, &variables) {
@@ -2287,13 +2293,13 @@ fn sys_execve(path: u64, argv: u64, envp: u64) -> i64 {
                     super::space::release(&*(before as *const super::space::AddressSpace));
                 }
             }
-            super::enter_thread(start)
+            Ok(start)
         }
         Err(_) => {
             old.enter();
             // SAFETY: nobody runs in it and no thread keeps its address.
             unsafe { super::space::release(new) };
-            ENOEXEC
+            Err(ENOEXEC)
         }
     }
 }

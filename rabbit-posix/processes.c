@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -346,6 +347,39 @@ static void quick(void)
 	}
 }
 
+// Running one program after another costs nothing that stays: the kernel gives
+// back what it copied of the arguments. A kernel that keeps them loses memory in
+// every round. The free memory of a machine also moves for other reasons, which
+// do not take some in each of four rounds in a row.
+static void run_again(void)
+{
+	static char argument[4000];
+	char *arguments[] = { "true", argument, argument, argument, argument, 0 };
+	char *environment[] = { 0 };
+	int ran = 0, lost_in = 0;
+
+	memset(argument, 'a', sizeof argument - 1);
+	for (int round = 0; round < 4; round++) {
+		struct sysinfo before, after;
+
+		sysinfo(&before);
+		for (int program = 0; program < 250; program++) {
+			pid_t child = fork();
+
+			if (child == 0) {
+				execve("busybox", arguments, environment);
+				_exit(127);
+			}
+			ran += status_of(child) == 0;
+		}
+		sysinfo(&after);
+		// Half of the 4 MB the arguments of a round add up to.
+		lost_in += ((long)before.freeram - (long)after.freeram) * (long)before.mem_unit >
+			   2 << 20;
+	}
+	say("processes run again=%d memory kept=%d\n", ran, lost_in == 4);
+}
+
 void processes(void)
 {
 	quick();
@@ -358,4 +392,5 @@ void processes(void)
 	child_signal();
 	shared_memory_child();
 	many();
+	run_again();
 }

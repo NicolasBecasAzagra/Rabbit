@@ -28,7 +28,7 @@ pub mod pin;
 pub mod store;
 
 pub use buddy::BuddyAllocator;
-pub use heap::{HeapError, SizeClassHeap};
+pub use heap::{HeapError, SizeClassHeap, Slab};
 pub use store::{BlockStore, SliceStore};
 
 #[cfg(test)]
