@@ -246,7 +246,11 @@ followed to its cause.
   a `umask` that is kept were missing. The files a program makes now have times, an owner and
   permissions; the archive is read only and has none of its own.
 
-Still missing, as the same run shows: hard and symbolic links, `/proc`, priorities,
+Two things came after that run. `mmap` never gave an address out again, so a program that
+maps and unmaps for long enough could map no more; it now takes the lowest free range. And
+`/proc/meminfo` is there, made when it is read, which is what `free` needs.
+
+Still missing: hard and symbolic links, the rest of `/proc`, priorities,
 `setsid`, the log of the kernel, and TCP connections that a program opens. Every program runs
 as root, so permissions are reported and deny nothing.
 

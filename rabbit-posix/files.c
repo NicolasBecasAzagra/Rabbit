@@ -2,6 +2,7 @@
 // Descriptors and pipes, as a program sees them on Linux.
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -10,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <sys/syscall.h>
@@ -343,6 +345,67 @@ static void owners(void)
 	unlink("posix.tmp");
 }
 
+// The number of the line `name` of a `meminfo`, in bytes.
+static unsigned long long line_of(const char *text, const char *name)
+{
+	const char *at = strstr(text, name);
+	unsigned long long value = 0;
+
+	if (!at)
+		return 0;
+	for (at += strlen(name); *at == ' '; at++)
+		;
+	for (; *at >= '0' && *at <= '9'; at++)
+		value = value * 10 + (unsigned)(*at - '0');
+	return value * 1024;
+}
+
+// What `free` reads.
+static void memory_report(void)
+{
+	static char whole[8192], pieces[8192];
+	struct sysinfo info;
+	struct stat found = about("/proc/meminfo");
+	int file = open("/proc/meminfo", O_RDONLY);
+	long length = 0, again = 0, got;
+	unsigned long long total, left, available;
+
+	while (file >= 0 && (got = read(file, whole + length, sizeof whole - 1 - length)) > 0)
+		length += got;
+	total = line_of(whole, "MemTotal:");
+	left = line_of(whole, "MemFree:");
+	available = line_of(whole, "MemAvailable:");
+	sysinfo(&info);
+	say("files meminfo regular=%d size=%ld\n", S_ISREG(found.st_mode), (long)found.st_size);
+	say("files meminfo total as sysinfo=%d\n", total == (unsigned long long)info.totalram * info.mem_unit);
+	say("files meminfo free within=%d available within=%d\n", left > 0 && left <= total,
+	    available > 0 && available <= total);
+
+	// In pieces, from the start again.
+	say("files meminfo seek=%ld\n", (long)lseek(file, 0, SEEK_SET));
+	while ((got = read(file, pieces + again, 7)) > 0 && again < (long)sizeof pieces - 8)
+		again += got;
+	say("files meminfo in pieces same length=%d same start=%d\n", again == length,
+	    !memcmp(pieces, "MemTotal:", 9));
+	memset(pieces, 0, sizeof pieces);
+	say("files meminfo pread=%ld is=%s\n", (long)pread(file, pieces, 3, 3), pieces);
+	close(file);
+
+	say("files meminfo to write=%d as directory=%d\n", failed(open("/proc/meminfo", O_WRONLY)),
+	    failed(open("/proc/meminfo", O_RDONLY | O_DIRECTORY)));
+	say("files proc missing=%d\n", failed(open("/proc/none.here", O_RDONLY)));
+
+	DIR *directory = opendir("/proc");
+	struct dirent *entry;
+	int listed = 0;
+
+	while (directory && (entry = readdir(directory)))
+		listed += !strcmp(entry->d_name, "meminfo");
+	if (directory)
+		closedir(directory);
+	say("files proc lists meminfo=%d\n", listed);
+}
+
 void files(void)
 {
 	seconds();
@@ -353,4 +416,5 @@ void files(void)
 	changes();
 	times_of_files();
 	owners();
+	memory_report();
 }

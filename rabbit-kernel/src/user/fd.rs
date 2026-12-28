@@ -47,11 +47,12 @@ use crate::net;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
-    EAGAIN, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENFILE, ENODEV,
-    ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS,
-    ESPIPE,
+    EACCES, EAGAIN, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENFILE,
+    ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE,
+    EROFS, ESPIPE,
 };
 use super::process::MAX_PROCESSES;
+use super::procfs;
 use super::ramfs;
 
 /// Number of descriptors of a process.
@@ -185,6 +186,8 @@ struct DirHandle {
 enum Kind {
     /// A file of the writable store.
     Ram(RamHandle),
+    /// A file of `/proc`, with where the next read starts.
+    Proc(procfs::File, usize),
     /// A directory, listed by `getdents64`.
     Dir(DirHandle),
     /// One of the three standard streams, or `/dev/console`; writes reach the
@@ -442,6 +445,16 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
         return ENOENT;
     };
 
+    match procfs::lookup(&key) {
+        procfs::Lookup::Elsewhere => {}
+        procfs::Lookup::Directory if write => return EISDIR,
+        procfs::Lookup::Directory => return open_directory(&key, flags),
+        procfs::Lookup::File(_) if write => return EACCES,
+        procfs::Lookup::File(_) if flags & O_DIRECTORY != 0 => return ENOTDIR,
+        procfs::Lookup::File(file) => return install_descriptor(Kind::Proc(file, 0), flags),
+        procfs::Lookup::Missing => return ENOENT,
+    }
+
     // A file of the writable store comes first: it is what the program made.
     let kind = if let Some(slot) = ramfs::find(&key) {
         if flags & O_DIRECTORY != 0 {
@@ -602,6 +615,9 @@ pub fn getdents(descriptor: u64, out: &mut [u8]) -> i64 {
             let relative = rest.strip_prefix(b"/").unwrap_or(rest);
             entries.extend(super::disk::children(relative));
         }
+        _ if key == b"proc" => {
+            entries.extend(procfs::NAMES.iter().map(|name| (name.to_vec(), false)));
+        }
         _ => entries.extend(ramfs::children(key)),
     }
     let mut written = 0;
@@ -647,7 +663,9 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
                 i64::try_from(bytes.len()).unwrap_or(i64::MAX)
             }
             Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-            Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) => EBADF,
+            Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) | Kind::Proc(..) => {
+                EBADF
+            }
             Kind::Ram(mut handle) => {
                 if !handle.write {
                     return EBADF;
@@ -823,6 +841,11 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
                     Err(_) => EIO,
                 }
             }
+            Kind::Proc(file, at) => {
+                let count = procfs::read(file, at, buffer);
+                guard.table.update(descriptor, Kind::Proc(file, at + count));
+                i64::try_from(count).unwrap_or(i64::MAX)
+            }
             Kind::File(mut file) => {
                 let remaining = file.entry.data().get(file.offset..).unwrap_or(&[]);
                 let count = remaining.len().min(buffer.len());
@@ -872,6 +895,7 @@ pub fn read_at(descriptor: u64, buffer: &mut [u8], offset: u64) -> i64 {
                 Err(_) => EIO,
             }
         }
+        Kind::Proc(file, _) => i64::try_from(procfs::read(file, start, buffer)).unwrap_or(i64::MAX),
         Kind::Dir(_) => EISDIR,
         _ => ESPIPE,
     }
@@ -946,6 +970,8 @@ pub fn sync(descriptor: u64) -> i64 {
     match lock().table.kind(descriptor) {
         None => EBADF,
         Some(Kind::Ram(_) | Kind::File(_) | Kind::Dir(_) | Kind::Disk(_)) => 0,
+        // As on Linux, a file of `/proc` has nothing to synchronise.
+        Some(Kind::Proc(..)) => EINVAL,
         Some(_) => EINVAL,
     }
 }
@@ -974,6 +1000,19 @@ pub fn seek(descriptor: u64, offset: i64, whence: u64) -> i64 {
         };
         handle.offset = target;
         guard.table.update(descriptor, Kind::Ram(handle));
+        return i64::try_from(target).unwrap_or(i64::MAX);
+    }
+    if let Kind::Proc(file, at) = kind {
+        // The size is not known before the file is made, as on Linux.
+        let base: i128 = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => at as i128,
+            _ => return EINVAL,
+        };
+        let Ok(target) = usize::try_from(base + i128::from(offset)) else {
+            return EINVAL;
+        };
+        guard.table.update(descriptor, Kind::Proc(file, target));
         return i64::try_from(target).unwrap_or(i64::MAX);
     }
     if let Kind::Disk(mut handle) = kind {
@@ -1204,6 +1243,7 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
                         | Kind::File(_)
                         | Kind::Disk(_)
                         | Kind::Dir(_)
+                        | Kind::Proc(..)
                         | Kind::PipeRead(_) => 0,
                     };
                     let nonblocking = if file.nonblocking { O_NONBLOCK } else { 0 };
@@ -1224,6 +1264,7 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
     let (mode, size, inode) = match kind {
         Kind::Console(mode) | Kind::Null(mode) => (mode, 0, 1),
         Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => (S_IFIFO | 0o600, 0, 2 + pipe as u64),
+        Kind::Proc(..) => (S_IFREG | 0o444, 0, PROC_INODE),
         Kind::File(file) => (
             file.entry.mode(),
             file.entry.data().len() as u64,
@@ -1335,6 +1376,16 @@ pub fn rename(from: &[u8], to: &[u8]) -> i64 {
 /// entry reports `ENOENT`, exactly like `openat`.
 pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
     if let Ok(key) = ramfs::key(path) {
+        match procfs::lookup(&key) {
+            procfs::Lookup::Elsewhere => {}
+            procfs::Lookup::Directory => {
+                return Ok(stat_block(S_IFDIR | 0o555, 2, 0, directory_inode(&key)));
+            }
+            procfs::Lookup::File(_) => {
+                return Ok(stat_block(S_IFREG | 0o444, 1, 0, PROC_INODE));
+            }
+            procfs::Lookup::Missing => return Err(ENOENT),
+        }
         if let Some(slot) = ramfs::find(&key) {
             let size = ramfs::size(slot) as u64;
             let mut block = stat_block(S_IFREG, 1, size, STORE_INODE + slot as u64);
@@ -1390,6 +1441,7 @@ const STORE_INODE: u64 = 1 << 32;
 const DISK_INODE: u64 = 2 << 32;
 const DIRECTORY_INODE: u64 = 3 << 32;
 const LINK_INODE: u64 = 4 << 32;
+const PROC_INODE: u64 = 5 << 32;
 
 /// The inode of a file of the archive: where its name is in it, which no other
 /// entry has.
@@ -1532,6 +1584,7 @@ pub fn readable(descriptor: u64) -> bool {
             | Kind::File(_)
             | Kind::Disk(_)
             | Kind::Ram(_)
+            | Kind::Proc(..)
             | Kind::Dir(_),
         ) => true,
         Some(Kind::PipeRead(index)) => {
@@ -1562,7 +1615,9 @@ pub fn writable(descriptor: u64) -> bool {
                 .is_none_or(|pipe| pipe.length < PIPE_CAPACITY || !pipe.read_open)
         }
         Some(Kind::Ram(handle)) => handle.write,
-        Some(Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_)) => false,
+        Some(Kind::PipeRead(_) | Kind::File(_) | Kind::Disk(_) | Kind::Dir(_) | Kind::Proc(..)) => {
+            false
+        }
         Some(Kind::Socket(index)) => net::socket_writable(index),
         None => false,
     }
