@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
@@ -882,6 +883,52 @@ static void record_locks(void)
 	unlink("posix.tmp");
 }
 
+// `select`, which older programs and `python` use where others use `poll`.
+static void selecting(void)
+{
+	int ends[2], count;
+	struct timeval wait = { 0, 30000 };
+	struct timespec start, end;
+	fd_set reading, writing;
+	long elapsed;
+
+	(void)!pipe(ends);
+	FD_ZERO(&reading);
+	FD_SET(ends[0], &reading);
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	count = select(ends[0] + 1, &reading, 0, 0, &wait);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+	say("files select nothing=%d set=%d waited=%d\n", count, FD_ISSET(ends[0], &reading) != 0,
+	    elapsed >= 30 && elapsed < 500);
+
+	FD_ZERO(&writing);
+	FD_SET(ends[1], &writing);
+	say("files select to write=%d set=%d\n", select(ends[1] + 1, 0, &writing, 0, 0),
+	    FD_ISSET(ends[1], &writing) != 0);
+
+	(void)!write(ends[1], "x", 1);
+	FD_ZERO(&reading);
+	FD_ZERO(&writing);
+	FD_SET(ends[0], &reading);
+	FD_SET(ends[1], &writing);
+	say("files select both=%d\n", select(ends[1] + 1, &reading, &writing, 0, 0));
+	say("files select ready read=%d write=%d\n", FD_ISSET(ends[0], &reading) != 0,
+	    FD_ISSET(ends[1], &writing) != 0);
+
+	close(ends[1]);
+	char byte;
+	(void)!read(ends[0], &byte, 1);
+	FD_ZERO(&reading);
+	FD_SET(ends[0], &reading);
+	say("files select at the end=%d\n", select(ends[0] + 1, &reading, 0, 0, 0));
+	close(ends[0]);
+	FD_ZERO(&reading);
+	FD_SET(ends[0], &reading);
+	count = select(ends[0] + 1, &reading, 0, 0, 0);
+	say("files select closed=%d errno=%d\n", count, count < 0 ? errno : 0);
+}
+
 void files(void)
 {
 	seconds();
@@ -901,4 +948,5 @@ void files(void)
 	mapped_file();
 	devices();
 	record_locks();
+	selecting();
 }
