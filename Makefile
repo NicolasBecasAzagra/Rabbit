@@ -70,6 +70,7 @@ run-posix: build posix
 		sh bench/mkinitramfs.sh $(POSIX_DIR)/initramfs.cpio $(POSIX_DIR)/posix
 	@$(QEMU) -M q35 -cpu Skylake-Client -m $(or $(QEMU_MEM),512M) \
 		-kernel $(KERNEL) -initrd $(POSIX_DIR)/initramfs.cpio \
+		-device virtio-net-pci,netdev=n0 -netdev user,id=n0,restrict=on \
 		-display none -monitor none -no-reboot \
 		-serial file:$(POSIX_DIR)/serial.log \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \

@@ -94,7 +94,7 @@ pub const SERVER_PORT: u16 = 9999;
 pub const MESSAGE: &[u8] = b"ping";
 
 /// Number of sockets the table can hold.
-const MAX_SOCKETS: usize = 8;
+const MAX_SOCKETS: usize = 32;
 
 /// Number of datagrams one socket can hold before it reports a would block.
 const QUEUE_DEPTH: usize = 4;
@@ -508,7 +508,7 @@ impl Network {
         Self {
             interface: None,
             sockets: [Socket::EMPTY; MAX_SOCKETS],
-            streams: [None, None, None, None, None, None, None, None],
+            streams: [const { None }; MAX_SOCKETS],
         }
     }
 }
