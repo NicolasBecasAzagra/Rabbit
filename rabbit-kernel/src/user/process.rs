@@ -12,7 +12,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Number of processes the table holds, the first one included.
-pub const MAX_PROCESSES: usize = 32;
+pub const MAX_PROCESSES: usize = 64;
+// The processes that hold a device are kept as the bits of one word.
+const _: () = assert!(MAX_PROCESSES <= 64);
 
 /// Set in the state of a process by its first `exit_group`, with the status of
 /// the process in the low byte.

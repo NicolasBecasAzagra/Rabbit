@@ -486,11 +486,58 @@ static void to_the_parent(void)
 	sigaction(SIGUSR1, &before, 0);
 }
 
+static int held_open[2];
+
+static void *wait_for_the_end(void *argument)
+{
+	char byte;
+
+	(void)argument;
+	while (read(held_open[0], &byte, 1) < 0 && errno == EINTR)
+		;
+	return 0;
+}
+
+// What a server holds at once: many processes, or many threads, all alive.
+static void many_at_once(void)
+{
+	static pthread_t threads[100];
+	pid_t children[50];
+	int alive = 0, made = 0, ended = 0, status = 0;
+
+	(void)!pipe(held_open);
+	for (int i = 0; i < 50; i++) {
+		children[i] = fork();
+		if (children[i] == 0) {
+			close(held_open[1]);
+			wait_for_the_end(0);
+			_exit(0);
+		}
+		alive += children[i] > 0;
+	}
+	close(held_open[1]);
+	for (int i = 0; i < 50; i++)
+		ended += children[i] > 0 && waitpid(children[i], &status, 0) == children[i] &&
+			 WIFEXITED(status);
+	close(held_open[0]);
+	say("processes alive at once=%d ended=%d\n", alive, ended);
+
+	(void)!pipe(held_open);
+	for (int i = 0; i < 100; i++)
+		made += !pthread_create(&threads[i], 0, wait_for_the_end, 0);
+	close(held_open[1]);
+	for (int i = 0; i < made; i++)
+		pthread_join(threads[i], 0);
+	close(held_open[0]);
+	say("processes threads at once=%d\n", made);
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
 	restarted(0, "plain");
 	to_the_parent();
+	many_at_once();
 	quick();
 	copies();
 	kernel_writes();
