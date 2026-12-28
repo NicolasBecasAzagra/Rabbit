@@ -226,6 +226,25 @@ pipe, the lists of a `fork`, a new address space) answer an error when they fail
 shown: the small allocations of the kernel are still infallible and rely on the reserve, whose
 size is chosen and not derived from a bound on what the kernel can be made to hold.
 
+## Running the commands of `busybox` (2026-12-28)
+
+About a hundred commands of a static `busybox` were run in the guest, and what failed was
+followed to its cause.
+
+* The kernel halted with `allocation FAILED` after some dozens of programs, with nearly all
+  memory free: the heap gave each size class four frames and no more.
+* `execve` kept what it copied of `argv` and `envp`, 672 bytes a program in that shell: it
+  entered the new program from a function that never returned.
+* A second release of a block of the heap was accepted while other blocks of its size were
+  in use. A test showed it; it was not seen to happen in the kernel.
+* `truncate`, `ftruncate`, `pwrite`, `fsync`, `fdatasync`, `utimensat`, `chmod`, `chown` and
+  a `umask` that is kept were missing. The files a program makes now have times, an owner and
+  permissions; the archive is read only and has none of its own.
+
+Still missing, as the same run shows: hard and symbolic links, `/proc`, priorities,
+`setsid`, the log of the kernel, and TCP connections that a program opens. Every program runs
+as root, so permissions are reported and deny nothing.
+
 ## What this does not show
 
 The dynamic program runs with the loader of `musl` and, since 2026-12-24, with that of `glibc`;

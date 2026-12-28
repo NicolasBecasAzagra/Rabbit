@@ -310,13 +310,22 @@ export const milestones: Milestone[] = [
     verification: 'make run-posix in CI, then diff with the output of the same files on the runner; docs/PROCESSES.md.',
   },
   {
-    id: 'M27',
+    id: 'M28',
     name: 'Memory protections',
     delivers:
       'Data cannot be executed, code cannot be written, PROT_NONE holds, no page of the kernel is both writable and executable, SMEP and UMIP where the processor has them, and the addresses of each program move. QEMU only; not audited.',
     state: 'done',
     exit: 'A program that tries each of those is stopped, as on Linux, and the kernel counts no writable and executable page.',
     verification: 'make run-posix in CI, then diff with Linux; the boot log line of the kernel pages, checked in CI.',
+  },
+  {
+    id: 'M29',
+    name: 'Running real programs',
+    delivers:
+      'About a hundred commands of busybox were run in the guest. The kernel no longer stops after a few dozen programs, execve keeps nothing, and a program can shorten a file, date it and set its permissions. QEMU only; many commands still need /proc, links or sockets that are not there.',
+    state: 'done',
+    exit: 'A thousand programs run one after another without losing memory, and what the new calls say is the same as on Linux.',
+    verification: 'make run-posix in CI, then diff with Linux; the tests of the heap on the host.',
   },
   {
     id: 'M25',

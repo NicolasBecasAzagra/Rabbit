@@ -1141,6 +1141,15 @@ processors on every copy on write fault. On the same model of processor an empty
 from 523 to 41 ms. Against Linux it is now 0.9x to 8.5x, at parity when the
 child writes all of the memory.
 
+## What running real programs found
+
+On 2026-12-28 about a hundred commands of `busybox` were run in the guest. The suite and the
+boot tests passed, and the kernel still halted after some dozens of commands: each size of
+its heap could hold four frames. It also lost 672 bytes at each `execve`. Neither shows in a
+test that starts few programs. Both are fixed, with a test that starts a thousand, and the
+causes and the calls that were missing are in [docs/PROCESSES.md](docs/PROCESSES.md). This
+says nothing about programs that were not run.
+
 ## What protects the memory
 
 Built on 2026-12-27 and 28, after a test showed that data and the stack could be
