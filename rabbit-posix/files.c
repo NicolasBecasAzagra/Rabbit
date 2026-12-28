@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -722,6 +723,35 @@ static void many_sockets(void)
 	say("files sockets at once=%d\n", made);
 }
 
+// The devices every program expects, whatever the archive holds.
+static void devices(void)
+{
+	static const char *const names[] = { "/dev/null", "/dev/zero", "/dev/urandom" };
+	char bytes[64];
+
+	for (int which = 0; which < 3; which++) {
+		struct stat found = about(names[which]);
+		int file = open(names[which], O_RDWR);
+		long got, sent;
+		int zeros = 1, filled;
+
+		memset(bytes, 7, sizeof bytes);
+		sent = write(file, "gone", 4);
+		got = read(file, bytes, sizeof bytes);
+		filled = got > 0;
+		for (int i = 0; i < got; i++)
+			zeros &= !bytes[i];
+		say("files %s character=%d major=%u minor=%u open=%d write=%ld read=%ld zeros=%d\n",
+		    names[which], S_ISCHR(found.st_mode), major(found.st_rdev),
+		    minor(found.st_rdev), file >= 0, sent, got, filled && zeros);
+		close(file);
+		// What a shell does for `> /dev/null`.
+		file = open(names[which], O_WRONLY | O_CREAT | O_TRUNC, 0666);
+		say("files %s truncating open=%d\n", names[which], file >= 0);
+		close(file);
+	}
+}
+
 void files(void)
 {
 	seconds();
@@ -738,4 +768,5 @@ void files(void)
 	many_open();
 	many_files();
 	many_sockets();
+	devices();
 }
