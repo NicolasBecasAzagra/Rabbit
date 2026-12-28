@@ -214,6 +214,17 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
             .any(|mapping| mapping.length != 0 && mapping.base < end && base < mapping.end())
     }
 
+    /// The end of one record that overlaps `[base, base + length)`, or `None`
+    /// when the range is free: where to look next for room.
+    pub fn end_of_overlap(&self, base: u64, length: u64) -> Option<u64> {
+        let end = base.saturating_add(length);
+        self.slots
+            .iter()
+            .flatten()
+            .find(|mapping| mapping.length != 0 && mapping.base < end && base < mapping.end())
+            .map(Mapping::end)
+    }
+
     /// Add a record.
     ///
     /// The caller is responsible for the range not overlapping an existing

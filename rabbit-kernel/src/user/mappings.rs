@@ -116,6 +116,11 @@ pub fn overlaps(base: u64, length: u64) -> bool {
     with(|table| table.overlaps(base, length))
 }
 
+/// The end of one record that overlaps `[base, base + length)`, if any does.
+pub fn end_of_overlap(base: u64, length: u64) -> Option<u64> {
+    with(|table| table.end_of_overlap(base, length))
+}
+
 /// Number of slots in use and in the table.
 pub fn usage() -> (usize, usize) {
     with(|table| (table.count(), table.capacity()))

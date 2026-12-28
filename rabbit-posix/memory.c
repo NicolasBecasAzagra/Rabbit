@@ -132,6 +132,32 @@ static void empty_mprotect(void)
 	munmap(area, PAGE);
 }
 
+// A program that maps and unmaps for as long as it runs does not run out of
+// addresses: what it gives back is given out again. A thousand rounds of 1 GiB
+// is more than all the space mappings have in Rabbit. Nothing is touched but one
+// byte, so the memory of the machine does not matter.
+static void addresses_come_back(void)
+{
+	const size_t size = 1ul << 30;
+	int mapped = 0, usable = 0;
+
+	for (int round = 0; round < 1000; round++) {
+		char *block = mmap(0, size, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+		if (block == MAP_FAILED)
+			break;
+		mapped++;
+		if (!(round % 100)) {
+			block[0] = 1;
+			block[size - 1] = 2;
+			usable += block[0] + block[size - 1] == 3 && !block[4096];
+		}
+		munmap(block, size);
+	}
+	say("memory mapped and given back=%d usable=%d\n", mapped, usable);
+}
+
 void memory(void)
 {
 	brk_shrinks();
@@ -139,4 +165,5 @@ void memory(void)
 	large();
 	moved();
 	empty_mprotect();
+	addresses_come_back();
 }
