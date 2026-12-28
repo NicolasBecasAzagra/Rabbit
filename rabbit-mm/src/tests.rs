@@ -723,3 +723,14 @@ fn a_device_page_is_uncached_writable_and_marked() {
     // It is not taken for a frame of a split large page, which would be freed.
     assert_eq!(entry & crate::paging::SPLIT, 0);
 }
+
+#[test]
+fn an_overlap_names_where_to_look_next() {
+    let mut table = crate::mapping::MappingTable::<4>::new();
+    let mapping = crate::mapping::Mapping::anonymous(0x10_0000, 0x3000, 3);
+    table.insert(mapping).expect("room");
+    assert_eq!(table.end_of_overlap(0xf_f000, 0x1000), None);
+    assert_eq!(table.end_of_overlap(0xf_f000, 0x2000), Some(0x10_3000));
+    assert_eq!(table.end_of_overlap(0x10_2000, 0x1000), Some(0x10_3000));
+    assert_eq!(table.end_of_overlap(0x10_3000, 0x1000), None);
+}

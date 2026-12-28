@@ -219,6 +219,22 @@ fn directory_entry(address: u64) -> Option<*mut u64> {
     )
 }
 
+/// Unlink the table of 4 KiB pages of the 2 MiB at `address` when it has no
+/// entry left, and return its frame. The caller invalidates before it frees it.
+pub fn take_empty_table(address: u64) -> Option<u64> {
+    let directory = directory_entry(address)?;
+    let entry = read_entry(directory, 0);
+    if entry & paging::PRESENT == 0 || entry & paging::LARGE_PAGE != 0 {
+        return None;
+    }
+    let table = table_pointer(entry_address(entry));
+    if (0..paging::ENTRIES).any(|index| read_entry(table, index) != 0) {
+        return None;
+    }
+    write_entry(directory, 0, 0);
+    Some(entry_address(entry))
+}
+
 /// Pointer to the leaf entry that maps `address`, if every level exists.
 fn leaf_entry(address: u64) -> Option<*mut u64> {
     let indices = paging::Indices::of(address);

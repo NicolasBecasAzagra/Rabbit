@@ -576,31 +576,52 @@ fn private_copy(
     Ok(base)
 }
 
-/// Reserve `length` bytes from the anonymous mapping bump allocator.
+/// The lowest `length` free bytes of the area for mappings, so that what a
+/// program gives back is given out again. The caller holds the user memory lock
+/// and records the range before it lets go of it.
 ///
 /// `file_offset` is set for a file mapping that can hold a large page. Its base
 /// then makes `base - offset` a multiple of 2 MiB, so a 2 MiB step of the file
 /// is a 2 MiB step of the addresses and an aligned archive can be mapped where
 /// it is.
 fn allocate_address(length: u64, file_offset: Option<u64>) -> Result<u64, i64> {
+    // Where this program's mappings begin: its own for each, at random.
+    let mut from = space::current().next_mapping.load(Ordering::Acquire);
     loop {
-        let current = space::current().next_mapping.load(Ordering::Acquire);
         let skip = file_offset.map_or(0, |offset| {
-            offset.wrapping_sub(current) & (LARGE_PAGE_SIZE - 1)
+            offset.wrapping_sub(from) & (LARGE_PAGE_SIZE - 1)
         });
-        let base = current.checked_add(skip).ok_or(ENOMEM)?;
+        let base = from.checked_add(skip).ok_or(ENOMEM)?;
         let end = base.checked_add(length).ok_or(ENOMEM)?;
         if end > MMAP_LIMIT {
             return Err(ENOMEM);
         }
-        if space::current()
-            .next_mapping
-            .compare_exchange(current, end, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Ok(base);
+        if let Some(after) = mappings::end_of_overlap(base, length) {
+            from = page_up(after);
+            continue;
+        }
+        // The registers of a device have no record, only their pages.
+        match first_present(base, end) {
+            Some(page) => from = page + PAGE_SIZE,
+            None => return Ok(base),
         }
     }
+}
+
+/// The first page of `[address, end)` that has a translation.
+fn first_present(address: u64, end: u64) -> Option<u64> {
+    let mut page = address;
+    while page < end {
+        if let Some(next) = skip_empty_span(page) {
+            page = next;
+            continue;
+        }
+        if paging::frame_at(page).is_some() {
+            return Some(page);
+        }
+        page += PAGE_SIZE;
+    }
+    None
 }
 
 /// Map `length` bytes of the device region at `physical` at `address`, uncached.
@@ -1783,5 +1804,20 @@ fn unmap_region(address: u64, length: u64, backing: Backing, gather: &mut Gather
             Some(_) | None => {}
         }
         page += PAGE_SIZE;
+    }
+    // A table of pages left with nothing goes too: the addresses are given out
+    // again, and a 2 MiB page cannot go where a table is.
+    let mut chunk = address & !(LARGE_PAGE_SIZE - 1);
+    while chunk < address + length {
+        if let Some(next) = skip_empty_span(chunk) {
+            chunk = next & !(LARGE_PAGE_SIZE - 1);
+            continue;
+        }
+        if let Some(table) = paging::take_empty_table(chunk) {
+            // A processor keeps the way to a table until an invalidation.
+            gather.cleared(chunk, PAGE_SIZE);
+            gather.free(table, 0);
+        }
+        chunk += LARGE_PAGE_SIZE;
     }
 }
