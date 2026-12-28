@@ -2020,15 +2020,12 @@ fn sys_getrandom(buffer: u64, length: u64) -> i64 {
 /// counted as memory in use.
 fn sys_sysinfo(address: u64) -> i64 {
     crate::thread::reclaim_finished();
-    let (total, free) =
-        crate::memory::with(|manager| (manager.managed_frames(), manager.free_frames()))
-            .unwrap_or((0, 0));
-    let free = free as u64 + crate::memory::cached_frames();
+    let (total, free) = super::procfs::memory();
     let (seconds, _) = clock_now();
     let mut block = [0u8; SYSINFO_SIZE];
     block[0..8].copy_from_slice(&seconds.to_le_bytes());
-    block[32..40].copy_from_slice(&(total as u64 * PAGE_SIZE).to_le_bytes());
-    block[40..48].copy_from_slice(&(free * PAGE_SIZE).to_le_bytes());
+    block[32..40].copy_from_slice(&total.to_le_bytes());
+    block[40..48].copy_from_slice(&free.to_le_bytes());
     // One process, and the sizes above are in bytes.
     block[80..82].copy_from_slice(&1u16.to_le_bytes());
     block[104..108].copy_from_slice(&1u32.to_le_bytes());
