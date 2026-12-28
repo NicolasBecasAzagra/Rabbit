@@ -2,6 +2,7 @@
 // The program break, `madvise` and `mprotect` as a C library uses them.
 
 #define _GNU_SOURCE
+#include <time.h>
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
@@ -158,6 +159,32 @@ static void addresses_come_back(void)
 	say("memory mapped and given back=%d usable=%d\n", mapped, usable);
 }
 
+// Finding room stays cheap with many mappings held. The bound is wide, for an
+// emulator on a shared machine: a search that walks every mapping once for every
+// mapping takes several times as long.
+static void room_is_found_quickly(void)
+{
+	static void *held[800];
+	struct timespec start, end;
+	long elapsed;
+	int kept = 0;
+
+	// Two protections by turns, so that Linux keeps them apart too.
+	for (int n = 0; n < 800; n++) {
+		held[n] = mmap(0, 4096, PROT_READ | (n % 2 ? PROT_WRITE : 0),
+			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		kept += held[n] != MAP_FAILED;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (int round = 0; round < 2000; round++)
+		munmap(mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), 4096);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	elapsed = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+	for (int n = 0; n < 800; n++)
+		munmap(held[n], 4096);
+	say("memory mappings held=%d found quickly=%d\n", kept, elapsed < 1000);
+}
+
 void memory(void)
 {
 	brk_shrinks();
@@ -166,4 +193,5 @@ void memory(void)
 	moved();
 	empty_mprotect();
 	addresses_come_back();
+	room_is_found_quickly();
 }

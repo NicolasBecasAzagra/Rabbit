@@ -52,6 +52,26 @@ static SCRATCH_LOCK: IrqSpinLock = IrqSpinLock::new("mapping scratch");
 
 static SCRATCH: Scratch = Scratch(UnsafeCell::new(MappingTable::new()));
 
+/// The records of a table as `(base, end)`, sorted to find room among them.
+/// Static and under [`SCRATCH_LOCK`] for the reason [`SCRATCH`] is.
+struct Ranges(UnsafeCell<[(u64, u64); CAPACITY]>);
+
+// SAFETY: only borrowed by `first_fit`, which holds `SCRATCH_LOCK`.
+unsafe impl Sync for Ranges {}
+
+static RANGES: Ranges = Ranges(UnsafeCell::new([(0, 0); CAPACITY]));
+
+/// The lowest address at or above `from` where `length` bytes overlap no
+/// record; see [`MappingTable::first_fit`].
+pub fn first_fit(from: u64, length: u64, align: impl Fn(u64) -> u64) -> u64 {
+    with(|table| {
+        let _scratch = SCRATCH_LOCK.lock();
+        // SAFETY: `RANGES` is only used here, under the lock just taken.
+        let ranges = unsafe { &mut *RANGES.0.get() };
+        table.first_fit(from, length, ranges, align)
+    })
+}
+
 /// Run `f` with the mapping table.
 fn with<R>(f: impl FnOnce(&mut MappingTable<CAPACITY>) -> R) -> R {
     let _guard = space::current().lock_mappings();
@@ -114,11 +134,6 @@ pub fn find(address: u64) -> Option<Mapping> {
 /// `true` when any record overlaps `[base, base + length)`.
 pub fn overlaps(base: u64, length: u64) -> bool {
     with(|table| table.overlaps(base, length))
-}
-
-/// The end of one record that overlaps `[base, base + length)`, if any does.
-pub fn end_of_overlap(base: u64, length: u64) -> Option<u64> {
-    with(|table| table.end_of_overlap(base, length))
 }
 
 /// Number of slots in use and in the table.
