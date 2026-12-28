@@ -414,6 +414,14 @@ pub fn mmap(
     // end of the file as a loader reserves the span of a library, is a copy.
     if !anonymous && flags & MAP_PRIVATE != 0 {
         if let Ok(descriptor) = u64::try_from(descriptor) {
+            // A file the program made has no frames that stay where they are:
+            // the mapping holds a copy.
+            if fd::is_own_file(descriptor)? {
+                if !offset.is_multiple_of(PAGE_SIZE) {
+                    return Err(EINVAL);
+                }
+                return copy_of_own_file(hint, length, protection, flags, descriptor, offset);
+            }
             let (physical, size) = fd::file_backing(descriptor)?;
             let end = offset.checked_add(length).ok_or(EINVAL)?;
             if protection & PROT_WRITE != 0 || end > page_up(size) {
@@ -565,6 +573,45 @@ fn private_copy(
     if !super::syscall::write_user_bytes(base, bytes) {
         let _ = munmap(base, length);
         return Err(ENOMEM);
+    }
+    {
+        let _guard = lock();
+        mappings::mark_copied(base, page_up(length)).map_err(|_| ENOMEM)?;
+    }
+    if protection != writable {
+        mprotect(base, length, protection)?;
+    }
+    Ok(base)
+}
+
+/// A private mapping of a file of the writable store: anonymous memory with the
+/// bytes of the file from `offset`, and zeros past its end.
+fn copy_of_own_file(
+    hint: u64,
+    length: u64,
+    protection: u64,
+    flags: u64,
+    descriptor: u64,
+    offset: u64,
+) -> Result<u64, i64> {
+    let writable = PROT_READ | PROT_WRITE;
+    let base = mmap(hint, length, writable, flags | MAP_ANONYMOUS, -1, 0)?;
+    let mut bytes = [0u8; 1024];
+    let mut done = 0;
+    while done < length {
+        let want = (length - done).min(bytes.len() as u64) as usize;
+        let at = offset.checked_add(done).ok_or(EINVAL)?;
+        let Ok(count) = usize::try_from(fd::read_at(descriptor, &mut bytes[..want], at)) else {
+            break;
+        };
+        if count == 0 {
+            break;
+        }
+        if !super::syscall::write_user_bytes(base + done, &bytes[..count]) {
+            let _ = munmap(base, length);
+            return Err(ENOMEM);
+        }
+        done += count as u64;
     }
     {
         let _guard = lock();
