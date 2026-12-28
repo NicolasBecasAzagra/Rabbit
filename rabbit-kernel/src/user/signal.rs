@@ -42,6 +42,9 @@ const SIG_IGN: u64 = 1;
 /// restorer is used whenever the program gave one.
 const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESTART: u64 = 0x1000_0000;
+/// Bytes of the `syscall` instruction, which a restarted call runs again.
+const SYSCALL_LENGTH: u64 = 2;
 const SA_RESETHAND: u64 = 0x8000_0000;
 
 /// `SS_ONSTACK` and `SS_DISABLE` of `stack_t`.
@@ -450,7 +453,7 @@ pub struct Fault {
 /// changed.
 ///
 /// A frame that cannot be written ends the process with `SIGSEGV`, as Linux does.
-pub fn deliver(regs: &mut Regs) -> bool {
+pub fn deliver(regs: &mut Regs, restart: Option<u64>) -> bool {
     let Some(signal) = take() else {
         return false;
     };
@@ -461,6 +464,13 @@ pub fn deliver(regs: &mut Regs) -> bool {
         return false;
     }
     let sender = SENDER[slot][signal as usize - 1].load(Ordering::Acquire) as u32;
+    // The call was interrupted and the handler asked for it to go on: what the
+    // handler returns to is the call again, with its number. Its arguments are
+    // in the registers still.
+    if let Some(number) = restart.filter(|_| action.flags & SA_RESTART != 0) {
+        regs.rip -= SYSCALL_LENGTH;
+        regs.rax = number;
+    }
     if !push_frame(regs, signal, action, Cause::Sent(sender)) {
         super::process::end_with(SIGSEGV);
         return false;
@@ -623,7 +633,7 @@ pub unsafe fn deliver_in_interrupt(frame: &mut crate::idt::InterruptFrame) {
     }
     // SAFETY: the caller's frame came from ring 3.
     let mut regs = unsafe { regs_of(frame) };
-    if !deliver(&mut regs) {
+    if !deliver(&mut regs, None) {
         return;
     }
     // SAFETY: as above.

@@ -384,8 +384,73 @@ static void run_again(void)
 	say("processes run again=%d memory kept=%d\n", ran, rabbit && lost_in == 4);
 }
 
+static volatile sig_atomic_t children_ended;
+
+static void count_child(int signal)
+{
+	(void)signal;
+	children_ended++;
+}
+
+// A call that a signal interrupts goes on when the handler asked for it, and
+// fails when it did not. The signal is that of one child ending, while another
+// one has yet to send what the call waits for.
+static void restarted(int flags, const char *name)
+{
+	struct sigaction action, before;
+	struct timespec pause = { 0, 100000000 }, longer = { 0, 400000000 };
+	int ends[2], status = 0;
+	char byte = 0;
+
+	memset(&action, 0, sizeof action);
+	action.sa_handler = count_child;
+	action.sa_flags = flags;
+	sigaction(SIGCHLD, &action, &before);
+
+	for (int what = 0; what < 3; what++) {
+		(void)!pipe(ends);
+		pid_t late = fork();
+
+		if (late == 0) {
+			nanosleep(&longer, 0);
+			(void)!write(ends[1], "x", 1);
+			_exit(5);
+		}
+		pid_t early = fork();
+
+		if (early == 0) {
+			nanosleep(&pause, 0);
+			_exit(0);
+		}
+		children_ended = 0;
+		long result;
+
+		if (what == 0) {
+			result = read(ends[0], &byte, 1);
+		} else if (what == 1) {
+			result = waitpid(late, &status, 0) == late ? WEXITSTATUS(status) : -1;
+		} else {
+			struct pollfd one = { ends[0], POLLIN, 0 };
+
+			result = poll(&one, 1, -1);
+		}
+		int error = result < 0 ? errno : 0;
+
+		say("processes %s interrupted %s=%ld errno=%d handled=%d\n", name,
+		    what == 0 ? "read" : what == 1 ? "wait" : "poll", result, error,
+		    children_ended > 0);
+		while (waitpid(-1, 0, 0) > 0 || errno == EINTR)
+			;
+		close(ends[0]);
+		close(ends[1]);
+	}
+	sigaction(SIGCHLD, &before, 0);
+}
+
 void processes(void)
 {
+	restarted(SA_RESTART, "restarting");
+	restarted(0, "plain");
 	quick();
 	copies();
 	kernel_writes();
