@@ -1905,6 +1905,15 @@ fn sys_chdir(path: u64) -> i64 {
     let Ok(key) = super::ramfs::key(path) else {
         return ENOENT;
     };
+    let in_proc = matches!(
+        super::procfs::lookup(&key),
+        super::procfs::Lookup::Directory
+    );
+    if in_proc {
+        // `self` is who goes there, and stays that process.
+        super::cwd::set(super::procfs::named(&key));
+        return 0;
+    }
     if !super::ramfs::is_directory(&key) {
         return match fd::stat_path(path, true) {
             Ok(_) => ENOTDIR,
@@ -2396,6 +2405,7 @@ fn replace_program(path: u64, argv: u64, envp: u64) -> Result<super::UserStart, 
     new.enter();
     match super::exec_into(bytes, &views, &variables) {
         Ok(start) => {
+            super::procfs::started(path, &views);
             if let Some(id) = crate::sched::current_id() {
                 crate::thread::set_fs_base(id, 0);
             }

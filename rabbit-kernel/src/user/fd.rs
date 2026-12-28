@@ -448,7 +448,10 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
     match procfs::lookup(&key) {
         procfs::Lookup::Elsewhere => {}
         procfs::Lookup::Directory if write => return EISDIR,
-        procfs::Lookup::Directory => return open_directory(&key, flags),
+        // `self` is who opens it, so the number is kept and not the word.
+        procfs::Lookup::Directory => {
+            return open_directory(&procfs::named(&key), flags);
+        }
         procfs::Lookup::File(_) if write => return EACCES,
         procfs::Lookup::File(_) if flags & O_DIRECTORY != 0 => return ENOTDIR,
         procfs::Lookup::File(file) => return install_descriptor(Kind::Proc(file, 0), flags),
@@ -615,8 +618,8 @@ pub fn getdents(descriptor: u64, out: &mut [u8]) -> i64 {
             let relative = rest.strip_prefix(b"/").unwrap_or(rest);
             entries.extend(super::disk::children(relative));
         }
-        _ if key == b"proc" => {
-            entries.extend(procfs::NAMES.iter().map(|name| (name.to_vec(), false)));
+        _ if key == b"proc" || key.starts_with(b"proc/") => {
+            entries.extend(procfs::entries(key));
         }
         _ => entries.extend(ramfs::children(key)),
     }
