@@ -129,9 +129,9 @@ The boot has three stages:
    require the loader to do it), then builds a temporary identity map of the
    first GiB and enables long mode.
 2. **Switch routine.** Still running at its physical address, it builds the
-   final page tables: the kernel image at the higher half (4 KiB pages for the
-   first 2 MiB, because the image starts at 1 MiB and is therefore not 2 MiB
-   aligned, and 2 MiB pages above that) and a direct map of physical memory.
+   final page tables: the kernel image at the higher half (two tables of 4 KiB
+   pages, 4 MiB, because the image starts at 1 MiB and is therefore not 2 MiB
+   aligned) and a direct map of physical memory.
    It loads the new PML4, moves the stack pointer to the higher-half copy of
    the boot stack and jumps to the higher half.
 3. **Higher half entry.** The identity map is dropped from `PML4[0]`, so from
@@ -146,7 +146,7 @@ memory the boot information reports instead of clamping it: a guest with more
 memory than that is refused at boot with a clear message, before any frame is
 handed out.
 
-The linker script asserts that the image still fits in the 2 MiB that is
+The linker script asserts that the image still fits in the 4 MiB that is
 mapped with 4 KiB pages, and that the entry point is the first byte of the
 image.
 

@@ -111,6 +111,6 @@ SECTIONS
            "PVH entry point must be at physical 0x100000")
     ASSERT(_start32 == KERNEL_VIRTUAL_BASE,
            "PVH entry point must be the first byte of the higher half image")
-    ASSERT(LOADADDR(.bss) + SIZEOF(.bss) <= KERNEL_PHYSICAL_BASE + 0x200000,
-           "the kernel image must fit in the 2 MiB mapped with 4 KiB pages")
+    ASSERT(LOADADDR(.bss) + SIZEOF(.bss) <= KERNEL_PHYSICAL_BASE + 0x400000,
+           "the kernel image must fit in the 4 MiB mapped with 4 KiB pages")
 }

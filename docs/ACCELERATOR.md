@@ -163,8 +163,8 @@ device and for a page that stayed zero, not for the address.
 What this does not show: that the firmware of a real board leaves the IOMMU in a state the kernel
 can take over, or that a GPU works behind it. Those need the machine.
 
-A note for whoever builds the kernel: the image has to fit in 2 MiB, and the program of the tests
-is embedded in it. When the tests of the device made it too large the symbol tables of that program
+A note for whoever builds the kernel: the image has to fit in what the boot maps (4 MiB today), and
+the program of the tests is embedded in it. When the tests of the device made it too large the symbol tables of that program
 (167 KB, nothing reads them at run time) were stripped (`strip = "symbols"` in its `Cargo.toml`).
 
 ## Next
