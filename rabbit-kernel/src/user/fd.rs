@@ -877,6 +877,79 @@ pub fn read_at(descriptor: u64, buffer: &mut [u8], offset: u64) -> i64 {
     }
 }
 
+/// `pwrite64`: write at `offset` of a file and leave the offset of the
+/// descriptor where it was. As on Linux, a descriptor that appends writes at the
+/// end whatever the offset says.
+pub fn write_at(descriptor: u64, bytes: &[u8], offset: u64) -> i64 {
+    let guard = lock();
+    let Some(kind) = guard.table.kind(descriptor) else {
+        return EBADF;
+    };
+    let Ok(start) = usize::try_from(offset) else {
+        return EINVAL;
+    };
+    match kind {
+        Kind::Ram(handle) if handle.write => {
+            let at = if handle.append {
+                ramfs::size(handle.slot)
+            } else {
+                start
+            };
+            match ramfs::write_at(handle.slot, at, bytes) {
+                Ok(count) => i64::try_from(count).unwrap_or(i64::MAX),
+                Err(error) => error,
+            }
+        }
+        Kind::Null(_) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+        Kind::Console(_) | Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::Socket(_) => ESPIPE,
+        _ => EBADF,
+    }
+}
+
+/// `ftruncate`: change the length of a file open for writing.
+pub fn truncate_descriptor(descriptor: u64, length: usize) -> i64 {
+    let guard = lock();
+    match guard.table.kind(descriptor) {
+        None => EBADF,
+        Some(Kind::Ram(handle)) if handle.write => match ramfs::resize(handle.slot, length) {
+            Ok(()) => 0,
+            Err(error) => error,
+        },
+        Some(_) => EINVAL,
+    }
+}
+
+/// `truncate`: change the length of the file named `path`.
+pub fn truncate(path: &[u8], length: usize) -> i64 {
+    let Ok(key) = ramfs::key(path) else {
+        return ENOENT;
+    };
+    if let Some(slot) = ramfs::find(&key) {
+        return match ramfs::resize(slot, length) {
+            Ok(()) => 0,
+            Err(error) => error,
+        };
+    }
+    if ramfs::is_directory(&key) {
+        return EISDIR;
+    }
+    if stat_path(path, false).is_ok() {
+        EROFS
+    } else {
+        ENOENT
+    }
+}
+
+/// `fsync` and `fdatasync`. Nothing Rabbit writes leaves memory, so a file has
+/// nothing to wait for; what is no file cannot be synchronised.
+pub fn sync(descriptor: u64) -> i64 {
+    match lock().table.kind(descriptor) {
+        None => EBADF,
+        Some(Kind::Ram(_) | Kind::File(_) | Kind::Dir(_) | Kind::Disk(_)) => 0,
+        Some(_) => EINVAL,
+    }
+}
+
 /// `lseek`: move the offset of a file descriptor.
 ///
 /// Only archive entries can seek; the console, `/dev/null` and the pipes report

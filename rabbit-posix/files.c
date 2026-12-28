@@ -178,6 +178,64 @@ static void seconds(void)
 	    clock.tv_sec - now >= 0 && clock.tv_sec - now <= 2);
 }
 
+static long length_of(int file)
+{
+	return lseek(file, 0, SEEK_END);
+}
+
+static int failed(long result)
+{
+	return result < 0 ? errno : 0;
+}
+
+// Changing what a file holds without rewriting it, and asking for it to be kept.
+static void changes(void)
+{
+	char seen[16] = { 0 };
+	int file = open("posix.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);
+	int reading, ends[2];
+
+	(void)!write(file, "0123456789", 10);
+	say("files ftruncate shorter=%d length=%ld\n", failed(ftruncate(file, 4)), length_of(file));
+	say("files ftruncate longer=%d length=%ld\n", failed(ftruncate(file, 8)), length_of(file));
+	(void)!pread(file, seen, 8, 0);
+	say("files grown with zeros=%d\n", !memcmp(seen, "0123\0\0\0\0", 8));
+	// The offset of the descriptor is not the length, and does not move.
+	lseek(file, 2, SEEK_SET);
+	(void)!ftruncate(file, 1);
+	say("files offset after ftruncate=%ld\n", (long)lseek(file, 0, SEEK_CUR));
+	say("files ftruncate negative=%d\n", failed(ftruncate(file, -1)));
+
+	say("files truncate=%d length=%ld\n", failed(truncate("posix.tmp", 6)), length_of(file));
+	say("files truncate missing=%d\n", failed(truncate("posix.none", 1)));
+	say("files truncate directory=%d\n", failed(truncate(".", 1)));
+
+	lseek(file, 3, SEEK_SET);
+	say("files pwrite=%ld offset=%ld length=%ld\n", (long)pwrite(file, "abc", 3, 10),
+	    (long)lseek(file, 0, SEEK_CUR), length_of(file));
+	memset(seen, 0, sizeof seen);
+	(void)!pread(file, seen, 3, 10);
+	say("files pwrite landed=%s\n", seen);
+
+	say("files fsync=%d fdatasync=%d\n", failed(fsync(file)), failed(fdatasync(file)));
+
+	reading = open("posix.tmp", O_RDONLY);
+	say("files ftruncate read only=%d\n", failed(ftruncate(reading, 0)));
+	say("files pwrite read only=%d\n", failed(pwrite(reading, "x", 1, 0)));
+	say("files fsync read only=%d\n", failed(fsync(reading)));
+	close(reading);
+
+	(void)!pipe(ends);
+	say("files ftruncate pipe=%d pwrite pipe=%d fsync pipe=%d\n", failed(ftruncate(ends[1], 0)),
+	    failed(pwrite(ends[1], "x", 1, 0)), failed(fsync(ends[1])));
+	close(ends[0]);
+	close(ends[1]);
+	say("files ftruncate closed=%d fsync closed=%d\n", failed(ftruncate(ends[1], 0)),
+	    failed(fsync(ends[1])));
+	close(file);
+	unlink("posix.tmp");
+}
+
 void files(void)
 {
 	seconds();
@@ -185,4 +243,5 @@ void files(void)
 	inherited();
 	flags();
 	waiting();
+	changes();
 }

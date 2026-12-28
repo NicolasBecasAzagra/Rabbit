@@ -152,6 +152,23 @@ pub fn truncate(slot: usize) {
     });
 }
 
+/// Give the file in `slot` the length `length`: what is past it goes, and what
+/// is added reads as zeros.
+pub fn resize(slot: usize, length: usize) -> Result<(), i64> {
+    let shorter = with_store(|store| match store.files.get_mut(slot) {
+        Some(Some(file)) if length <= file.data.len() => {
+            file.data.truncate(length);
+            file.data.shrink_to_fit();
+            true
+        }
+        _ => false,
+    });
+    if shorter {
+        return Ok(());
+    }
+    write_at(slot, length, &[]).map(|_| ())
+}
+
 /// The length of the file in `slot`.
 pub fn size(slot: usize) -> usize {
     with_store(|store| match store.files.get(slot) {
