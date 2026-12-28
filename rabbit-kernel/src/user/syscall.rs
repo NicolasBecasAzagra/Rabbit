@@ -630,6 +630,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
         ),
         SYS_GETPGRP => 1,
         SYS_IOCTL => sys_ioctl(argument1),
+        SYS_FCNTL if matches!(argument2, F_GETLK | F_SETLK | F_SETLKW) => {
+            sys_record_lock(argument1, argument2, argument3)
+        }
         SYS_FCNTL => fd::fcntl(argument1, argument2, argument3),
         SYS_PRLIMIT64 => sys_prlimit64(argument2, argument3, argument4),
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(argument2, argument3),
@@ -1902,6 +1905,110 @@ fn owner_of(user: u64, group: u64) -> fd::Change {
 /// `chmod` and `chown` of a path: both need the right to write it.
 fn sys_change(dirfd: u64, path: u64, follow: bool, change: fd::Change) -> i64 {
     sys_change_path(dirfd, path, follow, |path| fd::change(path, change))
+}
+
+const F_GETLK: u64 = 5;
+const F_SETLK: u64 = 6;
+const F_SETLKW: u64 = 7;
+const F_RDLCK: i16 = 0;
+const F_WRLCK: i16 = 1;
+const F_UNLCK: i16 = 2;
+
+/// `F_GETLK`, `F_SETLK` and `F_SETLKW`, with the `struct flock` at `address`:
+/// the type and where the start counts from in its first word, then the start,
+/// the length and the process.
+fn sys_record_lock(descriptor: u64, command: u64, address: u64) -> i64 {
+    use super::locks::{self, Lock, Refused};
+
+    let Some([head, start, length, process]) = read_user::<[u64; 4]>(address) else {
+        return EFAULT;
+    };
+    let (kind, whence) = (head as i16, (head >> 16) as i16);
+    let target = match fd::lockable(descriptor) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let base = match whence {
+        0 => 0,
+        1 => target.offset,
+        2 => target.size,
+        _ => return EINVAL,
+    };
+    // A length of zero reaches to the end however far that moves; a negative
+    // one counts back from the start.
+    let from = (base as i64).saturating_add(start as i64);
+    let (from, to) = match length as i64 {
+        0 => (from, i64::MAX),
+        length if length > 0 => (from, from.saturating_add(length)),
+        length => (from.saturating_add(length), from),
+    };
+    if from < 0 {
+        return EINVAL;
+    }
+    let mut wanted = Lock {
+        file: target.file,
+        process: super::process::current_pid(),
+        start: from as u64,
+        end: to as u64,
+        write: kind == F_WRLCK,
+    };
+    if command == F_GETLK {
+        if kind != F_RDLCK && kind != F_WRLCK {
+            return EINVAL;
+        }
+        let answer = match locks::conflict(&wanted) {
+            Some(held) => {
+                let length = if held.end == i64::MAX as u64 {
+                    0
+                } else {
+                    held.end - held.start
+                };
+                let kind = if held.write { F_WRLCK } else { F_RDLCK };
+                [
+                    kind as u64,
+                    held.start,
+                    length,
+                    head_of_pid(process, held.process),
+                ]
+            }
+            // Nothing in the way: only the type changes.
+            None => [(head & !0xffff) | F_UNLCK as u64, start, length, process],
+        };
+        let mut bytes = [0u8; 32];
+        for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(answer) {
+            *slot = word.to_le_bytes();
+        }
+        return if write_user_bytes(address, &bytes) {
+            0
+        } else {
+            EFAULT
+        };
+    }
+    let take = match kind {
+        F_RDLCK if target.readable => true,
+        F_WRLCK if target.writable => true,
+        F_RDLCK | F_WRLCK => return EBADF,
+        F_UNLCK => false,
+        _ => return EINVAL,
+    };
+    loop {
+        wanted.write = kind == F_WRLCK;
+        match locks::set(wanted, take) {
+            Ok(()) => return 0,
+            Err(Refused::NoRoom) => return ENOLCK,
+            Err(Refused::Conflict) if command == F_SETLK => return EAGAIN,
+            Err(Refused::Conflict) => {}
+        }
+        if interrupted() {
+            return EINTR;
+        }
+        sleep_nanoseconds(1_000_000);
+    }
+}
+
+/// The last word of a `struct flock` with the process `pid` in its low half.
+fn head_of_pid(before: u64, pid: usize) -> u64 {
+    (before & !0xffff_ffff) | pid as u64
 }
 
 /// `access`: whether the path is there and may be read.
