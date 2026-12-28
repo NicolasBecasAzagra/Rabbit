@@ -352,7 +352,7 @@ const SOCKADDR_IN_SIZE: u64 = 16;
 /// Stack limit reported to the program, 8 MiB.
 const STACK_LIMIT: u64 = 8 * 1024 * 1024;
 /// Open file limit reported to the program.
-const NOFILE_LIMIT: u64 = 1024;
+const NOFILE_LIMIT: u64 = fd::MAX_DESCRIPTORS as u64;
 
 /// Share the address space with the parent.
 const CLONE_VM: u64 = 0x0000_0100;

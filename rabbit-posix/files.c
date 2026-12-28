@@ -642,6 +642,43 @@ void links_under_policy(void)
 	say("files under a policy no link=%d\n", held);
 }
 
+// What a shell or a server holds open at once: many descriptors and many pipes.
+static void many_open(void)
+{
+	int file = open("posix.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);
+	int pipes[40][2], made = 0, held = 0, status = 0;
+	char byte = 0;
+
+	for (int i = 0; i < 40; i++)
+		made += !pipe(pipes[i]);
+	for (int i = 0; i < made; i++)
+		held += write(pipes[i][1], "x", 1) == 1 && read(pipes[i][0], &byte, 1) == 1;
+	say("files pipes at once=%d working=%d\n", made, held);
+	for (int i = 0; i < made; i++) {
+		close(pipes[i][0]);
+		close(pipes[i][1]);
+	}
+
+	say("files descriptor 200=%d\n", dup2(file, 200) == 200);
+	say("files closed on exec 201=%d\n", dup3(file, 201, O_CLOEXEC) == 201);
+	pid_t child = fork();
+
+	if (child == 0) {
+		// The first is kept across the program, the second is not.
+		execve("busybox", (char *[]){ "sh", "-c",
+				  "read a <&200 && exit 1; (: <&201) 2>/dev/null && exit 2; exit 0", 0 },
+		       (char *[]){ 0 });
+		_exit(127);
+	}
+	(void)!waitpid(child, &status, 0);
+	say("files high descriptors across exec=%d\n",
+	    WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+	close(200);
+	close(201);
+	close(file);
+	unlink("posix.tmp");
+}
+
 void files(void)
 {
 	seconds();
@@ -655,4 +692,5 @@ void files(void)
 	memory_report();
 	processes_report();
 	links();
+	many_open();
 }
