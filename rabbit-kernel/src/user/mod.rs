@@ -51,6 +51,7 @@ mod syscall;
 pub(crate) mod vm;
 
 pub mod initramfs;
+mod locks;
 
 /// Devices a program can have open at once.
 pub const MAX_OPEN_DEVICES: usize = devices::MAX_OPEN;

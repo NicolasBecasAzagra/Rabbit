@@ -357,6 +357,14 @@ impl Table {
         Ok(descriptor)
     }
 
+    /// Closing any descriptor of a file drops the record locks of the process on
+    /// it. The number of a process is its slot plus one.
+    fn unlock(&self, slot: usize, file: usize) {
+        if let Some(number) = self.files[file].and_then(|open| file_number(open.kind)) {
+            super::locks::release(number, slot + 1);
+        }
+    }
+
     /// Drop one reference to an open file.
     fn drop_reference(&mut self, index: usize) -> Release {
         let Some(file) = &mut self.files[index] else {
@@ -393,6 +401,7 @@ impl Table {
         let entry = core::mem::take(&mut self.descriptors[slot][descriptor]);
         self.close_on_exec[slot].set(descriptor, false);
         let file = usize::from(entry).checked_sub(1)?;
+        self.unlock(slot, file);
         Some(self.drop_reference(file))
     }
 }
@@ -1139,6 +1148,48 @@ pub fn file_backing(descriptor: u64) -> Result<(u64, u64), i64> {
         return Err(ENODEV);
     };
     Ok((physical, data.len() as u64))
+}
+
+/// What a record lock is on, and what decides how it may be taken.
+pub struct Lockable {
+    pub file: u64,
+    pub readable: bool,
+    pub writable: bool,
+    /// Where `SEEK_CUR` and `SEEK_END` count from.
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// The number that tells a file from the others, for those that can be locked.
+fn file_number(kind: Kind) -> Option<u64> {
+    match kind {
+        Kind::Ram(handle) => Some(STORE_INODE + handle.slot as u64),
+        Kind::File(file) => Some(archive_inode(&file.entry)),
+        _ => None,
+    }
+}
+
+/// What a lock on `descriptor` is about.
+pub fn lockable(descriptor: u64) -> Result<Lockable, i64> {
+    let kind = lock().table.kind(descriptor).ok_or(EBADF)?;
+    let file = file_number(kind).ok_or(EINVAL)?;
+    Ok(match kind {
+        Kind::Ram(handle) => Lockable {
+            file,
+            readable: handle.read,
+            writable: handle.write,
+            offset: handle.offset as u64,
+            size: ramfs::size(handle.slot) as u64,
+        },
+        Kind::File(open) => Lockable {
+            file,
+            readable: true,
+            writable: false,
+            offset: open.offset as u64,
+            size: open.entry.data().len() as u64,
+        },
+        _ => return Err(EINVAL),
+    })
 }
 
 /// Whether `descriptor` is a file of the writable store, open for reading.

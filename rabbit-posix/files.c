@@ -789,6 +789,99 @@ static void devices(void)
 	}
 }
 
+static int lock_range(int file, int how, int type, long start, long length)
+{
+	struct flock wanted = { .l_type = type, .l_whence = SEEK_SET, .l_start = start,
+				.l_len = length };
+
+	return fcntl(file, how, &wanted) ? errno : 0;
+}
+
+// What another process would be told about a range: 'r', 'w' or '-' for free.
+// Asked from a child, since a process never conflicts with itself.
+static char held_by_parent(long start, long length)
+{
+	int status = 0;
+	pid_t child = fork();
+
+	if (child == 0) {
+		int file = open("posix.tmp", O_RDWR);
+		struct flock found = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
+				       .l_start = start, .l_len = length };
+
+		if (fcntl(file, F_GETLK, &found))
+			_exit(1);
+		if (found.l_type == F_UNLCK)
+			_exit('-');
+		_exit(found.l_pid != getppid() ? 2 : found.l_type == F_WRLCK ? 'w' : 'r');
+	}
+	(void)!waitpid(child, &status, 0);
+	return WIFEXITED(status) ? WEXITSTATUS(status) : '?';
+}
+
+// The record locks a database takes.
+static void record_locks(void)
+{
+	int file = open("posix.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);
+	int again, status = 0, ends[2];
+	struct timespec pause = { 0, 100000000 };
+	char byte = 0;
+	pid_t child;
+
+	say("files lock write=%d seen=%c beside=%c\n",
+	    lock_range(file, F_SETLK, F_WRLCK, 0, 100), held_by_parent(10, 5),
+	    held_by_parent(100, 5));
+	say("files unlock the middle=%d left=%c%c%c\n",
+	    lock_range(file, F_SETLK, F_UNLCK, 40, 20), held_by_parent(0, 10),
+	    held_by_parent(45, 5), held_by_parent(70, 10));
+	say("files turned into read=%d seen=%c\n",
+	    lock_range(file, F_SETLK, F_RDLCK, 0, 0), held_by_parent(500, 1));
+
+	child = fork();
+	if (child == 0) {
+		int mine = open("posix.tmp", O_RDWR);
+		int shared = lock_range(mine, F_SETLK, F_RDLCK, 0, 10);
+		int refused = lock_range(mine, F_SETLK, F_WRLCK, 20, 10);
+
+		_exit(shared == 0 && refused == EAGAIN ? 0 : 1);
+	}
+	(void)!waitpid(child, &status, 0);
+	say("files read shared, write refused=%d\n", WIFEXITED(status) && !WEXITSTATUS(status));
+
+	// Closing any descriptor of the file drops them all.
+	again = open("posix.tmp", O_RDONLY);
+	close(again);
+	say("files after closing another descriptor=%c\n", held_by_parent(0, 0));
+
+	// A child waits until the parent lets go; what it held goes when it ends.
+	lock_range(file, F_SETLK, F_WRLCK, 0, 10);
+	(void)!pipe(ends);
+	child = fork();
+	if (child == 0) {
+		int mine = open("posix.tmp", O_RDWR);
+
+		(void)!write(ends[1], "x", 1);
+		int waited = lock_range(mine, F_SETLKW, F_WRLCK, 0, 10);
+
+		_exit(waited);
+	}
+	(void)!read(ends[0], &byte, 1);
+	nanosleep(&pause, 0);
+	say("files child still waiting=%d\n", waitpid(child, &status, WNOHANG) == 0);
+	lock_range(file, F_SETLK, F_UNLCK, 0, 10);
+	(void)!waitpid(child, &status, 0);
+	say("files waited lock=%d and free after its end=%c\n",
+	    WIFEXITED(status) ? WEXITSTATUS(status) : -1, held_by_parent(0, 10) );
+
+	again = open("posix.tmp", O_RDONLY);
+	say("files write lock on a reader=%d\n", lock_range(again, F_SETLK, F_WRLCK, 0, 1));
+	close(again);
+	close(ends[0]);
+	close(ends[1]);
+	close(file);
+	unlink("posix.tmp");
+}
+
 void files(void)
 {
 	seconds();
@@ -807,4 +900,5 @@ void files(void)
 	many_sockets();
 	mapped_file();
 	devices();
+	record_locks();
 }

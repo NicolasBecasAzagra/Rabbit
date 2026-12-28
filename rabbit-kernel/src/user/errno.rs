@@ -99,3 +99,6 @@ pub const ENAMETOOLONG: i64 = -36;
 
 /// Too many symbolic links in one path.
 pub const ELOOP: i64 = -40;
+
+/// No room for one more record lock.
+pub const ENOLCK: i64 = -37;
