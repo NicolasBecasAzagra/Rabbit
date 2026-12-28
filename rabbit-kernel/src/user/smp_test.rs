@@ -295,15 +295,13 @@ fn spin_until(step: u32) {
 }
 
 fn write(address: u64, value: u64) {
-    // SAFETY: the tests only write user addresses of mappings of their own, and
-    // SMAP is off.
-    unsafe { (address as *mut u64).write_volatile(value) };
+    // SAFETY: the tests only write user addresses of mappings of their own.
+    rabbit_arch::cpu::user_access(|| unsafe { (address as *mut u64).write_volatile(value) });
 }
 
 fn read(address: u64) -> u64 {
-    // SAFETY: the tests only read user addresses they have mapped, and SMAP is
-    // off.
-    unsafe { (address as *const u64).read_volatile() }
+    // SAFETY: the tests only read user addresses they have mapped.
+    rabbit_arch::cpu::user_access(|| unsafe { (address as *const u64).read_volatile() })
 }
 
 /// A frame that holds `value`.

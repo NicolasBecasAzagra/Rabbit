@@ -1,7 +1,7 @@
 # Security policy
 
 Rabbit is a research kernel. It has the basic protections of memory (no
-execution of data, no page of the kernel writable and executable, SMEP, moved
+execution of data, no page of the kernel writable and executable, SMEP and SMAP, moved
 addresses of programs), it has not been audited, and it is not meant to run
 anything you cannot afford to lose. The documents say it
 plainly: [docs/BENCHMARKING.md](docs/BENCHMARKING.md) lists "more secure" and

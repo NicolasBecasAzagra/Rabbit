@@ -31,7 +31,7 @@ agents, as fast as the alternative or faster. That is the goal, not a result.
 | | today |
 |---|---|
 | runs Linux binaries | yes, in virtual machines (QEMU and KVM): static and dynamically linked programs of `musl` and of `glibc`, and a static busybox shell. A distribution userland has not been tried |
-| protects memory | data cannot be executed, code cannot be written, `PROT_NONE` holds, no page of the kernel is writable and executable, SMEP, and the addresses of a program move; not audited, no SMAP, no page table isolation ([report](REPORT.md#what-protects-the-memory)) |
+| protects memory | data cannot be executed, code cannot be written, `PROT_NONE` holds, no page of the kernel is writable and executable, SMEP, SMAP, and the addresses of a program move; not audited, no page table isolation ([report](REPORT.md#what-protects-the-memory)) |
 | runs an agent that finishes a task | yes, on one task and one host |
 | limits what the tools may do | yes: which files are read and written, which addresses and ports are reached, and a socket opened before the limits is refused; 1575 attack cases on Rabbit (1576 on Linux, which has one case more) and 47 raw system calls are run against it, on Rabbit and on Linux (Landlock ABI 4, 8 and 11) |
 | talks to the world over HTTPS and to people's clients over the model context protocol | yes: TLS 1.3 with the certificate, its dates and its name checked (a wrong name and an expired certificate are refused), and the protocol over standard input and output and over HTTP (the streamable transport, one connection at a time) |

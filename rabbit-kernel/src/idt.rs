@@ -144,6 +144,12 @@ pub fn load() {
     }
 }
 
+/// The page fault error code: the page is there, and the access was from ring 3.
+const PRESENT_FAULT: u64 = 1;
+const USER_MODE_FAULT: u64 = 1 << 2;
+/// `RFLAGS.AC`, set while SMAP is lifted.
+const ALIGNMENT_CHECK: u64 = 1 << 18;
+
 fn exception_name(vector: u64) -> &'static str {
     match vector {
         0 => "DIV0",
@@ -323,7 +329,19 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
     if vector == 14 {
         let address = cpu::read_cr2();
         let mut lap = crate::profile::Lap::start();
-        let outcome = crate::user::vm::handle_page_fault(address, frame.error_code);
+        // Ring 0 touching a page that is there, with SMAP on and not lifted:
+        // the page allows the access and the processor does not. Resolving it
+        // would run the same instruction into the same fault for ever.
+        let forbidden = frame.cs & 3 == 0
+            && frame.error_code & (PRESENT_FAULT | USER_MODE_FAULT) == PRESENT_FAULT
+            && frame.rflags & ALIGNMENT_CHECK == 0
+            && address < rabbit_elf::USER_SPACE_END
+            && cpu::smap_on();
+        let outcome = if forbidden {
+            PageFaultOutcome::Protection
+        } else {
+            crate::user::vm::handle_page_fault(address, frame.error_code)
+        };
         if outcome == PageFaultOutcome::Resolved {
             lap.mark(crate::profile::Phase::Total);
             crate::profile::count_fault();

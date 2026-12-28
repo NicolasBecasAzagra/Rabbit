@@ -13,6 +13,8 @@
 
 use core::ptr::{copy_nonoverlapping, write_volatile};
 
+use rabbit_arch::cpu;
+
 use rabbit_mm::mapping::{Mapping, PROT_READ, PROT_WRITE};
 
 use super::loader::Image;
@@ -194,7 +196,7 @@ fn push(cursor: &mut u64, value: u64) {
     // and every cursor step stays inside those pages. The volatile store keeps
     // the compiler from reordering the writes.
     unsafe {
-        write_volatile(*cursor as *mut u64, value);
+        cpu::user_access(|| write_volatile(*cursor as *mut u64, value));
     }
 }
 
@@ -203,6 +205,8 @@ fn write_bytes(address: u64, bytes: &[u8]) {
     // SAFETY: `address` is inside the mapped stack pages and `bytes` does not
     // overlap them, so the copy is valid and does not alias.
     unsafe {
-        copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
+        cpu::user_access(|| {
+            copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
+        });
     }
 }

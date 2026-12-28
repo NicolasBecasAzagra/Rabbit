@@ -4,6 +4,7 @@
 #[cfg(target_arch = "x86_64")]
 mod imp {
     use core::arch::asm;
+    use core::sync::atomic::{AtomicU8, Ordering};
 
     /// Result of a `CPUID` instruction.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,32 +146,72 @@ mod imp {
         value & (1 << 16) != 0
     }
 
-    /// Turn on, where the processor has them, the two protections that cost
-    /// nothing: SMEP, so that ring 0 cannot execute a user page, and UMIP, so
-    /// that a program cannot read where the descriptor tables are. Returns
-    /// which of the two are on, for the calling processor.
-    pub fn protect_supervisor() -> (bool, bool) {
+    /// Non zero once SMAP is on: `stac` and `clac` exist and are needed. The
+    /// assembly of the kernel reads it by this name.
+    #[no_mangle]
+    static rabbit_smap: AtomicU8 = AtomicU8::new(0);
+
+    /// Whether SMAP is on.
+    pub fn smap_on() -> bool {
+        rabbit_smap.load(Ordering::Relaxed) != 0
+    }
+
+    /// Run `access`, which touches user memory, with SMAP lifted. It must not
+    /// nest and must not switch threads.
+    pub fn user_access<R>(access: impl FnOnce() -> R) -> R {
+        let on = rabbit_smap.load(Ordering::Relaxed) != 0;
+        if on {
+            // SAFETY: the processor has the instruction. Without `nomem` the
+            // accesses of `access` stay after it.
+            unsafe { asm!("stac", options(nostack)) };
+        }
+        let result = access();
+        if on {
+            // SAFETY: as above.
+            unsafe { asm!("clac", options(nostack)) };
+        }
+        result
+    }
+
+    /// Turn on, where the processor has them, the protections that cost next to
+    /// nothing: SMEP and SMAP, so that ring 0 cannot execute a user page nor
+    /// touch one outside [`user_access`], and UMIP, so that a program cannot read
+    /// where the descriptor tables are. Returns which of SMEP, UMIP and SMAP are
+    /// on, for the calling processor.
+    pub fn protect_supervisor() -> (bool, bool, bool) {
         const CR4_UMIP: u64 = 1 << 11;
         const CR4_SMEP: u64 = 1 << 20;
+        const CR4_SMAP: u64 = 1 << 21;
         if super::cpuid(0).eax < 7 {
-            return (false, false);
+            return (false, false, false);
         }
         let leaf = super::cpuid_subleaf(7, 0);
         let mut wanted = 0;
         if leaf.ebx & (1 << 7) != 0 {
             wanted |= CR4_SMEP;
         }
+        if leaf.ebx & (1 << 20) != 0 {
+            wanted |= CR4_SMAP;
+        }
         if leaf.ecx & (1 << 2) != 0 {
             wanted |= CR4_UMIP;
         }
         let cr4: u64;
         // SAFETY: the bits set are those the processor reports. The kernel never
-        // executes a user page and never runs `sgdt` or `sidt` in ring 3.
+        // executes a user page, touches one only inside `user_access` or between
+        // `stac` and `clac`, and never runs `sgdt` or `sidt` in ring 3.
         unsafe {
             asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
             asm!("mov cr4, {}", in(reg) cr4 | wanted, options(nostack, preserves_flags));
         }
-        (wanted & CR4_SMEP != 0, wanted & CR4_UMIP != 0)
+        if wanted & CR4_SMAP != 0 {
+            rabbit_smap.store(1, Ordering::Release);
+        }
+        (
+            wanted & CR4_SMEP != 0,
+            wanted & CR4_UMIP != 0,
+            wanted & CR4_SMAP != 0,
+        )
     }
 
     /// Set `EFER.NXE` on the calling processor, so that a page table entry can
@@ -375,8 +416,18 @@ mod imp {
     }
 
     /// Host stub: nothing is on.
-    pub fn protect_supervisor() -> (bool, bool) {
-        (false, false)
+    pub fn protect_supervisor() -> (bool, bool, bool) {
+        (false, false, false)
+    }
+
+    /// Host stub: nothing is on.
+    pub fn smap_on() -> bool {
+        false
+    }
+
+    /// Host stub: there is nothing to lift.
+    pub fn user_access<R>(access: impl FnOnce() -> R) -> R {
+        access()
     }
 
     pub fn hlt() {}
@@ -401,5 +452,6 @@ mod imp {
 pub use imp::{
     cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, enable_interrupts_and_hlt,
     enable_no_execute, flush_tlb, halt_loop, hlt, invalidate_page, protect_supervisor, read_cr2,
-    read_cr3, read_msr, read_tsc, write_cr3, write_msr, write_protect_on, Cpuid,
+    read_cr3, read_msr, read_tsc, smap_on, user_access, write_cr3, write_msr, write_protect_on,
+    Cpuid,
 };

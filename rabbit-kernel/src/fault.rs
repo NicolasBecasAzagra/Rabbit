@@ -39,12 +39,20 @@ global_asm!(
 rabbit_copy_user:
     movq %rdx, %rcx
     cld
+    cmpb $0, rabbit_smap(%rip)
+    je rabbit_copy_user_instruction
+    stac
 rabbit_copy_user_instruction:
     rep movsb
     xorl %eax, %eax
-    ret
+    jmp 1f
 rabbit_copy_user_fault:
     movl $1, %eax
+1:
+    cmpb $0, rabbit_smap(%rip)
+    je 2f
+    clac
+2:
     ret
 "#,
     options(att_syntax)
