@@ -113,6 +113,30 @@ pub fn group_exit() -> u64 {
         .map_or(0, |slot| slot.group_exit.load(Ordering::Acquire))
 }
 
+/// What `/proc` says of the process in `slot`.
+pub struct Summary {
+    pub parent: usize,
+    pub threads: usize,
+    /// It ended and its parent has not collected the status.
+    pub zombie: bool,
+}
+
+/// The process in `slot`, if there is one.
+pub fn summary(slot: usize) -> Option<Summary> {
+    let entry = TABLE.get(slot)?;
+    let state = entry.state.load(Ordering::Acquire);
+    // The first slot is never made: it is the program the kernel started.
+    if slot != 0 && state == FREE {
+        return None;
+    }
+    let parent = entry.parent.load(Ordering::Acquire);
+    Some(Summary {
+        parent: if parent == 0 && slot != 0 { 1 } else { parent },
+        threads: entry.threads.load(Ordering::Acquire),
+        zombie: state == ZOMBIE,
+    })
+}
+
 /// Make a process whose parent is the running one, with one thread to come.
 /// Returns its slot, or `None` when the table is full.
 pub fn create() -> Option<usize> {
@@ -131,6 +155,7 @@ pub fn create() -> Option<usize> {
             super::signal::inherit(current_slot(), index);
             super::fd::inherit(current_slot(), index);
             super::cwd::inherit(current_slot(), index);
+            super::procfs::inherit(current_slot(), index);
             slot.parent.store(parent, Ordering::Release);
             return Some(index);
         }

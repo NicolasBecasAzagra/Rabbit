@@ -136,6 +136,8 @@ pub fn load() -> Result<Program, UserError> {
 pub fn load_program(bytes: &[u8], arguments: &[&[u8]]) -> Result<Program, UserError> {
     let mut all = alloc::vec![stack::PROGRAM_NAME];
     all.extend_from_slice(arguments);
+    // The program the kernel starts is the first process.
+    procfs::started(all[0], &all);
     load_with(bytes, &all, &[])
 }
 

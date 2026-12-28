@@ -243,7 +243,11 @@ followed to its cause.
 
 Two things came after that run. `mmap` never gave an address out again, so a program that
 maps and unmaps for long enough could map no more; it now takes the lowest free range. And
-`/proc/meminfo` is there, made when it is read, which is what `free` needs.
+`/proc/meminfo` is there, made when it is read, which is what `free` needs, and each
+process has `stat`, `cmdline` and `comm` there, which is what `ps` reads. The times and sizes
+in `stat` are zero, since Rabbit does not count them, and a process that is not the caller
+reads as sleeping. `top` wants `/proc/stat` as well, the time of each processor, and does not
+run.
 
 Still missing: hard and symbolic links, the rest of `/proc`, priorities,
 `setsid`, the log of the kernel, and TCP connections that a program opens. Every program runs

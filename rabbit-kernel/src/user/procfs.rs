@@ -1,21 +1,117 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The part of `/proc` a program can read: files whose bytes are made when they
-//! are read. Today that is `meminfo`. It is read only, and the policy sees its
-//! paths as it sees any other.
+//! are read. `meminfo`, and `stat`, `cmdline` and `comm` of each process. It is
+//! read only, and the policy sees its paths as it sees any other.
 
+use core::cell::UnsafeCell;
 use core::fmt::Write;
+
+use alloc::vec::Vec;
+
+use super::process::{self, MAX_PROCESSES};
+use crate::sync::IrqSpinLock;
 
 /// A file of `/proc`.
 #[derive(Clone, Copy)]
 pub enum File {
     Meminfo,
+    /// Of the process in a slot.
+    Stat(usize),
+    Cmdline(usize),
+    Comm(usize),
 }
-
-/// The files at the root of `/proc`, for its listing.
-pub const NAMES: [&[u8]; 1] = [b"meminfo"];
 
 /// The longest contents of a file.
 pub const CAPACITY: usize = 512;
+
+/// Bytes of a name, its NUL not counted, as on Linux.
+const NAME: usize = 15;
+/// Bytes of a command line that are kept.
+const LINE: usize = 256;
+
+/// The program a process runs.
+#[derive(Clone, Copy)]
+struct Command {
+    name: [u8; NAME],
+    name_length: usize,
+    /// The arguments, each with its NUL.
+    line: [u8; LINE],
+    line_length: usize,
+}
+
+const NO_COMMAND: Command = Command {
+    name: [0; NAME],
+    name_length: 0,
+    line: [0; LINE],
+    line_length: 0,
+};
+
+struct Commands(UnsafeCell<[Command; MAX_PROCESSES]>);
+
+// SAFETY: only reached through `commands`, which holds `LOCK`.
+unsafe impl Sync for Commands {}
+
+static COMMANDS: Commands = Commands(UnsafeCell::new([NO_COMMAND; MAX_PROCESSES]));
+static LOCK: IrqSpinLock = IrqSpinLock::new("process commands");
+
+fn commands<R>(body: impl FnOnce(&mut [Command; MAX_PROCESSES]) -> R) -> R {
+    let _guard = LOCK.lock();
+    // SAFETY: the lock is held for as long as the borrow lives.
+    body(unsafe { &mut *COMMANDS.0.get() })
+}
+
+/// The running process now runs the program at `path` with `arguments`.
+pub fn started(path: &[u8], arguments: &[&[u8]]) {
+    let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+    let mut command = NO_COMMAND;
+    command.name_length = name.len().min(NAME);
+    command.name[..command.name_length].copy_from_slice(&name[..command.name_length]);
+    for argument in arguments {
+        for &byte in argument.iter().chain(&[0]) {
+            if command.line_length < LINE {
+                command.line[command.line_length] = byte;
+                command.line_length += 1;
+            }
+        }
+    }
+    commands(|all| all[process::current_slot()] = command);
+}
+
+/// A new process runs the program of its parent.
+pub fn inherit(parent: usize, child: usize) {
+    commands(|all| all[child] = all[parent]);
+}
+
+/// The names at the root of `/proc` and in the directory of a process, with
+/// whether each is a directory.
+pub fn entries(key: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let mut found = Vec::new();
+    if key == b"proc" {
+        found.push((b"meminfo".to_vec(), false));
+        for slot in 0..MAX_PROCESSES {
+            if process::summary(slot).is_some() {
+                found.push((alloc::format!("{}", slot + 1).into_bytes(), true));
+            }
+        }
+    } else {
+        for name in [&b"stat"[..], b"cmdline", b"comm"] {
+            found.push((name.to_vec(), false));
+        }
+    }
+    found
+}
+
+/// `key` with `self` replaced by the number of the running process.
+pub fn named(key: &[u8]) -> Vec<u8> {
+    match key.strip_prefix(b"proc/self") {
+        Some(rest) => {
+            let mut named = alloc::format!("proc/{}", process::current_pid()).into_bytes();
+            named.extend_from_slice(rest);
+            named
+        }
+        None => key.to_vec(),
+    }
+}
 
 /// What a key names in `/proc`.
 pub enum Lookup {
@@ -27,11 +123,34 @@ pub enum Lookup {
 }
 
 pub fn lookup(key: &[u8]) -> Lookup {
-    match key {
-        b"proc" => Lookup::Directory,
-        b"proc/meminfo" => Lookup::File(File::Meminfo),
-        _ if key.starts_with(b"proc/") => Lookup::Missing,
-        _ => Lookup::Elsewhere,
+    if key == b"proc" {
+        return Lookup::Directory;
+    }
+    let Some(rest) = key.strip_prefix(b"proc/") else {
+        return Lookup::Elsewhere;
+    };
+    if rest == b"meminfo" {
+        return Lookup::File(File::Meminfo);
+    }
+    let mut parts = rest.split(|&byte| byte == b'/');
+    let slot = match parts.next() {
+        Some(b"self") => Some(process::current_slot()),
+        Some(number) => core::str::from_utf8(number)
+            .ok()
+            .filter(|text| !text.starts_with(['0', '+']))
+            .and_then(|text| text.parse::<usize>().ok())
+            .and_then(|pid| pid.checked_sub(1)),
+        None => None,
+    };
+    let Some(slot) = slot.filter(|&slot| process::summary(slot).is_some()) else {
+        return Lookup::Missing;
+    };
+    match (parts.next(), parts.next()) {
+        (None, _) => Lookup::Directory,
+        (Some(b"stat"), None) => Lookup::File(File::Stat(slot)),
+        (Some(b"cmdline"), None) => Lookup::File(File::Cmdline(slot)),
+        (Some(b"comm"), None) => Lookup::File(File::Comm(slot)),
+        _ => Lookup::Missing,
     }
 }
 
@@ -53,14 +172,46 @@ struct Text<'a> {
     length: usize,
 }
 
+impl Text<'_> {
+    fn bytes(&mut self, bytes: &[u8]) {
+        let count = bytes.len().min(self.bytes.len() - self.length);
+        self.bytes[self.length..self.length + count].copy_from_slice(&bytes[..count]);
+        self.length += count;
+    }
+}
+
 impl Write for Text<'_> {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        let room = self.bytes.len() - self.length;
-        let count = text.len().min(room);
-        self.bytes[self.length..self.length + count].copy_from_slice(&text.as_bytes()[..count]);
-        self.length += count;
+        self.bytes(text.as_bytes());
         Ok(())
     }
+}
+
+/// The line of `/proc/<pid>/stat`: 52 fields, zero where Rabbit keeps no
+/// figure. A process that is not the caller and has not ended reads as sleeping.
+fn stat(text: &mut Text<'_>, slot: usize) {
+    let Some(process) = process::summary(slot) else {
+        return;
+    };
+    let state = match () {
+        () if process.zombie => 'Z',
+        () if slot == process::current_slot() => 'R',
+        () => 'S',
+    };
+    let command = commands(|all| all[slot]);
+    let pid = slot + 1;
+    let _ = write!(text, "{pid} (");
+    text.bytes(&command.name[..command.name_length]);
+    // Group, session and terminal, then the flags and the fault and time counts.
+    let _ = write!(text, ") {state} {} {pid} {pid} 0 -1", process.parent);
+    for _ in 9..=17 {
+        text.bytes(b" 0");
+    }
+    let _ = write!(text, " 20 0 {}", process.threads);
+    for _ in 21..=52 {
+        text.bytes(b" 0");
+    }
+    text.bytes(b"\n");
 }
 
 /// Copy the contents of `file` from `offset` into `out` and say how many bytes.
@@ -71,6 +222,21 @@ pub fn read(file: File, offset: usize, out: &mut [u8]) -> usize {
         length: 0,
     };
     match file {
+        File::Stat(slot) => stat(&mut text, slot),
+        File::Cmdline(slot) => {
+            // A process that ended has no memory left to hold its arguments.
+            if process::summary(slot).is_some_and(|process| !process.zombie) {
+                let command = commands(|all| all[slot]);
+                text.bytes(&command.line[..command.line_length]);
+            }
+        }
+        File::Comm(slot) => {
+            if process::summary(slot).is_some() {
+                let command = commands(|all| all[slot]);
+                text.bytes(&command.name[..command.name_length]);
+                text.bytes(b"\n");
+            }
+        }
         File::Meminfo => {
             let (total, free) = memory();
             // Every number has the same width, so the length does not change

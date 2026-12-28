@@ -8,6 +8,8 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -406,6 +408,103 @@ static void memory_report(void)
 	say("files proc lists meminfo=%d\n", listed);
 }
 
+// What `/proc/<who>/<what>` holds, and its length, or minus the error.
+static long proc_file(const char *who, const char *what, char *into, long room)
+{
+	char path[64];
+	long length = 0, got;
+	int file;
+
+	snprintf(path, sizeof path, "/proc/%s/%s", who, what);
+	file = open(path, O_RDONLY);
+	if (file < 0)
+		return -errno;
+	while ((got = read(file, into + length, room - 1 - length)) > 0)
+		length += got;
+	into[length] = 0;
+	close(file);
+	return length;
+}
+
+// The state and the parent in a `stat` line, after the name in brackets.
+static void state_of(const char *who, char *state, int *parent)
+{
+	char line[1024];
+	const char *after;
+
+	*state = '?';
+	*parent = -1;
+	if (proc_file(who, "stat", line, sizeof line) > 0 && (after = strrchr(line, ')')))
+		sscanf(after + 1, " %c %d", state, parent);
+}
+
+// What `ps` reads.
+static void processes_report(void)
+{
+	char line[1024], who[16], state;
+	int parent, ends[2];
+	long length;
+	pid_t child;
+
+	state_of("self", &state, &parent);
+	say("files proc self state=%c parent right=%d\n", state, parent == getppid());
+	proc_file("self", "stat", line, sizeof line);
+	say("files proc self pid right=%d\n", atoi(line) == getpid());
+
+	// One that waits for a byte: asleep, with the arguments it was started with.
+	(void)!pipe(ends);
+	child = fork();
+	if (child == 0) {
+		char *arguments[] = { "sleep", "5", 0 };
+		char *environment[] = { 0 };
+
+		execve("busybox", arguments, environment);
+		_exit(127);
+	}
+	snprintf(who, sizeof who, "%d", child);
+	usleep(100000);
+	state_of(who, &state, &parent);
+	say("files proc child state=%c parent right=%d\n", state, parent == getpid());
+	length = proc_file(who, "cmdline", line, sizeof line);
+	say("files proc child cmdline=%ld %d\n", length,
+	    length == 8 && !memcmp(line, "sleep\0" "5", 8));
+	proc_file(who, "comm", line, sizeof line);
+	say("files proc child comm=%s", line);
+
+	DIR *directory = opendir("/proc");
+	struct dirent *entry;
+	int listed = 0;
+
+	while (directory && (entry = readdir(directory)))
+		listed += !strcmp(entry->d_name, who);
+	if (directory)
+		closedir(directory);
+	say("files proc lists the child=%d\n", listed);
+
+	// `top` goes into `/proc` and names what is there from inside.
+	if (fork() == 0) {
+		int entered = !chdir("/proc");
+		int inside = open("meminfo", O_RDONLY);
+		int process = !chdir(who);
+
+		_exit(entered && inside >= 0 && process && !access("stat", R_OK) ? 0 : 1);
+	}
+	int status = 0;
+
+	wait(&status);
+	say("files proc entered=%d\n", WIFEXITED(status) && !WEXITSTATUS(status));
+
+	kill(child, SIGKILL);
+	usleep(100000);
+	state_of(who, &state, &parent);
+	say("files proc ended child state=%c cmdline=%ld\n", state,
+	    proc_file(who, "cmdline", line, sizeof line));
+	waitpid(child, 0, 0);
+	say("files proc collected child=%ld\n", proc_file(who, "stat", line, sizeof line));
+	close(ends[0]);
+	close(ends[1]);
+}
+
 void files(void)
 {
 	seconds();
@@ -417,4 +516,5 @@ void files(void)
 	times_of_files();
 	owners();
 	memory_report();
+	processes_report();
 }
