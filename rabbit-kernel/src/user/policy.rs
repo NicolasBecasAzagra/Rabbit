@@ -194,6 +194,15 @@ pub fn check_open<'a>(
     }
 }
 
+/// Ask whether the program may make a symbolic link. With a policy it may not:
+/// the policy lists paths, and a link would make one of them lead elsewhere.
+pub fn check_link() -> Result<(), i64> {
+    if is_installed() {
+        return Err(deny(format_args!("symlink")));
+    }
+    Ok(())
+}
+
 /// Ask whether the program may start the program at `path`, and return the path
 /// to start.
 ///

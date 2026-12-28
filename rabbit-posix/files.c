@@ -628,7 +628,7 @@ void links_under_policy(void)
 
 			good &= !strcmp(read_file("/posix.tmp"), "kept");
 			good &= open("/posix.link", O_RDONLY) < 0;
-			good &= symlink("/posix.tmp", "/posix.second") < 0 && errno == EPERM;
+			good &= symlink("/posix.tmp", "/posix.second") < 0 && errno == EACCES;
 			_exit(good ? 0 : 1);
 		}
 		(void)!waitpid(child, &status, 0);

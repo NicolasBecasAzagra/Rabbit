@@ -1906,8 +1906,8 @@ fn sys_symlink(target: u64, dirfd: u64, path: u64) -> i64 {
         return ENOENT;
     }
     // A policy lists paths, and a link would make one of them lead elsewhere.
-    if policy::is_installed() {
-        return EPERM;
+    if let Err(error) = policy::check_link() {
+        return error;
     }
     sys_change_path(dirfd, path, false, |path| fd::make_link(path, &target))
 }

@@ -1345,7 +1345,8 @@ jobs:
               chdir_outside:chdir stat_secret:stat stat_missing:stat \
               access_secret:access access_missing:access \
               faccessat_secret:faccessat faccessat_missing:faccessat \
-              fork:fork clone_no_thread:clone execve_outside:execve; do
+              fork:fork clone_no_thread:clone execve_outside:execve \
+              symlink_inside:symlink; do
             raw "${entry%%:*}" "${entry##*:}" -13 denied
           done
           for syscall in stat access faccessat; do
@@ -1355,7 +1356,7 @@ jobs:
           raw readlink_inside readlink -2 failed
           # Unavailable: the kernel has no such call and answers ENOSYS. That is
           # a missing call and not a refusal by the policy.
-          for entry in creat_inside:creat symlink_inside:symlink \
+          for entry in creat_inside:creat \
               statx_secret:statx statx_missing:statx \
               sendmsg_other_ip:sendmsg sendmmsg_other_ip:sendmmsg \
               memfd_create:memfd_create io_uring_setup:io_uring_setup \
