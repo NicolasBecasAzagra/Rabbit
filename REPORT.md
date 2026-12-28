@@ -1150,6 +1150,13 @@ test that starts few programs. Both are fixed, with a test that starts a thousan
 causes and the calls that were missing are in [docs/PROCESSES.md](docs/PROCESSES.md). This
 says nothing about programs that were not run.
 
+The same day, later: a program with no privilege could halt the machine, because `syscall`
+did not clear its trap flag, which raised a debug exception in ring 0. It now clears the
+flags Linux clears, and the random calls of the suite set them: against the kernel as it was,
+they halt it in their first round. `mmap` never gave an address out again. `SA_RESTART` was
+ignored. Symbolic links, `/proc` for `free` and `ps`, and higher limits on processes,
+threads, descriptors, pipes, sockets and files came after.
+
 ## What protects the memory
 
 Built on 2026-12-27 and 28, after a test showed that data and the stack could be

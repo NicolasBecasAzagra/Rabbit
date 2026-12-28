@@ -328,6 +328,15 @@ export const milestones: Milestone[] = [
     verification: 'make run-posix in CI, then diff with Linux; the tests of the heap on the host.',
   },
   {
+    id: 'M30',
+    name: 'Room and behaviour of Linux',
+    delivers:
+      'Symbolic links, which a policy keeps from being followed; /proc for free and ps; SA_RESTART; and 64 processes, 128 threads, 256 descriptors, 64 pipes, 32 sockets and 1024 files. QEMU only; hard links, job control and top are not there.',
+    state: 'done',
+    exit: 'What each says is the same as on Linux, and under a policy no link is made or followed.',
+    verification: 'make run-posix in CI, then diff with Linux; a child that installs a policy inside the suite.',
+  },
+  {
     id: 'M25',
     name: 'Processes and signals',
     delivers:

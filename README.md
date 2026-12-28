@@ -189,6 +189,7 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | M27 | Groundwork for real hardware, in QEMU only: PCI behind bridges, the unity maps of the IVRS table, interrupt remapping, a modern virtio-net driver behind the IOMMU, and the console on the screen of a UEFI boot | done |
 | M28 | Memory protections: data cannot be executed, code cannot be written, `PROT_NONE` holds, no page of the kernel is writable and executable, SMEP and UMIP, and the addresses of each program move (QEMU; not audited) | done |
 | M29 | Running real programs, found with `busybox` in the guest: the kernel heap has no fixed cap per size, `execve` keeps nothing, and files can be shortened, dated and given permissions (QEMU) | done |
+| M30 | Room and behaviour of Linux: symbolic links (not followed under a policy), `/proc` for `free` and `ps`, `SA_RESTART`, and more processes, threads, descriptors, pipes, sockets and files (QEMU) | done |
 
 </details>
 

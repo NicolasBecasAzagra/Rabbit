@@ -256,9 +256,14 @@ rule the archive already had: with a policy installed no link is followed and no
 made, so the path the policy checked is the path that is used. `open` also refuses now a name
 that exists when `O_EXCL` asks for a new one, which it did not.
 
-Still missing: hard links, the rest of `/proc`, priorities,
-`setsid`, the log of the kernel, and TCP connections that a program opens. Every program runs
-as root, so permissions are reported and deny nothing.
+Several fixed limits were low for ordinary programs and were raised: processes from 32 to
+64, threads from 32 to 128, descriptors of a process from 64 to 256, pipes from 16 to 64,
+sockets from 8 to 32 and files a program makes from 64 to 1024, their contents still 8 MiB in
+all. `getrlimit` had said 1024 descriptors when there were 64; it now says the real number.
+
+Still missing: hard links, the rest of `/proc`, priorities, `setsid` and job control, and the
+log of the kernel. Every program runs as root, so permissions are reported and deny
+nothing.
 
 ## What this does not show
 
