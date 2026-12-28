@@ -121,6 +121,16 @@ pub fn advise(base: u64, length: u64, huge: bool) -> Result<(), MappingError> {
     with(|table| table.advise(base, base.saturating_add(length), huge))
 }
 
+/// Mark `[base, base + length)` as shared memory.
+pub fn mark_shared(base: u64, length: u64) -> Result<(), MappingError> {
+    with(|table| table.mark_shared(base, base.saturating_add(length)))
+}
+
+/// The shared record with the lowest base at or above `from`.
+pub fn next_shared(from: u64) -> Option<Mapping> {
+    with(|table| table.next_shared(from))
+}
+
 /// Mark `[base, base + length)` as holding the copy of a file.
 pub fn mark_copied(base: u64, length: u64) -> Result<(), MappingError> {
     with(|table| table.mark_copied(base, base.saturating_add(length)))

@@ -66,6 +66,9 @@ pub struct Mapping {
     /// `true` when the anonymous memory holds the private copy of a file, so it
     /// cannot be thrown away and faulted in as zeros.
     pub copied: bool,
+    /// `true` for `MAP_SHARED` anonymous memory: a child made by `fork` sees
+    /// the writes of its parent, and the other way round.
+    pub shared: bool,
 }
 
 impl Mapping {
@@ -79,6 +82,7 @@ impl Mapping {
             huge: false,
             small: false,
             copied: false,
+            shared: false,
         }
     }
 
@@ -92,6 +96,7 @@ impl Mapping {
             huge: false,
             small: false,
             copied: false,
+            shared: false,
         }
     }
 
@@ -391,6 +396,30 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
         Ok(())
     }
 
+    /// Mark the records of `[base, end)` as shared memory, which takes 4 KiB
+    /// pages only: `fork` shares frames one by one.
+    pub fn mark_shared(&mut self, base: u64, end: u64) -> Result<(), MappingError> {
+        self.split_at(base)?;
+        self.split_at(end)?;
+        for mapping in self.slots.iter_mut().flatten() {
+            if mapping.base >= base && mapping.end() <= end {
+                mapping.shared = true;
+                mapping.small = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// The shared record with the lowest base at or above `from`.
+    pub fn next_shared(&self, from: u64) -> Option<Mapping> {
+        self.slots
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|mapping| mapping.shared && mapping.base >= from)
+            .min_by_key(|mapping| mapping.base)
+    }
+
     /// Drop every record.
     pub fn clear(&mut self) {
         self.slots = [None; CAPACITY];
@@ -434,6 +463,26 @@ mod tests {
             .insert(Mapping::anonymous(0x5000, PAGE, 0x1))
             .expect("second mapping fits");
         table
+    }
+
+    #[test]
+    fn shared_records_are_found_in_order_and_take_small_pages() {
+        let mut table = MappingTable::<8>::new();
+        table
+            .insert(Mapping::anonymous(0x20000, 0x2000, 3))
+            .unwrap();
+        table
+            .insert(Mapping::anonymous(0x10000, 0x3000, 3))
+            .unwrap();
+        assert_eq!(table.next_shared(0), None);
+        table.mark_shared(0x20000, 0x22000).unwrap();
+        table.mark_shared(0x11000, 0x12000).unwrap();
+        let first = table.next_shared(0).unwrap();
+        assert_eq!((first.base, first.length), (0x11000, 0x1000));
+        assert!(first.small);
+        assert_eq!(table.next_shared(first.end()).unwrap().base, 0x20000);
+        assert_eq!(table.next_shared(0x22000), None);
+        assert!(!table.find(0x10000).unwrap().shared);
     }
 
     #[test]

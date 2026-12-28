@@ -214,7 +214,8 @@ pub(crate) fn fork() -> Option<&'static AddressSpace> {
             parent.program_break.load(Ordering::Acquire),
             Ordering::Release,
         );
-        let copied = super::paging::share_into(child.root());
+        let copied =
+            super::vm::settle_shared().and_then(|()| super::paging::share_into(child.root()));
         // Threads of the parent on other processors may still write.
         crate::tlb::shootdown(0, rabbit_elf::USER_SPACE_END);
         copied

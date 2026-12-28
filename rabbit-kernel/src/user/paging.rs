@@ -458,7 +458,9 @@ pub fn share_into(child: *mut u64) -> Option<()> {
         for index in [indices.pml4, indices.pdpt, indices.directory] {
             table = next_table(table, index)?;
         }
-        if !memory::is_archive(frame) {
+        if entry & paging::SHARED != 0 {
+            share::add(frame)?;
+        } else if !memory::is_archive(frame) {
             if pins::holds_physical(frame, paging::PAGE_SIZE) {
                 let copy = copy_frame(frame)?;
                 write_entry(table, indices.table, (entry & !paging::ADDRESS_MASK) | copy);
@@ -476,6 +478,16 @@ pub fn share_into(child: *mut u64) -> Option<()> {
     // SAFETY: the tables are consistent and CR3 does not change.
     unsafe { rabbit_arch::cpu::flush_tlb() };
     Some(())
+}
+
+/// Mark the 4 KiB leaf that maps `address` as shared memory.
+pub fn set_shared(address: u64) {
+    if let Some(table) = leaf_entry(address) {
+        let entry = read_entry(table, 0);
+        if entry & paging::PRESENT != 0 {
+            write_entry(table, 0, entry | paging::SHARED);
+        }
+    }
 }
 
 /// A new frame with the bytes of `frame`.
@@ -566,7 +578,7 @@ pub fn set_protection(address: u64, protection: u64) -> bool {
     let plain = restrict(entry, protection) & !(paging::WRITABLE | paging::COPY_ON_WRITE);
     let updated = if !writable {
         plain
-    } else if share::is_shared(entry_address(entry)) {
+    } else if entry & paging::SHARED == 0 && share::is_shared(entry_address(entry)) {
         // Another space maps the frame: the first write makes the copy.
         plain | paging::COPY_ON_WRITE
     } else {

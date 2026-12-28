@@ -128,6 +128,9 @@ fn wait_inner(
         None => 0,
     };
 
+    // Before the table lock: it takes the one of the mappings.
+    read_word(address);
+    let key = key_of(address);
     let refused = {
         let _guard = TABLE_LOCK.lock();
         // SAFETY: the guard owns the table lock and the borrow ends with it.
@@ -144,8 +147,8 @@ fn wait_inner(
         } else if let Some(index) = waiters.iter().position(|waiter| !waiter.active) {
             sched::block_current();
             waiters[index] = Waiter {
-                address,
-                space: space_of(address),
+                address: key.1,
+                space: key.0,
                 thread,
                 deadline,
                 expired: false,
@@ -274,6 +277,7 @@ pub(super) fn wake_all() {
 }
 
 fn wake_matching(address: Option<u64>, count: u64) -> i64 {
+    let key = address.map(key_of);
     let flags = sync::interrupt_save_disable();
     let mut tokens = [0u64; MAX_WAITERS];
     let mut woken = 0usize;
@@ -290,11 +294,7 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
             if woken as u64 >= count {
                 break;
             }
-            if !waiter.active
-                || address.is_some_and(|address| {
-                    waiter.address != address || waiter.space != space_of(address)
-                })
-            {
+            if !waiter.active || key.is_some_and(|key| (waiter.space, waiter.address) != key) {
                 continue;
             }
             tokens[woken] = waiter.thread;
@@ -310,12 +310,18 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
     i64::try_from(woken).unwrap_or(i64::MAX)
 }
 
-/// What tells the word at `address` of one process from the one of another.
-fn space_of(address: u64) -> usize {
+/// What tells one futex word from another: the address space and the address,
+/// since two processes have the same addresses, or the physical address for
+/// shared memory, which processes meet on.
+fn key_of(address: u64) -> (usize, u64) {
+    /// No address space is at this address.
+    const SHARED_MEMORY: usize = 1;
     if address >= rabbit_elf::USER_SPACE_END {
-        0
-    } else {
-        super::space::current() as *const _ as usize
+        return (0, address);
+    }
+    match super::vm::shared_physical(address) {
+        Some(physical) => (SHARED_MEMORY, physical),
+        None => (super::space::current() as *const _ as usize, address),
     }
 }
 
