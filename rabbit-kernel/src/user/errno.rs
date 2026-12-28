@@ -96,3 +96,6 @@ pub const EFBIG: i64 = -27;
 pub const ENOSPC: i64 = -28;
 /// The name is longer than the store keeps.
 pub const ENAMETOOLONG: i64 = -36;
+
+/// Too many symbolic links in one path.
+pub const ELOOP: i64 = -40;

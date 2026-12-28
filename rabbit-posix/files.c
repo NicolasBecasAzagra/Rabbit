@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <sys/syscall.h>
@@ -505,6 +506,139 @@ static void processes_report(void)
 	close(ends[1]);
 }
 
+// What a link leads to, or the error.
+static const char *target_of(const char *path)
+{
+	static char target[128];
+	long length = readlink(path, target, sizeof target - 1);
+
+	if (length < 0)
+		snprintf(target, sizeof target, "errno %d", errno);
+	else
+		target[length] = 0;
+	return target;
+}
+
+static void write_file(const char *path, const char *text)
+{
+	int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+	(void)!write(file, text, strlen(text));
+	close(file);
+}
+
+static const char *read_file(const char *path)
+{
+	static char text[64];
+	int file = open(path, O_RDONLY);
+	long length;
+
+	if (file < 0) {
+		snprintf(text, sizeof text, "errno %d", errno);
+		return text;
+	}
+	length = read(file, text, sizeof text - 1);
+	text[length < 0 ? 0 : length] = 0;
+	close(file);
+	return text;
+}
+
+// Symbolic links, to files and to directories, and a name that must be new.
+static void links(void)
+{
+	struct stat found;
+	int file;
+
+	write_file("posix.tmp", "kept");
+	say("files symlink=%d taken=%d\n", failed(symlink("posix.tmp", "posix.link")),
+	    failed(symlink("posix.tmp", "posix.link")));
+	say("files readlink=%s\n", target_of("posix.link"));
+	say("files through the link=%s\n", read_file("posix.link"));
+	memset(&found, 0, sizeof found);
+	(void)!lstat("posix.link", &found);
+	say("files lstat link=%d length=%ld\n", S_ISLNK(found.st_mode), (long)found.st_size);
+	say("files stat through=%d length=%ld\n", S_ISREG(about("posix.link").st_mode),
+	    (long)about("posix.link").st_size);
+	say("files nofollow=%d\n", failed(open("posix.link", O_RDONLY | O_NOFOLLOW)));
+	write_file("posix.link", "over");
+	say("files written through=%s\n", read_file("posix.tmp"));
+
+	say("files must be new=%d link too=%d\n",
+	    failed(open("posix.tmp", O_WRONLY | O_CREAT | O_EXCL, 0600)),
+	    failed(open("posix.link", O_WRONLY | O_CREAT | O_EXCL, 0600)));
+
+	// A link to nothing names what is made through it.
+	(void)!symlink("posix.later", "posix.dangling");
+	say("files dangling=%s\n", read_file("posix.dangling"));
+	write_file("posix.dangling", "made");
+	say("files made through=%s\n", read_file("posix.later"));
+
+	(void)!symlink("posix.one", "posix.two");
+	(void)!symlink("posix.two", "posix.one");
+	say("files loop=%s\n", read_file("posix.one"));
+
+	// In the middle of a path, and `..` after it leads from where it points.
+	(void)!mkdir("posix.dir", 0755);
+	(void)!mkdir("posix.dir/inner", 0755);
+	write_file("posix.dir/beside", "beside");
+	write_file("posix.dir/inner/deep", "deep");
+	(void)!symlink("posix.dir/inner", "posix.way");
+	say("files through a directory=%s\n", read_file("posix.way/deep"));
+	say("files up from a link=%s\n", read_file("posix.way/../beside"));
+
+	say("files rename link=%d leads=%s\n", failed(rename("posix.link", "posix.moved")),
+	    target_of("posix.moved"));
+	say("files unlink link=%d target=%s\n", failed(unlink("posix.moved")), read_file("posix.tmp"));
+	say("files readlink of a file=%s\n", target_of("posix.tmp"));
+
+	// To a file of the archive, which the program did not make.
+	(void)!symlink("suite.sh", "posix.script");
+	file = open("posix.script", O_RDONLY);
+	say("files link to the archive=%d\n", file >= 0);
+	close(file);
+
+	const char *made[] = { "posix.tmp", "posix.script", "posix.dangling", "posix.later",
+			       "posix.one", "posix.two", "posix.way", "posix.dir/inner/deep",
+			       "posix.dir/beside" };
+
+	for (unsigned i = 0; i < sizeof made / sizeof made[0]; i++)
+		unlink(made[i]);
+	rmdir("posix.dir/inner");
+	rmdir("posix.dir");
+}
+
+// With a policy no link is made nor followed, even one inside what it allows.
+// Only Rabbit has this call, so Linux says what is expected. A policy of Rabbit
+// is of the whole boot and stays: this runs last.
+void links_under_policy(void)
+{
+	// Read and write all of `/`, and nothing else.
+	static const unsigned char policy[] = { 'R', 'B', 'P', 'L', 4, 3, 1, 1, '/',
+						1,   1,	  '/', 0, 0, 0, 0 };
+	struct utsname system;
+	int status = 0, held = 1;
+
+	if (!uname(&system) && strstr(system.release, "rabbit")) {
+		write_file("/posix.tmp", "kept");
+		(void)!symlink("/posix.tmp", "/posix.link");
+		pid_t child = fork();
+
+		if (child == 0) {
+			int good = !syscall(500, policy, sizeof policy);
+
+			good &= !strcmp(read_file("/posix.tmp"), "kept");
+			good &= open("/posix.link", O_RDONLY) < 0;
+			good &= symlink("/posix.tmp", "/posix.second") < 0 && errno == EPERM;
+			_exit(good ? 0 : 1);
+		}
+		(void)!waitpid(child, &status, 0);
+		held = WIFEXITED(status) && !WEXITSTATUS(status);
+		unlink("/posix.link");
+		unlink("/posix.tmp");
+	}
+	say("files under a policy no link=%d\n", held);
+}
+
 void files(void)
 {
 	seconds();
@@ -517,4 +651,5 @@ void files(void)
 	owners();
 	memory_report();
 	processes_report();
+	links();
 }
