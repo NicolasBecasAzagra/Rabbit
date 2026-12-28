@@ -1017,6 +1017,53 @@ static void waiting_on_many(void)
 	close(set);
 }
 
+// Nothing printed holds a pid: they differ between the two systems.
+static void process_groups(void)
+{
+	int ready[2], go[2], status = 0;
+	char byte = 0;
+	if (pipe(ready) || pipe(go))
+		return;
+	pid_t mine = getpgrp();
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		int inherited_group = getpgrp() == mine;
+		int moved = !setpgid(0, 0) && getpgrp() == getpid();
+		int again = setsid() == -1 ? errno : 0;
+		// A grandchild leads no group, so it can start a session.
+		pid_t inner = fork();
+		if (inner == 0)
+			_exit(setsid() == getpid() && getsid(0) == getpid() &&
+			      getpgrp() == getpid());
+		int session = 0;
+		waitpid(inner, &session, 0);
+		say("files groups inherited=%d own=%d setsid of a leader=%d session=%d\n",
+		    inherited_group, moved, again, WEXITSTATUS(session));
+		fflush(stdout);
+		write(ready[1], &byte, 1);
+		read(go[0], &byte, 1);
+		_exit(3);
+	}
+	read(ready[0], &byte, 1);
+	int seen = getpgid(child) == child;
+	int none = waitpid(0, &status, WNOHANG) == -1 ? errno : 0;
+	pid_t still = waitpid(-child, &status, WNOHANG);
+	int sent = kill(-child, SIGKILL);
+	pid_t got = waitpid(-child, &status, 0);
+	say("files groups seen=%d of its own group=%d running=%d kill=%d reaped=%d signal=%d\n",
+	    seen, none, (int)still, sent, got == child,
+	    WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+	int gone = kill(-child, 0) == -1 ? errno : 0;
+	int unknown = getpgid(999999) == -1 ? errno : 0;
+	int negative = setpgid(0, -1) == -1 ? errno : 0;
+	say("files groups gone=%d unknown=%d negative=%d\n", gone, unknown, negative);
+	close(ready[0]);
+	close(ready[1]);
+	close(go[0]);
+	close(go[1]);
+}
+
 void files(void)
 {
 	seconds();
@@ -1039,4 +1086,5 @@ void files(void)
 	selecting();
 	socket_pairs();
 	waiting_on_many();
+	process_groups();
 }

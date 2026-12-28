@@ -39,6 +39,10 @@ struct Slot {
     state: AtomicU8,
     /// Pid of the parent, zero for the first process.
     parent: AtomicUsize,
+    /// Process group and session, as pids. Zero in the first slot means its
+    /// own: nothing made it.
+    group: AtomicUsize,
+    session: AtomicUsize,
     /// Set when the process started another program: a parent that waits for a
     /// `CLONE_VFORK` child goes on from here.
     released: AtomicBool,
@@ -59,6 +63,8 @@ impl Slot {
         Self {
             state: AtomicU8::new(FREE),
             parent: AtomicUsize::new(0),
+            group: AtomicUsize::new(0),
+            session: AtomicUsize::new(0),
             released: AtomicBool::new(false),
             owned_space: AtomicUsize::new(0),
             // The first process has its boot thread; the others start with the
@@ -96,6 +102,104 @@ pub fn current_ppid() -> usize {
     }
 }
 
+fn group_of(slot: usize) -> usize {
+    match TABLE[slot].group.load(Ordering::Acquire) {
+        0 => 1,
+        group => group,
+    }
+}
+
+fn session_of(slot: usize) -> usize {
+    match TABLE[slot].session.load(Ordering::Acquire) {
+        0 => 1,
+        session => session,
+    }
+}
+
+/// The slot of the live or zombie process `pid`, zero meaning the caller.
+fn slot_of(pid: usize) -> Option<usize> {
+    let slot = match pid {
+        0 => current_slot(),
+        pid => pid - 1,
+    };
+    exists(slot).then_some(slot)
+}
+
+fn exists(slot: usize) -> bool {
+    // The first slot is never made: it is the program the kernel started.
+    slot == 0
+        || TABLE
+            .get(slot)
+            .is_some_and(|slot| slot.state.load(Ordering::Acquire) != FREE)
+}
+
+/// The slots of the processes in `group`, ended and not collected ones too.
+fn members(group: usize) -> impl Iterator<Item = usize> {
+    (0..MAX_PROCESSES).filter(move |&slot| exists(slot) && group_of(slot) == group)
+}
+
+/// The process group of `pid`, zero meaning the caller.
+pub fn group_id(pid: usize) -> Option<usize> {
+    slot_of(pid).map(group_of)
+}
+
+/// The session of `pid`, zero meaning the caller.
+pub fn session_id(pid: usize) -> Option<usize> {
+    slot_of(pid).map(session_of)
+}
+
+/// Why a process group or a session could not be changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupError {
+    /// No such process among the caller and its children.
+    NoProcess,
+    /// The child has started another program.
+    Executed,
+    NotAllowed,
+}
+
+/// `setpgid`: move the caller or one of its children to `group`, zero meaning
+/// the caller and its own pid.
+pub fn set_group(pid: usize, group: usize) -> Result<(), GroupError> {
+    let me = current_slot();
+    let index = slot_of(pid).ok_or(GroupError::NoProcess)?;
+    let slot = &TABLE[index];
+    if index != me {
+        if slot.parent.load(Ordering::Acquire) != me + 1 {
+            return Err(GroupError::NoProcess);
+        }
+        if slot.released.load(Ordering::Acquire) {
+            return Err(GroupError::Executed);
+        }
+    }
+    let pid = index + 1;
+    let group = if group == 0 { pid } else { group };
+    // A session leader stays where it is, and a group is joined only within one
+    // session.
+    let session = session_of(me);
+    if session_of(index) != session
+        || session == pid
+        || (group != pid && !members(group).any(|member| session_of(member) == session))
+    {
+        return Err(GroupError::NotAllowed);
+    }
+    slot.group.store(group, Ordering::Release);
+    Ok(())
+}
+
+/// `setsid`: the caller leads a new session and a new group. Returns its pid,
+/// or `None` when a group with that number already exists.
+pub fn new_session() -> Option<usize> {
+    let me = current_slot();
+    let pid = me + 1;
+    if members(pid).next().is_some() {
+        return None;
+    }
+    TABLE[me].session.store(pid, Ordering::Release);
+    TABLE[me].group.store(pid, Ordering::Release);
+    Some(pid)
+}
+
 /// The first `exit_group` of the running process decides its status.
 pub fn request_exit(status: u64) {
     if let Some(slot) = TABLE.get(current_slot()) {
@@ -118,6 +222,8 @@ pub fn group_exit() -> u64 {
 /// What `/proc` says of the process in `slot`.
 pub struct Summary {
     pub parent: usize,
+    pub group: usize,
+    pub session: usize,
     pub threads: usize,
     /// It ended and its parent has not collected the status.
     pub zombie: bool,
@@ -134,6 +240,8 @@ pub fn summary(slot: usize) -> Option<Summary> {
     let parent = entry.parent.load(Ordering::Acquire);
     Some(Summary {
         parent: if parent == 0 && slot != 0 { 1 } else { parent },
+        group: group_of(slot),
+        session: session_of(slot),
         threads: entry.threads.load(Ordering::Acquire),
         zombie: state == ZOMBIE,
     })
@@ -149,6 +257,10 @@ pub fn create() -> Option<usize> {
             .compare_exchange(FREE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            slot.group
+                .store(group_of(current_slot()), Ordering::Release);
+            slot.session
+                .store(session_of(current_slot()), Ordering::Release);
             slot.group_exit.store(0, Ordering::Release);
             slot.status.store(0, Ordering::Release);
             slot.threads.store(1, Ordering::Release);
@@ -289,23 +401,33 @@ pub enum Reaped {
     None,
 }
 
+/// Whether the `pid` argument of `wait4` names the child in `slot`: a pid, any
+/// child (`-1`), one of the caller's group (`0`) or one of the group `-pid`.
+fn selects(pid: i64, slot: usize) -> bool {
+    match pid {
+        -1 => true,
+        0 => group_of(slot) == group_of(current_slot()),
+        1.. => slot + 1 == pid as usize,
+        _ => group_of(slot) == pid.unsigned_abs() as usize,
+    }
+}
+
 /// `true` when a child that [`reap`] would collect has ended.
 pub fn has_ended(pid: i64) -> bool {
     let me = current_pid();
     TABLE.iter().enumerate().skip(1).any(|(index, slot)| {
         slot.parent.load(Ordering::Acquire) == me
-            && (pid <= 0 || index + 1 == pid as usize)
             && slot.state.load(Ordering::Acquire) == ZOMBIE
+            && selects(pid, index)
     })
 }
 
-/// Collect a zombie child: the one numbered `pid` when it is positive, any
-/// child otherwise.
+/// Collect a zombie child that `pid` names, as [`selects`] reads it.
 pub fn reap(pid: i64) -> Reaped {
     let me = current_pid();
     let mut running = false;
     for (index, slot) in TABLE.iter().enumerate().skip(1) {
-        if slot.parent.load(Ordering::Acquire) != me || (pid > 0 && index + 1 != pid as usize) {
+        if slot.parent.load(Ordering::Acquire) != me || !selects(pid, index) {
             continue;
         }
         match slot.state.load(Ordering::Acquire) {
@@ -358,6 +480,36 @@ pub fn raise(slot: usize, signal: u64) {
     if super::signal::send(slot, signal) == super::signal::Fate::Ends && slot != 0 {
         end_slot(entry, signal);
     }
+}
+
+/// `kill` of several processes: the ones of a group, or with `None` all but
+/// the first and the caller. Those the caller may not signal are passed over;
+/// it fails when that leaves none.
+pub fn kill_many(group: Option<usize>, signal: u64) -> Result<(), SignalError> {
+    let me = current_slot();
+    let mut result = Err(SignalError::NoProcess);
+    let wanted = |slot: usize| match group {
+        Some(group) => group_of(slot) == group,
+        None => slot != 0 && slot != me,
+    };
+    // The caller last, so that its own end does not come before the others'.
+    for slot in (0..MAX_PROCESSES).filter(|&slot| slot != me).chain([me]) {
+        if !exists(slot) || !wanted(slot) {
+            continue;
+        }
+        let sent = if TABLE[slot].state.load(Ordering::Acquire) == ZOMBIE {
+            // Signalling one that ended does nothing and is no error.
+            (TABLE[slot].parent.load(Ordering::Acquire) == me + 1)
+                .then_some(())
+                .ok_or(SignalError::NotAllowed)
+        } else {
+            kill(slot + 1, signal)
+        };
+        if result.is_err() {
+            result = sent;
+        }
+    }
+    result
 }
 
 /// Send `signal` to the process `pid`. With a handler it waits for it; else it

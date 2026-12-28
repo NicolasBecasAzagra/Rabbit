@@ -213,6 +213,11 @@ const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
 /// `getppid` system call number.
 const SYS_GETPPID: u64 = 110;
+const SYS_SETPGID: u64 = 109;
+const SYS_GETPGRP: u64 = 111;
+const SYS_SETSID: u64 = 112;
+const SYS_GETPGID: u64 = 121;
+const SYS_GETSID: u64 = 124;
 /// `sigaltstack` system call number.
 const SYS_SIGALTSTACK: u64 = 131;
 /// `mlock` system call number.
@@ -274,7 +279,6 @@ const SYS_FCHOWN: u64 = 93;
 const SYS_LCHOWN: u64 = 94;
 const SYS_FCHOWNAT: u64 = 260;
 const SYS_FCHMODAT: u64 = 268;
-const SYS_GETPGRP: u64 = 111;
 const SYS_EPOLL_CREATE: u64 = 213;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
@@ -639,7 +643,6 @@ pub extern "C" fn rabbit_syscall_dispatch(
             argument5 & AT_SYMLINK_NOFOLLOW == 0,
             owner_of(argument3, argument4),
         ),
-        SYS_GETPGRP => 1,
         // The size says nothing, and must still be positive.
         SYS_EPOLL_CREATE if (argument1 as i32) <= 0 => EINVAL,
         SYS_EPOLL_CREATE => sys_epoll_create(0),
@@ -717,6 +720,11 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETPID => super::process::current_pid() as i64,
         SYS_GETTID => current_tid(),
         SYS_GETPPID => super::process::current_ppid() as i64,
+        SYS_SETPGID => sys_setpgid(argument1, argument2),
+        SYS_GETPGRP => sys_getpgid(0),
+        SYS_GETPGID => sys_getpgid(argument1),
+        SYS_SETSID => super::process::new_session().map_or(EPERM, |pid| pid as i64),
+        SYS_GETSID => sys_getsid(argument1),
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
         // No links: glibc asks for the name of its executable and goes on.
         SYS_SYMLINK => sys_symlink(argument1, AT_FDCWD as u64, argument2),
@@ -3007,8 +3015,9 @@ const WNOHANG: u64 = 1;
 /// `wait4`: collect the status of a child that ended, and wait for one when
 /// none has.
 fn sys_wait4(pid: u64, status: u64, options: u64) -> i64 {
+    let pid = i64::from(pid as u32 as i32);
     loop {
-        match super::process::reap(pid as i64) {
+        match super::process::reap(pid) {
             super::process::Reaped::Child(child, wait_status) => {
                 if status != 0 && !write_user_bytes(status, &(wait_status as u32).to_le_bytes()) {
                     return EFAULT;
@@ -3028,7 +3037,7 @@ fn sys_wait4(pid: u64, status: u64, options: u64) -> i64 {
                 // another one. Interrupts are masked up to the `hlt`, so that
                 // one cannot slip in before it.
                 crate::sched::yield_now();
-                if !super::process::has_ended(pid as i64) {
+                if !super::process::has_ended(pid) {
                     cpu::enable_interrupts_and_hlt();
                     cpu::disable_interrupts();
                 }
@@ -3206,16 +3215,50 @@ fn sys_kill(pid: u64, signal: u64) -> i64 {
     if STOPPING.contains(&signal) {
         return EINVAL;
     }
-    if pid == 0 {
-        return 0;
-    }
-    let Ok(pid) = usize::try_from(pid as i64) else {
-        return ESRCH;
+    // `pid_t` is 32 bits wide, whatever the upper half of the register holds.
+    let sent = match pid as u32 as i32 {
+        0 => super::process::kill_many(super::process::group_id(0), signal),
+        -1 => super::process::kill_many(None, signal),
+        pid @ 1.. => super::process::kill(pid as usize, signal),
+        group => super::process::kill_many(Some(group.unsigned_abs() as usize), signal),
     };
-    match super::process::kill(pid, signal) {
+    match sent {
         Ok(()) => 0,
         Err(error) => signal_error(error),
     }
+}
+
+/// `setpgid`.
+fn sys_setpgid(pid: u64, group: u64) -> i64 {
+    use super::process::GroupError;
+    let Ok(group) = usize::try_from(group as u32 as i32) else {
+        return EINVAL;
+    };
+    let Ok(pid) = usize::try_from(pid as u32 as i32) else {
+        return ESRCH;
+    };
+    match super::process::set_group(pid, group) {
+        Ok(()) => 0,
+        Err(GroupError::NoProcess) => ESRCH,
+        Err(GroupError::Executed) => EACCES,
+        Err(GroupError::NotAllowed) => EPERM,
+    }
+}
+
+/// `getpgid`, and `getpgrp` with zero.
+fn sys_getpgid(pid: u64) -> i64 {
+    usize::try_from(pid as u32 as i32)
+        .ok()
+        .and_then(super::process::group_id)
+        .map_or(ESRCH, |group| group as i64)
+}
+
+/// `getsid`.
+fn sys_getsid(pid: u64) -> i64 {
+    usize::try_from(pid as u32 as i32)
+        .ok()
+        .and_then(super::process::session_id)
+        .map_or(ESRCH, |session| session as i64)
 }
 
 /// The error number of a refused signal.
