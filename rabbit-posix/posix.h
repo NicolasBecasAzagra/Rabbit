@@ -9,6 +9,7 @@ void faults(void);
 void memory(void);
 void page_protections(void);
 void files(void);
+void links_under_policy(void);
 void processes(void);
 void fuzz(unsigned long long seed, int rounds);
 void hog(void);

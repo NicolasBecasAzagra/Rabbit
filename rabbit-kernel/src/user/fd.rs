@@ -47,7 +47,7 @@ use crate::net;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
-    EACCES, EAGAIN, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENFILE,
+    EACCES, EAGAIN, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, ELOOP, EMFILE, ENAMETOOLONG, ENFILE,
     ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE,
     EROFS, ESPIPE,
 };
@@ -106,6 +106,10 @@ pub(super) const O_ACCMODE: u64 = 0o3;
 const O_WRONLY: u64 = 1;
 /// `O_CREAT`: create the file when it does not exist.
 const O_CREAT: u64 = 0o100;
+/// `O_EXCL`: with `O_CREAT`, the name must be free.
+pub const O_EXCL: u64 = 0o200;
+/// `O_NOFOLLOW`: a link at the end of the path is not opened through.
+pub const O_NOFOLLOW: u64 = 0o400000;
 /// `O_TRUNC`: empty the file when it is opened for writing.
 const O_TRUNC: u64 = 0o1000;
 /// `O_APPEND`: every write goes to the end.
@@ -458,6 +462,15 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
         procfs::Lookup::Missing => return ENOENT,
     }
 
+    let link = ramfs::link_of(&key).is_some();
+    if flags & O_CREAT != 0 && flags & O_EXCL != 0 && (link || stat_path(path, false).is_ok()) {
+        return EEXIST;
+    }
+    // Still a link here: not to be followed, by the flag or by the policy.
+    if link {
+        return ELOOP;
+    }
+
     // A file of the writable store comes first: it is what the program made.
     let kind = if let Some(slot) = ramfs::find(&key) {
         if flags & O_DIRECTORY != 0 {
@@ -637,7 +650,17 @@ pub fn getdents(descriptor: u64, out: &mut [u8]) -> i64 {
         at[..8].copy_from_slice(&((handle.next as u64) + 2).to_le_bytes());
         at[8..16].copy_from_slice(&((handle.next as i64) + 1).to_le_bytes());
         at[16..18].copy_from_slice(&(record as u16).to_le_bytes());
-        at[18] = if *directory { 4 } else { 8 };
+        // 4 a directory, 10 a symbolic link, 8 a file.
+        let mut whole = key.to_vec();
+        if !whole.is_empty() {
+            whole.push(b'/');
+        }
+        whole.extend_from_slice(name);
+        at[18] = match () {
+            () if *directory => 4,
+            () if ramfs::link_of(&whole).is_some() => 10,
+            () => 8,
+        };
         at[19..19 + name.len()].copy_from_slice(name);
         written += record;
         handle.next += 1;
@@ -1389,6 +1412,23 @@ pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
             }
             procfs::Lookup::Missing => return Err(ENOENT),
         }
+        if let Some(target) = ramfs::link_of(&key) {
+            // The path was followed already, unless a policy forbids it.
+            if follow {
+                return Err(ELOOP);
+            }
+            let slot = ramfs::slot_of(&key).unwrap_or(0);
+            let mut block = stat_block(
+                S_IFLNK | 0o777,
+                1,
+                target.len() as u64,
+                STORE_INODE + slot as u64,
+            );
+            if let Some(times) = ramfs::times(slot) {
+                put_times(&mut block, times);
+            }
+            return Ok(block);
+        }
         if let Some(slot) = ramfs::find(&key) {
             let size = ramfs::size(slot) as u64;
             let mut block = stat_block(S_IFREG, 1, size, STORE_INODE + slot as u64);
@@ -1482,6 +1522,11 @@ fn put_store(block: &mut [u8; STAT_SIZE], slot: usize) {
     block[25] |= (owner.mode >> 8) as u8;
     block[28..32].copy_from_slice(&owner.user.to_le_bytes());
     block[32..36].copy_from_slice(&owner.group.to_le_bytes());
+    put_times(block, times);
+}
+
+/// The three times of a `struct stat`.
+fn put_times(block: &mut [u8; STAT_SIZE], times: ramfs::Times) {
     for (at, (seconds, nanoseconds)) in [
         (72, times.accessed),
         (88, times.modified),
@@ -1532,6 +1577,23 @@ pub fn change_descriptor(descriptor: u64, change: Change) -> i64 {
         }
         Some(Kind::File(_) | Kind::Disk(_)) => EROFS,
         Some(_) => EINVAL,
+    }
+}
+
+/// `symlink`: make `path` lead to `target`.
+pub fn make_link(path: &[u8], target: &[u8]) -> i64 {
+    let Ok(key) = ramfs::key(path) else {
+        return ENOENT;
+    };
+    if key.is_empty() || ramfs::kind(&key).is_some() || stat_path(path, false).is_ok() {
+        return EEXIST;
+    }
+    if !ramfs::is_directory(ramfs::parent(&key)) {
+        return ENOENT;
+    }
+    match ramfs::make_link(&key, target) {
+        Ok(()) => 0,
+        Err(error) => error,
     }
 }
 

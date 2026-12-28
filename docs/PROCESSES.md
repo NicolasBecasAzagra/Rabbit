@@ -249,7 +249,12 @@ in `stat` are zero, since Rabbit does not count them, and a process that is not 
 reads as sleeping. `top` wants `/proc/stat` as well, the time of each processor, and does not
 run.
 
-Still missing: hard and symbolic links, the rest of `/proc`, priorities,
+Symbolic links can be made among the files a program makes, and lead anywhere. They keep the
+rule the archive already had: with a policy installed no link is followed and none can be
+made, so the path the policy checked is the path that is used. `open` also refuses now a name
+that exists when `O_EXCL` asks for a new one, which it did not.
+
+Still missing: hard links, the rest of `/proc`, priorities,
 `setsid`, the log of the kernel, and TCP connections that a program opens. Every program runs
 as root, so permissions are reported and deny nothing.
 

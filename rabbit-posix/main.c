@@ -60,6 +60,7 @@ int main(int argc, char **argv)
 	files();
 	processes();
 	shell();
+	links_under_policy();
 	say("done\n");
 	return 0;
 }

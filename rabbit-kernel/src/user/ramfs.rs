@@ -18,7 +18,7 @@ use core::cell::UnsafeCell;
 
 use crate::sync::IrqSpinLock;
 
-use super::errno::{EFBIG, EINVAL, ENAMETOOLONG, ENOMEM, ENOSPC};
+use super::errno::{EFBIG, EINVAL, ELOOP, ENAMETOOLONG, ENOMEM, ENOSPC};
 
 /// Most files the store keeps.
 pub const MAX_FILES: usize = 64;
@@ -53,6 +53,8 @@ struct RamFile {
     open: u32,
     /// Removed: no name finds it, and it goes when the last open file does.
     removed: bool,
+    /// A symbolic link: its data is where it leads.
+    link: bool,
     times: Times,
     owner: Owner,
 }
@@ -138,8 +140,9 @@ pub fn parent(key: &[u8]) -> &[u8] {
 pub fn find(key: &[u8]) -> Option<usize> {
     with_store(|store| {
         store.files.iter().position(|file| {
-            file.as_ref()
-                .is_some_and(|file| !file.removed && !file.directory && file.name == key)
+            file.as_ref().is_some_and(|file| {
+                !file.removed && !file.directory && !file.link && file.name == key
+            })
         })
     })
 }
@@ -163,6 +166,7 @@ fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
             directory,
             open: 0,
             removed: false,
+            link: false,
             owner: Owner {
                 mode,
                 user: 0,
@@ -364,6 +368,91 @@ pub fn closed(slot: usize) {
 /// its parent is a directory.
 pub fn make_directory(key: &[u8], mode: u32) -> Result<(), i64> {
     add(key, true, mode).map(|_| ())
+}
+
+/// Make `key` a symbolic link to `target`. The caller checked the name.
+pub fn make_link(key: &[u8], target: &[u8]) -> Result<(), i64> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(target.len()).map_err(|_| ENOMEM)?;
+    data.extend_from_slice(target);
+    let slot = add(key, false, 0o777)?;
+    with_store(|store| {
+        if let Some(Some(file)) = store.files.get_mut(slot) {
+            file.link = true;
+            file.data = data;
+        }
+    });
+    Ok(())
+}
+
+/// Where the link `key` leads, if it is one.
+pub fn link_of(key: &[u8]) -> Option<Vec<u8>> {
+    with_store(|store| {
+        store
+            .files
+            .iter()
+            .flatten()
+            .find(|file| !file.removed && file.link && file.name == key)
+            .map(|file| file.data.clone())
+    })
+}
+
+/// Links followed in one path before it counts as a loop, as on Linux.
+const MAX_FOLLOWED: usize = 40;
+
+/// `path`, from the root, with the links of the store on the way replaced by
+/// where they lead; the last name too when `last` says so. `None` when the path
+/// meets no link and stays as it is.
+pub fn follow(path: &[u8], last: bool) -> Result<Option<Vec<u8>>, i64> {
+    // Most programs make no link, and this is on the way of every path.
+    let any = with_store(|store| store.files.iter().flatten().any(|file| file.link));
+    if !any {
+        return Ok(None);
+    }
+    let trailing = path.len() > 1 && path.ends_with(b"/");
+    // Names still to walk, the next one at the end.
+    let mut pending: Vec<Vec<u8>> = path
+        .split(|&byte| byte == b'/')
+        .rev()
+        .map(<[u8]>::to_vec)
+        .collect();
+    let mut walked: Vec<Vec<u8>> = Vec::new();
+    let mut followed = 0;
+    while let Some(name) = pending.pop() {
+        match name.as_slice() {
+            b"" | b"." => continue,
+            b".." => {
+                walked.pop();
+                continue;
+            }
+            _ => walked.push(name),
+        }
+        let more = trailing || pending.iter().any(|name| !name.is_empty() && name != b".");
+        if !(more || last) {
+            continue;
+        }
+        let Some(target) = link_of(&walked.join(&b'/')) else {
+            continue;
+        };
+        followed += 1;
+        if followed > MAX_FOLLOWED {
+            return Err(ELOOP);
+        }
+        walked.pop();
+        if target.first() == Some(&b'/') {
+            walked.clear();
+        }
+        pending.extend(target.split(|&byte| byte == b'/').rev().map(<[u8]>::to_vec));
+    }
+    if followed == 0 {
+        return Ok(None);
+    }
+    let mut result = alloc::vec![b'/'];
+    result.extend_from_slice(&walked.join(&b'/'));
+    if trailing && !walked.is_empty() {
+        result.push(b'/');
+    }
+    Ok(Some(result))
 }
 
 /// Whether the store holds `key`: a file (`false`) or a made directory.

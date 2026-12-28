@@ -184,6 +184,8 @@ const SYS_FCNTL: u64 = 72;
 const SYS_GETCWD: u64 = 79;
 /// `readlink` system call number.
 const SYS_READLINK: u64 = 89;
+const SYS_SYMLINK: u64 = 88;
+const SYS_SYMLINKAT: u64 = 266;
 /// `sync` system call number.
 const SYS_SYNC: u64 = 162;
 const SYS_UTIMENSAT: u64 = 280;
@@ -553,7 +555,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
             Err(_) => EINVAL,
         },
         SYS_TRUNCATE => match usize::try_from(argument2 as i64) {
-            Ok(length) => sys_change_path(AT_FDCWD as u64, argument1, |path| {
+            Ok(length) => sys_change_path(AT_FDCWD as u64, argument1, true, |path| {
                 fd::truncate(path, length)
             }),
             Err(_) => EINVAL,
@@ -588,15 +590,19 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_STAT => sys_newfstatat(AT_FDCWD as u64, argument1, argument2, 0),
         SYS_LSTAT => sys_newfstatat(AT_FDCWD as u64, argument1, argument2, AT_SYMLINK_NOFOLLOW),
         SYS_CHDIR => sys_chdir(argument1),
-        SYS_MKDIR => sys_change_path(AT_FDCWD as u64, argument1, |path| {
+        SYS_MKDIR => sys_change_path(AT_FDCWD as u64, argument1, false, |path| {
             fd::make_directory(path, argument2 as u32)
         }),
-        SYS_MKDIRAT => sys_change_path(argument1, argument2, |path| {
+        SYS_MKDIRAT => sys_change_path(argument1, argument2, false, |path| {
             fd::make_directory(path, argument3 as u32)
         }),
-        SYS_RMDIR => sys_change_path(AT_FDCWD as u64, argument1, |path| fd::remove(path, true)),
-        SYS_UNLINK => sys_change_path(AT_FDCWD as u64, argument1, |path| fd::remove(path, false)),
-        SYS_UNLINKAT => sys_change_path(argument1, argument2, |path| {
+        SYS_RMDIR => sys_change_path(AT_FDCWD as u64, argument1, false, |path| {
+            fd::remove(path, true)
+        }),
+        SYS_UNLINK => sys_change_path(AT_FDCWD as u64, argument1, false, |path| {
+            fd::remove(path, false)
+        }),
+        SYS_UNLINKAT => sys_change_path(argument1, argument2, false, |path| {
             fd::remove(path, argument3 & AT_REMOVEDIR != 0)
         }),
         SYS_RENAME => sys_rename(AT_FDCWD as u64, argument1, AT_FDCWD as u64, argument2),
@@ -606,15 +612,22 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_ACCESS => sys_access(AT_FDCWD as u64, argument1),
         SYS_FACCESSAT | SYS_FACCESSAT2 => sys_access(argument1, argument2),
         SYS_UMASK => i64::from(super::cwd::set_mask(argument1 as u32)),
-        SYS_CHMOD => sys_change(AT_FDCWD as u64, argument1, mode_of(argument2)),
-        SYS_FCHMODAT => sys_change(argument1, argument2, mode_of(argument3)),
+        SYS_CHMOD => sys_change(AT_FDCWD as u64, argument1, true, mode_of(argument2)),
+        SYS_FCHMODAT => sys_change(argument1, argument2, true, mode_of(argument3)),
         SYS_FCHMOD => fd::change_descriptor(argument1, mode_of(argument2)),
-        // Nothing the program made is a link, so `lchown` is `chown`.
-        SYS_CHOWN | SYS_LCHOWN => {
-            sys_change(AT_FDCWD as u64, argument1, owner_of(argument2, argument3))
-        }
+        SYS_CHOWN | SYS_LCHOWN => sys_change(
+            AT_FDCWD as u64,
+            argument1,
+            number == SYS_CHOWN,
+            owner_of(argument2, argument3),
+        ),
         SYS_FCHOWN => fd::change_descriptor(argument1, owner_of(argument2, argument3)),
-        SYS_FCHOWNAT => sys_change(argument1, argument2, owner_of(argument3, argument4)),
+        SYS_FCHOWNAT => sys_change(
+            argument1,
+            argument2,
+            argument5 & AT_SYMLINK_NOFOLLOW == 0,
+            owner_of(argument3, argument4),
+        ),
         SYS_GETPGRP => 1,
         SYS_IOCTL => sys_ioctl(argument1),
         SYS_FCNTL => fd::fcntl(argument1, argument2, argument3),
@@ -671,6 +684,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETPPID => super::process::current_ppid() as i64,
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
         // No links: glibc asks for the name of its executable and goes on.
+        SYS_SYMLINK => sys_symlink(argument1, AT_FDCWD as u64, argument2),
+        SYS_SYMLINKAT => sys_symlink(argument1, argument2, argument3),
         SYS_READLINK => sys_readlink(AT_FDCWD as u64, argument1, argument2, argument3),
         SYS_READLINKAT => sys_readlink(argument1, argument2, argument3, argument4),
         // Nothing is ever written to a file, so there is nothing to flush.
@@ -949,6 +964,8 @@ fn sys_openat(dirfd: u64, address: u64, flags: u64, permissions: u64) -> i64 {
         dirfd,
         address,
         flags & fd::O_ACCMODE != 0,
+        // Creating a name that must be new does not go through a link.
+        flags & fd::O_NOFOLLOW == 0 && (flags & (0o100 | fd::O_EXCL)) != (0o100 | fd::O_EXCL),
         &mut copy,
         &mut normalized,
     ) {
@@ -988,7 +1005,14 @@ fn sys_newfstatat(dirfd: u64, path: u64, address: u64, flags: u64) -> i64 {
     }
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    let path = match checked_path(dirfd, path, false, &mut copy, &mut normalized) {
+    let path = match checked_path(
+        dirfd,
+        path,
+        false,
+        flags & AT_SYMLINK_NOFOLLOW == 0,
+        &mut copy,
+        &mut normalized,
+    ) {
         Ok(path) => path,
         Err(error) => return error,
     };
@@ -1790,10 +1814,10 @@ fn sys_rt_sigsuspend(mask: u64) -> i64 {
 
 /// `mkdir`, `unlink` and `rmdir`: a change of a path, which needs the right to
 /// write it.
-fn sys_change_path(dirfd: u64, path: u64, change: impl FnOnce(&[u8]) -> i64) -> i64 {
+fn sys_change_path(dirfd: u64, path: u64, follow: bool, change: impl FnOnce(&[u8]) -> i64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    match checked_path(dirfd, path, true, &mut copy, &mut normalized) {
+    match checked_path(dirfd, path, true, follow, &mut copy, &mut normalized) {
         Ok(path) => change(path),
         Err(error) => error,
     }
@@ -1801,8 +1825,8 @@ fn sys_change_path(dirfd: u64, path: u64, change: impl FnOnce(&[u8]) -> i64) -> 
 
 /// `rename`: both names need the right to write.
 fn sys_rename(from_dirfd: u64, from: u64, to_dirfd: u64, to: u64) -> i64 {
-    sys_change_path(from_dirfd, from, |from| {
-        sys_change_path(to_dirfd, to, |to| fd::rename(from, to))
+    sys_change_path(from_dirfd, from, false, |from| {
+        sys_change_path(to_dirfd, to, false, |to| fd::rename(from, to))
     })
 }
 
@@ -1839,7 +1863,9 @@ fn sys_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
     if path == 0 {
         return fd::set_descriptor_times(dirfd, accessed, modified);
     }
-    sys_change_path(dirfd, path, |path| fd::set_times(path, accessed, modified))
+    sys_change_path(dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0, |path| {
+        fd::set_times(path, accessed, modified)
+    })
 }
 
 fn mode_of(mode: u64) -> fd::Change {
@@ -1853,15 +1879,15 @@ fn owner_of(user: u64, group: u64) -> fd::Change {
 }
 
 /// `chmod` and `chown` of a path: both need the right to write it.
-fn sys_change(dirfd: u64, path: u64, change: fd::Change) -> i64 {
-    sys_change_path(dirfd, path, |path| fd::change(path, change))
+fn sys_change(dirfd: u64, path: u64, follow: bool, change: fd::Change) -> i64 {
+    sys_change_path(dirfd, path, follow, |path| fd::change(path, change))
 }
 
 /// `access`: whether the path is there and may be read.
 fn sys_access(dirfd: u64, path: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    match checked_path(dirfd, path, false, &mut copy, &mut normalized) {
+    match checked_path(dirfd, path, false, true, &mut copy, &mut normalized) {
         Ok(path) => match fd::stat_path(path, true) {
             Ok(_) => 0,
             Err(error) => error,
@@ -1870,15 +1896,37 @@ fn sys_access(dirfd: u64, path: u64) -> i64 {
     }
 }
 
+/// `symlink`: the new name is at `path`, and `target` is kept as it is given.
+fn sys_symlink(target: u64, dirfd: u64, path: u64) -> i64 {
+    let target = match copy_user_string(target) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    if target.is_empty() {
+        return ENOENT;
+    }
+    // A policy lists paths, and a link would make one of them lead elsewhere.
+    if let Err(error) = policy::check_link() {
+        return error;
+    }
+    sys_change_path(dirfd, path, false, |path| fd::make_link(path, &target))
+}
+
 /// `readlink`: the target of a symbolic link of the archive.
 fn sys_readlink(dirfd: u64, path: u64, address: u64, size: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    let path = match checked_path(dirfd, path, false, &mut copy, &mut normalized) {
+    let path = match checked_path(dirfd, path, false, false, &mut copy, &mut normalized) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let Some(target) = super::initramfs::link_target(path) else {
+    let made = super::ramfs::key(path)
+        .ok()
+        .and_then(|key| super::ramfs::link_of(&key));
+    let Some(target) = made
+        .as_deref()
+        .or_else(|| super::initramfs::link_target(path))
+    else {
         return match fd::stat_path(path, true) {
             Ok(_) => EINVAL,
             Err(error) => error,
@@ -1898,7 +1946,14 @@ fn sys_readlink(dirfd: u64, path: u64, address: u64, size: u64) -> i64 {
 fn sys_chdir(path: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    let path = match checked_path(AT_FDCWD as u64, path, false, &mut copy, &mut normalized) {
+    let path = match checked_path(
+        AT_FDCWD as u64,
+        path,
+        false,
+        true,
+        &mut copy,
+        &mut normalized,
+    ) {
         Ok(path) => path,
         Err(error) => return error,
     };
@@ -2382,6 +2437,12 @@ fn replace_program(path: u64, argv: u64, envp: u64) -> Result<super::UserStart, 
         }
         UserPath::Copied(length) => policy::check_exec(&copy[..length], &mut normalized)?,
     };
+    let followed = if policy::is_installed() {
+        None
+    } else {
+        super::ramfs::follow(path, true)?
+    };
+    let path = followed.as_deref().unwrap_or(path);
     let Some(bytes) = super::initramfs::resolve_program(path) else {
         return Err(ENOENT);
     };
@@ -2887,6 +2948,7 @@ fn checked_path<'a>(
     dirfd: u64,
     address: u64,
     write: bool,
+    follow: bool,
     copy: &'a mut [u8; PATH_COPY_LEN],
     normalized: &'a mut [u8; PATH_COPY_LEN],
 ) -> Result<&'a [u8], i64> {
@@ -2897,7 +2959,18 @@ fn checked_path<'a>(
             Err(ENOENT)
         }
         UserPath::Copied(length) => {
-            let length = from_directory(dirfd, copy, length)?;
+            let mut length = from_directory(dirfd, copy, length)?;
+            // Under a policy no link is followed: the path it checks is the
+            // path that is used.
+            if !policy::is_installed() {
+                if let Some(path) = super::ramfs::follow(&copy[..length], follow)? {
+                    if path.len() > PATH_COPY_LEN {
+                        return Err(ENAMETOOLONG);
+                    }
+                    copy[..path.len()].copy_from_slice(&path);
+                    length = path.len();
+                }
+            }
             policy::check_open(&copy[..length], write, normalized)
         }
     }
