@@ -447,10 +447,50 @@ static void restarted(int flags, const char *name)
 	sigaction(SIGCHLD, &before, 0);
 }
 
+// A child tells its parent something with a signal, as servers and shells do.
+static void to_the_parent(void)
+{
+	struct sigaction action, before;
+	int status = 0;
+	pid_t middle;
+
+	memset(&action, 0, sizeof action);
+	action.sa_handler = count_child;
+	action.sa_flags = SA_RESTART;
+	sigaction(SIGUSR1, &action, &before);
+	children_ended = 0;
+	// From a child of the first process, and from one of another.
+	middle = fork();
+	if (middle == 0) {
+		pid_t child;
+
+		children_ended = 0;
+		child = fork();
+		if (child == 0)
+			_exit(kill(getppid(), SIGUSR1) ? 1 : 0);
+		while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+			;
+		_exit(WEXITSTATUS(status) == 0 && children_ended == 1 ? 0 : 1);
+	}
+	while (waitpid(middle, &status, 0) < 0 && errno == EINTR)
+		;
+	say("processes signal to a parent=%d\n", WIFEXITED(status) && !WEXITSTATUS(status));
+
+	middle = fork();
+	if (middle == 0)
+		_exit(kill(getppid(), SIGUSR1) ? 1 : 0);
+	while (waitpid(middle, &status, 0) < 0 && errno == EINTR)
+		;
+	say("processes signal to the first=%d handled=%d\n",
+	    WIFEXITED(status) && !WEXITSTATUS(status), children_ended == 1);
+	sigaction(SIGUSR1, &before, 0);
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
 	restarted(0, "plain");
+	to_the_parent();
 	quick();
 	copies();
 	kernel_writes();

@@ -220,8 +220,8 @@ The cost of a `fork` was measured on 2026-12-24
 not profiled then. Two costs of it were removed on 2026-12-27: 0.9 to 8.5 times now. `SA_RESTART` came on 2026-12-28: a `read`, a `write` or a
 wait that a handler interrupts goes on when the handler asked for it, and `poll` and the
 sleeps fail with `EINTR`, as on Linux. Not built: process groups and job control; `CLD_*`
-codes in the `siginfo` of `SIGCHLD`; a signal from a child to its parent, which `kill`
-refuses.
+codes in the `siginfo` of `SIGCHLD`. A child may signal its parent when no policy is installed; with
+one it may not, so that a restrained program cannot end the one that watches it.
 
 ## Running out of memory
 

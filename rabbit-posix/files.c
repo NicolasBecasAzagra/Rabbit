@@ -607,7 +607,8 @@ static void links(void)
 	rmdir("posix.dir");
 }
 
-// With a policy no link is made nor followed, even one inside what it allows.
+// With a policy no link is made nor followed, even one inside what it allows,
+// and a child cannot signal its parent.
 // Only Rabbit has this call, so Linux says what is expected. A policy of Rabbit
 // is of the whole boot and stays: this runs last.
 void links_under_policy(void)
@@ -629,6 +630,8 @@ void links_under_policy(void)
 			good &= !strcmp(read_file("/posix.tmp"), "kept");
 			good &= open("/posix.link", O_RDONLY) < 0;
 			good &= symlink("/posix.tmp", "/posix.second") < 0 && errno == EACCES;
+			// Nor may it signal the one that watches it.
+			good &= kill(getppid(), 0) < 0 && errno == EPERM;
 			_exit(good ? 0 : 1);
 		}
 		(void)!waitpid(child, &status, 0);
