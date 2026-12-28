@@ -90,6 +90,11 @@ const SYS_OPEN: u64 = 2;
 const SYS_WRITE: u64 = 1;
 /// `pread64`: `read` at an offset, which the loader of glibc uses.
 const SYS_PREAD64: u64 = 17;
+const SYS_PWRITE64: u64 = 18;
+const SYS_FSYNC: u64 = 74;
+const SYS_FDATASYNC: u64 = 75;
+const SYS_TRUNCATE: u64 = 76;
+const SYS_FTRUNCATE: u64 = 77;
 /// `readv`.
 const SYS_READV: u64 = 19;
 /// `writev`.
@@ -526,6 +531,18 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_READ => sys_read(argument1, argument2, argument3),
         SYS_WRITE => sys_write(argument1, argument2, argument3),
         SYS_PREAD64 => sys_pread(argument1, argument2, argument3, argument4),
+        SYS_PWRITE64 => sys_pwrite(argument1, argument2, argument3, argument4),
+        SYS_FTRUNCATE => match usize::try_from(argument2 as i64) {
+            Ok(length) => fd::truncate_descriptor(argument1, length),
+            Err(_) => EINVAL,
+        },
+        SYS_TRUNCATE => match usize::try_from(argument2 as i64) {
+            Ok(length) => sys_change_path(AT_FDCWD as u64, argument1, |path| {
+                fd::truncate(path, length)
+            }),
+            Err(_) => EINVAL,
+        },
+        SYS_FSYNC | SYS_FDATASYNC => fd::sync(argument1),
         SYS_READV => sys_readv(argument1, argument2, argument3),
         SYS_WRITEV => sys_writev(argument1, argument2, argument3),
         SYS_OPEN => sys_open(argument1, argument2),
@@ -767,6 +784,34 @@ fn sys_write(descriptor: u64, buffer: u64, length: u64) -> i64 {
         // A socket takes what it takes in one call.
         if written >= length || result == 0 || fd::socket_index(descriptor).is_ok() || interrupted()
         {
+            return written as i64;
+        }
+    }
+}
+
+/// `pwrite64`: as [`sys_write`], at an offset of the file.
+fn sys_pwrite(descriptor: u64, buffer: u64, length: u64, offset: u64) -> i64 {
+    if i64::try_from(offset).is_err() {
+        return EINVAL;
+    }
+    let mut bounce = [0u8; fd::PIPE_BUF];
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    let mut written = 0;
+    loop {
+        let count = (length - written).min(bounce.len());
+        let Some(source) = buffer.checked_add(written as u64) else {
+            return EFAULT;
+        };
+        let result = if copy_in(source, &mut bounce[..count]) {
+            fd::write_at(descriptor, &bounce[..count], offset + written as u64)
+        } else {
+            EFAULT
+        };
+        if result < 0 {
+            return if written == 0 { result } else { written as i64 };
+        }
+        written += result as usize;
+        if written >= length || result == 0 || interrupted() {
             return written as i64;
         }
     }
