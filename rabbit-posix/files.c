@@ -1478,6 +1478,61 @@ static void large_file(void)
 	unlink("posix.large");
 }
 
+static int read_all(const char *path, char *into, int size)
+{
+	int file = open(path, O_RDONLY);
+	int got = file < 0 ? 0 : read(file, into, size - 1);
+	close(file);
+	into[got < 0 ? 0 : got] = 0;
+	return got;
+}
+
+// What `top` reads: the time of the machine and of the process, which grows
+// with work and not with sleep.
+static void times_of_processors(void)
+{
+	char text[1024];
+	unsigned long long before[4] = { 0 }, after[4] = { 0 };
+	unsigned long own[2] = { 0 }, later[2] = { 0 };
+	double up = 0, then = 0;
+	const char *stat_line =
+		"%*d %*s %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu";
+
+	read_all("/proc/stat", text, sizeof text);
+	int fields = sscanf(text, "cpu %llu %llu %llu %llu", &before[0], &before[1],
+			    &before[2], &before[3]);
+	read_all("/proc/self/stat", text, sizeof text);
+	sscanf(text, stat_line, &own[0], &own[1]);
+	read_all("/proc/uptime", text, sizeof text);
+	sscanf(text, "%lf", &up);
+	struct timespec start, now;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	do
+		clock_gettime(CLOCK_MONOTONIC, &now);
+	while ((now.tv_sec - start.tv_sec) * 1000 +
+		       (now.tv_nsec - start.tv_nsec) / 1000000 <
+	       400);
+	read_all("/proc/stat", text, sizeof text);
+	sscanf(text, "cpu %llu %llu %llu %llu", &after[0], &after[1], &after[2],
+	       &after[3]);
+	read_all("/proc/self/stat", text, sizeof text);
+	sscanf(text, stat_line, &later[0], &later[1]);
+	read_all("/proc/uptime", text, sizeof text);
+	sscanf(text, "%lf", &then);
+	say("files cpu fields=%d worked=%d own=%d uptime=%d\n", fields,
+	    after[0] + after[2] - before[0] - before[2] >= 5,
+	    later[0] + later[1] - own[0] - own[1] >= 5, then - up >= 0.3);
+	usleep(300000);
+	read_all("/proc/self/stat", text, sizeof text);
+	unsigned long slept[2] = { 0 };
+	sscanf(text, stat_line, &slept[0], &slept[1]);
+	read_all("/proc/stat", text, sizeof text);
+	sscanf(text, "cpu %llu %llu %llu %llu", &before[0], &before[1], &before[2],
+	       &before[3]);
+	say("files cpu asleep=%d idle grew=%d\n",
+	    slept[0] + slept[1] - later[0] - later[1] <= 5, before[3] > after[3]);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1558,4 +1613,5 @@ void files(void)
 	grandchild();
 	paused();
 	large_file();
+	times_of_processors();
 }

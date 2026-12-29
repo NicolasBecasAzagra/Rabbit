@@ -270,6 +270,7 @@ pub fn create() -> Option<usize> {
             super::fd::inherit(current_slot(), index);
             super::cwd::inherit(current_slot(), index);
             super::procfs::inherit(current_slot(), index);
+            super::cputime::reset(index);
             // A new process has no timer of its own yet.
             super::alarm::set(index, 0, 0);
             slot.parent.store(parent, Ordering::Release);

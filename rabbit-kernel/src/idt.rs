@@ -265,6 +265,7 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
     // while, and the next tick must not be lost.
     if vector == u64::from(LAPIC_TIMER_VECTOR) {
         lapic::eoi();
+        crate::user::cputime::tick(frame.rip, frame.cs & 3 == 3);
         crate::sched::on_tick();
         stop_if_exiting(frame);
         return;
