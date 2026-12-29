@@ -295,7 +295,7 @@ fn lit(glyph: u16, x: usize, y: usize) -> bool {
             _ => across && down,
         };
     }
-    if glyph >= BRAILLE {
+    if (BRAILLE..SIGN).contains(&glyph) {
         // Two dots across and four down, with a gap between them.
         let (column, row) = (x / 6, y / 5);
         if x % 6 >= 4 || y % 5 >= 4 {
@@ -835,6 +835,20 @@ mod tests {
                     "{} types {character}, which shows as ?",
                     layout.name
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_letter_with_an_accent_is_drawn_as_the_font_has_it() {
+        for &(character, rows) in &EXTRA {
+            let glyph = glyph_of(character.into());
+            for y in 0..GLYPH_ROWS * SCALE {
+                for x in 0..CELL_WIDTH {
+                    let dot = x / SCALE;
+                    let ink = dot < 5 && rows[y / SCALE] & (0x10 >> dot) != 0;
+                    assert_eq!(lit(glyph, x, y), ink, "{character} at {x}, {y}");
+                }
             }
         }
     }

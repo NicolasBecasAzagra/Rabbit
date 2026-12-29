@@ -846,6 +846,12 @@ jobs:
           # UEFI, from a stick on USB, typed at on a keyboard on USB.
           timeout 900 make run-usb
 
+      - name: The shell asks a model
+        run: |
+          # SmolLM2-135M-Instruct at a pinned revision, checked by its
+          # digests, quantized here and asked two questions in Rabbit.
+          timeout 1200 make run-ask
+
       - name: The hardware matrix has a log for every row
         run: |
           # Issue 38: a machine is listed only with the log of its boot.

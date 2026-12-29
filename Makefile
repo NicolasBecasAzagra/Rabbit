@@ -72,9 +72,11 @@ SHELL_COMMAND = $(QEMU) -M q35 -cpu Skylake-Client -smp $(SMP) -m $(or $(QEMU_ME
 	-chardev stdio,id=line,signal=off -serial chardev:line \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
+SHELL_ROOT ?= $(POSIX_DIR)/root
+
 shell-image: build posix
 	@mkdir -p $(POSIX_DIR)/tmp
-	@TMPDIR=$(POSIX_DIR)/tmp EXTRA_DIR=$(POSIX_DIR)/root \
+	@TMPDIR=$(POSIX_DIR)/tmp EXTRA_DIR=$(SHELL_ROOT) \
 		sh bench/mkinitramfs.sh $(POSIX_DIR)/initramfs.cpio $(POSIX_DIR)/posix
 
 shell: shell-image
@@ -97,7 +99,8 @@ USB_IMAGE := $(USB_DIR)/rabbit.img
 usb: uefi shell-image
 	@mkdir -p $(USB_DIR)
 	@python3 bench/mkimage.py $(USB_IMAGE) --efi $(UEFI_EFI) \
-		--initramfs $(POSIX_DIR)/initramfs.cpio --cmdline "rabbit.tty$(if $(KBD), rabbit.kbd=$(KBD)) -- shell"
+		--initramfs $(POSIX_DIR)/initramfs.cpio --cmdline "rabbit.tty$(if $(KBD), rabbit.kbd=$(KBD)) -- shell" \
+		$(if $(USB_SIZE),--size-mib $(USB_SIZE))
 	@echo "image: $(USB_IMAGE)"
 
 # The same image booted as a machine would: by UEFI, from a stick on USB, typed
@@ -113,6 +116,36 @@ run-usb: usb
 		-display none -serial stdio \
 		-monitor unix:$(USB_DIR)/monitor.sock,server=on,wait=off \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+
+# The shell with a model in it, for `ask`: SmolLM2-135M-Instruct, fetched at a
+# pinned revision and quantized to eight bits.
+ASK_MODEL ?= $(HOME)/.cache/rabbit/model-smollm2
+ASK_DIR := $(TARGET_DIR)/ask
+
+ask-root: posix agent
+	sh bench/fetch-model.sh $(ASK_MODEL)
+	@$(MAKE) --no-print-directory quantize QUANT_IN=$(ASK_MODEL) QUANT_OUT=$(ASK_DIR)/model
+	rm -rf $(ASK_DIR)/root
+	mkdir -p $(ASK_DIR)/root
+	cp -R $(POSIX_DIR)/root/. $(ASK_DIR)/root/
+	cp $(ASK_DIR)/model/*.json $(ASK_DIR)/model/merges.txt \
+		$(ASK_DIR)/model/model.safetensors $(ASK_DIR)/root/
+	cp $(AGENT_ELF) $(ASK_DIR)/root/ask
+	@python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["int8"]=True; json.dump(c,open(p,"w"),indent=1)' \
+		$(ASK_DIR)/root/config.json
+
+# The image to write to a stick: the shell and `ask`.
+image: ask-root
+	@$(MAKE) --no-print-directory usb SHELL_ROOT=$(ASK_DIR)/root USB_SIZE=256
+
+# The same shell with the model, in QEMU on this terminal.
+chat: ask-root
+	@$(MAKE) --no-print-directory shell SHELL_ROOT=$(ASK_DIR)/root QEMU_MEM=1G
+
+# Ask the model two questions in the shell, the second about the first.
+run-ask: ask-root
+	@$(MAKE) --no-print-directory shell-image SHELL_ROOT=$(ASK_DIR)/root
+	@python3 bench/ask-test.py $(SHELL_COMMAND) -m 1G -monitor none
 
 run-posix: build posix
 	@mkdir -p $(POSIX_DIR)/tmp
@@ -245,7 +278,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
+.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
