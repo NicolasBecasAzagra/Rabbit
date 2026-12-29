@@ -136,6 +136,9 @@ const SYS_SCHED_YIELD: u64 = 24;
 /// `mremap` system call number.
 const SYS_MREMAP: u64 = 25;
 /// `madvise` system call number.
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
 const SYS_MADVISE: u64 = 28;
 const SYS_MSYNC: u64 = 26;
 /// `dup` system call number.
@@ -671,7 +674,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         ),
         // As for `ppoll`, the signal mask of the sixth argument is not applied.
         SYS_PSELECT6 => sys_select(argument1, [argument2, argument3, argument4], argument5, 1),
-        SYS_IOCTL => sys_ioctl(argument1),
+        SYS_IOCTL => sys_ioctl(argument1, argument2, argument3),
         SYS_FCNTL if matches!(argument2, F_GETLK | F_SETLK | F_SETLKW) => {
             sys_record_lock(argument1, argument2, argument3)
         }
@@ -2152,12 +2155,34 @@ fn sys_fstat(descriptor: u64, address: u64) -> i64 {
     }
 }
 
-/// `ioctl`: no control operation is supported, but the descriptor must exist.
-fn sys_ioctl(descriptor: u64) -> i64 {
-    if fd::is_open(descriptor) {
-        fd::ioctl_error()
-    } else {
-        EBADF
+/// `ioctl`: the requests any descriptor takes, which set the flags `fcntl`
+/// sets. There is no terminal or device to answer the others.
+fn sys_ioctl(descriptor: u64, request: u64, argument: u64) -> i64 {
+    const FIONBIO: u32 = 0x5421;
+    const FIONCLEX: u32 = 0x5450;
+    const FIOCLEX: u32 = 0x5451;
+    if !fd::is_open(descriptor) {
+        return EBADF;
+    }
+    match request as u32 {
+        FIOCLEX => fd::fcntl(descriptor, F_SETFD, 1),
+        FIONCLEX => fd::fcntl(descriptor, F_SETFD, 0),
+        FIONBIO => {
+            let Some(on) = read_user::<i32>(argument) else {
+                return EFAULT;
+            };
+            let flags = fd::fcntl(descriptor, F_GETFL, 0);
+            if flags < 0 {
+                return flags;
+            }
+            let flags = if on != 0 {
+                flags as u64 | fd::O_NONBLOCK
+            } else {
+                flags as u64 & !fd::O_NONBLOCK
+            };
+            fd::fcntl(descriptor, F_SETFL, flags)
+        }
+        _ => fd::ioctl_error(),
     }
 }
 
