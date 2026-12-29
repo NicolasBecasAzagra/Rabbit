@@ -5,9 +5,13 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::Write;
+use core::sync::atomic::Ordering;
 
 use alloc::vec::Vec;
 
+use crate::percpu::{self, MAX_CPUS};
+
+use super::cputime;
 use super::process::{self, MAX_PROCESSES};
 use crate::sync::IrqSpinLock;
 
@@ -15,6 +19,9 @@ use crate::sync::IrqSpinLock;
 #[derive(Clone, Copy)]
 pub enum File {
     Meminfo,
+    /// `/proc/stat`: the time of each processor.
+    Processors,
+    Uptime,
     /// Of the process in a slot.
     Stat(usize),
     Cmdline(usize),
@@ -22,7 +29,7 @@ pub enum File {
 }
 
 /// The longest contents of a file.
-pub const CAPACITY: usize = 512;
+pub const CAPACITY: usize = 1024;
 
 /// Bytes of a name, its NUL not counted, as on Linux.
 const NAME: usize = 15;
@@ -87,7 +94,9 @@ pub fn inherit(parent: usize, child: usize) {
 pub fn entries(key: &[u8]) -> Vec<(Vec<u8>, bool)> {
     let mut found = Vec::new();
     if key == b"proc" {
-        found.push((b"meminfo".to_vec(), false));
+        for name in [&b"meminfo"[..], b"stat", b"uptime"] {
+            found.push((name.to_vec(), false));
+        }
         for slot in 0..MAX_PROCESSES {
             if process::summary(slot).is_some() {
                 found.push((alloc::format!("{}", slot + 1).into_bytes(), true));
@@ -129,8 +138,14 @@ pub fn lookup(key: &[u8]) -> Lookup {
     let Some(rest) = key.strip_prefix(b"proc/") else {
         return Lookup::Elsewhere;
     };
-    if rest == b"meminfo" {
-        return Lookup::File(File::Meminfo);
+    let root = match rest {
+        b"meminfo" => Some(File::Meminfo),
+        b"stat" => Some(File::Processors),
+        b"uptime" => Some(File::Uptime),
+        _ => None,
+    };
+    if let Some(file) = root {
+        return Lookup::File(file);
     }
     let mut parts = rest.split(|&byte| byte == b'/');
     let slot = match parts.next() {
@@ -208,14 +223,63 @@ fn stat(text: &mut Text<'_>, slot: usize) {
         ") {state} {} {} {} 0 -1",
         process.parent, process.group, process.session
     );
-    for _ in 9..=17 {
-        text.bytes(b" 0");
-    }
+    // The faults are not counted. Then the time in hundredths of a second, and
+    // that of the children, which is not added up.
+    let (user, system) = cputime::process(slot);
+    let _ = write!(
+        text,
+        " 0 0 0 0 0 {} {} 0 0",
+        user / cputime::PER_HUNDREDTH,
+        system / cputime::PER_HUNDREDTH
+    );
     let _ = write!(text, " 20 0 {}", process.threads);
     for _ in 21..=52 {
         text.bytes(b" 0");
     }
     text.bytes(b"\n");
+}
+
+/// Hundredths of a second since boot, and of all the processors how many, with
+/// what each spent in programs, in the kernel and idle.
+fn processors(mut each: impl FnMut(usize, [u64; 3])) -> (u64, [u64; 3]) {
+    let elapsed = crate::clock::uptime_nanoseconds() / 10_000_000;
+    let mut sum = [0; 3];
+    for index in 0..MAX_CPUS {
+        let online = percpu::get(index).is_some_and(|cpu| cpu.online.load(Ordering::Acquire));
+        if !online {
+            continue;
+        }
+        let (user, system) = cputime::processor(index);
+        let (user, system) = (
+            user / cputime::PER_HUNDREDTH,
+            system / cputime::PER_HUNDREDTH,
+        );
+        let remainder = elapsed.saturating_sub(user + system);
+        let times = [user, system, cputime::idle(index, remainder)];
+        for (total, time) in sum.iter_mut().zip(times) {
+            *total += time;
+        }
+        each(index, times);
+    }
+    (elapsed, sum)
+}
+
+/// `/proc/stat`: a line of all the processors, one of each, and when the machine
+/// started. What is not counted is left out.
+fn processor_stat(text: &mut Text<'_>) {
+    let line = |text: &mut Text<'_>, name: &[u8], [user, system, idle]: [u64; 3]| {
+        text.bytes(name);
+        let _ = writeln!(text, " {user} 0 {system} {idle} 0 0 0 0 0 0");
+    };
+    let (_, sum) = processors(|_, _| {});
+    line(text, b"cpu ", sum);
+    processors(|index, times| {
+        let name = [b'c', b'p', b'u', b'0' + index as u8];
+        line(text, &name, times);
+    });
+    let (seconds, _) = crate::clock::wall_now();
+    let up = crate::clock::uptime_nanoseconds() / 1_000_000_000;
+    let _ = writeln!(text, "btime {}", seconds.saturating_sub(up));
 }
 
 /// Copy the contents of `file` from `offset` into `out` and say how many bytes.
@@ -227,6 +291,19 @@ pub fn read(file: File, offset: usize, out: &mut [u8]) -> usize {
     };
     match file {
         File::Stat(slot) => stat(&mut text, slot),
+        File::Processors => processor_stat(&mut text),
+        File::Uptime => {
+            // Seconds, and the idle time of all the processors together.
+            let (elapsed, [_, _, idle]) = processors(|_, _| {});
+            let _ = writeln!(
+                text,
+                "{}.{:02} {}.{:02}",
+                elapsed / 100,
+                elapsed % 100,
+                idle / 100,
+                idle % 100
+            );
+        }
         File::Cmdline(slot) => {
             // A process that ended has no memory left to hold its arguments.
             if process::summary(slot).is_some_and(|process| !process.zombie) {
