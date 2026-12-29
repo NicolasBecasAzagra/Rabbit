@@ -1088,11 +1088,11 @@ static void process_groups(void)
 		say("files groups inherited=%d own=%d setsid of a leader=%d session=%d\n",
 		    inherited_group, moved, again, WEXITSTATUS(session));
 		fflush(stdout);
-		write(ready[1], &byte, 1);
-		read(go[0], &byte, 1);
+		(void)!write(ready[1], &byte, 1);
+		(void)!read(go[0], &byte, 1);
 		_exit(3);
 	}
-	read(ready[0], &byte, 1);
+	(void)!read(ready[0], &byte, 1);
 	int seen = getpgid(child) == child;
 	int none = waitpid(0, &status, WNOHANG) == -1 ? errno : 0;
 	pid_t still = waitpid(-child, &status, WNOHANG);
