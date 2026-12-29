@@ -51,6 +51,8 @@ impl Time {
 static PROCESSORS: [Time; MAX_CPUS] = [const { Time::NONE }; MAX_CPUS];
 /// When each processor was last accounted for.
 static SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// The idle time last reported for each processor.
+static IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static PROCESSES: [Time; MAX_PROCESSES] = [const { Time::NONE }; MAX_PROCESSES];
 
 /// The timer of this processor starts again after it was stopped: what passed
@@ -90,6 +92,16 @@ pub fn tick(rip: u64, user: bool) {
 /// Nanoseconds the processor `index` spent in programs and in the kernel.
 pub fn processor(index: usize) -> (u64, u64) {
     PROCESSORS.get(index).map_or((0, 0), Time::read)
+}
+
+/// The idle time to report for the processor `index`, from what is left of the
+/// time since boot. That remainder includes what no tick has accounted for yet,
+/// which the next one takes away: a reader subtracts one reading from another and
+/// is not to see the count go back.
+pub fn idle(index: usize, remainder: u64) -> u64 {
+    IDLE.get(index).map_or(remainder, |idle| {
+        idle.fetch_max(remainder, Ordering::Relaxed).max(remainder)
+    })
 }
 
 /// The same of the process in `slot`.
