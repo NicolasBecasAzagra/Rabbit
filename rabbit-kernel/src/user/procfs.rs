@@ -203,7 +203,11 @@ fn stat(text: &mut Text<'_>, slot: usize) {
     let _ = write!(text, "{pid} (");
     text.bytes(&command.name[..command.name_length]);
     // Group, session and terminal, then the flags and the fault and time counts.
-    let _ = write!(text, ") {state} {} {pid} {pid} 0 -1", process.parent);
+    let _ = write!(
+        text,
+        ") {state} {} {} {} 0 -1",
+        process.parent, process.group, process.session
+    );
     for _ in 9..=17 {
         text.bytes(b" 0");
     }
