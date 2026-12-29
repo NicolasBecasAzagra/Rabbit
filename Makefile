@@ -105,7 +105,7 @@ usb: uefi shell-image
 run-usb: usb
 	@test -n "$(OVMF_CODE)" -a -n "$(OVMF_VARS)" || { echo "no OVMF firmware found"; exit 1; }
 	@cp $(OVMF_VARS) $(USB_DIR)/vars.fd
-	@python3 bench/shell-test.py $(USB_DIR)/monitor.sock $(QEMU) -M q35 -m 1G \
+	@python3 bench/shell-test.py $(USB_DIR)/monitor.sock $(QEMU) -M q35 -cpu Skylake-Client -m 1G \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,file=$(USB_DIR)/vars.fd \
 		-device qemu-xhci -drive if=none,id=stick,format=raw,file=$(USB_IMAGE) \
