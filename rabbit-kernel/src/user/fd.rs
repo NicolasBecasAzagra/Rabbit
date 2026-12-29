@@ -49,7 +49,7 @@ use crate::sync::{IrqLockGuard, IrqSpinLock};
 use super::errno::{
     EACCES, EAGAIN, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, ELOOP, EMFILE, ENAMETOOLONG, ENFILE,
     ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE,
-    EROFS, ESPIPE,
+    EROFS, ESPIPE, EXDEV,
 };
 use super::process::MAX_PROCESSES;
 use super::procfs;
@@ -1494,7 +1494,7 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         Kind::Ram(handle) => {
             let mut block = stat_block(
                 S_IFREG,
-                1,
+                ramfs::links(handle.slot),
                 ramfs::size(handle.slot) as u64,
                 STORE_INODE + handle.slot as u64,
             );
@@ -1557,6 +1557,33 @@ pub fn remove(path: &[u8], directory: bool) -> i64 {
     }
 }
 
+/// `link`: another name for a file the program made, or for a symbolic link.
+pub fn link(from: &[u8], to: &[u8]) -> i64 {
+    let (Ok(source), Ok(target)) = (ramfs::key(from), ramfs::key(to)) else {
+        return ENOENT;
+    };
+    if ramfs::is_directory(&source) {
+        return EPERM;
+    }
+    match ramfs::kind(&source) {
+        Some(false) => {}
+        Some(true) => return EPERM,
+        // Another file system, as far as a name of the store goes.
+        None if stat_path(from, false).is_ok() => return EXDEV,
+        None => return ENOENT,
+    }
+    if ramfs::kind(&target).is_some() || stat_path(to, false).is_ok() {
+        return EEXIST;
+    }
+    if !ramfs::is_directory(ramfs::parent(&target)) {
+        return ENOENT;
+    }
+    match ramfs::add_name(&source, &target) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
+}
+
 /// `rename` of a file the program made, over another or to a free name.
 pub fn rename(from: &[u8], to: &[u8]) -> i64 {
     let (Ok(source), Ok(target)) = (ramfs::key(from), ramfs::key(to)) else {
@@ -1572,7 +1599,10 @@ pub fn rename(from: &[u8], to: &[u8]) -> i64 {
     if !ramfs::is_directory(ramfs::parent(&target)) {
         return ENOENT;
     }
-    if source == target {
+    // Two names of one file: nothing is done, as on Linux.
+    if source == target
+        || ramfs::slot_of(&source).is_some_and(|slot| ramfs::slot_of(&target) == Some(slot))
+    {
         return 0;
     }
     match ramfs::kind(&target) {
@@ -1624,7 +1654,8 @@ pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
         }
         if let Some(slot) = ramfs::find(&key) {
             let size = ramfs::size(slot) as u64;
-            let mut block = stat_block(S_IFREG, 1, size, STORE_INODE + slot as u64);
+            let mut block =
+                stat_block(S_IFREG, ramfs::links(slot), size, STORE_INODE + slot as u64);
             put_store(&mut block, slot);
             return Ok(block);
         }

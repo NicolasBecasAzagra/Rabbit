@@ -1134,6 +1134,41 @@ static void shared_file(void)
 		munmap(view, 4096);
 }
 
+// A hard link is another name of the same file, and /dev/shm is a directory.
+static void hard_links(void)
+{
+	struct stat first, second;
+	char seen[8] = { 0 };
+	int file = open("posix.one", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (file < 0 || write(file, "body", 4) != 4)
+		return;
+	int made = failed(link("posix.one", "posix.two"));
+	(void)!stat("posix.one", &first);
+	(void)!stat("posix.two", &second);
+	say("files link=%d same=%d names=%d\n", made, first.st_ino == second.st_ino,
+	    (int)second.st_nlink);
+	say("files link over=%d missing=%d of a directory=%d\n",
+	    failed(link("posix.one", "posix.two")), failed(link("posix.none", "posix.three")),
+	    failed(link(".", "posix.three")));
+	int same = failed(rename("posix.one", "posix.two"));
+	say("files link rename onto itself=%d still=%d\n", same, !access("posix.one", F_OK));
+	unlink("posix.one");
+	int other = open("posix.two", O_RDONLY);
+	(void)!read(other, seen, 4);
+	(void)!fstat(file, &first);
+	say("files link left=%s names=%d\n", seen, (int)first.st_nlink);
+	close(other);
+	unlink("posix.two");
+	(void)!fstat(file, &first);
+	say("files link gone names=%d\n", (int)first.st_nlink);
+	close(file);
+	(void)!stat("/dev/shm", &first);
+	int shared = open("/dev/shm/posix.shm", O_RDWR | O_CREAT | O_EXCL, 0600);
+	say("files shm directory=%d create=%d\n", S_ISDIR(first.st_mode), shared >= 0);
+	close(shared);
+	unlink("/dev/shm/posix.shm");
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1206,4 +1241,5 @@ void files(void)
 	process_groups();
 	shared_memory();
 	shared_file();
+	hard_links();
 }

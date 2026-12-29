@@ -188,6 +188,8 @@ const SYS_FCNTL: u64 = 72;
 const SYS_GETCWD: u64 = 79;
 /// `readlink` system call number.
 const SYS_READLINK: u64 = 89;
+const SYS_LINK: u64 = 86;
+const SYS_LINKAT: u64 = 265;
 const SYS_SYMLINK: u64 = 88;
 const SYS_SYMLINKAT: u64 = 266;
 /// `sync` system call number.
@@ -735,6 +737,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_GETSID => sys_getsid(argument1),
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
         // No links: glibc asks for the name of its executable and goes on.
+        SYS_LINK => sys_link(AT_FDCWD as u64, argument1, AT_FDCWD as u64, argument2, 0),
+        SYS_LINKAT => sys_link(argument1, argument2, argument3, argument4, argument5),
         SYS_SYMLINK => sys_symlink(argument1, AT_FDCWD as u64, argument2),
         SYS_SYMLINKAT => sys_symlink(argument1, argument2, argument3),
         SYS_READLINK => sys_readlink(AT_FDCWD as u64, argument1, argument2, argument3),
@@ -2368,6 +2372,21 @@ fn sys_change_path(dirfd: u64, path: u64, follow: bool, change: impl FnOnce(&[u8
 fn sys_rename(from_dirfd: u64, from: u64, to_dirfd: u64, to: u64) -> i64 {
     sys_change_path(from_dirfd, from, false, |from| {
         sys_change_path(to_dirfd, to, false, |to| fd::rename(from, to))
+    })
+}
+
+/// `linkat`. Refused under a policy, which lists paths: a second name would
+/// give one of them what the other one may do.
+fn sys_link(from_dirfd: u64, from: u64, to_dirfd: u64, to: u64, flags: u64) -> i64 {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    if flags & !AT_SYMLINK_FOLLOW != 0 {
+        return EINVAL;
+    }
+    if let Err(error) = policy::check_link() {
+        return error;
+    }
+    sys_change_path(from_dirfd, from, flags & AT_SYMLINK_FOLLOW != 0, |from| {
+        sys_change_path(to_dirfd, to, false, |to| fd::link(from, to))
     })
 }
 

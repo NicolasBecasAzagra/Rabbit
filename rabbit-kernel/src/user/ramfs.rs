@@ -24,7 +24,7 @@ use core::cell::UnsafeCell;
 
 use crate::sync::IrqSpinLock;
 
-use super::errno::{EFBIG, EINVAL, ELOOP, ENAMETOOLONG, ENOMEM, ENOSPC};
+use super::errno::{EFBIG, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC};
 
 /// Most files the store keeps.
 pub const MAX_FILES: usize = 1024;
@@ -49,16 +49,15 @@ pub struct Times {
 
 /// One file.
 struct RamFile {
-    /// Normalized path, without a leading slash.
-    name: Vec<u8>,
+    /// Normalized paths, without a leading slash: more than one for a hard
+    /// link, and none once removed, when the file goes with its last open file.
+    names: Vec<Vec<u8>>,
     /// Contents.
     data: Content,
     /// A directory the program made, which holds nothing of its own.
     directory: bool,
     /// Open files that name it.
     open: u32,
-    /// Removed: no name finds it, and it goes when the last open file does.
-    removed: bool,
     /// A symbolic link: its data is where it leads.
     link: bool,
     times: Times,
@@ -217,6 +216,12 @@ impl Store {
     }
 }
 
+impl RamFile {
+    fn is_named(&self, key: &[u8]) -> bool {
+        self.names.iter().any(|name| name == key)
+    }
+}
+
 struct Storage(UnsafeCell<Store>);
 
 // SAFETY: every access takes `LOCK` first.
@@ -274,9 +279,8 @@ pub fn parent(key: &[u8]) -> &[u8] {
 pub fn find(key: &[u8]) -> Option<usize> {
     with_store(|store| {
         store.files.iter().position(|file| {
-            file.as_ref().is_some_and(|file| {
-                !file.removed && !file.directory && !file.link && file.name == key
-            })
+            file.as_ref()
+                .is_some_and(|file| !file.directory && !file.link && file.is_named(key))
         })
     })
 }
@@ -295,11 +299,10 @@ fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
     let now = crate::clock::wall_now();
     with_store(|store| {
         let file = RamFile {
-            name: key.to_vec(),
+            names: alloc::vec![key.to_vec()],
             data: Content::new(),
             directory,
             open: 0,
-            removed: false,
             link: false,
             owner: Owner {
                 mode,
@@ -442,10 +445,10 @@ pub fn times(slot: usize) -> Option<Times> {
 /// The slot of the file or made directory named `key`.
 pub fn slot_of(key: &[u8]) -> Option<usize> {
     with_store(|store| {
-        store.files.iter().position(|file| {
-            file.as_ref()
-                .is_some_and(|file| !file.removed && file.name == key)
-        })
+        store
+            .files
+            .iter()
+            .position(|file| file.as_ref().is_some_and(|file| file.is_named(key)))
     })
 }
 
@@ -513,7 +516,7 @@ pub fn closed(slot: usize) {
         if let Some(entry) = store.files.get_mut(slot) {
             let gone = entry.as_mut().is_some_and(|file| {
                 file.open = file.open.saturating_sub(1);
-                file.removed && file.open == 0
+                file.names.is_empty() && file.open == 0
             });
             if gone {
                 *entry = None;
@@ -549,7 +552,7 @@ pub fn link_of(key: &[u8]) -> Option<Vec<u8>> {
             .files
             .iter()
             .flatten()
-            .find(|file| !file.removed && file.link && file.name == key)
+            .find(|file| file.link && file.is_named(key))
             .map(|file| file.data.bytes())
     })
 }
@@ -619,22 +622,24 @@ pub fn kind(key: &[u8]) -> Option<bool> {
             .files
             .iter()
             .flatten()
-            .find(|file| !file.removed && file.name == key)
+            .find(|file| file.is_named(key))
             .map(|file| file.directory)
     })
 }
 
-/// Remove the name `key` of the store.
+/// Remove the name `key` of the store. The file goes with its last name, once
+/// no open file has it.
 pub fn remove(key: &[u8]) {
     with_store(|store| {
         for entry in &mut store.files {
             let Some(file) = entry else { continue };
-            if !file.removed && file.name == key {
-                if file.open == 0 {
-                    *entry = None;
-                } else {
-                    file.removed = true;
-                }
+            if !file.is_named(key) {
+                continue;
+            }
+            file.names.retain(|name| name != key);
+            file.times.changed = crate::clock::wall_now();
+            if file.names.is_empty() && file.open == 0 {
+                *entry = None;
             }
         }
     });
@@ -644,11 +649,41 @@ pub fn remove(key: &[u8]) {
 pub fn rename(from: &[u8], to: &[u8]) {
     with_store(|store| {
         for file in store.files.iter_mut().flatten() {
-            if !file.removed && file.name == from {
-                file.name = to.to_vec();
+            for name in &mut file.names {
+                if name == from {
+                    *name = to.to_vec();
+                }
             }
         }
     });
+}
+
+/// Give the file named `from` the name `to` as well, which is free.
+pub fn add_name(from: &[u8], to: &[u8]) -> Result<(), i64> {
+    with_store(|store| {
+        let names: usize = store.files.iter().flatten().map(|f| f.names.len()).sum();
+        if names >= MAX_FILES {
+            return Err(ENOSPC);
+        }
+        let file = store
+            .files
+            .iter_mut()
+            .flatten()
+            .find(|file| file.is_named(from))
+            .ok_or(ENOENT)?;
+        file.names.try_reserve(1).map_err(|_| ENOMEM)?;
+        file.names.push(to.to_vec());
+        file.times.changed = crate::clock::wall_now();
+        Ok(())
+    })
+}
+
+/// How many names the file in `slot` has.
+pub fn links(slot: usize) -> u64 {
+    with_store(|store| match store.files.get(slot) {
+        Some(Some(file)) => file.names.len() as u64,
+        _ => 0,
+    })
 }
 
 /// The names of the files and made directories, for a directory listing: each
@@ -659,8 +694,11 @@ pub fn names() -> Vec<(Vec<u8>, bool)> {
             .files
             .iter()
             .flatten()
-            .filter(|file| !file.removed)
-            .map(|file| (file.name.clone(), file.directory))
+            .flat_map(|file| {
+                file.names
+                    .iter()
+                    .map(move |name| (name.clone(), file.directory))
+            })
             .collect()
     })
 }
@@ -714,7 +752,8 @@ pub fn children(prefix: &[u8]) -> Vec<(Vec<u8>, bool)> {
 /// Whether `key` names a directory: the root, a directory of the archive, or a
 /// name that some file lives under.
 pub fn is_directory(key: &[u8]) -> bool {
-    if key.is_empty() {
+    // Where `shm_open` and `sem_open` make what processes share.
+    if key.is_empty() || key == b"dev/shm" {
         return true;
     }
     for entry in super::initramfs::entries() {
