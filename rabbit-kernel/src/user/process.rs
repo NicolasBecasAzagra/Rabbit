@@ -464,7 +464,7 @@ pub fn end_of_process(owned: usize) {
 pub enum SignalError {
     /// No such process.
     NoProcess,
-    /// The target is not the caller or one of its children.
+    /// A policy is installed and the target is not the caller or its child.
     NotAllowed,
 }
 
@@ -514,9 +514,10 @@ pub fn kill_many(group: Option<usize>, signal: u64) -> Result<(), SignalError> {
 
 /// Send `signal` to the process `pid`. With a handler it waits for it; else it
 /// ends the process, whose threads stop at their next system call or interrupt.
-/// A process may signal itself, its children and, when no policy is installed,
-/// its parent: under a policy a program must not end the one that watches it.
-/// The first process cannot be ended by a signal.
+/// Every program runs as root, so with no policy it may signal any process, as
+/// root may on Linux. Under a policy only itself and its children: a confined
+/// program must not end the one that watches it. The first process cannot be
+/// ended by a signal.
 pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
     let me = current_pid();
     let index = pid.checked_sub(1).ok_or(SignalError::NoProcess)?;
@@ -525,8 +526,7 @@ pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
     if !is_first && slot.state.load(Ordering::Acquire) != RUNNING {
         return Err(SignalError::NoProcess);
     }
-    let parent = !super::policy::is_installed() && pid == current_ppid();
-    if pid != me && !parent && slot.parent.load(Ordering::Acquire) != me {
+    if super::policy::is_installed() && pid != me && slot.parent.load(Ordering::Acquire) != me {
         return Err(SignalError::NotAllowed);
     }
     if signal == 0 {
