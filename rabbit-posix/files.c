@@ -17,6 +17,7 @@
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1169,6 +1170,27 @@ static void hard_links(void)
 	unlink("/dev/shm/posix.shm");
 }
 
+// The flags of `fcntl` set the other way, as Python does for every socket.
+static void ioctl_flags(void)
+{
+	int ends[2], on = 1, off = 0;
+	char byte;
+	if (pipe(ends))
+		return;
+	say("files ioctl nonblock=%d flag=%d\n", failed(ioctl(ends[0], FIONBIO, &on)),
+	    !!(fcntl(ends[0], F_GETFL) & O_NONBLOCK));
+	say("files ioctl empty read=%d\n", failed(read(ends[0], &byte, 1)));
+	int cleared = failed(ioctl(ends[0], FIONBIO, &off));
+	say("files ioctl block=%d flag=%d\n", cleared,
+	    !!(fcntl(ends[0], F_GETFL) & O_NONBLOCK));
+	int set = failed(ioctl(ends[0], FIOCLEX));
+	say("files ioctl cloexec=%d flag=%d\n", set, fcntl(ends[0], F_GETFD));
+	int unset = failed(ioctl(ends[0], FIONCLEX));
+	say("files ioctl nocloexec=%d flag=%d\n", unset, fcntl(ends[0], F_GETFD));
+	close(ends[0]);
+	close(ends[1]);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1242,4 +1264,5 @@ void files(void)
 	shared_memory();
 	shared_file();
 	hard_links();
+	ioctl_flags();
 }
