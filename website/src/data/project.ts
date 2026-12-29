@@ -734,6 +734,8 @@ export const build = {
     { cmd: 'make run-uefi-user', what: 'Boot the user program through UEFI with an initramfs and a command line (needs OVMF).' },
     { cmd: 'make run-nvme', what: 'Boot with an NVMe disk and read a file of known hash from it.' },
     { cmd: 'make infer-disk', what: 'Run the inference runtime with its model on the NVMe disk.' },
+    { cmd: 'make shell', what: 'A shell in the guest, on the serial line (needs the musl tools of the POSIX suite).' },
+    { cmd: 'make usb', what: 'The image of a stick that boots into that shell by UEFI (needs mtools).' },
     { cmd: 'make print-kernel-path', what: 'Print the path of the built kernel.' },
   ],
   qemu: `qemu-system-x86_64 -M q35 -m 512M \\

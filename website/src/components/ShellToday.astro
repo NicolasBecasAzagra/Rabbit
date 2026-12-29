@@ -1,0 +1,74 @@
+---
+// The shell of the guest, as it looks: a capture of a boot in QEMU, and the two
+// commands that give it.
+import { url } from '../lib/paths';
+import TerminalBlock from './TerminalBlock.astro';
+---
+
+<section id="shell" class="band on-paper" aria-labelledby="shell-title">
+  <div class="wrapper">
+    <header class="shell-head">
+      <h2 id="shell-title" class="band-title">Type at it</h2>
+      <p class="band-lead">
+        It starts into a shell, on the screen or on the serial line, with a keyboard on PS/2 or USB,
+        job control, and the everyday commands. Tried in QEMU; it has not booted on a machine yet.
+      </p>
+    </header>
+
+    <figure class="shell-shot">
+      <img
+        src={url('/screens/shell-boot.png')}
+        width="1280"
+        height="540"
+        loading="lazy"
+        decoding="async"
+        alt="The first screen of Rabbit: the two ears of its logo in blue dots beside the system, the kernel 6.1.0-rabbit, 4 cores and 1022 MiB of memory, a strip of sixteen colours, and a prompt of two lines that reads root@rabbit."
+      />
+      <figcaption>A boot in QEMU through UEFI, typed at on its keyboard.</figcaption>
+    </figure>
+
+    <div class="shell-commands">
+      <TerminalBlock code="make shell" label="In QEMU, on your terminal" />
+      <TerminalBlock code="make usb" label="The image of a stick that boots it" />
+    </div>
+  </div>
+</section>
+
+<style>
+  .shell-head {
+    display: grid;
+    gap: var(--space-md);
+    max-width: 62ch;
+  }
+
+  .shell-shot {
+    margin: var(--space-xl) 0 0;
+  }
+
+  .shell-shot img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius);
+  }
+
+  .shell-shot figcaption {
+    margin-block-start: var(--space-sm);
+    font-size: var(--text-sm);
+    color: var(--ink-secondary);
+  }
+
+  .shell-commands {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-md);
+    margin-block-start: var(--space-lg);
+  }
+
+  @media (max-width: 720px) {
+    .shell-commands {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

@@ -212,6 +212,10 @@ them to their rules. It is a goal, not a result.
 
 ## Build and run
 
+![The first screen of Rabbit: the logo in dots beside what the machine says of itself, and a prompt](website/public/screens/shell-boot.png)
+
+*`make shell` in QEMU. It has not been booted on a machine yet.*
+
 Requirements:
 
 - Rust nightly (pinned in `rust-toolchain.toml`), with the `rust-src` and
