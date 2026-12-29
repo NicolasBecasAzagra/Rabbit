@@ -130,6 +130,17 @@ pub struct TextScreen {
     row: usize,
     /// The line has not been cleared since the cursor reached it.
     stale: bool,
+    escape: Escape,
+}
+
+/// Where in a control sequence the writer is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    No,
+    /// After `ESC`.
+    Started,
+    /// After `ESC [`, until the byte that ends it.
+    Sequence,
 }
 
 // SAFETY: the pointer is to video memory that only this value writes, and the
@@ -162,6 +173,7 @@ impl TextScreen {
             column: 0,
             row: 0,
             stale: false,
+            escape: Escape::No,
         };
         for row in 0..rows {
             screen.clear_line(row);
@@ -175,18 +187,54 @@ impl TextScreen {
     }
 
     /// Show `bytes`. A newline ends the line, a carriage return is ignored (the
-    /// serial console sends both), and a byte with no glyph shows as `?`.
+    /// serial console sends both), a backspace goes one cell back and a byte
+    /// with no glyph shows as `?`. Of the control sequences of a terminal only
+    /// `ESC [ J` and `ESC [ K`, which erase from the cursor to the end of the
+    /// line, do anything: the others are not shown.
     pub fn write(&mut self, bytes: &[u8]) {
         for &byte in bytes {
+            match self.escape {
+                Escape::Started => {
+                    self.escape = if byte == b'[' {
+                        Escape::Sequence
+                    } else {
+                        Escape::No
+                    };
+                    continue;
+                }
+                Escape::Sequence => {
+                    if (0x40..=0x7e).contains(&byte) {
+                        if byte == b'J' || byte == b'K' {
+                            self.erase_rest();
+                        }
+                        self.escape = Escape::No;
+                    }
+                    continue;
+                }
+                Escape::No => {}
+            }
             match byte {
                 b'\n' => self.next_line(),
                 b'\r' => {}
+                0x08 => self.column = self.column.saturating_sub(1),
+                0x07 => {}
+                0x1b => self.escape = Escape::Started,
                 b'\t' => {
                     for _ in 0..4 {
                         self.put(b' ');
                     }
                 }
                 _ => self.put(byte),
+            }
+        }
+    }
+
+    /// Blank the cells from the cursor to the end of its line.
+    fn erase_rest(&mut self) {
+        self.ensure_clear();
+        for y in self.row * CELL_HEIGHT..(self.row + 1) * CELL_HEIGHT {
+            for x in self.column * CELL_WIDTH..self.columns * CELL_WIDTH {
+                self.pixel(x, y, PAPER);
             }
         }
     }
@@ -319,7 +367,20 @@ mod tests {
         // SAFETY: four words, and the call refuses before writing.
         assert!(unsafe { TextScreen::new(small.as_mut_ptr(), 2, 2, 2) }.is_none());
         let (pixels, mut screen, stride) = screen(3, 2);
-        screen.write(&[0x80, b'a', 0x07]);
+        screen.write(&[0x80, b'a', 0x01]);
         assert_eq!(line(&pixels, stride, 3, 0), "?a?");
+    }
+
+    #[test]
+    fn takes_back_and_erases_and_hides_control_sequences() {
+        let (pixels, mut screen, stride) = screen(8, 2);
+        screen.write(b"sumz\x08 \x08med\x1b[6n");
+        assert_eq!(line(&pixels, stride, 8, 0), "summed  ");
+        screen.write(b"\x08\x08\x08\x1b[J");
+        assert_eq!(line(&pixels, stride, 8, 0), "sum     ");
+        // A sequence cut in two writes is still one.
+        screen.write(b"\x1b[1;");
+        screen.write(b"32mok");
+        assert_eq!(line(&pixels, stride, 8, 0), "sumok   ");
     }
 }

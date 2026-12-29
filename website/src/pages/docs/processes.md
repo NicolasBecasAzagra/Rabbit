@@ -329,7 +329,12 @@ the boot. `make run-shell`, which CI runs, types at it and checks what comes bac
 
 Without the word nothing changes: the standard input is empty, which is what the boots that
 run by themselves expect. There is no job control (nothing can stop a process), the window is
-taken to be 80 by 24, and only the serial line is read: a keyboard of a machine is not.
+taken to be 80 by 24.
+
+A keyboard behind an 8042 controller is read the same way, with the layout of a US keyboard,
+for the day the console is on a screen: many laptops emulate one. A keyboard on USB only is
+not read. The console of the screen takes a backspace and erases, and does not show the other
+control sequences. All of this was tried in QEMU, not on a machine.
 
 ## What this does not show
 

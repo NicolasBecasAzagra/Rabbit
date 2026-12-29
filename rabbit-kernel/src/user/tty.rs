@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Input from the serial line, with the part of a Linux terminal a shell needs.
+//! Input from the serial line and the keyboard, with the part of a Linux terminal a shell needs.
 //!
 //! It is there only when the command line asks for it with `rabbit.tty`: else
-//! the standard input is empty, as the boots that run by themselves expect. The
-//! line is read at each tick of the boot processor. In canonical mode a line can
+//! the standard input is empty, as the boots that run by themselves expect. Both
+//! are read at each tick of the boot processor. In canonical mode a line can
 //! be edited and is given out when it ends; `Ctrl+C` and `Ctrl+\` send their
 //! signal to the group in the foreground. Nothing stops a process, so there is no
 //! job control.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
+
+use rabbit_drivers::ps2::{self, Keyboard};
 
 use crate::sync::IrqSpinLock;
 
@@ -82,6 +84,7 @@ struct State {
     ends: usize,
     /// The process group in the foreground.
     foreground: usize,
+    keyboard: Keyboard,
 }
 
 impl State {
@@ -188,7 +191,11 @@ static STATE: Cell = Cell(UnsafeCell::new(State {
     count: 0,
     ends: 0,
     foreground: 1,
+    keyboard: Keyboard::new(),
 }));
+
+/// There is a controller of a keyboard to ask.
+static KEYBOARD: AtomicBool = AtomicBool::new(false);
 
 static LOCK: IrqSpinLock = IrqSpinLock::new("terminal");
 
@@ -203,6 +210,7 @@ fn with<R>(body: impl FnOnce(&mut State) -> R) -> R {
 /// Read the serial line from now on. The kernel then keeps its own notes about
 /// the program off the console, where they would be in the way.
 pub fn enable() {
+    KEYBOARD.store(ps2::init(), Ordering::Release);
     ENABLED.store(true, Ordering::Release);
 }
 
@@ -222,10 +230,26 @@ pub fn on_tick() {
         let Some(byte) = line.read_byte() else {
             break;
         };
-        let asked = with(|state| state.take(byte).map(|signal| (state.foreground, signal)));
-        if let Some((group, signal)) = asked {
-            process::raise_group(group, signal);
+        arrived(byte);
+    }
+    if !KEYBOARD.load(Ordering::Acquire) {
+        return;
+    }
+    for _ in 0..16 {
+        let Some(code) = ps2::scan_code() else {
+            break;
+        };
+        if let Some(typed) = with(|state| state.keyboard.take(code)) {
+            typed.bytes().iter().for_each(|&byte| arrived(byte));
         }
+    }
+}
+
+/// One byte of input, through the line discipline.
+fn arrived(byte: u8) {
+    let asked = with(|state| state.take(byte).map(|signal| (state.foreground, signal)));
+    if let Some((group, signal)) = asked {
+        process::raise_group(group, signal);
     }
 }
 
