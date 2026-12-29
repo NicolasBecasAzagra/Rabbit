@@ -162,6 +162,8 @@ const SYS_SENDTO: u64 = 44;
 const SYS_SENDFILE: u64 = 40;
 const SYS_SENDMSG: u64 = 46;
 const SYS_STATFS: u64 = 137;
+const SYS_GETPRIORITY: u64 = 140;
+const SYS_SETPRIORITY: u64 = 141;
 const SYS_FSTATFS: u64 = 138;
 const SYS_RECVMSG: u64 = 47;
 /// `recvfrom` system call number.
@@ -682,6 +684,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         // As for `ppoll`, the signal mask of the sixth argument is not applied.
         SYS_PSELECT6 => sys_select(argument1, [argument2, argument3, argument4], argument5, 1),
         // As `stat`, it says nothing of a path that is not there.
+        SYS_GETPRIORITY => sys_getpriority(argument1, argument2),
+        SYS_SETPRIORITY => sys_setpriority(argument1, argument2, argument3),
         SYS_STATFS => sys_statfs_path(argument1, argument2),
         SYS_FSTATFS if fd::is_open(argument1) => sys_statfs(argument2),
         SYS_FSTATFS => EBADF,
@@ -2048,6 +2052,53 @@ fn write_local_name(name: &fd::Name, address: u64, address_length: u64) -> i64 {
     {
         return EFAULT;
     }
+    0
+}
+
+/// `PRIO_PROCESS` and `PRIO_PGRP`. There is one user, so `PRIO_USER` with
+/// its number, root, is every process.
+const PRIO_PGRP: u64 = 1;
+const PRIO_USER: u64 = 2;
+
+/// `getpriority`: 20 less the `nice`, as the call of Linux answers so that no
+/// answer reads as an error.
+fn sys_getpriority(which: u64, who: u64) -> i64 {
+    if which > PRIO_USER {
+        return EINVAL;
+    }
+    let who = who as u32 as usize;
+    let found = if which == PRIO_USER {
+        (who == 0).then(|| super::process::nice_of(super::process::current_slot()))
+    } else {
+        super::process::lowest_nice(who, which == PRIO_PGRP)
+    };
+    found.map_or(ESRCH, |nice| 20 - nice as i64)
+}
+
+/// `setpriority`. Every program runs as root and may favour itself; under a
+/// policy it may only give way.
+fn sys_setpriority(which: u64, who: u64, nice: u64) -> i64 {
+    if which > PRIO_USER {
+        return EINVAL;
+    }
+    let who = who as u32 as usize;
+    let nice = (nice as u32 as i32).clamp(-20, 19) as isize;
+    let group = which == PRIO_PGRP;
+    let (who, group) = if which == PRIO_USER {
+        if who != 0 {
+            return ESRCH;
+        }
+        (0, false)
+    } else {
+        (who, group)
+    };
+    let Some(current) = super::process::lowest_nice(who, group) else {
+        return ESRCH;
+    };
+    if nice < current && policy::is_installed() {
+        return EACCES;
+    }
+    super::process::set_nice(who, group, nice);
     0
 }
 

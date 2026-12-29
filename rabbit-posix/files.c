@@ -19,6 +19,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/resource.h>
 #include <sys/statfs.h>
 #include <stddef.h>
 #include <poll.h>
@@ -1604,6 +1605,52 @@ static void job_control(void)
 	munmap((void *)turns, 4096);
 }
 
+// `nice` is kept, inherited and shown, and one who gives way gets no more of the
+// processor than one who does not.
+static void priorities(void)
+{
+	volatile long *turns = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (turns == MAP_FAILED)
+		return;
+	errno = 0;
+	int before = getpriority(PRIO_PROCESS, 0);
+	say("files nice before=%d errno=%d\n", before, errno);
+	fflush(stdout);
+	pid_t niced = fork();
+	if (niced == 0) {
+		int set = failed(setpriority(PRIO_PROCESS, 0, 25));
+		int now = getpriority(PRIO_PROCESS, 0);
+		pid_t child = fork();
+		if (child == 0)
+			_exit(getpriority(PRIO_PROCESS, 0));
+		int status = 0;
+		waitpid(child, &status, 0);
+		say("files nice set=%d now=%d inherited=%d\n", set, now,
+		    WEXITSTATUS(status));
+		fflush(stdout);
+		for (;;)
+			turns[0]++;
+	}
+	pid_t plain = fork();
+	if (plain == 0) {
+		for (;;)
+			turns[1]++;
+	}
+	usleep(500000);
+	long low = turns[0], high = turns[1];
+	int seen = getpriority(PRIO_PROCESS, niced);
+	kill(niced, SIGKILL);
+	kill(plain, SIGKILL);
+	waitpid(niced, NULL, 0);
+	waitpid(plain, NULL, 0);
+	errno = 0;
+	int gone = getpriority(PRIO_PROCESS, niced) == -1 ? errno : 0;
+	say("files nice seen=%d gives way=%d gone=%d\n", seen, high * 10 >= low * 7,
+	    gone);
+	munmap((void *)turns, 4096);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1686,5 +1733,6 @@ void files(void)
 	large_file();
 	times_of_processors();
 	job_control();
+	priorities();
 	works_while_others_wait();
 }

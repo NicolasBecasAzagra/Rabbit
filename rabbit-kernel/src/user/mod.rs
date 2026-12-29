@@ -247,6 +247,11 @@ pub(crate) fn stop_if_exiting() {
     syscall::stop_if_exiting();
 }
 
+/// The `nice` of the program in `slot`, for the scheduler.
+pub(crate) fn nice_of(slot: usize) -> isize {
+    process::nice_of(slot)
+}
+
 /// Enter ring 3 as the first action of a thread created by `clone`.
 ///
 /// Called from the scheduler trampoline with interrupts enabled. The kernel
