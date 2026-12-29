@@ -254,7 +254,8 @@ fn processors(mut each: impl FnMut(usize, [u64; 3])) -> (u64, [u64; 3]) {
             user / cputime::PER_HUNDREDTH,
             system / cputime::PER_HUNDREDTH,
         );
-        let times = [user, system, elapsed.saturating_sub(user + system)];
+        let remainder = elapsed.saturating_sub(user + system);
+        let times = [user, system, cputime::idle(index, remainder)];
         for (total, time) in sum.iter_mut().zip(times) {
             *total += time;
         }
