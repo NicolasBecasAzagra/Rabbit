@@ -48,8 +48,8 @@ use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
     EACCES, EADDRINUSE, EAGAIN, EBADF, ECONNREFUSED, EEXIST, EINTR, EINVAL, EIO, EISCONN, EISDIR,
-    ELOOP, EMFILE, ENAMETOOLONG, ENFILE, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN, ENOTDIR,
-    ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS, ESPIPE, EXDEV,
+    ELOOP, EMFILE, EMSGSIZE, ENAMETOOLONG, ENFILE, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN,
+    ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS, ESPIPE, EXDEV,
 };
 use super::process::MAX_PROCESSES;
 use super::procfs;
@@ -232,6 +232,8 @@ enum Kind {
     /// A local stream socket that is not connected: new, bound or listening.
     /// A connected one is a [`Kind::Pair`].
     Local(usize),
+    /// A local datagram socket, by its place in [`super::dgram`].
+    Datagram(usize),
     /// Write end of a pipe.
     PipeWrite(usize),
     /// One file of the initramfs archive.
@@ -476,6 +478,7 @@ impl Table {
                 self.close_side(reads, false);
                 self.close_side(writes, true);
             }
+            Kind::Datagram(socket) => super::dgram::destroy(socket),
             Kind::Local(local) => {
                 // Those who connected and were never accepted see the end.
                 if let Some(gone) = self.locals[local].take() {
@@ -816,6 +819,10 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
         let kind = file.kind;
         return match kind {
             Kind::Local(_) => ENOTCONN,
+            Kind::Datagram(socket) => {
+                drop(guard);
+                datagram_send(socket, None, bytes, file.nonblocking)
+            }
             Kind::Console(_) => {
                 // The serial line is slow and interrupts are off, so a shootdown
                 // is answered between the chunks.
@@ -941,6 +948,11 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
             }
             Kind::PipeWrite(_) => EBADF,
             Kind::Local(_) => ENOTCONN,
+            Kind::Datagram(socket) => {
+                drop(guard);
+                datagram_receive(socket, buffer, file.nonblocking, false)
+                    .map_or_else(|error| error, |(count, ..)| count as i64)
+            }
             Kind::Epoll(_) => EINVAL,
             Kind::Dir(_) => EISDIR,
             Kind::Ram(mut handle) => {
@@ -1317,6 +1329,94 @@ pub fn own_file(descriptor: u64) -> Option<(usize, bool)> {
         Some(Kind::Ram(handle)) if handle.read => Some((handle.slot, handle.write)),
         _ => None,
     }
+}
+
+/// Send on a datagram socket, waiting for room unless it does not block.
+pub fn datagram_send(socket: usize, to: Option<Name>, bytes: &[u8], nonblocking: bool) -> i64 {
+    if bytes.len() > super::dgram::MESSAGE {
+        return EMSGSIZE;
+    }
+    loop {
+        if let Some(sent) = super::dgram::send(socket, to, bytes) {
+            return sent;
+        }
+        if nonblocking {
+            return EAGAIN;
+        }
+        if super::syscall::interrupted() {
+            return EINTR;
+        }
+        super::syscall::sleep_nanoseconds(PIPE_WAIT_NS);
+    }
+}
+
+/// Receive from a datagram socket: what was copied, how long the message was and
+/// who sent it.
+pub fn datagram_receive(
+    socket: usize,
+    buffer: &mut [u8],
+    nonblocking: bool,
+    keep: bool,
+) -> Result<(usize, usize, Option<Name>), i64> {
+    loop {
+        if let Some(taken) = super::dgram::receive(socket, buffer, keep) {
+            return Ok(taken);
+        }
+        if nonblocking {
+            return Err(EAGAIN);
+        }
+        if super::syscall::interrupted() {
+            return Err(EINTR);
+        }
+        super::syscall::sleep_nanoseconds(PIPE_WAIT_NS);
+    }
+}
+
+/// The datagram socket behind `descriptor` and whether it does not block.
+pub fn datagram_of(descriptor: u64) -> Option<(usize, bool)> {
+    match lock().table.file(descriptor) {
+        Some(OpenFile {
+            kind: Kind::Datagram(socket),
+            nonblocking,
+            ..
+        }) => Some((socket, nonblocking)),
+        _ => None,
+    }
+}
+
+/// `socket` of the local family with datagrams.
+pub fn datagram_socket(flags: u64) -> i64 {
+    let socket = match super::dgram::create() {
+        Ok(socket) => socket,
+        Err(error) => return error,
+    };
+    let opened = lock().table.open(Kind::Datagram(socket), flags);
+    match opened {
+        Ok(descriptor) => descriptor as i64,
+        Err(error) => {
+            super::dgram::destroy(socket);
+            error
+        }
+    }
+}
+
+/// `socketpair` of datagrams.
+pub fn datagram_pair(flags: u64) -> Result<(u64, u64), i64> {
+    let one = datagram_socket(flags);
+    if one < 0 {
+        return Err(one);
+    }
+    let other = datagram_socket(flags);
+    if other < 0 {
+        close(one as u64);
+        return Err(other);
+    }
+    if let (Some((first, _)), Some((second, _))) =
+        (datagram_of(one as u64), datagram_of(other as u64))
+    {
+        super::dgram::join(first, second);
+    }
+    Ok((one as u64, other as u64))
 }
 
 /// `socket` of the local family.
@@ -1850,7 +1950,7 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
                             access | if handle.append { O_APPEND } else { 0 }
                         }
                         Kind::PipeWrite(_) => O_WRONLY,
-                        Kind::Pair(..) | Kind::Epoll(_) | Kind::Local(_) => 2,
+                        Kind::Pair(..) | Kind::Epoll(_) | Kind::Local(_) | Kind::Datagram(_) => 2,
                         Kind::Socket(_) => 2,
                         Kind::Console(_)
                         | Kind::Null
@@ -1885,6 +1985,7 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => (S_IFIFO | 0o600, 0, 2 + pipe as u64),
         Kind::Pair(reads, _) => (S_IFSOCK | 0o600, 0, 2 + reads as u64),
         Kind::Local(local) => (S_IFSOCK | 0o600, 0, 200 + local as u64),
+        Kind::Datagram(socket) => (S_IFSOCK | 0o600, 0, 300 + socket as u64),
         // No kind of file, as Linux says of one.
         Kind::Epoll(set) => (0o600, 0, 48 + set as u64),
         Kind::Proc(..) => (S_IFREG | 0o444, 0, PROC_INODE),
@@ -2322,6 +2423,7 @@ fn readable_kind(kind: Option<Kind>) -> bool {
             | Kind::Random
             | Kind::Dir(_),
         ) => true,
+        Some(Kind::Datagram(socket)) => super::dgram::readable(socket),
         Some(Kind::Local(local)) => {
             lock().table.locals[local].is_some_and(|local| local.queued != 0)
         }
@@ -2364,6 +2466,7 @@ fn writable_kind(kind: Option<Kind>) -> bool {
             | Kind::Epoll(_)
             | Kind::Local(_),
         ) => false,
+        Some(Kind::Datagram(_)) => true,
         Some(Kind::Socket(index)) => net::socket_writable(index),
         None => false,
     }
@@ -2435,6 +2538,7 @@ pub fn can_wait(descriptor: u64) -> Result<bool, i64> {
             | Kind::PipeWrite(_)
             | Kind::Pair(..)
             | Kind::Local(_)
+            | Kind::Datagram(_)
             | Kind::Socket(_)
             | Kind::Console(_),
         ) => Ok(true),
