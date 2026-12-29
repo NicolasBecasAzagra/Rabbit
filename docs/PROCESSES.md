@@ -336,7 +336,8 @@ control sequences.
 The console of the screen now has sixteen colours, a cursor, and scrolls a quarter of the
 screen at a time, since video memory is never read back; the letters that hang under a line
 do. It follows the sequences that move the cursor, erase and choose colours. The shell
-greets with the version, the processors and the memory, and `help` lists what there is. All
+opens with the logo of the project in braille beside what the machine says of itself, a prompt
+of two lines, and `help` lists what there is. All
 of this was tried in QEMU, not on a machine.
 
 ## Job control (2026-12-29)

@@ -17,6 +17,9 @@ import time
 
 DEADLINE = 120
 
+# What ends the prompt: the arrow of its second line.
+PROMPT = "\u27a4 ".encode()
+
 # What the monitor of QEMU calls the keys that are not a letter or a digit.
 KEY_NAMES = {
     " ": "spc",
@@ -77,25 +80,25 @@ def main() -> int:
 
     try:
         expect(b"R A B B I T")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"help\r")
         expect(b"Ctrl+Z suspends")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"echo answer $((6*7))\r")
         expect(b"answer 42")
-        expect(b"# ")
+        expect(PROMPT)
         # A wrong letter taken back before the line is sent.
         type_(b"echo sumz\x7fmed\r")
         expect(b"\nsummed")
-        expect(b"# ")
+        expect(PROMPT)
         # A program that would not end by itself.
         type_(b"sleep 100; echo not-$((1+1))-reached\r")
         time.sleep(1)
         type_(b"\x03")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"echo status $?\r")
         expect(b"status 130")
-        expect(b"# ")
+        expect(PROMPT)
         # `cat` reads lines until the end of file that is typed.
         type_(b"cat\r")
         time.sleep(1)
@@ -104,37 +107,37 @@ def main() -> int:
         expect(b"through cat\n")
         expect(b"through cat\n")
         type_(b"\x04")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"echo one two three | wc -w\r")
         expect(b"\n3")
-        expect(b"# ")
+        expect(PROMPT)
         # Commands by their names, and what they read of the kernel.
         type_(b"ps | grep -c sh\r")
         expect(b"\n")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"free | grep -c Mem && echo free-ran\r")
         expect(b"\nfree-ran")
-        expect(b"# ")
+        expect(PROMPT)
         # The same from the keyboard: shift, a key taken back and a pipe.
         press(monitor_path, "echo Key_q\b1! | tr K k\n")
         expect(b"\nkey_1!")
-        expect(b"# ")
+        expect(PROMPT)
         # A job suspended, sent on behind, listed, brought back and ended.
         type_(b"sleep 60\r")
         time.sleep(1)
         type_(b"\x1a")
         expect(b"Stopped")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"bg; jobs\r")
         expect(b"Running")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"fg\r")
         time.sleep(1)
         type_(b"\x03")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"jobs | wc -l; echo jobs-$((3+4))\r")
         expect(b"jobs-7")
-        expect(b"# ")
+        expect(PROMPT)
         type_(b"exit\r")
         expect(b"Rabbit: boot OK")
         status = guest.wait(timeout=30)
