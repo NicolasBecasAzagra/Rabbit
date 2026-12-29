@@ -30,10 +30,12 @@ struct Time {
 }
 
 impl Time {
-    const NONE: Self = Self {
-        user: AtomicU64::new(0),
-        system: AtomicU64::new(0),
-    };
+    const fn none() -> Self {
+        Self {
+            user: AtomicU64::new(0),
+            system: AtomicU64::new(0),
+        }
+    }
 
     fn add(&self, user: bool, nanoseconds: u64) {
         let counter = if user { &self.user } else { &self.system };
@@ -48,12 +50,12 @@ impl Time {
     }
 }
 
-static PROCESSORS: [Time; MAX_CPUS] = [const { Time::NONE }; MAX_CPUS];
+static PROCESSORS: [Time; MAX_CPUS] = [const { Time::none() }; MAX_CPUS];
 /// When each processor was last accounted for.
 static SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// The idle time last reported for each processor.
 static IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static PROCESSES: [Time; MAX_PROCESSES] = [const { Time::NONE }; MAX_PROCESSES];
+static PROCESSES: [Time; MAX_PROCESSES] = [const { Time::none() }; MAX_PROCESSES];
 
 /// The timer of this processor starts again after it was stopped: what passed
 /// meanwhile was idle.
