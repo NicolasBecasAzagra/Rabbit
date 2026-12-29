@@ -274,8 +274,8 @@ each thing that was added or fixed, with the same output on Linux.
 
 Added: `select`, `pselect6` and `epoll` (by level: `EPOLLET` is refused), `alarm` and the
 interval timer, `socketpair`, record locks of `fcntl`, `MAP_SHARED` of the files a program
-makes, `msync`, hard links, `/dev/shm`, `pwritev2`, the `ioctl` requests that set the flags
-of a descriptor, and process groups and sessions.
+makes, `msync`, hard links, `/dev/shm`, `pwritev2`, `sendfile`, the `ioctl` requests that
+set the flags of a descriptor, process groups and sessions, and local sockets.
 
 Four of the causes were not missing calls but wrong answers, with no error:
 
@@ -287,11 +287,17 @@ Four of the causes were not missing calls but wrong answers, with no error:
 
 What runs: `git init`, `add`, `commit`, `log`, `status` and `diff`; `sqlite3` with a rollback
 journal and in WAL mode; `python3` with threads, `subprocess`, `tempfile`, `sqlite3`, `mmap`,
-`select`, `epoll`, `alarm`, and `multiprocessing` started with `fork`.
+`select`, `epoll`, `alarm`, and `multiprocessing`.
 
-What does not: the default start method of `multiprocessing` in Python 3.14 (`forkserver`)
-needs `AF_UNIX` sockets with a name, which are not there; terminal job control and
-`/proc/stat` are missing, so no `top`; a shared mapping does not grow with `mremap`; and a
+The default start method of `multiprocessing` in Python 3.14 (`forkserver`) needed more:
+`AF_UNIX` stream sockets with a name, descriptors passed with `SCM_RIGHTS`, `statfs`, and a
+signal from a process to one that is not its child, which is now allowed when no policy is
+installed. With those, `Process`, `Queue`, `Pool` and `Value` work with `forkserver`,
+`spawn` and `fork`. Under a policy the local family stays unknown to `socket`, and a
+process signals only itself and its children.
+
+What does not: terminal job control and `/proc/stat` are missing, so no `top`; local
+datagram sockets are not there; a shared mapping does not grow with `mremap`; and a
 policy, which follows no link, keeps a distribution from loading the libraries it names
 through one.
 
