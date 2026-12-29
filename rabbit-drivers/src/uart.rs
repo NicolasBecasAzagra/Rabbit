@@ -77,9 +77,11 @@ impl Uart16550 {
         }
     }
 
-    /// The next byte that was received, if one waits.
+    /// The next byte that was received, if one waits. A machine with no port
+    /// there reads all ones, which would say for ever that one does.
     pub fn read_byte(&self) -> Option<u8> {
-        (port::inb(self.base + REG_LSR) & LSR_DR != 0).then(|| port::inb(self.base + REG_DATA))
+        let status = port::inb(self.base + REG_LSR);
+        (status != 0xff && status & LSR_DR != 0).then(|| port::inb(self.base + REG_DATA))
     }
 
     /// Send one byte, blocking while the FIFO is full.

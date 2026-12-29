@@ -235,6 +235,19 @@ line editing, `Ctrl+C` and `Ctrl+D`; `exit` ends it. It needs the `musl` tools o
 suite. A keyboard, PS/2 or on USB (US layout), is read too, for a machine that shows the console on its screen.
 `Ctrl+Z`, `fg`, `bg` and `jobs` work.
 
+To try it on a machine with UEFI, `make usb` builds the image of a stick that boots into
+that shell, and says where it is. Writing it destroys what the stick holds, so check the
+device twice:
+
+```sh
+make usb
+sudo dd if=<the image> of=/dev/<the stick> bs=4M
+```
+
+Secure Boot has to be off, since the loader is not signed. `exit` ends the shell and the
+machine stays on: switch it off with its button. `make run-usb`, which CI runs, boots that
+image in QEMU. It has not been booted on a machine.
+
 The boots that need more than the kernel (each one is a step of the CI):
 
 ```sh
