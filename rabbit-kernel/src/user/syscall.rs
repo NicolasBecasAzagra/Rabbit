@@ -137,6 +137,7 @@ const SYS_SCHED_YIELD: u64 = 24;
 const SYS_MREMAP: u64 = 25;
 /// `madvise` system call number.
 const SYS_MADVISE: u64 = 28;
+const SYS_MSYNC: u64 = 26;
 /// `dup` system call number.
 const SYS_DUP: u64 = 32;
 /// `dup2` system call number.
@@ -686,6 +687,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
         ),
         SYS_MUNMAP => result(vm::munmap(argument1, argument2)),
         SYS_MPROTECT => result(vm::mprotect(argument1, argument2, argument3)),
+        // A shared mapping of a file is the file: nothing waits to be written.
+        SYS_MSYNC if argument1 % 4096 != 0 => EINVAL,
+        SYS_MSYNC => 0,
         SYS_MADVISE => result(vm::madvise(argument1, argument2, argument3)),
         SYS_MLOCK => result(vm::mlock(argument1, argument2)),
         SYS_MUNLOCK => result(vm::munlock(argument1, argument2)),

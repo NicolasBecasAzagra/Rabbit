@@ -1222,6 +1222,14 @@ pub fn is_own_file(descriptor: u64) -> Result<bool, i64> {
     }
 }
 
+/// The slot of the store `descriptor` reads, and whether it may write to it.
+pub fn own_file(descriptor: u64) -> Option<(usize, bool)> {
+    match lock().table.kind(descriptor) {
+        Some(Kind::Ram(handle)) if handle.read => Some((handle.slot, handle.write)),
+        _ => None,
+    }
+}
+
 /// Whether `descriptor` is an end of a `socketpair`.
 pub fn is_pair(descriptor: u64) -> bool {
     matches!(lock().table.kind(descriptor), Some(Kind::Pair(..)))

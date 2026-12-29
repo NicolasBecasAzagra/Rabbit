@@ -69,6 +69,9 @@ pub struct Mapping {
     /// `true` for `MAP_SHARED` anonymous memory: a child made by `fork` sees
     /// the writes of its parent, and the other way round.
     pub shared: bool,
+    /// `true` when `mprotect` may not make it writable: a shared mapping of a
+    /// file that was not opened for writing.
+    pub sealed: bool,
 }
 
 impl Mapping {
@@ -83,6 +86,7 @@ impl Mapping {
             small: false,
             copied: false,
             shared: false,
+            sealed: false,
         }
     }
 
@@ -97,6 +101,7 @@ impl Mapping {
             small: false,
             copied: false,
             shared: false,
+            sealed: false,
         }
     }
 
@@ -410,6 +415,26 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
         Ok(())
     }
 
+    /// Keep the records of `[base, end)` from ever being made writable.
+    pub fn seal(&mut self, base: u64, end: u64) -> Result<(), MappingError> {
+        self.split_at(base)?;
+        self.split_at(end)?;
+        for mapping in self.slots.iter_mut().flatten() {
+            if mapping.base >= base && mapping.end() <= end {
+                mapping.sealed = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// `true` when part of `[base, end)` may not be made writable.
+    pub fn is_sealed(&self, base: u64, end: u64) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|mapping| mapping.sealed && mapping.base < end && base < mapping.end())
+    }
+
     /// The shared record with the lowest base at or above `from`.
     pub fn next_shared(&self, from: u64) -> Option<Mapping> {
         self.slots
@@ -483,6 +508,11 @@ mod tests {
         assert_eq!(table.next_shared(first.end()).unwrap().base, 0x20000);
         assert_eq!(table.next_shared(0x22000), None);
         assert!(!table.find(0x10000).unwrap().shared);
+
+        assert!(!table.is_sealed(0x20000, 0x22000));
+        table.seal(0x20000, 0x21000).unwrap();
+        assert!(table.is_sealed(0x1f000, 0x20001));
+        assert!(!table.is_sealed(0x21000, 0x22000));
     }
 
     #[test]

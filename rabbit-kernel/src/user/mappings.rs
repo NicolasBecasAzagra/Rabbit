@@ -126,6 +126,16 @@ pub fn mark_shared(base: u64, length: u64) -> Result<(), MappingError> {
     with(|table| table.mark_shared(base, base.saturating_add(length)))
 }
 
+/// Keep `[base, base + length)` from ever being made writable.
+pub fn seal(base: u64, length: u64) -> Result<(), MappingError> {
+    with(|table| table.seal(base, base.saturating_add(length)))
+}
+
+/// `true` when part of `[base, base + length)` may not be made writable.
+pub fn is_sealed(base: u64, length: u64) -> bool {
+    with(|table| table.is_sealed(base, base.saturating_add(length)))
+}
+
 /// The shared record with the lowest base at or above `from`.
 pub fn next_shared(from: u64) -> Option<Mapping> {
     with(|table| table.next_shared(from))
