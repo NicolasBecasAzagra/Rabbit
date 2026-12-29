@@ -51,6 +51,7 @@ mod syscall;
 pub(crate) mod vm;
 
 mod alarm;
+mod epoll;
 pub mod initramfs;
 mod locks;
 
