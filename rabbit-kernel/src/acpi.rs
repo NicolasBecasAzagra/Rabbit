@@ -305,6 +305,76 @@ pub fn iommu(rsdp_paddr: u64) -> Result<Option<IommuUnit>, Error> {
     Ok(None)
 }
 
+/// How to turn the machine off and start it again, as the FADT says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Power {
+    /// The control ports of the power management block, the second often absent.
+    pub control: [u16; 2],
+    /// What to write in the sleep type field of each for the state off.
+    pub off: [u16; 2],
+    /// The port and the byte that hand the power registers to the kernel.
+    pub enable: Option<(u16, u8)>,
+    /// The port and the byte that restart the machine.
+    pub reset: Option<(u16, u8)>,
+}
+
+/// The sleep types of `\_S5`, the state off, in the code of a definition block:
+/// the name, a package, its length, how many, then the numbers.
+fn sleep_types(aml: &[u8]) -> Option<[u16; 2]> {
+    let name = aml.windows(5).position(|bytes| bytes == b"_S5_\x12")?;
+    let length = *aml.get(name + 5)?;
+    let mut at = name + 6 + usize::from(length >> 6) + 1;
+    let mut number = || {
+        let (value, size) = match *aml.get(at)? {
+            0x0a => (*aml.get(at + 1)?, 2),
+            small @ 0..=1 => (small, 1),
+            _ => return None,
+        };
+        at += size;
+        Some(u16::from(value))
+    };
+    Some([number()?, number()?])
+}
+
+/// Read the FADT and the block it points to.
+pub fn power(rsdp_paddr: u64) -> Result<Option<Power>, Error> {
+    let root = rsdp_root(locate_rsdp(rsdp_paddr)?)?;
+    let Some(physical) = find_table(root, b"FACP")? else {
+        return Ok(None);
+    };
+    let length = table_length(physical, b"FACP")?;
+    let fadt = bytes(physical, length)?;
+    let port = |offset| {
+        u32_at(fadt, offset)
+            .and_then(|value| u16::try_from(value).ok())
+            .filter(|&value| value != 0)
+    };
+    let Some(first) = port(64) else {
+        return Ok(None);
+    };
+    let dsdt = u64_at(fadt, 140)
+        .filter(|&address| address != 0)
+        .or_else(|| u32_at(fadt, 40).map(u64::from))
+        .ok_or(Error::Truncated)?;
+    let definitions = table_length(dsdt, b"DSDT")?;
+    let Some(off) = sleep_types(bytes(dsdt, definitions)?) else {
+        return Ok(None);
+    };
+    // The reset register counts only when the flags say so and it is a port.
+    let reset = (u32_at(fadt, 112).unwrap_or(0) & (1 << 10) != 0 && fadt.get(116) == Some(&1))
+        .then(|| {
+            let port = u16::try_from(u64_at(fadt, 120)?).ok()?;
+            Some((port, *fadt.get(128)?))
+        })
+        .flatten();
+    Ok(Some(Power {
+        control: [first, port(68).unwrap_or(0)],
+        off,
+        enable: port(48).zip(fadt.get(52).copied().filter(|&value| value != 0)),
+        reset,
+    }))
+}
+
 /// Walk the RSDT or XSDT and parse its MADT.
 fn root_table(physical: u64) -> Result<Info, Error> {
     if physical == 0 {

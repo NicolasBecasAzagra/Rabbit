@@ -3,12 +3,13 @@
 //! keyboard would send, so that one decoder serves both.
 
 /// Modifier bits, the first byte of a report: control, shift, alt and the
-/// logo key, left then right. Only control and shift type anything.
-const MODIFIERS: [(u8, bool, u8); 4] = [
+/// logo key, left then right. Of those that change what is typed.
+const MODIFIERS: [(u8, bool, u8); 5] = [
     (1 << 0, false, 0x1d),
     (1 << 1, false, 0x2a),
     (1 << 4, true, 0x1d),
     (1 << 5, false, 0x36),
+    (1 << 6, true, 0x38),
 ];
 
 /// The scan code of a usage of the keyboard page, and whether it has the `0xE0`
@@ -24,7 +25,28 @@ pub fn scan_code(usage: u8) -> Option<(bool, u8)> {
     ];
     Some(match usage {
         0x04..=0x39 => (false, PLAIN[usize::from(usage - 4)]),
+        // The keypad: its signs and numbers.
+        0x55 => (false, 0x37),
+        0x56 => (false, 0x4a),
+        0x57 => (false, 0x4e),
+        0x59 => (false, 0x4f),
+        0x5a => (false, 0x50),
+        0x5b => (false, 0x51),
+        0x5c => (false, 0x4b),
+        0x5d => (false, 0x4c),
+        0x5e => (false, 0x4d),
+        0x5f => (false, 0x47),
+        0x60 => (false, 0x48),
+        0x61 => (false, 0x49),
+        0x62 => (false, 0x52),
+        0x63 => (false, 0x53),
+        // The one more key of a European keyboard, and of a Brazilian one.
+        0x64 => (false, 0x56),
+        0x87 => (false, 0x73),
+        0x49 => (true, 0x52),
         0x4a => (true, 0x47),
+        0x4b => (true, 0x49),
+        0x4e => (true, 0x51),
         0x4c => (true, 0x53),
         0x4d => (true, 0x4f),
         0x4f => (true, 0x4d),

@@ -34,16 +34,23 @@ KEY_NAMES = {
 
 
 def press(monitor_path: str, text: str) -> None:
-    """Press the keys that type `text` on the keyboard of the guest."""
+    """Press the keys that type `text` on a US keyboard of the guest."""
+    keys = []
+    for character in text:
+        if character in KEY_NAMES:
+            keys.append(KEY_NAMES[character])
+        elif character.isupper():
+            keys.append(f"shift-{character.lower()}")
+        else:
+            keys.append(character)
+    press_keys(monitor_path, keys)
+
+
+def press_keys(monitor_path: str, keys: list[str]) -> None:
+    """Press keys by the names the monitor of QEMU gives them."""
     with socket.socket(socket.AF_UNIX) as monitor:
         monitor.connect(monitor_path)
-        for character in text:
-            if character in KEY_NAMES:
-                key = KEY_NAMES[character]
-            elif character.isupper():
-                key = f"shift-{character.lower()}"
-            else:
-                key = character
+        for key in keys:
             monitor.sendall(f"sendkey {key} 20\n".encode())
             time.sleep(0.08)
 
@@ -55,6 +62,7 @@ def main() -> int:
     guest = subprocess.Popen(
         sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
+    turns_off = "usb-kbd" in sys.argv
     output = bytearray()
     seen = 0
     end = time.monotonic() + DEADLINE
@@ -148,8 +156,25 @@ def main() -> int:
             raise SystemExit("a sleeping program used the processor")
         type_(b"kill $!\r")
         expect(PROMPT)
-        type_(b"exit\r")
-        expect(b"Rabbit: boot OK")
+        # Another layout, typed on the keyboard: the n with tilde, AltGr and
+        # 2, and a dead accent before its letter.
+        type_(b"keymap es\r")
+        expect(PROMPT)
+        press(monitor_path, "echo ")
+        press_keys(monitor_path, ["semicolon", "alt_r-2", "apostrophe", "a", "ret"])
+        expect("\n\u00f1@\u00e1".encode())
+        expect(PROMPT)
+        type_(b"keymap zz; keymap | grep -c 'layout: es'\r")
+        expect(b'no layout "zz"')
+        expect(b"\n1")
+        expect(PROMPT)
+        # One run leaves the shell, the other turns the machine off.
+        if turns_off:
+            type_(b"poweroff\r")
+            expect(b"Rabbit: power off")
+        else:
+            type_(b"exit\r")
+            expect(b"Rabbit: boot OK")
         status = guest.wait(timeout=30)
     finally:
         if guest.poll() is None:
@@ -163,8 +188,9 @@ def main() -> int:
     if b"not-2-reached" in output:
         print("Ctrl+C did not stop the line")
         return 1
-    # What `isa-debug-exit` makes of a boot that went well.
-    if status != 33:
+    # What `isa-debug-exit` makes of a boot that went well, or what QEMU
+    # leaves with when the guest turns itself off.
+    if status != (0 if turns_off else 33):
         print(f"unexpected QEMU exit status {status}")
         return 1
     print("shell test OK")

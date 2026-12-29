@@ -331,12 +331,27 @@ Without the word nothing changes: the standard input is empty, which is what the
 run by themselves expect. Job control is there, and the window is taken to be 80 by 24 where
 there is no screen.
 
-A keyboard behind an 8042 controller is read the same way, with the layout of a US keyboard,
+A keyboard behind an 8042 controller is read the same way,
 for the day the console is on a screen: many laptops emulate one. A keyboard on USB is read
 through the first xHCI controller, when it uses the boot protocol and is plugged into a port
 of the controller itself: one behind a hub is not found, and neither is one plugged in after
 the boot. The console of the screen takes a backspace and erases, and does not show the other
 control sequences.
+
+Its layout is US unless the command line says `rabbit.kbd=es`, or another of `latam`, `uk`,
+`de`, `fr`, `it`, `pt`, `br`, `dvorak` and `colemak`; `keymap NAME` changes it in the shell,
+through two `ioctl` requests of Rabbit alone on the terminal (`0x5260`, `0x5261`), and a program
+under a policy is refused the change. The tables follow those of xkeyboard-config. AltGr and
+the dead accents work, characters are typed in UTF-8, the console has the letters they need,
+and a backspace in canonical mode takes a whole character. Not there: the function keys, Alt at
+the left, the lights of the keyboard, and writing systems other than Latin. Only the US and
+Spanish layouts have been typed in QEMU; the others are covered by host tests alone.
+
+With a terminal, `reboot(2)` with the numbers of Linux turns the machine off (the S5 state of
+ACPI) or restarts it (the reset register, else the keyboard controller); `poweroff` and
+`reboot` are the commands. A boot without a terminal refuses it as before, so that its status
+is the program's, and so does a program under a policy. Power off has been run in QEMU only,
+and it flushes nothing: a program must have synced what it wrote to a disk.
 
 The console of the screen now has sixteen colours, a cursor, and scrolls a quarter of the
 screen at a time, since video memory is never read back; the letters that hang under a line

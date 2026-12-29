@@ -769,8 +769,10 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_SYNC => 0,
         // Advice about reading a file: every file is in memory already.
         SYS_FADVISE64 => 0,
-        // The program cannot restart or power off the machine. It is refused
-        // and then exits, which is what keeps its status.
+        // With someone at the terminal the machine can be turned off. A boot
+        // that runs by itself is refused and the program then exits, which is
+        // what keeps its status.
+        SYS_REBOOT if super::tty::enabled() => sys_reboot(argument1, argument2, argument3),
         SYS_REBOOT => EPERM,
         SYS_GETCWD => sys_getcwd(argument1, argument2),
         SYS_PIPE => sys_pipe2(argument1, 0),
@@ -2776,6 +2778,9 @@ fn terminal_ioctl(request: u32, argument: u64) -> Option<i64> {
     const TCSETS2: u32 = 0x402c_542b;
     const TCSETSW2: u32 = 0x402c_542c;
     const TCSETSF2: u32 = 0x402c_542d;
+    // Of Rabbit alone: the layout of the keyboard, read and chosen.
+    const KEYMAP_GET: u32 = 0x5260;
+    const KEYMAP_SET: u32 = 0x5261;
     /// `B38400`, as the settings say.
     const SPEED: u32 = 38_400;
     let written = |bytes: &[u8]| {
@@ -2823,6 +2828,20 @@ fn terminal_ioctl(request: u32, argument: u64) -> Option<i64> {
             written(&size)
         }
         FIONREAD => written(&(super::tty::pending() as u32).to_le_bytes()),
+        KEYMAP_GET => written(&super::tty::layouts()),
+        // It is the machine's: a program under a policy does not choose it.
+        KEYMAP_SET if policy::is_installed() => EPERM,
+        KEYMAP_SET => match read_user::<[u8; 16]>(argument) {
+            Some(name) => {
+                let length = name.iter().position(|&byte| byte == 0).unwrap_or(16);
+                if super::tty::set_layout(&name[..length]) {
+                    0
+                } else {
+                    EINVAL
+                }
+            }
+            None => EFAULT,
+        },
         _ => return None,
     })
 }
@@ -2860,6 +2879,32 @@ fn sys_ioctl(descriptor: u64, request: u64, argument: u64) -> i64 {
             fd::fcntl(descriptor, F_SETFL, flags)
         }
         _ => fd::ioctl_error(),
+    }
+}
+
+/// `reboot`: turn the machine off or start it again, with the numbers Linux
+/// asks for so that it is not done by chance.
+fn sys_reboot(magic: u64, second: u64, command: u64) -> i64 {
+    const MAGIC: u32 = 0xfee1_dead;
+    const SECOND: [u32; 4] = [0x2812_1969, 0x0512_1996, 0x1604_1998, 0x2011_2000];
+    const RESTART: u32 = 0x0123_4567;
+    const HALT: u32 = 0xcdef_0123;
+    const POWER_OFF: u32 = 0x4321_fedc;
+    // Keeping or not the three keys that restart: there is no such thing here.
+    const CAD_ON: u32 = 0x89ab_cdef;
+    const CAD_OFF: u32 = 0;
+    // Not for a program the policy keeps in.
+    if policy::is_installed() {
+        return EPERM;
+    }
+    if magic as u32 != MAGIC || !SECOND.contains(&(second as u32)) {
+        return EINVAL;
+    }
+    match command as u32 {
+        POWER_OFF | HALT => crate::power::off(),
+        RESTART => crate::power::restart(),
+        CAD_ON | CAD_OFF => 0,
+        _ => EINVAL,
     }
 }
 
@@ -3356,7 +3401,14 @@ fn sys_chdir(path: u64) -> i64 {
 
 /// `uname`: fill the six fixed size fields with the kernel identity.
 fn sys_uname(address: u64) -> i64 {
-    let fields = ["Linux", "rabbit", "6.1.0-rabbit", "M4b", "x86_64", "(none)"];
+    let fields = [
+        "Linux",
+        "rabbit",
+        "6.1.0-rabbit",
+        "#1 SMP",
+        "x86_64",
+        "(none)",
+    ];
     let mut buffer = [0u8; 6 * UTS_FIELD];
     for (index, text) in fields.iter().enumerate() {
         let start = index * UTS_FIELD;
