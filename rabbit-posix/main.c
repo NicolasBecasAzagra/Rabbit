@@ -56,6 +56,8 @@ static void link_commands(void)
 	}
 	// This program under another name: it tells them apart by it.
 	(void)!symlink("../bench", "tools/keymap");
+	if (!access("ask", X_OK))
+		(void)!symlink("../ask", "tools/models");
 }
 
 // What someone at the shell sees first: the logo of the project, a rabbit, with
@@ -175,7 +177,7 @@ static void write_profile(void)
 		"  printf '\\033[1;37m  Keys\\033[0m       Ctrl+C stops   Ctrl+Z suspends (then fg or bg)\\n'\n"
 		"  printf '             Ctrl+D ends input        arrows recall\\n'\n"
 		"  printf '\\033[1;37m  Machine\\033[0m    keymap es (keymap lists)   poweroff   reboot\\n'\n"
-		"  [ -x /ask ] && printf '\\033[1;37m  Model\\033[0m      ask what is a kernel   (ask alone to chat)\\n'\n"
+		"  [ -x /ask ] && printf '\\033[1;37m  Model\\033[0m      ask what is a kernel   (ask alone to chat)   models\\n'\n"
 		"  echo\n"
 		"}\n"
 		"alias ll='ls -l'\n"
