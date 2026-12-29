@@ -19,6 +19,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
@@ -1206,6 +1207,36 @@ static void ioctl_flags(void)
 	close(ends[1]);
 }
 
+// A copy from a file to a file and to a pipe, without the bytes passing through.
+static void copied_by_the_kernel(void)
+{
+	char seen[16] = { 0 };
+	int ends[2];
+	off_t offset = 2;
+	int from = open("posix.from", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	int to = open("posix.to", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (from < 0 || to < 0 || pipe(ends) || write(from, "0123456789", 10) != 10)
+		return;
+	long sent = sendfile(to, from, &offset, 5);
+	say("files sendfile=%ld offset=%ld position=%ld\n", sent, (long)offset,
+	    (long)lseek(from, 0, SEEK_CUR));
+	lseek(from, 6, SEEK_SET);
+	sent = sendfile(ends[1], from, NULL, 100);
+	say("files sendfile to a pipe=%ld position=%ld\n", sent,
+	    (long)lseek(from, 0, SEEK_CUR));
+	(void)!read(ends[0], seen, 4);
+	(void)!pread(to, seen + 4, 5, 0);
+	say("files sendfile bytes=%s\n", seen);
+	say("files sendfile at the end=%ld from a pipe=%d\n",
+	    (long)sendfile(to, from, NULL, 4), failed(sendfile(to, ends[0], NULL, 1)));
+	close(ends[0]);
+	close(ends[1]);
+	close(from);
+	close(to);
+	unlink("posix.from");
+	unlink("posix.to");
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1280,4 +1311,5 @@ void files(void)
 	shared_file();
 	hard_links();
 	ioctl_flags();
+	copied_by_the_kernel();
 }

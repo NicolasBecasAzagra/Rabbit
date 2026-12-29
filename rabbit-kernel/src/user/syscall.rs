@@ -159,6 +159,7 @@ const SYS_ACCEPT: u64 = 43;
 const SYS_ACCEPT4: u64 = 288;
 /// `sendto` system call number.
 const SYS_SENDTO: u64 = 44;
+const SYS_SENDFILE: u64 = 40;
 /// `recvfrom` system call number.
 const SYS_RECVFROM: u64 = 45;
 /// `shutdown` system call number.
@@ -674,6 +675,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         ),
         // As for `ppoll`, the signal mask of the sixth argument is not applied.
         SYS_PSELECT6 => sys_select(argument1, [argument2, argument3, argument4], argument5, 1),
+        SYS_SENDFILE => sys_sendfile(argument1, argument2, argument3, argument4),
         SYS_IOCTL => sys_ioctl(argument1, argument2, argument3),
         SYS_FCNTL if matches!(argument2, F_GETLK | F_SETLK | F_SETLKW) => {
             sys_record_lock(argument1, argument2, argument3)
@@ -2154,6 +2156,73 @@ fn sys_fstat(descriptor: u64, address: u64) -> i64 {
         Err(error) => error,
     }
 }
+
+/// `sendfile`: copy from a file to another descriptor without going through the
+/// program. With an offset it reads from there and leaves the position of the
+/// file alone; without one it reads at the position and moves it.
+fn sys_sendfile(to: u64, from: u64, offset_address: u64, count: u64) -> i64 {
+    const SEEK_SET: u64 = 0;
+    const SEEK_CUR: u64 = 1;
+    let flags = fd::fcntl(to, F_GETFL, 0);
+    if flags < 0 {
+        return flags;
+    }
+    if flags as u64 & fd::O_APPEND != 0 {
+        return EINVAL;
+    }
+    let start = if offset_address == 0 {
+        fd::seek(from, 0, SEEK_CUR)
+    } else {
+        let Some(offset) = read_user::<i64>(offset_address) else {
+            return EFAULT;
+        };
+        if offset < 0 {
+            return EINVAL;
+        }
+        offset
+    };
+    // Only what can be read at an offset can be the source.
+    let start = match start {
+        ESPIPE => return EINVAL,
+        start if start < 0 => return start,
+        start => start as u64,
+    };
+    let mut bounce = [0u8; fd::PIPE_BUF];
+    let count = count.min(SENDFILE_MAX);
+    let mut moved = 0u64;
+    let mut failed = 0;
+    while moved < count {
+        let want = (count - moved).min(bounce.len() as u64) as usize;
+        let read = fd::read_at(from, &mut bounce[..want], start + moved);
+        if read <= 0 {
+            failed = if read == ESPIPE { EINVAL } else { read };
+            break;
+        }
+        let written = fd::write(to, &bounce[..read as usize]);
+        if written <= 0 {
+            failed = written;
+            break;
+        }
+        moved += written as u64;
+        if written < read || interrupted() {
+            break;
+        }
+    }
+    if moved == 0 && failed < 0 {
+        return failed;
+    }
+    let end = start + moved;
+    if offset_address == 0 {
+        fd::seek(from, end as i64, SEEK_SET);
+    } else if !write_user_bytes(offset_address, &end.to_le_bytes()) {
+        return EFAULT;
+    }
+    moved as i64
+}
+
+/// The most one `sendfile` moves. A program calls again for the rest, and gets
+/// to see its signals in between.
+const SENDFILE_MAX: u64 = 1 << 20;
 
 /// `ioctl`: the requests any descriptor takes, which set the flags `fcntl`
 /// sets. There is no terminal or device to answer the others.
