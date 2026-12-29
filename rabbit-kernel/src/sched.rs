@@ -385,10 +385,16 @@ pub fn wait_turn(still_waiting: impl FnOnce() -> bool) {
             // SAFETY: the guard owns the queue lock.
             unsafe { processor.queue_mut() }.any(|id| !WAITING[id].load(Ordering::Relaxed))
         };
-        if !others_work {
+        if others_work {
+            // No halt, but what is pending is still taken: a processor that
+            // only went round with interrupts masked would not answer a TLB
+            // shootdown.
+            cpu::enable_interrupts();
+            core::hint::spin_loop();
+        } else {
             cpu::enable_interrupts_and_hlt();
-            cpu::disable_interrupts();
         }
+        cpu::disable_interrupts();
     }
     WAITING[current].store(false, Ordering::Relaxed);
 }
