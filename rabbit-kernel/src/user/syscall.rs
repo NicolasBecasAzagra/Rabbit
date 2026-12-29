@@ -3517,6 +3517,10 @@ fn sys_sysinfo(address: u64) -> i64 {
     block[0..8].copy_from_slice(&seconds.to_le_bytes());
     block[32..40].copy_from_slice(&total.to_le_bytes());
     block[40..48].copy_from_slice(&free.to_le_bytes());
+    // The load averages, with sixteen bits of fraction.
+    for (field, load) in block[8..32].chunks_mut(8).zip(super::load::averages()) {
+        field.copy_from_slice(&(load * (65536 / super::load::ONE)).to_le_bytes());
+    }
     // One process, and the sizes above are in bytes.
     block[80..82].copy_from_slice(&1u16.to_le_bytes());
     block[104..108].copy_from_slice(&1u32.to_le_bytes());

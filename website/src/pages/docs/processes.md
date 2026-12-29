@@ -352,6 +352,12 @@ and a backspace in canonical mode takes a whole character. Not there: the functi
 the left, the lights of the keyboard, and writing systems other than Latin. `make run-shell` types in each layout, on the PS/2 and on the USB keyboard of QEMU, the keys
 they differ most on; AltGr and the dead accents are typed there in the Spanish one only.
 
+`/proc/loadavg` and `sysinfo` give the load averages over one, five and fifteen minutes, from
+a count every five seconds of the threads that run or wait for a processor, with the
+arithmetic of Linux. Waits for a disk are not counted apart, the total counted is that of
+processes rather than threads, and the last process identifier is the caller's. In QEMU with
+four processors, an idle shell read 0.03 and two loops after a minute 1.33 (one run).
+
 With a terminal, `reboot(2)` with the numbers of Linux turns the machine off (the S5 state of
 ACPI) or restarts it (the reset register, else the keyboard controller); `poweroff` and
 `reboot` are the commands. A boot without a terminal refuses it as before, so that its status

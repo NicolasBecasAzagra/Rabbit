@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The part of `/proc` a program can read: files whose bytes are made when they
-//! are read. `meminfo`, and `stat`, `cmdline` and `comm` of each process. It is
+//! are read. `meminfo`, `stat`, `uptime`, `loadavg`, and `stat`, `cmdline` and `comm` of each process. It is
 //! read only, and the policy sees its paths as it sees any other.
 
 use core::cell::UnsafeCell;
@@ -22,6 +22,7 @@ pub enum File {
     /// `/proc/stat`: the time of each processor.
     Processors,
     Uptime,
+    LoadAverage,
     /// Of the process in a slot.
     Stat(usize),
     Cmdline(usize),
@@ -94,7 +95,7 @@ pub fn inherit(parent: usize, child: usize) {
 pub fn entries(key: &[u8]) -> Vec<(Vec<u8>, bool)> {
     let mut found = Vec::new();
     if key == b"proc" {
-        for name in [&b"meminfo"[..], b"stat", b"uptime"] {
+        for name in [&b"loadavg"[..], b"meminfo", b"stat", b"uptime"] {
             found.push((name.to_vec(), false));
         }
         for slot in 0..MAX_PROCESSES {
@@ -142,6 +143,7 @@ pub fn lookup(key: &[u8]) -> Lookup {
         b"meminfo" => Some(File::Meminfo),
         b"stat" => Some(File::Processors),
         b"uptime" => Some(File::Uptime),
+        b"loadavg" => Some(File::LoadAverage),
         _ => None,
     };
     if let Some(file) = root {
@@ -294,6 +296,27 @@ pub fn read(file: File, offset: usize, out: &mut [u8]) -> usize {
     match file {
         File::Stat(slot) => stat(&mut text, slot),
         File::Processors => processor_stat(&mut text),
+        File::LoadAverage => {
+            for load in super::load::averages() {
+                let _ = write!(
+                    text,
+                    "{}.{:02} ",
+                    load / super::load::ONE,
+                    load % super::load::ONE * 100 / super::load::ONE
+                );
+            }
+            // How many run now of how many there are, and the last one made,
+            // for which the caller stands: they are not numbered in order.
+            let processes = (0..MAX_PROCESSES)
+                .filter(|&slot| process::summary(slot).is_some())
+                .count();
+            let _ = writeln!(
+                text,
+                "{}/{processes} {}",
+                crate::sched::busy_threads(),
+                process::current_pid()
+            );
+        }
         File::Uptime => {
             // Seconds, and the idle time of all the processors together.
             let (elapsed, [_, _, idle]) = processors(|_, _| {});
