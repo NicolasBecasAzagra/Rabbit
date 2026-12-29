@@ -1406,6 +1406,35 @@ static void passed_files(void)
 	close(ends[0]);
 }
 
+// A grandchild can be ended by who started its parent, as a pool of Python does
+// with the processes its fork server made for it.
+static void grandchild(void)
+{
+	int ends[2], status = 0;
+	pid_t inner = 0;
+	if (pipe(ends))
+		return;
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		pid_t made = fork();
+		if (made == 0) {
+			pause();
+			_exit(1);
+		}
+		(void)!write(ends[1], &made, sizeof made);
+		int how = 0;
+		waitpid(made, &how, 0);
+		_exit(WIFSIGNALED(how) ? WTERMSIG(how) : 0);
+	}
+	(void)!read(ends[0], &inner, sizeof inner);
+	int sent = failed(kill(inner, SIGTERM));
+	waitpid(child, &status, 0);
+	say("files grandchild kill=%d ended by=%d\n", sent, WEXITSTATUS(status));
+	close(ends[0]);
+	close(ends[1]);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1483,4 +1512,5 @@ void files(void)
 	copied_by_the_kernel();
 	local_sockets();
 	passed_files();
+	grandchild();
 }
