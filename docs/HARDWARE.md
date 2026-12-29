@@ -21,6 +21,39 @@ The commit of the first row is the one the kernel of that boot was built from. T
 dataset of the second row did not record the commit it ran, so its commit is the one that
 added the log to the repository, which is the nearest thing the history can say.
 
+## The first boot on a PC
+
+No physical machine has booted Rabbit yet. This is what to do with the first one.
+
+**What it needs.** An x86_64 processor, UEFI, 2 GB of memory or more (the image has been run
+in QEMU with 2 GB, the shell with a model with 1 GB), a screen and a keyboard. A processor
+with AVX2 (most since 2014) computes much faster. A USB stick of 1 GB or more.
+
+**Before.** Build the image and write it (this erases the stick, check the device twice):
+
+```sh
+make image KBD=es
+sudo dd if=<the image> of=/dev/<the stick> bs=4M
+```
+
+In the firmware of the PC turn Secure Boot off and choose the stick in the boot menu (often
+F12, F11, F9 or Esc at power on). Nothing is installed: Rabbit runs from memory.
+
+**Once it is up.**
+
+| Type | What it checks |
+|---|---|
+| `free`, `nproc` | the memory and processors it found |
+| the signs of your keyboard | the layout (`keymap` lists them) |
+| `top`, then `q` | the clock and the scheduler |
+| `ask What is the capital of France?` | the model |
+| `reboot`, then `poweroff` | ACPI |
+
+**If something fails**, photograph the screen: the last lines of the boot say how far it got.
+A black screen means the loader or the firmware picture; no keys means the keyboard is behind
+a USB hub or a controller Rabbit does not drive (try another port); a stop before the prompt
+is in the kernel. Note the make and model of the PC and its network card (issue 60).
+
 ## Rows still to come
 
 | What | Waits for |

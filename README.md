@@ -244,17 +244,22 @@ The keyboard starts with the US layout. `keymap es` changes it, `keymap` lists t
 `make shell KBD=es` or `make usb KBD=es` boots with one. `poweroff` turns the machine off
 and `reboot` starts it again.
 
-To try it on a machine with UEFI, `make usb` builds the image of a stick that boots into
-that shell, and says where it is. Writing it destroys what the stick holds, so check the
-device twice:
+The shell can ask a model. `make chat` fetches SmolLM2-135M-Instruct (270 MB, Apache 2.0) at a
+pinned revision, quantizes it to eight bits and starts the shell with it: `ask what is a kernel`
+answers one question, `ask` alone keeps a conversation. It is a very small model: it answers
+simple things in English and is often wrong.
+
+To try it on a machine with UEFI, `make image` builds the image of a stick that boots into
+that shell, with the model, and says where it is (`make usb` builds it without). Writing it
+destroys what the stick holds, so check the device twice:
 
 ```sh
-make usb
+make image KBD=es
 sudo dd if=<the image> of=/dev/<the stick> bs=4M
 ```
 
-Secure Boot has to be off, since the loader is not signed. `exit` ends the shell and the
-machine stays on: switch it off with its button. `make run-usb`, which CI runs, boots that
+Secure Boot has to be off, since the loader is not signed. `poweroff` turns the machine off.
+[The first boot on a PC](docs/HARDWARE.md#the-first-boot-on-a-pc) says what to check. `make run-usb`, which CI runs, boots that
 image in QEMU. It has not been booted on a machine.
 
 The boots that need more than the kernel (each one is a step of the CI):
