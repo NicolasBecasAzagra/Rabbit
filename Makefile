@@ -64,6 +64,25 @@ POSIX_DIR := $(TARGET_DIR)/posix
 posix:
 	sh rabbit-posix/build.sh $(POSIX_DIR)
 
+# A shell in the guest, typed at through the serial line. `exit` ends it. The
+# line is given `signal=off` so that Ctrl+C goes to the guest and not to QEMU.
+SHELL_COMMAND = $(QEMU) -M q35 -cpu Skylake-Client -m $(or $(QEMU_MEM),512M) \
+	-kernel $(KERNEL) -initrd $(POSIX_DIR)/initramfs.cpio \
+	-append "rabbit.tty -- shell" -display none -monitor none -no-reboot \
+	-chardev stdio,id=line,signal=off -serial chardev:line \
+	-device isa-debug-exit,iobase=0xf4,iosize=0x04
+
+shell-image: build posix
+	@mkdir -p $(POSIX_DIR)/tmp
+	@TMPDIR=$(POSIX_DIR)/tmp EXTRA_DIR=$(POSIX_DIR)/root \
+		sh bench/mkinitramfs.sh $(POSIX_DIR)/initramfs.cpio $(POSIX_DIR)/posix
+
+shell: shell-image
+	@$(SHELL_COMMAND); status=$$?; [ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }
+
+run-shell: shell-image
+	@python3 bench/shell-test.py $(SHELL_COMMAND)
+
 run-posix: build posix
 	@mkdir -p $(POSIX_DIR)/tmp
 	@TMPDIR=$(POSIX_DIR)/tmp EXTRA_DIR=$(POSIX_DIR)/root \
@@ -195,7 +214,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run posix run-posix run-hog run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
+.PHONY: all build uefi run posix run-posix run-hog shell shell-image run-shell run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:

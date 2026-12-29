@@ -230,6 +230,10 @@ make clippy         # the clippy of every crate, for its target
 make clippy-host    # the clippy of every crate, for the host
 ```
 
+To type at a program in the guest, `make shell` starts `busybox sh` on the serial line, with
+line editing, `Ctrl+C` and `Ctrl+D`; `exit` ends it. It needs the `musl` tools of the POSIX
+suite. There is no job control, and no keyboard other than the serial line.
+
 The boots that need more than the kernel (each one is a step of the CI):
 
 ```sh

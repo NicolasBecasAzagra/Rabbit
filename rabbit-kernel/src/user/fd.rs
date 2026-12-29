@@ -926,6 +926,10 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
         };
         let kind = file.kind;
         return match kind {
+            Kind::Console(_) if super::tty::enabled() => {
+                drop(guard);
+                super::tty::read(buffer, file.nonblocking)
+            }
             Kind::Console(_) | Kind::Null => 0,
             Kind::Zero => {
                 buffer.fill(0);
@@ -1626,6 +1630,11 @@ pub fn receive_files(
     }
 }
 
+/// Whether `descriptor` is the console and there is a terminal on it.
+pub fn is_terminal(descriptor: u64) -> bool {
+    super::tty::enabled() && matches!(lock().table.kind(descriptor), Some(Kind::Console(_)))
+}
+
 /// Whether `descriptor` is an end of a `socketpair`.
 pub fn is_pair(descriptor: u64) -> bool {
     matches!(lock().table.kind(descriptor), Some(Kind::Pair(..)))
@@ -2301,6 +2310,7 @@ pub fn readable(descriptor: u64) -> bool {
 
 fn readable_kind(kind: Option<Kind>) -> bool {
     match kind {
+        Some(Kind::Console(_)) if super::tty::enabled() => super::tty::readable(),
         Some(
             Kind::Console(_)
             | Kind::Null

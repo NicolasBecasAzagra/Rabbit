@@ -5,6 +5,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -27,6 +28,28 @@ void say(const char *format, ...)
 }
 
 // The shell suite, in a process of its own.
+// A name in `tools/` for each command someone is likely to type: the archive
+// only links the ones the suite runs.
+static void link_commands(void)
+{
+	static const char *const names[] = {
+		"awk",	 "cat",	  "chmod",  "clear", "cp",    "cut",   "date",
+		"dd",	 "df",	  "diff",   "du",    "echo",  "env",   "find",
+		"free",	 "grep",  "head",   "hexdump", "kill", "less", "ln",
+		"ls",	 "md5sum", "mkdir", "mv",    "nproc", "od",    "ps",
+		"pwd",	 "rm",	  "rmdir",  "sed",   "seq",   "sha256sum", "sleep",
+		"sort",	 "stat",  "tail",   "tee",   "top",   "touch", "tr",
+		"uname", "uniq",  "uptime", "vi",    "wc",    "xargs",
+	};
+	char path[64];
+
+	mkdir("tools", 0755);
+	for (unsigned at = 0; at < sizeof names / sizeof *names; at++) {
+		snprintf(path, sizeof path, "tools/%s", names[at]);
+		(void)!symlink("../busybox", path);
+	}
+}
+
 static void shell(void)
 {
 	char *arguments[] = { "sh", "suite.sh", 0 };
@@ -44,6 +67,15 @@ static void shell(void)
 
 int main(int argc, char **argv)
 {
+	// `shell`: a shell for whoever is at the serial line, with `rabbit.tty`.
+	if (argc == 2 && !strcmp(argv[1], "shell")) {
+		char *arguments[] = { "sh", "-i", 0 };
+		link_commands();
+		char *environment[] = { "PATH=/tools:/bin", "HOME=/", "PS1=rabbit:$PWD# ",
+					"TERM=vt100", 0 };
+		execve("busybox", arguments, environment);
+		return 127;
+	}
 	// `hog`: use up the memory, then make the kernel allocate. In Rabbit only.
 	if (argc == 2 && !strcmp(argv[1], "hog")) {
 		hog();
