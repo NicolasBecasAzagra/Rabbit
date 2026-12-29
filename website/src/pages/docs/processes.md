@@ -349,13 +349,13 @@ through two `ioctl` requests of Rabbit alone on the terminal (`0x5260`, `0x5261`
 under a policy is refused the change. The tables follow those of xkeyboard-config. AltGr and
 the dead accents work, characters are typed in UTF-8, the console has the letters they need,
 and a backspace in canonical mode takes a whole character. Not there: the function keys, Alt at
-the left, the lights of the keyboard, and writing systems other than Latin. Only the US and
-Spanish layouts have been typed in QEMU; the others are covered by host tests alone.
+the left, the lights of the keyboard, and writing systems other than Latin. `make run-shell` types in each layout, on the PS/2 and on the USB keyboard of QEMU, the keys
+they differ most on; AltGr and the dead accents are typed there in the Spanish one only.
 
 With a terminal, `reboot(2)` with the numbers of Linux turns the machine off (the S5 state of
 ACPI) or restarts it (the reset register, else the keyboard controller); `poweroff` and
 `reboot` are the commands. A boot without a terminal refuses it as before, so that its status
-is the program's, and so does a program under a policy. Power off has been run in QEMU only,
+is the program's, and so does a program under a policy. Both have been run in QEMU only (`make run-usb` restarts and boots the stick again),
 and it flushes nothing: a program must have synced what it wrote to a disk.
 
 The console of the screen now has sixteen colours, a cursor, and scrolls a quarter of the

@@ -110,7 +110,7 @@ run-usb: usb
 		-drive if=pflash,format=raw,file=$(USB_DIR)/vars.fd \
 		-device qemu-xhci -drive if=none,id=stick,format=raw,file=$(USB_IMAGE) \
 		-device usb-storage,drive=stick -device usb-kbd \
-		-display none -no-reboot -serial stdio \
+		-display none -serial stdio \
 		-monitor unix:$(USB_DIR)/monitor.sock,server=on,wait=off \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04
 

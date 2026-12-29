@@ -15,7 +15,23 @@ import subprocess
 import sys
 import time
 
-DEADLINE = 120
+DEADLINE = 240
+
+# What the six keys from `q` on and the one right of `l` type in each layout.
+ROW = ["q", "w", "e", "r", "t", "y", "semicolon", "ret"]
+LAYOUTS = {
+    "us": "qwerty;",
+    "es": "qwerty\u00f1",
+    "latam": "qwerty\u00f1",
+    "uk": "qwerty;",
+    "de": "qwertz\u00f6",
+    "fr": "azertym",
+    "it": "qwerty\u00f2",
+    "pt": "qwerty\u00e7",
+    "br": "qwerty\u00e7",
+    "dvorak": "',.pyfs",
+    "colemak": "qwfpgjo",
+}
 
 # What ends the prompt: the arrow of its second line.
 PROMPT = "\u27a4 ".encode()
@@ -168,7 +184,21 @@ def main() -> int:
         expect(b'no layout "zz"')
         expect(b"\n1")
         expect(PROMPT)
-        # One run leaves the shell, the other turns the machine off.
+        # Every layout there is, on the keys they do not all agree on. The
+        # shell is told on the serial line, whatever the layout.
+        for name, typed in LAYOUTS.items():
+            type_(f"keymap {name}; read x; echo \"got-$x-end\"\r".encode())
+            time.sleep(0.5)
+            press_keys(monitor_path, ROW)
+            expect(f"got-{typed}-end".encode())
+            expect(PROMPT)
+        # A machine that boots from its stick is restarted, and comes back.
+        if "usb-storage" in " ".join(sys.argv):
+            type_(b"reboot\r")
+            expect(b"Rabbit: restart")
+            expect(b"R A B B I T")
+            expect(PROMPT)
+        # One run leaves the shell, the others turn the machine off.
         if turns_off:
             type_(b"poweroff\r")
             expect(b"Rabbit: power off")
