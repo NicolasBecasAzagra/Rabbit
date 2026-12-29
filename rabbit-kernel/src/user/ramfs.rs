@@ -14,6 +14,12 @@
 //! module only keeps the bytes.
 
 use alloc::vec::Vec;
+
+use rabbit_mm::{phys_to_virt, FRAME_SIZE};
+
+use crate::memory;
+
+use super::share;
 use core::cell::UnsafeCell;
 
 use crate::sync::IrqSpinLock;
@@ -46,7 +52,7 @@ struct RamFile {
     /// Normalized path, without a leading slash.
     name: Vec<u8>,
     /// Contents.
-    data: Vec<u8>,
+    data: Content,
     /// A directory the program made, which holds nothing of its own.
     directory: bool,
     /// Open files that name it.
@@ -57,6 +63,130 @@ struct RamFile {
     link: bool,
     times: Times,
     owner: Owner,
+}
+
+const PAGE: usize = FRAME_SIZE;
+
+/// The bytes of a file, in frames of their own so that a `MAP_SHARED` mapping
+/// can show the same memory as `read` and `write`. A frame a program maps is
+/// counted in [`share`], and whoever lets go of it last gives it back.
+struct Content {
+    /// One for each page, in order. A mapping can ask for more than the length
+    /// needs. Every byte past the length is zero.
+    frames: Vec<u64>,
+    length: usize,
+}
+
+impl Content {
+    const fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            length: 0,
+        }
+    }
+
+    /// Have at least `count` frames, the new ones full of zeros.
+    fn reserve(&mut self, count: usize) -> Result<(), i64> {
+        let more = count.saturating_sub(self.frames.len());
+        self.frames.try_reserve(more).map_err(|_| ENOMEM)?;
+        while self.frames.len() < count {
+            let frame = memory::with(|manager| manager.alloc_user_zeroed_frame())
+                .flatten()
+                .ok_or(ENOMEM)?;
+            self.frames.push(frame);
+        }
+        Ok(())
+    }
+
+    /// Run `body` over the pieces of `[offset, offset + length)`, one for each
+    /// frame: where it is, how far into the range and how long. The caller has
+    /// the frames for all of it.
+    fn pieces(&self, offset: usize, length: usize, mut body: impl FnMut(*mut u8, usize, usize)) {
+        let mut done = 0;
+        while done < length {
+            let at = offset + done;
+            let count = (PAGE - at % PAGE).min(length - done);
+            let start = phys_to_virt(self.frames[at / PAGE]) as *mut u8;
+            // SAFETY: the offset stays inside the frame, which this file holds.
+            body(unsafe { start.add(at % PAGE) }, done, count);
+            done += count;
+        }
+    }
+
+    fn read(&self, offset: usize, out: &mut [u8]) -> usize {
+        let count = self.length.saturating_sub(offset).min(out.len());
+        self.pieces(offset, count, |from, done, length| {
+            // SAFETY: the piece is inside one frame and `out` has `count` bytes.
+            // A program that maps the frame may write while it is read, which
+            // changes what is copied and nothing else.
+            unsafe { core::ptr::copy(from, out[done..].as_mut_ptr(), length) }
+        });
+        count
+    }
+
+    fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), i64> {
+        let end = offset + bytes.len();
+        self.reserve(end.div_ceil(PAGE))?;
+        self.pieces(offset, bytes.len(), |to, done, length| {
+            // SAFETY: as in `read`, the other way round.
+            unsafe { core::ptr::copy(bytes[done..].as_ptr(), to, length) }
+        });
+        self.length = self.length.max(end);
+        Ok(())
+    }
+
+    /// Change the length. What is cut off is zeroed, and its frames go back
+    /// unless a program still maps them.
+    fn resize(&mut self, length: usize) -> Result<(), i64> {
+        if length >= self.length {
+            self.reserve(length.div_ceil(PAGE))?;
+        } else {
+            let held = self.frames.len() * PAGE;
+            // SAFETY: the bytes are zeroed through the frames this file holds.
+            self.pieces(length, held - length, |to, _, count| unsafe {
+                core::ptr::write_bytes(to, 0, count)
+            });
+            while self.frames.len() > length.div_ceil(PAGE) {
+                match self.frames.last() {
+                    Some(&frame) if !share::is_shared(frame) => {
+                        let _ = memory::with(|manager| manager.free_frame(frame));
+                        self.frames.pop();
+                    }
+                    _ => break,
+                }
+            }
+        }
+        self.length = length;
+        Ok(())
+    }
+
+    /// Whether a program has one of the frames mapped. The file then stays in
+    /// its slot after its name and descriptors are gone, so that its inode
+    /// number is not given to another: musl tells semaphores apart by it.
+    fn is_mapped(&self) -> bool {
+        self.frames.iter().any(|&frame| share::is_shared(frame))
+    }
+
+    /// Bytes of frames it would take to hold `end` bytes.
+    fn growth(&self, end: usize) -> usize {
+        end.div_ceil(PAGE).saturating_sub(self.frames.len()) * PAGE
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = alloc::vec![0; self.length];
+        self.read(0, &mut bytes);
+        bytes
+    }
+}
+
+impl Drop for Content {
+    fn drop(&mut self) {
+        for &frame in &self.frames {
+            if share::release(frame) {
+                let _ = memory::with(|manager| manager.free_frame(frame));
+            }
+        }
+    }
 }
 
 /// Who a file belongs to and what each may do with it. Every program runs as
@@ -81,6 +211,30 @@ impl RamFile {
 /// does not move.
 struct Store {
     files: Vec<Option<RamFile>>,
+}
+
+impl Store {
+    /// Drop the removed files that nothing maps any more. Called before a slot
+    /// or room for one is looked for.
+    fn sweep(&mut self) {
+        for entry in &mut self.files {
+            if entry
+                .as_ref()
+                .is_some_and(|file| file.removed && file.open == 0 && !file.data.is_mapped())
+            {
+                *entry = None;
+            }
+        }
+    }
+
+    /// Bytes of frames all the files hold.
+    fn held(&self) -> usize {
+        self.files
+            .iter()
+            .flatten()
+            .map(|file| file.data.frames.len() * PAGE)
+            .sum()
+    }
 }
 
 struct Storage(UnsafeCell<Store>);
@@ -162,7 +316,7 @@ fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
     with_store(|store| {
         let file = RamFile {
             name: key.to_vec(),
-            data: Vec::new(),
+            data: Content::new(),
             directory,
             open: 0,
             removed: false,
@@ -178,6 +332,7 @@ fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
                 changed: now,
             },
         };
+        store.sweep();
         if let Some(slot) = store.files.iter().position(Option::is_none) {
             store.files[slot] = Some(file);
             return Ok(slot);
@@ -190,11 +345,46 @@ fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
     })
 }
 
+/// The frames of `count` pages of the file in `slot` from page `first`, each
+/// counted once more for the mapping that is to show it. Pages past the end of
+/// the file are made, full of zeros.
+pub fn share_frames(slot: usize, first: usize, count: usize) -> Result<Vec<u64>, i64> {
+    with_store(|store| {
+        store.sweep();
+        let total = store.held();
+        let Some(Some(file)) = store.files.get_mut(slot) else {
+            return Err(EINVAL);
+        };
+        let end = first.checked_add(count).ok_or(EINVAL)?;
+        if end > MAX_FILE_BYTES / PAGE {
+            return Err(ENOMEM);
+        }
+        if total + file.data.growth(end * PAGE) > MAX_TOTAL_BYTES {
+            return Err(ENOMEM);
+        }
+        file.data.reserve(end)?;
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+        for &frame in &file.data.frames[first..end] {
+            if share::add(frame).is_none() {
+                for &counted in &frames {
+                    // Never the last: the file still holds it.
+                    let _ = share::release(counted);
+                }
+                return Err(ENOMEM);
+            }
+            frames.push(frame);
+        }
+        Ok(frames)
+    })
+}
+
 /// Empty the file in `slot`.
 pub fn truncate(slot: usize) {
     with_store(|store| {
         if let Some(Some(file)) = store.files.get_mut(slot) {
-            file.data = Vec::new();
+            // Cannot fail: nothing is asked for.
+            let _ = file.data.resize(0);
             file.wrote();
         }
     });
@@ -204,9 +394,8 @@ pub fn truncate(slot: usize) {
 /// is added reads as zeros.
 pub fn resize(slot: usize, length: usize) -> Result<(), i64> {
     let shorter = with_store(|store| match store.files.get_mut(slot) {
-        Some(Some(file)) if length <= file.data.len() => {
-            file.data.truncate(length);
-            file.data.shrink_to_fit();
+        Some(Some(file)) if length <= file.data.length => {
+            let _ = file.data.resize(length);
             file.wrote();
             true
         }
@@ -221,7 +410,7 @@ pub fn resize(slot: usize, length: usize) -> Result<(), i64> {
 /// The length of the file in `slot`.
 pub fn size(slot: usize) -> usize {
     with_store(|store| match store.files.get(slot) {
-        Some(Some(file)) => file.data.len(),
+        Some(Some(file)) => file.data.length,
         _ => 0,
     })
 }
@@ -301,10 +490,7 @@ pub fn read_at(slot: usize, offset: usize, out: &mut [u8]) -> usize {
         let Some(Some(file)) = store.files.get(slot) else {
             return 0;
         };
-        let rest = file.data.get(offset..).unwrap_or(&[]);
-        let count = rest.len().min(out.len());
-        out[..count].copy_from_slice(&rest[..count]);
-        count
+        file.data.read(offset, out)
     })
 }
 
@@ -313,12 +499,8 @@ pub fn read_at(slot: usize, offset: usize, out: &mut [u8]) -> usize {
 /// written, which is all of them or an error.
 pub fn write_at(slot: usize, offset: usize, bytes: &[u8]) -> Result<usize, i64> {
     with_store(|store| {
-        let total: usize = store
-            .files
-            .iter()
-            .flatten()
-            .map(|file| file.data.len())
-            .sum();
+        store.sweep();
+        let total = store.held();
         let Some(Some(file)) = store.files.get_mut(slot) else {
             return Err(EINVAL);
         };
@@ -326,15 +508,14 @@ pub fn write_at(slot: usize, offset: usize, bytes: &[u8]) -> Result<usize, i64> 
         if end > MAX_FILE_BYTES {
             return Err(EFBIG);
         }
-        let growth = end.saturating_sub(file.data.len());
-        if total + growth > MAX_TOTAL_BYTES {
+        if total + file.data.growth(end) > MAX_TOTAL_BYTES {
             return Err(ENOSPC);
         }
-        if end > file.data.len() {
-            file.data.try_reserve(growth).map_err(|_| ENOMEM)?;
-            file.data.resize(end, 0);
+        file.data.write(offset, bytes)?;
+        // An empty write past the end grows the file too.
+        if end > file.data.length {
+            file.data.resize(end)?;
         }
-        file.data[offset..end].copy_from_slice(bytes);
         file.wrote();
         Ok(bytes.len())
     })
@@ -355,7 +536,7 @@ pub fn closed(slot: usize) {
         if let Some(entry) = store.files.get_mut(slot) {
             let gone = entry.as_mut().is_some_and(|file| {
                 file.open = file.open.saturating_sub(1);
-                file.removed && file.open == 0
+                file.removed && file.open == 0 && !file.data.is_mapped()
             });
             if gone {
                 *entry = None;
@@ -372,9 +553,8 @@ pub fn make_directory(key: &[u8], mode: u32) -> Result<(), i64> {
 
 /// Make `key` a symbolic link to `target`. The caller checked the name.
 pub fn make_link(key: &[u8], target: &[u8]) -> Result<(), i64> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(target.len()).map_err(|_| ENOMEM)?;
-    data.extend_from_slice(target);
+    let mut data = Content::new();
+    data.write(0, target)?;
     let slot = add(key, false, 0o777)?;
     with_store(|store| {
         if let Some(Some(file)) = store.files.get_mut(slot) {
@@ -393,7 +573,7 @@ pub fn link_of(key: &[u8]) -> Option<Vec<u8>> {
             .iter()
             .flatten()
             .find(|file| !file.removed && file.link && file.name == key)
-            .map(|file| file.data.clone())
+            .map(|file| file.data.bytes())
     })
 }
 
@@ -473,7 +653,7 @@ pub fn remove(key: &[u8]) {
         for entry in &mut store.files {
             let Some(file) = entry else { continue };
             if !file.removed && file.name == key {
-                if file.open == 0 {
+                if file.open == 0 && !file.data.is_mapped() {
                     *entry = None;
                 } else {
                     file.removed = true;

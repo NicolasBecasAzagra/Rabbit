@@ -93,8 +93,8 @@ use rabbit_mm::paging::{LARGE_PAGE_SIZE, PAGE_SIZE};
 use rabbit_mm::pin::Pin;
 use rabbit_mm::{phys_to_virt, LARGE_PAGE_ORDER};
 
-use super::errno::{EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EROFS};
-use super::{fd, mappings, paging, pins, share, space};
+use super::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EROFS};
+use super::{fd, mappings, paging, pins, ramfs, share, space};
 use crate::memory;
 use crate::percpu;
 use crate::sync::IrqLockGuard;
@@ -434,6 +434,20 @@ pub fn mmap(
             }
         }
     }
+    // A shared mapping of a file the program made shows the frames of the file.
+    if !anonymous && flags & MAP_SHARED != 0 {
+        if let Ok(descriptor) = u64::try_from(descriptor) {
+            if let Some((slot, writable)) = fd::own_file(descriptor) {
+                if !offset.is_multiple_of(PAGE_SIZE) {
+                    return Err(EINVAL);
+                }
+                if protection & PROT_WRITE != 0 && !writable {
+                    return Err(EACCES);
+                }
+                return map_own_file(hint, length, protection, flags, slot, offset, writable);
+            }
+        }
+    }
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
 
     // Bytes of the file in its last page, when the mapping covers a page that
@@ -627,6 +641,65 @@ fn private_copy(
     Ok(base)
 }
 
+/// `MAP_SHARED` of the file in `slot` of the writable store. Every page is mapped
+/// now, over the frame the file keeps its bytes in.
+fn map_own_file(
+    hint: u64,
+    length: u64,
+    protection: u64,
+    flags: u64,
+    slot: usize,
+    offset: u64,
+    writable: bool,
+) -> Result<u64, i64> {
+    let first = usize::try_from(offset / PAGE_SIZE).map_err(|_| EINVAL)?;
+    let count = usize::try_from(page_up(length) / PAGE_SIZE).map_err(|_| ENOMEM)?;
+    let frames = ramfs::share_frames(slot, first, count)?;
+    let drop_from = |index: usize| {
+        for &frame in &frames[index..] {
+            if share::release(frame) {
+                let _ = memory::with(|manager| manager.free_frame(frame));
+            }
+        }
+    };
+    let private = (flags & !MAP_SHARED) | MAP_PRIVATE | MAP_ANONYMOUS;
+    let base = match mmap(hint, length, protection, private, -1, 0) {
+        Ok(base) => base,
+        Err(error) => {
+            drop_from(0);
+            return Err(error);
+        }
+    };
+    let failed = {
+        let _guard = lock();
+        let mut failed = mappings::mark_shared(base, page_up(length))
+            .and_then(|()| match writable {
+                true => Ok(()),
+                false => mappings::seal(base, page_up(length)),
+            })
+            .is_err()
+            .then_some(0);
+        if failed.is_none() {
+            for (index, &frame) in frames.iter().enumerate() {
+                let page = base + index as u64 * PAGE_SIZE;
+                if paging::map_page(page, frame, protection).is_none() {
+                    failed = Some(index);
+                    break;
+                }
+                paging::set_shared(page);
+            }
+        }
+        failed
+    };
+    if let Some(mapped) = failed {
+        // `munmap` gives back the ones that were mapped.
+        drop_from(mapped);
+        let _ = munmap(base, length);
+        return Err(ENOMEM);
+    }
+    Ok(base)
+}
+
 /// A private mapping of a file of the writable store: anonymous memory with the
 /// bytes of the file from `offset`, and zeros past its end.
 fn copy_of_own_file(
@@ -782,6 +855,9 @@ pub fn mprotect(address: u64, length: u64, protection: u64) -> Result<(), i64> {
     let _guard = lock();
     if !all_mapped(address, end) {
         return Err(ENOMEM);
+    }
+    if protection & PROT_WRITE != 0 && mappings::is_sealed(address, page_up(length)) {
+        return Err(EACCES);
     }
     split_partial_leaves(address, end)?;
 

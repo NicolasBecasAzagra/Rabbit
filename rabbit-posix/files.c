@@ -1085,6 +1085,70 @@ static void shared_memory(void)
 	munmap(own, 4096);
 }
 
+// A shared mapping of a file is the file: what one writes the other reads, and
+// a mapping of a file opened for reading is never made writable.
+static void shared_file(void)
+{
+	char seen[8] = { 0 };
+	int file = open("posix.map", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (file < 0 || ftruncate(file, 8192))
+		return;
+	char *map = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+	if (map == MAP_FAILED) {
+		say("files mapped file failed=%d\n", errno);
+		return;
+	}
+	strcpy(map + 4096, "through");
+	(void)!pread(file, seen, 7, 4096);
+	say("files mapped file read=%s\n", seen);
+	(void)!pwrite(file, "written", 7, 0);
+	say("files mapped file seen=%.7s msync=%d\n", map,
+	    failed(msync(map, 8192, MS_SYNC)));
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		strcpy(map, "child");
+		_exit(0);
+	}
+	waitpid(child, NULL, 0);
+	memset(seen, 0, sizeof seen);
+	(void)!pread(file, seen, 5, 0);
+	say("files mapped file child=%s parent=%.5s\n", seen, map);
+	int reading = open("posix.map", O_RDONLY);
+	char *writable = mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, reading, 0);
+	int refused = writable == MAP_FAILED ? errno : 0;
+	char *view = mmap(NULL, 4096, PROT_READ, MAP_SHARED, reading, 0);
+	int raised = view == MAP_FAILED ?
+			     -1 :
+			     failed(mprotect(view, 4096, PROT_READ | PROT_WRITE));
+	say("files mapped file read only map=%d raise=%d sees=%.5s\n", refused, raised,
+	    view == MAP_FAILED ? "" : view);
+	// The mapping outlives the descriptors and the name.
+	close(reading);
+	close(file);
+	unlink("posix.map");
+	strcpy(map, "after");
+	say("files mapped file after=%s\n", map);
+	// A file that is still mapped keeps its inode: the next one gets another.
+	struct stat gone, next;
+	int one = open("posix.ino", O_RDWR | O_CREAT | O_EXCL, 0600);
+	if (one >= 0 && !ftruncate(one, 4096) && !fstat(one, &gone)) {
+		char *held = mmap(NULL, 4096, PROT_READ, MAP_SHARED, one, 0);
+		close(one);
+		unlink("posix.ino");
+		int two = open("posix.ino", O_RDWR | O_CREAT | O_EXCL, 0600);
+		(void)!fstat(two, &next);
+		say("files mapped inode reused=%d\n", gone.st_ino == next.st_ino);
+		close(two);
+		unlink("posix.ino");
+		if (held != MAP_FAILED)
+			munmap(held, 4096);
+	}
+	munmap(map, 8192);
+	if (view != MAP_FAILED)
+		munmap(view, 4096);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1156,4 +1220,5 @@ void files(void)
 	waiting_on_many();
 	process_groups();
 	shared_memory();
+	shared_file();
 }
