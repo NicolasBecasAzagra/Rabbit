@@ -58,6 +58,9 @@ pub const DEVICE: u64 = 1 << 10;
 /// Entry flag, ignored by the CPU: the page is read only because another address
 /// space maps the same frame, and a write gives the writer a copy.
 pub const COPY_ON_WRITE: u64 = 1 << 11;
+/// Software bit of a leaf of shared memory: `fork` gives the child the same
+/// frame, writable in both. The processor ignores bits 52 to 58.
+pub const SHARED: u64 = 1 << 52;
 
 /// Entry flag: nothing is executed from the page. The processor honours it only
 /// with `EFER.NXE`; without it the bit is reserved and must stay clear.

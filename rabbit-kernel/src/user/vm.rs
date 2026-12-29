@@ -188,6 +188,7 @@ const BREAK_LIMIT: u64 = 0x0000_0000_1000_0000;
 pub(super) const MMAP_LIMIT: u64 = 0x0000_0040_0000_0000;
 
 /// `MAP_PRIVATE`: what is written stays in the process.
+const MAP_SHARED: u64 = 1 << 0;
 const MAP_PRIVATE: u64 = 1 << 1;
 
 /// `MAP_FIXED`: map exactly at the requested address, replacing what is there.
@@ -507,6 +508,10 @@ pub fn mmap(
     } else {
         mappings::record(mapping).map_err(|_| ENOMEM)?;
     }
+    // `MAP_SHARED_VALIDATE` has both bits and is shared too.
+    if anonymous && flags & MAP_SHARED != 0 {
+        mappings::mark_shared(base, length).map_err(|_| ENOMEM)?;
+    }
     if let Some((source, filled)) = tail {
         let page = base + length - PAGE_SIZE;
         if let Err(error) = map_file_tail(page, protection, source, filled) {
@@ -519,6 +524,44 @@ pub fn mmap(
         }
     }
     Ok(base)
+}
+
+/// Give every page of the shared memory of this program its frame, before
+/// `fork`: a page that either side touched only afterwards would be its own.
+/// The caller holds the user memory lock. `None` when memory runs out.
+pub(super) fn settle_shared() -> Option<()> {
+    let mut from = 0;
+    while let Some(mapping) = mappings::next_shared(from) {
+        let mut page = mapping.base;
+        while page < mapping.end() {
+            if let Some(block) = paging::large_page_at(page) {
+                let start = page & !(LARGE_PAGE_SIZE - 1);
+                paging::split_large_page(start)?;
+                pins::split_block(start, block);
+                tlb::shootdown(start, start + PAGE_SIZE);
+            }
+            if paging::frame_at(page).is_none() {
+                let frame = memory::with(|manager| manager.alloc_user_zeroed_frame()).flatten()?;
+                if paging::map_page(page, frame, mapping.protection).is_none() {
+                    let _ = memory::with(|manager| manager.free_frame(frame));
+                    return None;
+                }
+            }
+            paging::set_shared(page);
+            page += PAGE_SIZE;
+        }
+        from = mapping.end();
+    }
+    Some(())
+}
+
+/// The physical address of `address` when it is in shared memory, which is what
+/// tells a futex there from another one.
+pub(super) fn shared_physical(address: u64) -> Option<u64> {
+    let _guard = lock();
+    mappings::find(address).filter(|mapping| mapping.shared)?;
+    let frame = paging::frame_at(address & !(PAGE_SIZE - 1))?;
+    Some(frame + (address & (PAGE_SIZE - 1)))
 }
 
 /// Replace the page at `address` of a new file mapping with a copy of the
@@ -818,7 +861,8 @@ pub fn mremap(
     if flags & MREMAP_MAYMOVE == 0 {
         return Err(ENOMEM);
     }
-    if mapping.is_file() || pins::overlaps(address, old) {
+    // Shared memory does not grow: the pages a child has could not follow.
+    if mapping.is_file() || mapping.shared || pins::overlaps(address, old) {
         return Err(EINVAL);
     }
     // Pages are moved one by one, so the large ones are cut first.
@@ -935,7 +979,8 @@ fn discard(address: u64, end: u64) -> Result<(), i64> {
                 result = Err(EINVAL);
                 break;
             }
-            if !mapping.is_file() {
+            // Shared memory keeps what it holds, as on Linux.
+            if !mapping.is_file() && !mapping.shared {
                 unmap_region(page, stop - page, Backing::Anonymous, &mut gather);
             }
             page = stop;

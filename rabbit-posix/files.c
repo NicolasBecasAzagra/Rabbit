@@ -13,6 +13,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+// The musl sysroot has no kernel headers.
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
 #include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -1017,6 +1020,50 @@ static void waiting_on_many(void)
 	close(set);
 }
 
+// Memory mapped with MAP_SHARED is one memory for a parent and its child,
+// touched before the fork or not, and a futex in it wakes across the two.
+static void shared_memory(void)
+{
+	size_t size = 4 * 4096;
+	int *shared = mmap(NULL, size, PROT_READ | PROT_WRITE,
+			   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	int *own = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (shared == MAP_FAILED || own == MAP_FAILED)
+		return;
+	shared[0] = 1;
+	own[0] = 1;
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		int seen = shared[0];
+		shared[1024] = 2; // a page nobody touched before the fork
+		own[0] = 2;
+		mprotect(shared, size, PROT_READ);
+		mprotect(shared, size, PROT_READ | PROT_WRITE);
+		madvise(shared, size, MADV_DONTNEED);
+		shared[1] = seen + 2;
+		__atomic_store_n(&shared[2], 1, __ATOMIC_SEQ_CST);
+		syscall(SYS_futex, &shared[2], FUTEX_WAKE, 1, NULL, NULL, 0);
+		while (!__atomic_load_n(&shared[3], __ATOMIC_SEQ_CST))
+			syscall(SYS_futex, &shared[3], FUTEX_WAIT, 0, NULL, NULL, 0);
+		_exit(shared[2048]);
+	}
+	while (!__atomic_load_n(&shared[2], __ATOMIC_SEQ_CST))
+		syscall(SYS_futex, &shared[2], FUTEX_WAIT, 0, NULL, NULL, 0);
+	say("files shared child wrote=%d untouched=%d private=%d\n", shared[1],
+	    shared[1024], own[0]);
+	shared[2048] = 7;
+	__atomic_store_n(&shared[3], 1, __ATOMIC_SEQ_CST);
+	syscall(SYS_futex, &shared[3], FUTEX_WAKE, 1, NULL, NULL, 0);
+	int status = 0;
+	waitpid(child, &status, 0);
+	say("files shared parent wrote=%d kept after exit=%d\n",
+	    WEXITSTATUS(status), shared[1024]);
+	munmap(shared, size);
+	munmap(own, 4096);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1087,4 +1134,5 @@ void files(void)
 	socket_pairs();
 	waiting_on_many();
 	process_groups();
+	shared_memory();
 }
