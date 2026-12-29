@@ -3,6 +3,9 @@
 // Every line starts with "POSIX", so the output of a boot can be cut out of the
 // console and compared with the output of the same program on Linux.
 
+#include <sys/statfs.h>
+#include <sys/ioctl.h>
+#include <cpuid.h>
 #include <sys/utsname.h>
 #include <sys/sysinfo.h>
 #include <fcntl.h>
@@ -53,32 +56,113 @@ static void link_commands(void)
 	}
 }
 
-// What someone at the shell sees first, and the commands it adds. The console of
-// the screen has ASCII only.
-#define CYAN "\033[1;36m"
-#define GREY "\033[90m"
-#define WHITE "\033[1;37m"
+// What someone at the shell sees first: the logo of the project, two ears, with
+// what the machine says of itself beside it.
+#define BLUE "\033[34m"
+#define TITLE "\033[1;32m"
+#define KEY "\033[1;34m"
 #define OFF "\033[0m"
+
+static const char *const logo[] = {
+	" ⢀⣤⣶⣦⣄     ⣠⣴⣶⣤⡀ ",
+	" ⣾⣿⣿⣿⣿⡆   ⢰⣿⣿⣿⣿⣷ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
+	" ⢿⣿⣿⣿⣿⠇   ⠸⣿⣿⣿⣿⡿ ",
+	" ⠈⠛⠿⠟⠋     ⠙⠻⠿⠛⠁ ",
+};
+
+// The name of the processor, as it says it itself.
+static void processor_name(char *into)
+{
+	unsigned int *words = (unsigned int *)into;
+
+	memset(into, 0, 49);
+	if (__get_cpuid_max(0x80000000, 0) < 0x80000004) {
+		strcpy(into, "x86_64");
+		return;
+	}
+	for (unsigned int leaf = 0; leaf < 3; leaf++, words += 4)
+		__get_cpuid(0x80000002 + leaf, words, words + 1, words + 2, words + 3);
+}
+
+#define FACTS 11
+
+static void facts(char lines[FACTS][96])
+{
+	struct sysinfo memory = { 0 };
+	struct utsname name = { 0 };
+	struct winsize window = { 24, 80, 0, 0 };
+	struct statfs disk = { 0 };
+	char processor[49], *brand = processor;
+	double up = 0;
+
+	sysinfo(&memory);
+	uname(&name);
+	ioctl(1, TIOCGWINSZ, &window);
+	statfs("/", &disk);
+	processor_name(processor);
+	while (*brand == ' ')
+		brand++;
+	FILE *uptime = fopen("/proc/uptime", "r");
+	if (uptime) {
+		if (fscanf(uptime, "%lf", &up) != 1)
+			up = 0;
+		fclose(uptime);
+	}
+	unsigned long long unit = memory.mem_unit ? memory.mem_unit : 1;
+	unsigned long long total = (memory.totalram * unit) >> 20;
+	unsigned long long used = total - ((memory.freeram * unit) >> 20);
+	unsigned long long room = ((unsigned long long)disk.f_blocks * disk.f_bsize) >> 20;
+	unsigned long long left = ((unsigned long long)disk.f_bavail * disk.f_bsize) >> 20;
+
+	snprintf(lines[0], 96, TITLE "root" OFF "@" TITLE "rabbit" OFF);
+	snprintf(lines[1], 96, "-----------");
+	snprintf(lines[2], 96, KEY "OS" OFF ": Rabbit %s", name.machine);
+	snprintf(lines[3], 96, KEY "Kernel" OFF ": %s (Linux ABI)", name.release);
+	snprintf(lines[4], 96, KEY "Uptime" OFF ": %d min %d s", (int)up / 60, (int)up % 60);
+	snprintf(lines[5], 96, KEY "Shell" OFF ": busybox ash");
+	snprintf(lines[6], 96, KEY "Terminal" OFF ": %u x %u", window.ws_col, window.ws_row);
+	snprintf(lines[7], 96, KEY "CPU" OFF ": %.40s", brand);
+	snprintf(lines[8], 96, KEY "Cores" OFF ": %ld", sysconf(_SC_NPROCESSORS_ONLN));
+	snprintf(lines[9], 96, KEY "Memory" OFF ": %llu MiB / %llu MiB (%llu%%)", used,
+		 total, total ? used * 100 / total : 0);
+	snprintf(lines[10], 96, KEY "Files" OFF ": %llu MiB / %llu MiB, in memory",
+		 room - left, room);
+}
 
 static void welcome(void)
 {
-	struct sysinfo memory;
-	struct utsname name;
-	long processors = sysconf(_SC_NPROCESSORS_ONLN);
+	char lines[FACTS][96];
 
-	if (sysinfo(&memory) || uname(&name))
-		return;
-	unsigned long long unit = memory.mem_unit;
+	facts(lines);
 	// Clear the notes of the boot away; the serial line keeps them.
-	printf("\033[2J\033[H\n"
-	       CYAN "   (\\(\\     " WHITE "R A B B I T" OFF "\n"
-	       CYAN "   ( -.-)    " GREY "%s %s, %s" OFF "\n"
-	       CYAN "   o_(\")(\")  " GREY "%ld processor%s, %llu MiB free of %llu" OFF "\n\n"
-	       "   Type " CYAN "help" OFF " to see what there is, " CYAN "exit" OFF
-	       " to leave it.\n\n",
-	       name.sysname, name.release, name.machine, processors,
-	       processors == 1 ? "" : "s", (memory.freeram * unit) >> 20,
-	       (memory.totalram * unit) >> 20);
+	printf("\033[2J\033[H\n");
+	for (int row = 0; row < 17; row++) {
+		printf("  " BLUE "%s" OFF "   ", logo[row]);
+		if (row < FACTS) {
+			printf("%s", lines[row]);
+		} else if (row == FACTS + 1 || row == FACTS + 2) {
+			// The colours of the terminal, the plain ones and the bright.
+			for (int colour = 0; colour < 8; colour++)
+				printf("\033[%dm   ", (row == FACTS + 1 ? 40 : 100) + colour);
+			printf(OFF);
+		}
+		printf("\n");
+	}
+	printf("\n  " KEY "R A B B I T" OFF "    Type " KEY "help" OFF
+	       " to see what there is, " KEY "exit" OFF " to leave.\n\n");
 	fflush(stdout);
 }
 
@@ -127,7 +211,11 @@ int main(int argc, char **argv)
 		welcome();
 		char *environment[] = {
 			"PATH=/tools:/bin", "HOME=/", "ENV=/.rabbitrc", "TERM=vt100",
-			"PS1=" CYAN "rabbit" OFF " \033[1;34m$PWD" OFF "# ", 0
+			// Two lines: who and where, then the arrow one types after. The
+			// marks tell the shell what takes no room.
+			"PS1=\\[" BLUE "\\]\u250c\\[" TITLE "\\]root@rabbit \\[" KEY "\\]$PWD\\["
+			OFF "\\]\n\\[" BLUE "\\]\u2514\u27a4 \\[" OFF "\\]",
+			"LANG=C.UTF-8", "LC_ALL=C.UTF-8", 0
 		};
 		execve("busybox", arguments, environment);
 		return 127;

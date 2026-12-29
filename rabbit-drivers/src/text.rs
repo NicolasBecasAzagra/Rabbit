@@ -17,8 +17,8 @@ pub const CELL_HEIGHT: usize = 10 * SCALE;
 /// The sixteen colours, as red, green and blue: the eight of a terminal, then
 /// their bright ones. The first is the background.
 const PALETTE: [u32; 16] = [
-    0x0b0e14, 0xe06c75, 0x8fd694, 0xe5c07b, 0x61afef, 0xc678dd, 0x56d4dd, 0xd7dae0, 0x5c6370,
-    0xff7b85, 0xa9f0a9, 0xffd787, 0x82c4ff, 0xdf9bf0, 0x7ee8f0, 0xffffff,
+    0x0b0e14, 0xe06c75, 0x8fd694, 0xe5c07b, 0x4a63ff, 0xc678dd, 0x56d4dd, 0xd7dae0, 0x5c6370,
+    0xff7b85, 0xa9f0a9, 0xffd787, 0x8fa2ff, 0xdf9bf0, 0x7ee8f0, 0xffffff,
 ];
 /// The colour of text nothing chose one for, and of the cursor.
 const INK: u8 = 7;
@@ -28,17 +28,37 @@ const CURSOR: u8 = 14;
 /// Lines of pixels of a cell under its glyph where the cursor is drawn.
 const CURSOR_ROWS: core::ops::Range<usize> = 17..19;
 
+/// Glyphs from here are the 256 patterns of braille, drawn as dots.
+const BRAILLE: u16 = 0x100;
+/// Glyphs from here are drawn from [`SIGNS`].
+const SIGN: u16 = 0x200;
+
+/// The characters past ASCII a prompt and a picture use.
+const SIGNS: [char; 10] = [
+    '\u{2500}', // line across
+    '\u{2502}', // line down
+    '\u{250c}', // corner top left
+    '\u{2514}', // corner bottom left
+    '\u{279c}', // arrow
+    '\u{27a4}', // arrowhead
+    '\u{2588}', // full block
+    '\u{2580}', // upper half
+    '\u{2584}', // lower half
+    '\u{00b7}', // middle dot
+];
+
 /// What a cell shows: a byte, its colour in the low half of `colours` and the
 /// colour behind it in the high one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cell {
-    byte: u8,
+    /// A byte of ASCII, or [`BRAILLE`] plus its dots, or one of [`SIGNS`].
+    glyph: u16,
     colours: u8,
 }
 
 impl Cell {
     pub const BLANK: Self = Self {
-        byte: b' ',
+        glyph: b' ' as u16,
         colours: INK | PAPER << 4,
     };
 }
@@ -147,6 +167,62 @@ pub const FONT: [[u8; GLYPH_ROWS]; 95] = [
     [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00], // ~
 ];
 
+/// The glyph of a character, `?` for one there is none for.
+fn glyph_of(value: u32) -> u16 {
+    if let 0x2800..=0x28ff = value {
+        return BRAILLE + (value - 0x2800) as u16;
+    }
+    if let 0x20..=0x7e = value {
+        return value as u16;
+    }
+    SIGNS
+        .iter()
+        .position(|&sign| u32::from(sign) == value)
+        .map_or(u16::from(b'?'), |at| SIGN + at as u16)
+}
+
+/// Whether the pixel at `x`, `y` of the cell of `glyph` is ink.
+fn lit(glyph: u16, x: usize, y: usize) -> bool {
+    if glyph >= SIGN {
+        // The middle of the cell, where the lines of neighbours meet.
+        let (across, down) = ((5..7).contains(&x), (9..11).contains(&y));
+        return match usize::from(glyph - SIGN) {
+            0 => down,
+            1 => across,
+            2 => down && x >= 5 || across && y >= 9,
+            3 => down && x >= 5 || across && y < 11,
+            // A shaft and a head.
+            4 => down && x < 9 || x >= 5 && x + y.abs_diff(10) <= 11 && y.abs_diff(10) <= 5,
+            5 => x >= 1 && y.abs_diff(10) * 3 <= (11 - x) * 2,
+            6 => true,
+            7 => y < 10,
+            8 => y >= 10,
+            _ => across && down,
+        };
+    }
+    if glyph >= BRAILLE {
+        // Two dots across and four down, with a gap between them.
+        let (column, row) = (x / 6, y / 5);
+        if x % 6 >= 4 || y % 5 >= 4 {
+            return false;
+        }
+        // The bits of braille go down the first column, then the second, and the
+        // fourth row came later.
+        let bit = match (column, row) {
+            (_, 3) => 6 + column,
+            _ => column * 3 + row,
+        };
+        return (glyph - BRAILLE) >> bit & 1 != 0;
+    }
+    let rows = glyph
+        .checked_sub(u16::from(FIRST))
+        .and_then(|at| FONT.get(usize::from(at)))
+        .unwrap_or(&FONT[usize::from(b'?' - FIRST)]);
+    let dot = x / SCALE;
+    let bits = rows.get(y / SCALE).copied().unwrap_or(0);
+    dot < 5 && bits & (0x10 >> dot) != 0
+}
+
 /// A text console over a framebuffer of 32 bit pixels.
 pub struct TextScreen {
     pixels: *mut u32,
@@ -162,6 +238,8 @@ pub struct TextScreen {
     background: u8,
     bold: bool,
     escape: Escape,
+    /// The character being read from several bytes, and how many are to come.
+    pending: (u32, u8),
 }
 
 /// Where in a control sequence the writer is.
@@ -227,6 +305,7 @@ impl TextScreen {
             background: PAPER,
             bold: false,
             escape: Escape::No,
+            pending: (0, 0),
         };
         // The margins too, so that nothing of the firmware stays around.
         let paper = screen.pixel_of(PAPER);
@@ -298,14 +377,39 @@ impl TextScreen {
                     0x1b => self.escape = Escape::Started,
                     b'\t' => {
                         for _ in 0..8 - self.column % 8 {
-                            self.put(b' ');
+                            self.put(u16::from(b' '));
                         }
                     }
-                    _ => self.put(byte),
+                    0x20..=0x7e => self.put(u16::from(byte)),
+                    _ => self.decode(byte),
                 },
             }
         }
         self.cursor(true);
+    }
+
+    /// One byte of a character past ASCII, in UTF-8. A character with no glyph,
+    /// or bytes that are none, show as `?`.
+    fn decode(&mut self, byte: u8) {
+        let (value, left) = self.pending;
+        if byte & 0xc0 == 0x80 && left > 0 {
+            let value = value << 6 | u32::from(byte & 0x3f);
+            self.pending = (value, left - 1);
+            if left == 1 {
+                let glyph = glyph_of(value);
+                self.put(glyph);
+            }
+            return;
+        }
+        self.pending = match byte {
+            0xc2..=0xdf => (u32::from(byte & 0x1f), 1),
+            0xe0..=0xef => (u32::from(byte & 0x0f), 2),
+            0xf0..=0xf4 => (u32::from(byte & 0x07), 3),
+            _ => {
+                self.put(u16::from(b'?'));
+                (0, 0)
+            }
+        };
     }
 
     /// Carry out the sequence that ends with `last`.
@@ -369,17 +473,17 @@ impl TextScreen {
     }
 
     /// A cell of the colours chosen. Bold is the bright twin of a colour.
-    fn cell(&self, byte: u8) -> Cell {
+    fn cell(&self, glyph: u16) -> Cell {
         let bright = self.bold && self.foreground < 8;
         let foreground = self.foreground + if bright { 8 } else { 0 };
         Cell {
-            byte,
+            glyph,
             colours: foreground | self.background << 4,
         }
     }
 
     fn erase(&mut self, from: usize, to: usize) {
-        let blank = self.cell(b' ');
+        let blank = self.cell(u16::from(b' '));
         for index in from..to {
             self.set(index, blank);
         }
@@ -405,11 +509,11 @@ impl TextScreen {
         self.row = self.rows - lines;
     }
 
-    fn put(&mut self, byte: u8) {
+    fn put(&mut self, glyph: u16) {
         if self.column == self.columns {
             self.next_line();
         }
-        let cell = self.cell(byte);
+        let cell = self.cell(glyph);
         self.set(self.row * self.columns + self.column, cell);
         self.column += 1;
     }
@@ -426,18 +530,11 @@ impl TextScreen {
         let cell = self.cells[index];
         let ink = self.pixel_of(cell.colours & 0x0f);
         let paper = self.pixel_of(cell.colours >> 4);
-        let glyph = cell
-            .byte
-            .checked_sub(FIRST)
-            .and_then(|at| FONT.get(usize::from(at)))
-            .unwrap_or(&FONT[usize::from(b'?' - FIRST)]);
         let left = index % self.columns * CELL_WIDTH;
         let top = index / self.columns * CELL_HEIGHT;
         for y in 0..CELL_HEIGHT {
-            let bits = glyph.get(y / SCALE).copied().unwrap_or(0);
             for x in 0..CELL_WIDTH {
-                let dot = x / SCALE;
-                let lit = dot < 5 && bits & (0x10 >> dot) != 0;
+                let lit = lit(cell.glyph, x, y);
                 self.pixel(left + x, top + y, if lit { ink } else { paper });
             }
         }
@@ -586,5 +683,44 @@ mod tests {
         let (pixels, mut screen, stride) = screen(3, 2);
         screen.write(&[0x80, b'a', 0x01]);
         assert_eq!(line(&pixels, stride, 3, 0), "?a?");
+    }
+
+    #[test]
+    fn characters_past_ascii_come_in_utf8() {
+        let (pixels, mut screen, stride) = screen(6, 2);
+        // All eight dots, a full block, one with no glyph and a stray byte.
+        screen.write("\u{28ff}\u{2588}\u{e9}".as_bytes());
+        screen.write(&[0xa0]);
+        let lit_at = |x: usize, y: usize| pixels[y * stride + x] == PALETTE[7];
+        assert!(lit_at(0, 0) && lit_at(6, 15) && !lit_at(4, 0) && !lit_at(0, 4));
+        assert!(lit_at(CELL_WIDTH, 0) && lit_at(2 * CELL_WIDTH - 1, CELL_HEIGHT - 1));
+        assert_eq!(&line(&pixels, stride, 6, 0)[2..4], "??");
+        // A character cut between two writes is still one.
+        screen.write(&[0x0a, 0xe2, 0x94]);
+        screen.write(&[0x80]);
+        assert!(pixels[(CELL_HEIGHT + 9) * stride] == PALETTE[7]);
+    }
+
+    #[test]
+    fn each_dot_of_braille_is_where_it_belongs() {
+        let dots = [
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (0, 3),
+            (1, 3),
+        ];
+        for (bit, (column, row)) in dots.into_iter().enumerate() {
+            let glyph = BRAILLE + (1 << bit);
+            assert!(lit(glyph, column * 6, row * 5), "dot {bit}");
+            let ink = (0..CELL_HEIGHT)
+                .flat_map(|y| (0..CELL_WIDTH).map(move |x| (x, y)))
+                .filter(|&(x, y)| lit(glyph, x, y))
+                .count();
+            assert_eq!(ink, 16, "dot {bit}");
+        }
     }
 }
