@@ -1428,11 +1428,28 @@ static void grandchild(void)
 		_exit(WIFSIGNALED(how) ? WTERMSIG(how) : 0);
 	}
 	(void)!read(ends[0], &inner, sizeof inner);
+	// Time for it to be inside `pause`, which is what the signal ends.
+	usleep(100000);
 	int sent = failed(kill(inner, SIGTERM));
 	waitpid(child, &status, 0);
 	say("files grandchild kill=%d ended by=%d\n", sent, WEXITSTATUS(status));
 	close(ends[0]);
 	close(ends[1]);
+}
+
+static void woken(int signal)
+{
+	(void)signal;
+}
+
+// `pause` returns once a handler has run.
+static void paused(void)
+{
+	struct sigaction action = { .sa_handler = woken }, before;
+	sigaction(SIGALRM, &action, &before);
+	ualarm(100000, 0);
+	say("files pause interrupted=%d\n", failed(pause()));
+	sigaction(SIGALRM, &before, NULL);
 }
 
 // Nothing printed holds a pid: they differ between the two systems.
@@ -1513,4 +1530,5 @@ void files(void)
 	local_sockets();
 	passed_files();
 	grandchild();
+	paused();
 }
