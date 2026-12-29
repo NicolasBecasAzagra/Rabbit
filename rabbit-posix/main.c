@@ -75,7 +75,7 @@ static void welcome(void)
 	       CYAN "   ( -.-)    " GREY "%s %s, %s" OFF "\n"
 	       CYAN "   o_(\")(\")  " GREY "%ld processor%s, %llu MiB free of %llu" OFF "\n\n"
 	       "   Type " CYAN "help" OFF " to see what there is, " CYAN "exit" OFF
-	       " to switch off.\n\n",
+	       " to leave it.\n\n",
 	       name.sysname, name.release, name.machine, processors,
 	       processors == 1 ? "" : "s", (memory.freeram * unit) >> 20,
 	       (memory.totalram * unit) >> 20);

@@ -89,6 +89,31 @@ run-shell: shell-image
 		$(SHELL_COMMAND) -device qemu-xhci -device usb-kbd \
 		-monitor unix:$(POSIX_DIR)/monitor.sock,server=on,wait=off
 
+# The image of a stick that boots into the shell, for a machine with UEFI. Write
+# it to a stick with `dd`: it destroys what the stick holds.
+USB_DIR := $(TARGET_DIR)/usb
+USB_IMAGE := $(USB_DIR)/rabbit.img
+
+usb: uefi shell-image
+	@mkdir -p $(USB_DIR)
+	@python3 bench/mkimage.py $(USB_IMAGE) --efi $(UEFI_EFI) \
+		--initramfs $(POSIX_DIR)/initramfs.cpio --cmdline "rabbit.tty -- shell"
+	@echo "image: $(USB_IMAGE)"
+
+# The same image booted as a machine would: by UEFI, from a stick on USB, typed
+# at on a keyboard on USB.
+run-usb: usb
+	@test -n "$(OVMF_CODE)" -a -n "$(OVMF_VARS)" || { echo "no OVMF firmware found"; exit 1; }
+	@cp $(OVMF_VARS) $(USB_DIR)/vars.fd
+	@python3 bench/shell-test.py $(USB_DIR)/monitor.sock $(QEMU) -M q35 -m 1G \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(USB_DIR)/vars.fd \
+		-device qemu-xhci -drive if=none,id=stick,format=raw,file=$(USB_IMAGE) \
+		-device usb-storage,drive=stick -device usb-kbd \
+		-display none -no-reboot -serial stdio \
+		-monitor unix:$(USB_DIR)/monitor.sock,server=on,wait=off \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+
 run-posix: build posix
 	@mkdir -p $(POSIX_DIR)/tmp
 	@TMPDIR=$(POSIX_DIR)/tmp EXTRA_DIR=$(POSIX_DIR)/root \
@@ -220,7 +245,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run posix run-posix run-hog shell shell-image run-shell run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
+.PHONY: all build uefi run posix run-posix run-hog shell shell-image run-shell usb run-usb run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:

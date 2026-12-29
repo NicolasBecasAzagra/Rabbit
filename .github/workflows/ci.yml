@@ -835,6 +835,11 @@ jobs:
           # busybox, line editing, Ctrl+C on a program and an end of file.
           timeout 600 make run-shell
 
+      - name: The image of a stick boots into the shell
+        run: |
+          # UEFI, from a stick on USB, typed at on a keyboard on USB.
+          timeout 900 make run-usb
+
       - name: The hardware matrix has a log for every row
         run: |
           # Issue 38: a machine is listed only with the log of its boot.
