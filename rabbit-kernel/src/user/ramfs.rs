@@ -160,6 +160,13 @@ impl Content {
         Ok(())
     }
 
+    /// Whether a program has one of the frames mapped. The file then stays in
+    /// its slot after its name and descriptors are gone, so that its inode
+    /// number is not given to another: musl tells semaphores apart by it.
+    fn is_mapped(&self) -> bool {
+        self.frames.iter().any(|&frame| share::is_shared(frame))
+    }
+
     /// Bytes of frames it would take to hold `end` bytes.
     fn growth(&self, end: usize) -> usize {
         end.div_ceil(PAGE).saturating_sub(self.frames.len()) * PAGE
@@ -207,6 +214,19 @@ struct Store {
 }
 
 impl Store {
+    /// Drop the removed files that nothing maps any more. Called before a slot
+    /// or room for one is looked for.
+    fn sweep(&mut self) {
+        for entry in &mut self.files {
+            if entry
+                .as_ref()
+                .is_some_and(|file| file.removed && file.open == 0 && !file.data.is_mapped())
+            {
+                *entry = None;
+            }
+        }
+    }
+
     /// Bytes of frames all the files hold.
     fn held(&self) -> usize {
         self.files
@@ -312,6 +332,7 @@ fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
                 changed: now,
             },
         };
+        store.sweep();
         if let Some(slot) = store.files.iter().position(Option::is_none) {
             store.files[slot] = Some(file);
             return Ok(slot);
@@ -329,6 +350,7 @@ fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
 /// the file are made, full of zeros.
 pub fn share_frames(slot: usize, first: usize, count: usize) -> Result<Vec<u64>, i64> {
     with_store(|store| {
+        store.sweep();
         let total = store.held();
         let Some(Some(file)) = store.files.get_mut(slot) else {
             return Err(EINVAL);
@@ -477,6 +499,7 @@ pub fn read_at(slot: usize, offset: usize, out: &mut [u8]) -> usize {
 /// written, which is all of them or an error.
 pub fn write_at(slot: usize, offset: usize, bytes: &[u8]) -> Result<usize, i64> {
     with_store(|store| {
+        store.sweep();
         let total = store.held();
         let Some(Some(file)) = store.files.get_mut(slot) else {
             return Err(EINVAL);
@@ -513,7 +536,7 @@ pub fn closed(slot: usize) {
         if let Some(entry) = store.files.get_mut(slot) {
             let gone = entry.as_mut().is_some_and(|file| {
                 file.open = file.open.saturating_sub(1);
-                file.removed && file.open == 0
+                file.removed && file.open == 0 && !file.data.is_mapped()
             });
             if gone {
                 *entry = None;
@@ -630,7 +653,7 @@ pub fn remove(key: &[u8]) {
         for entry in &mut store.files {
             let Some(file) = entry else { continue };
             if !file.removed && file.name == key {
-                if file.open == 0 {
+                if file.open == 0 && !file.data.is_mapped() {
                     *entry = None;
                 } else {
                     file.removed = true;

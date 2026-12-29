@@ -1129,6 +1129,21 @@ static void shared_file(void)
 	unlink("posix.map");
 	strcpy(map, "after");
 	say("files mapped file after=%s\n", map);
+	// A file that is still mapped keeps its inode: the next one gets another.
+	struct stat gone, next;
+	int one = open("posix.ino", O_RDWR | O_CREAT | O_EXCL, 0600);
+	if (one >= 0 && !ftruncate(one, 4096) && !fstat(one, &gone)) {
+		char *held = mmap(NULL, 4096, PROT_READ, MAP_SHARED, one, 0);
+		close(one);
+		unlink("posix.ino");
+		int two = open("posix.ino", O_RDWR | O_CREAT | O_EXCL, 0600);
+		(void)!fstat(two, &next);
+		say("files mapped inode reused=%d\n", gone.st_ino == next.st_ino);
+		close(two);
+		unlink("posix.ino");
+		if (held != MAP_FAILED)
+			munmap(held, 4096);
+	}
 	munmap(map, 8192);
 	if (view != MAP_FAILED)
 		munmap(view, 4096);
