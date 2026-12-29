@@ -1157,6 +1157,14 @@ they halt it in their first round. `mmap` never gave an address out again. `SA_R
 ignored. Symbolic links, `/proc` for `free` and `ps`, and higher limits on processes,
 threads, descriptors, pipes, sockets and files came after.
 
+Later `git`, `sqlite3` and `python3` of Alpine were run in the guest (2026-12-29,
+[docs/PROCESSES.md](docs/PROCESSES.md)). Besides missing calls this found four answers that
+were wrong with no error: `MAP_SHARED` was ignored, so shared memory became two private
+copies after `fork`; `kill(0, signal)` sent nothing and said it had; the ends of a
+`socketpair` did not answer as sockets; and a removed file that was still mapped gave its
+inode number to the next file. Each has a test in the suite that is compared with Linux.
+The runs of the three programs themselves were by hand and are not in CI.
+
 ## What protects the memory
 
 Built on 2026-12-27 and 28, after a test showed that data and the stack could be

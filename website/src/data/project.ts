@@ -337,6 +337,15 @@ export const milestones: Milestone[] = [
     verification: 'make run-posix in CI, then diff with Linux; a child that installs a policy inside the suite.',
   },
   {
+    id: 'M31',
+    name: 'Programs of a distribution',
+    delivers:
+      'git, sqlite3 (WAL mode too) and python3 of Alpine run in the guest, with epoll, select, timers, process groups, shared memory, shared file mappings, hard links and record locks. QEMU only; named local sockets, terminal job control and top are not there.',
+    state: 'done',
+    exit: 'What each new call says is the same as on Linux, and a mapping of a file opened for reading is never made writable.',
+    verification: 'make run-posix in CI, then diff with Linux. The runs of git, sqlite3 and python3 were by hand and are in docs/PROCESSES.md.',
+  },
+  {
     id: 'M25',
     name: 'Processes and signals',
     delivers:

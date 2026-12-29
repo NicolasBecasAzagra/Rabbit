@@ -261,9 +261,39 @@ Several fixed limits were low for ordinary programs and were raised: processes f
 sockets from 8 to 32 and files a program makes from 64 to 1024, their contents still 8 MiB in
 all. `getrlimit` had said 1024 descriptors when there were 64; it now says the real number.
 
-Still missing: hard links, the rest of `/proc`, priorities, `setsid` and job control, and the
-log of the kernel. Every program runs as root, so permissions are reported and deny
+Still missing then: hard links, the rest of `/proc`, priorities, `setsid` and job control,
+and the log of the kernel. Every program runs as root, so permissions are reported and deny
 nothing.
+
+## Running `git`, `sqlite3` and `python3` (2026-12-29)
+
+The packages of Alpine 3.25 and what they depend on were put in the archive and run in the
+guest, one command of each at a time, and what failed was followed to its cause. They are
+not in the repository and CI does not run them: what CI holds is a test in the suite for
+each thing that was added or fixed, with the same output on Linux.
+
+Added: `select`, `pselect6` and `epoll` (by level: `EPOLLET` is refused), `alarm` and the
+interval timer, `socketpair`, record locks of `fcntl`, `MAP_SHARED` of the files a program
+makes, `msync`, hard links, `/dev/shm`, `pwritev2`, the `ioctl` requests that set the flags
+of a descriptor, and process groups and sessions.
+
+Four of the causes were not missing calls but wrong answers, with no error:
+
+* `MAP_SHARED` was not read. After a `fork`, shared memory was two private copies.
+* `kill(0, signal)` answered success and sent nothing.
+* The ends of a `socketpair` did not say they were sockets.
+* A file that was removed while mapped gave its inode number to the next one. `musl` tells
+  semaphores apart by that number, so the second semaphore of Python was the first one.
+
+What runs: `git init`, `add`, `commit`, `log`, `status` and `diff`; `sqlite3` with a rollback
+journal and in WAL mode; `python3` with threads, `subprocess`, `tempfile`, `sqlite3`, `mmap`,
+`select`, `epoll`, `alarm`, and `multiprocessing` started with `fork`.
+
+What does not: the default start method of `multiprocessing` in Python 3.14 (`forkserver`)
+needs `AF_UNIX` sockets with a name, which are not there; terminal job control and
+`/proc/stat` are missing, so no `top`; a shared mapping does not grow with `mremap`; and a
+policy, which follows no link, keeps a distribution from loading the libraries it names
+through one.
 
 ## What this does not show
 
