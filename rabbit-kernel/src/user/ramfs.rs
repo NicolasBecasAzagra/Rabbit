@@ -58,6 +58,9 @@ struct RamFile {
     directory: bool,
     /// Open files that name it.
     open: u32,
+    /// The name a local socket is bound to: it holds nothing and cannot be
+    /// opened.
+    socket: bool,
     /// A symbolic link: its data is where it leads.
     link: bool,
     times: Times,
@@ -323,6 +326,7 @@ fn add(key: &[u8], directory: bool, mode: u32) -> Result<usize, i64> {
             directory,
             open: 0,
             link: false,
+            socket: false,
             owner: Owner {
                 mode,
                 user: 0,
@@ -551,6 +555,28 @@ pub fn closed(slot: usize) {
 /// its parent is a directory.
 pub fn make_directory(key: &[u8], mode: u32) -> Result<(), i64> {
     add(key, true, mode).map(|_| ())
+}
+
+/// Make `key` the name of a local socket. The caller checked the name.
+pub fn make_socket(key: &[u8], mode: u32) -> Result<(), i64> {
+    let slot = add(key, false, mode)?;
+    with_store(|store| {
+        if let Some(Some(file)) = store.files.get_mut(slot) {
+            file.socket = true;
+        }
+    });
+    Ok(())
+}
+
+/// Whether `key` names a local socket.
+pub fn is_socket(key: &[u8]) -> bool {
+    with_store(|store| {
+        store
+            .files
+            .iter()
+            .flatten()
+            .any(|file| file.socket && file.is_named(key))
+    })
 }
 
 /// Make `key` a symbolic link to `target`. The caller checked the name.
