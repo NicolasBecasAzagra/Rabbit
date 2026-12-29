@@ -102,3 +102,6 @@ pub const ELOOP: i64 = -40;
 
 /// No room for one more record lock.
 pub const ENOLCK: i64 = -37;
+
+/// The protocol has no such option.
+pub const ENOPROTOOPT: i64 = -92;
