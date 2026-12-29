@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! A USB keyboard behind an xHCI controller, polled.
+//!
+//! Only what typing needs: the first controller, a keyboard of the boot protocol
+//! plugged into one of its own ports (not behind a hub), and the reports of its
+//! interrupt endpoint, one at a time. It is set up when there is a terminal, and
+//! read at each tick of the boot processor.
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{fence, AtomicBool, Ordering};
+
+use rabbit_arch::pci as pci_arch;
+use rabbit_drivers::hid;
+use rabbit_mm::{phys_to_virt, FRAME_SIZE};
+
+use crate::iommu;
+use crate::memory;
+use crate::pci::{self, read_register, write_register, Function};
+use crate::sync::IrqSpinLock;
+
+const CLASS_XHCI: u32 = 0x0c_03_30;
+const COMMAND_REGISTER: u8 = 0x04;
+const COMMAND_MEMORY: u32 = 1 << 1;
+const COMMAND_BUS_MASTER: u32 = 1 << 2;
+const BAR0_REGISTER: u8 = 0x10;
+const BAR1_REGISTER: u8 = 0x14;
+
+/// Operational registers.
+const USBCMD: usize = 0x00;
+const USBSTS: usize = 0x04;
+const CRCR: usize = 0x18;
+const DCBAAP: usize = 0x30;
+const CONFIG: usize = 0x38;
+const PORTSC: usize = 0x400;
+
+const CMD_RUN: u32 = 1 << 0;
+const CMD_RESET: u32 = 1 << 1;
+const STS_HALTED: u32 = 1 << 0;
+const STS_NOT_READY: u32 = 1 << 11;
+
+const PORT_CONNECTED: u32 = 1 << 0;
+const PORT_ENABLED: u32 = 1 << 1;
+const PORT_RESET: u32 = 1 << 4;
+const PORT_POWER: u32 = 1 << 9;
+/// The change bits, cleared by writing one.
+const PORT_CHANGES: u32 = 0x7f << 17;
+
+/// Types of transfer request blocks.
+const NORMAL: u32 = 1;
+const SETUP: u32 = 2;
+const DATA: u32 = 3;
+const STATUS: u32 = 4;
+const LINK: u32 = 6;
+const ENABLE_SLOT: u32 = 9;
+const ADDRESS_DEVICE: u32 = 11;
+const CONFIGURE_ENDPOINT: u32 = 12;
+const EVALUATE_CONTEXT: u32 = 13;
+const TRANSFER_EVENT: u32 = 32;
+const COMMAND_EVENT: u32 = 33;
+
+const CYCLE: u32 = 1 << 0;
+const TOGGLE: u32 = 1 << 1;
+const SHORT_IS_FINE: u32 = 1 << 2;
+const INTERRUPT: u32 = 1 << 5;
+const IMMEDIATE: u32 = 1 << 6;
+const DIRECTION_IN: u32 = 1 << 16;
+
+const SUCCESS: u32 = 1;
+const SHORT_PACKET: u32 = 13;
+
+/// Blocks of a ring, the last of which leads back to the first.
+const RING: usize = 64;
+/// Ticks before a held key repeats, and between repeats, in nanoseconds.
+const REPEAT_AFTER: u64 = 500_000_000;
+const REPEAT_EVERY: u64 = 40_000_000;
+
+/// A ring the driver fills and the controller takes from.
+#[derive(Clone, Copy)]
+struct Ring {
+    base: u64,
+    next: usize,
+    cycle: u32,
+}
+
+impl Ring {
+    fn push(&mut self, parameter: u64, status: u32, control: u32) {
+        write_block(
+            self.base,
+            self.next,
+            parameter,
+            status,
+            control | self.cycle,
+        );
+        self.next += 1;
+        if self.next == RING - 1 {
+            write_block(
+                self.base,
+                self.next,
+                self.base,
+                0,
+                LINK << 10 | TOGGLE | self.cycle,
+            );
+            self.next = 0;
+            self.cycle ^= 1;
+        }
+    }
+}
+
+fn write_block(ring: u64, index: usize, parameter: u64, status: u32, control: u32) {
+    let at = (phys_to_virt(ring) as usize + index * 16) as *mut u8;
+    // SAFETY: the ring is a frame of this driver and `index` is below its blocks.
+    // The control word, with the cycle bit that hands it over, goes last.
+    unsafe {
+        at.cast::<u64>().write_volatile(parameter);
+        at.add(8).cast::<u32>().write_volatile(status);
+        fence(Ordering::SeqCst);
+        at.add(12).cast::<u32>().write_volatile(control);
+    }
+}
+
+struct Keyboard {
+    slot: u32,
+    /// The device context index of the interrupt endpoint.
+    endpoint: u32,
+    ring: Ring,
+    report: u64,
+    last: [u8; 8],
+    /// The key that repeats while held, and when it next does.
+    held: Option<(u8, u64)>,
+}
+
+struct Controller {
+    runtime: u64,
+    doorbells: u64,
+    command: Ring,
+    events: u64,
+    event_next: usize,
+    event_cycle: u32,
+    keyboard: Option<Keyboard>,
+    /// The identifier the IOMMU knows the controller by, when it limits it.
+    device: Option<u16>,
+    context: usize,
+}
+
+struct Cell(UnsafeCell<Option<Controller>>);
+
+// SAFETY: only reached with `LOCK` held.
+unsafe impl Sync for Cell {}
+
+static CONTROLLER: Cell = Cell(UnsafeCell::new(None));
+static LOCK: IrqSpinLock = IrqSpinLock::new("usb");
+static READY: AtomicBool = AtomicBool::new(false);
+
+fn read32(at: u64) -> u32 {
+    // SAFETY: `at` is a register or a word of memory the driver owns.
+    unsafe { (at as *const u32).read_volatile() }
+}
+
+fn write32(at: u64, value: u32) {
+    // SAFETY: as in `read32`.
+    unsafe { (at as *mut u32).write_volatile(value) }
+}
+
+fn write64(at: u64, value: u64) {
+    write32(at, value as u32);
+    write32(at + 4, (value >> 32) as u32);
+}
+
+/// Wait up to `milliseconds` for `done`.
+fn wait(milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
+    let until = crate::clock::uptime_nanoseconds() + milliseconds * 1_000_000;
+    loop {
+        if done() {
+            return true;
+        }
+        if crate::clock::uptime_nanoseconds() >= until {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn pause(milliseconds: u64) {
+    wait(milliseconds, || false);
+}
+
+impl Controller {
+    /// A zeroed frame the controller can reach.
+    fn frame(&self) -> Option<u64> {
+        let physical = memory::with(|manager| manager.alloc_zeroed_frame()).flatten()?;
+        if let Some(device) = self.device {
+            iommu::map(device, physical, FRAME_SIZE).ok()?;
+        }
+        Some(physical)
+    }
+
+    fn ring(&self) -> Option<Ring> {
+        Some(Ring {
+            base: self.frame()?,
+            next: 0,
+            cycle: CYCLE,
+        })
+    }
+
+    fn doorbell(&self, slot: u32, target: u32) {
+        fence(Ordering::SeqCst);
+        write32(self.doorbells + u64::from(slot) * 4, target);
+    }
+
+    /// The next event, if the controller wrote one: its words.
+    fn event(&mut self) -> Option<(u64, u32, u32)> {
+        let at = phys_to_virt(self.events) + (self.event_next * 16) as u64;
+        let control = read32(at + 12);
+        if control & CYCLE != self.event_cycle {
+            return None;
+        }
+        fence(Ordering::SeqCst);
+        let parameter = u64::from(read32(at)) | u64::from(read32(at + 4)) << 32;
+        let status = read32(at + 8);
+        self.event_next += 1;
+        if self.event_next == FRAME_SIZE / 16 {
+            self.event_next = 0;
+            self.event_cycle ^= 1;
+        }
+        // The new place of the reader, and the busy bit cleared.
+        write64(
+            self.runtime + 0x38,
+            (self.events + (self.event_next * 16) as u64) | 1 << 3,
+        );
+        Some((parameter, status, control))
+    }
+
+    /// Wait for the event of type `kind`: its completion code and slot.
+    fn completion(&mut self, kind: u32) -> Option<(u32, u32)> {
+        let until = crate::clock::uptime_nanoseconds() + 1_000_000_000;
+        while crate::clock::uptime_nanoseconds() < until {
+            let Some((_, status, control)) = self.event() else {
+                core::hint::spin_loop();
+                continue;
+            };
+            if control >> 10 & 0x3f == kind {
+                return Some((status >> 24, control >> 24));
+            }
+        }
+        None
+    }
+
+    /// A command, and the slot its completion names.
+    fn execute(&mut self, parameter: u64, control: u32) -> Option<u32> {
+        self.command.push(parameter, 0, control);
+        self.doorbell(0, 0);
+        let (code, slot) = self.completion(COMMAND_EVENT)?;
+        (code == SUCCESS).then_some(slot)
+    }
+
+    /// A control transfer on the first endpoint, with `length` bytes read into
+    /// `buffer`.
+    fn transfer(
+        &mut self,
+        slot: u32,
+        ring: &mut Ring,
+        setup: [u8; 8],
+        buffer: u64,
+        length: u16,
+    ) -> Option<()> {
+        let kind = if length != 0 { 3 } else { 0 };
+        ring.push(
+            u64::from_le_bytes(setup),
+            8,
+            SETUP << 10 | IMMEDIATE | kind << 16,
+        );
+        if length != 0 {
+            ring.push(buffer, u32::from(length), DATA << 10 | DIRECTION_IN);
+        }
+        let direction = if length != 0 { 0 } else { DIRECTION_IN };
+        ring.push(0, 0, STATUS << 10 | INTERRUPT | direction);
+        self.doorbell(slot, 1);
+        let (code, _) = self.completion(TRANSFER_EVENT)?;
+        (code == SUCCESS || code == SHORT_PACKET).then_some(())
+    }
+
+    /// Set up the device on `port`, if it is a keyboard.
+    fn attach(&mut self, port: u32, speed: u32, dcbaa: u64) -> Option<Keyboard> {
+        let slot = self.execute(0, ENABLE_SLOT << 10)?;
+        let output = self.frame()?;
+        write64(phys_to_virt(dcbaa) + u64::from(slot) * 8, output);
+        let input = self.frame()?;
+        let mut control = self.ring()?;
+        let buffer = self.frame()?;
+        let size = self.context as u64;
+        let words = phys_to_virt(input);
+        let mut packet: u32 = match speed {
+            3 => 64,
+            4.. => 512,
+            _ => 8,
+        };
+        // The slot and the first endpoint are added.
+        write32(words + 4, 0b11);
+        write32(words + size, speed << 20 | 1 << 27);
+        write32(words + size + 4, port << 16);
+        let endpoint = words + 2 * size;
+        write32(endpoint + 4, 3 << 1 | 4 << 3 | packet << 16);
+        write64(endpoint + 8, control.base | u64::from(CYCLE));
+        write32(endpoint + 16, 8);
+        self.execute(input, ADDRESS_DEVICE << 10 | slot << 24)?;
+
+        // The device descriptor's first bytes say the size of a packet.
+        self.transfer(slot, &mut control, [0x80, 6, 0, 1, 0, 0, 8, 0], buffer, 8)?;
+        let said = u32::from((read32(phys_to_virt(buffer) + 4) >> 24) as u8);
+        let said = if speed >= 4 { 1 << said.min(10) } else { said };
+        if speed == 1 && said != packet && matches!(said, 8 | 16 | 32 | 64) {
+            packet = said;
+            write32(words + 4, 0b10);
+            write32(endpoint + 4, 3 << 1 | 4 << 3 | packet << 16);
+            self.execute(input, EVALUATE_CONTEXT << 10 | slot << 24)?;
+        }
+
+        // The configuration and what follows it: an interface of a boot keyboard
+        // and its interrupt endpoint.
+        self.transfer(slot, &mut control, [0x80, 6, 0, 2, 0, 0, 9, 0], buffer, 9)?;
+        let head = read_bytes::<9>(buffer);
+        let total = u16::from_le_bytes([head[2], head[3]]).min(512);
+        let [low, high] = total.to_le_bytes();
+        self.transfer(
+            slot,
+            &mut control,
+            [0x80, 6, 0, 2, 0, 0, low, high],
+            buffer,
+            total,
+        )?;
+        let all = read_bytes::<512>(buffer);
+        let found = find_keyboard(&all[..usize::from(total)])?;
+
+        // The configuration, then the boot protocol and no repeats of its own.
+        self.transfer(slot, &mut control, [0, 9, head[5], 0, 0, 0, 0, 0], 0, 0)?;
+        self.transfer(
+            slot,
+            &mut control,
+            [0x21, 0x0b, 0, 0, found.interface, 0, 0, 0],
+            0,
+            0,
+        )?;
+        // A keyboard may refuse to be told of the rate, which changes nothing.
+        let _ = self.transfer(
+            slot,
+            &mut control,
+            [0x21, 0x0a, 0, 0, found.interface, 0, 0, 0],
+            0,
+            0,
+        );
+
+        let dci = u32::from(found.address & 0x0f) * 2 + 1;
+        let ring = self.ring()?;
+        // In microframes, as a power of two.
+        let interval = match speed {
+            3.. => u32::from(found.interval.clamp(1, 16)) - 1,
+            _ => (31 - (u32::from(found.interval.max(1)) * 8).leading_zeros()).clamp(3, 10),
+        };
+        for offset in (0..(u64::from(dci) + 2) * size).step_by(4) {
+            write32(words + offset, 0);
+        }
+        write32(words + 4, 1 | 1 << dci);
+        write32(words + size, speed << 20 | dci << 27);
+        write32(words + size + 4, port << 16);
+        let endpoint = words + u64::from(dci + 1) * size;
+        write32(endpoint, interval << 16);
+        write32(
+            endpoint + 4,
+            3 << 1 | 7 << 3 | u32::from(found.packet) << 16,
+        );
+        write64(endpoint + 8, ring.base | u64::from(CYCLE));
+        write32(endpoint + 16, 8 | 8 << 16);
+        self.execute(input, CONFIGURE_ENDPOINT << 10 | slot << 24)?;
+
+        let mut keyboard = Keyboard {
+            slot,
+            endpoint: dci,
+            ring,
+            report: buffer,
+            last: [0; 8],
+            held: None,
+        };
+        self.ask(&mut keyboard);
+        Some(keyboard)
+    }
+
+    /// Ask for the next report.
+    fn ask(&self, keyboard: &mut Keyboard) {
+        keyboard
+            .ring
+            .push(keyboard.report, 8, NORMAL << 10 | INTERRUPT | SHORT_IS_FINE);
+        self.doorbell(keyboard.slot, keyboard.endpoint);
+    }
+}
+
+fn read_bytes<const N: usize>(physical: u64) -> [u8; N] {
+    let mut bytes = [0; N];
+    // SAFETY: a frame of this driver, which `N` does not go past.
+    unsafe {
+        core::ptr::copy_nonoverlapping(phys_to_virt(physical) as *const u8, bytes.as_mut_ptr(), N)
+    }
+    bytes
+}
+
+struct Found {
+    interface: u8,
+    address: u8,
+    packet: u16,
+    interval: u8,
+}
+
+/// The interrupt endpoint of a keyboard of the boot protocol among the
+/// descriptors of a configuration.
+fn find_keyboard(mut descriptors: &[u8]) -> Option<Found> {
+    let mut interface = None;
+    while descriptors.len() >= 2 {
+        let length = usize::from(descriptors[0]);
+        if length < 2 || length > descriptors.len() {
+            break;
+        }
+        let one = &descriptors[..length];
+        match one[1] {
+            // An interface: class HID, subclass boot, protocol keyboard.
+            4 if length >= 9 => {
+                interface = (one[5] == 3 && one[6] == 1 && one[7] == 1).then_some(one[2]);
+            }
+            // An endpoint that is read, of the interrupt kind.
+            5 if length >= 7 && one[2] & 0x80 != 0 && one[3] & 3 == 3 => {
+                if let Some(interface) = interface {
+                    return Some(Found {
+                        interface,
+                        address: one[2],
+                        packet: u16::from_le_bytes([one[4], one[5]]) & 0x7ff,
+                        interval: one[6],
+                    });
+                }
+            }
+            _ => {}
+        }
+        descriptors = &descriptors[length..];
+    }
+    None
+}
+
+fn find() -> Option<Function> {
+    pci::find(|at, _| {
+        read_register(at.bus, at.device, at.function, 0x08)
+            .is_ok_and(|class| pci_arch::class_code(class) == CLASS_XHCI)
+    })
+}
+
+/// Take the controller from the firmware, which may be typing with it.
+fn take_over(registers: u64, capabilities: u32) {
+    let mut offset = u64::from(capabilities >> 16) * 4;
+    for _ in 0..64 {
+        if offset == 0 {
+            return;
+        }
+        let at = registers + offset;
+        let header = read32(at);
+        if header & 0xff == 1 {
+            write32(at, header | 1 << 24);
+            let _ = wait(1000, || read32(at) & 1 << 16 == 0);
+            // No more system management interrupts for the firmware.
+            let control = read32(at + 4);
+            write32(at + 4, control & 0x000f_1fee | 7 << 29);
+            return;
+        }
+        let next = header >> 8 & 0xff;
+        offset = if next == 0 {
+            0
+        } else {
+            offset + u64::from(next) * 4
+        };
+    }
+}
+
+fn setup(at: Function) -> Option<Controller> {
+    let Function {
+        bus,
+        device,
+        function,
+    } = at;
+    let low = read_register(bus, device, function, BAR0_REGISTER).ok()?;
+    if low & 1 != 0 {
+        return None;
+    }
+    let high = if low >> 1 & 3 == 2 {
+        read_register(bus, device, function, BAR1_REGISTER).ok()?
+    } else {
+        0
+    };
+    // Where the firmware put it.
+    let base = u64::from(high) << 32 | u64::from(low & !0xf);
+    if base == 0 {
+        return None;
+    }
+    let command = read_register(bus, device, function, COMMAND_REGISTER).ok()?;
+    write_register(
+        bus,
+        device,
+        function,
+        COMMAND_REGISTER,
+        (command & 0xffff) | COMMAND_MEMORY | COMMAND_BUS_MASTER,
+    );
+    if !memory::map_mmio_uncached(base) || !memory::map_mmio_uncached(base + 0xf000) {
+        return None;
+    }
+    let registers = phys_to_virt(base);
+    let parameters = read32(registers + 4);
+    let structural = read32(registers + 8);
+    let capabilities = read32(registers + 0x10);
+    let operational = registers + u64::from(read32(registers) & 0xff);
+    let doorbells = registers + u64::from(read32(registers + 0x14) & !3);
+    let runtime = registers + u64::from(read32(registers + 0x18) & !0x1f);
+    take_over(registers, capabilities);
+
+    write32(operational + USBCMD as u64, 0);
+    if !wait(100, || {
+        read32(operational + USBSTS as u64) & STS_HALTED != 0
+    }) {
+        return None;
+    }
+    let identifier = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
+    pci::claim(identifier);
+    let limited = iommu::enabled();
+    if limited {
+        iommu::attach(identifier).ok()?;
+    }
+    write32(operational + USBCMD as u64, CMD_RESET);
+    if !wait(1000, || {
+        read32(operational + USBCMD as u64) & CMD_RESET == 0
+            && read32(operational + USBSTS as u64) & STS_NOT_READY == 0
+    }) {
+        return None;
+    }
+
+    let mut controller = Controller {
+        runtime,
+        doorbells,
+        command: Ring {
+            base: 0,
+            next: 0,
+            cycle: CYCLE,
+        },
+        events: 0,
+        event_next: 0,
+        event_cycle: CYCLE,
+        keyboard: None,
+        device: limited.then_some(identifier),
+        context: if capabilities & 1 << 2 != 0 { 64 } else { 32 },
+    };
+
+    let slots = (parameters & 0xff).min(8);
+    write32(operational + CONFIG as u64, slots);
+    let dcbaa = controller.frame()?;
+    // Memory the controller keeps for itself, if it asks for any.
+    let scratch = (structural >> 27 & 0x1f) | (structural >> 21 & 0x1f) << 5;
+    if scratch != 0 {
+        if scratch as usize > FRAME_SIZE / 8 {
+            return None;
+        }
+        let array = controller.frame()?;
+        for index in 0..u64::from(scratch) {
+            let page = controller.frame()?;
+            write64(phys_to_virt(array) + index * 8, page);
+        }
+        write64(phys_to_virt(dcbaa), array);
+    }
+    write64(operational + DCBAAP as u64, dcbaa);
+    controller.command = controller.ring()?;
+    write64(
+        operational + CRCR as u64,
+        controller.command.base | u64::from(CYCLE),
+    );
+    // One event ring of one segment.
+    controller.events = controller.frame()?;
+    let table = controller.frame()?;
+    write64(phys_to_virt(table), controller.events);
+    write32(phys_to_virt(table) + 8, (FRAME_SIZE / 16) as u32);
+    write32(runtime + 0x28, 1);
+    write64(runtime + 0x38, controller.events);
+    write64(runtime + 0x30, table);
+    write32(operational + USBCMD as u64, CMD_RUN);
+    if !wait(100, || {
+        read32(operational + USBSTS as u64) & STS_HALTED == 0
+    }) {
+        return None;
+    }
+
+    // Devices need a moment after power to be seen.
+    pause(100);
+    for port in 1..=parameters >> 24 {
+        let at = operational + PORTSC as u64 + u64::from(port - 1) * 0x10;
+        if read32(at) & PORT_CONNECTED == 0 {
+            continue;
+        }
+        write32(at, PORT_POWER | PORT_RESET);
+        if !wait(500, || {
+            read32(at) & (PORT_RESET | PORT_ENABLED) == PORT_ENABLED
+        }) {
+            continue;
+        }
+        write32(at, PORT_POWER | (read32(at) & PORT_CHANGES));
+        pause(20);
+        let speed = read32(at) >> 10 & 0xf;
+        if let Some(keyboard) = controller.attach(port, speed, dcbaa) {
+            controller.keyboard = Some(keyboard);
+            break;
+        }
+    }
+    Some(controller)
+}
+
+/// Find a keyboard on the first xHCI controller, if there is one.
+pub fn init() {
+    let Some(controller) = find().and_then(setup) else {
+        return;
+    };
+    if controller.keyboard.is_none() {
+        return;
+    }
+    let _guard = LOCK.lock();
+    // SAFETY: the lock is held.
+    unsafe { *CONTROLLER.0.get() = Some(controller) };
+    READY.store(true, Ordering::Release);
+    crate::kprintln!("[usb] keyboard");
+}
+
+/// Give the scan codes of what was typed since the last time to `take`.
+pub fn poll(mut take: impl FnMut(u8)) {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = LOCK.lock();
+    // SAFETY: the lock is held.
+    let Some(controller) = (unsafe { &mut *CONTROLLER.0.get() }) else {
+        return;
+    };
+    let Some(mut keyboard) = controller.keyboard.take() else {
+        return;
+    };
+    let now = crate::clock::uptime_nanoseconds();
+    while let Some((_, status, control)) = controller.event() {
+        if control >> 10 & 0x3f != TRANSFER_EVENT {
+            continue;
+        }
+        if !matches!(status >> 24, SUCCESS | SHORT_PACKET) {
+            // Unplugged, or an error nothing here recovers from.
+            return;
+        }
+        let report = read_bytes::<8>(keyboard.report);
+        hid::changes(&keyboard.last, &report, &mut take);
+        let pressed = report[2..]
+            .iter()
+            .copied()
+            .find(|usage| *usage > 1 && !keyboard.last[2..].contains(usage));
+        if let Some(usage) = pressed {
+            keyboard.held = Some((usage, now + REPEAT_AFTER));
+        }
+        if keyboard
+            .held
+            .is_some_and(|(usage, _)| !report[2..].contains(&usage))
+        {
+            keyboard.held = None;
+        }
+        keyboard.last = report;
+        controller.ask(&mut keyboard);
+    }
+    if let Some((usage, at)) = keyboard.held {
+        if now >= at {
+            if let Some((extended, code)) = hid::scan_code(usage) {
+                if extended {
+                    take(0xe0);
+                }
+                take(code);
+            }
+            keyboard.held = Some((usage, now + REPEAT_EVERY));
+        }
+    }
+    controller.keyboard = Some(keyboard);
+}

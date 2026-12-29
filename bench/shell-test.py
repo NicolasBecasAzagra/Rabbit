@@ -141,6 +141,9 @@ def main() -> int:
     finally:
         if guest.poll() is None:
             guest.kill()
+    if "usb-kbd" in sys.argv and b"[usb] keyboard" not in output:
+        print("the keyboard on USB was not found")
+        return 1
     if b"job control turned off" in output:
         print("the shell found no terminal to control its jobs")
         return 1
