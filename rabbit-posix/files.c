@@ -1533,6 +1533,33 @@ static void times_of_processors(void)
 	    slept[0] + slept[1] - later[0] - later[1] <= 5, before[3] > after[3]);
 }
 
+// A process that works gets the processor while its parent only waits.
+static void works_while_others_wait(void)
+{
+	int status = 0;
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		char text[1024];
+		unsigned long user = 0, kernel = 0;
+		struct timespec start, now;
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		do
+			clock_gettime(CLOCK_MONOTONIC, &now);
+		while ((now.tv_sec - start.tv_sec) * 1000 +
+			       (now.tv_nsec - start.tv_nsec) / 1000000 <
+		       500);
+		read_all("/proc/self/stat", text, sizeof text);
+		sscanf(text,
+		       "%*d %*s %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu",
+		       &user, &kernel);
+		// Hundredths of a second out of the 50 it ran for.
+		_exit(user + kernel >= 35);
+	}
+	waitpid(child, &status, 0);
+	say("files cpu given to the one that works=%d\n", WEXITSTATUS(status));
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1614,4 +1641,5 @@ void files(void)
 	paused();
 	large_file();
 	times_of_processors();
+	works_while_others_wait();
 }

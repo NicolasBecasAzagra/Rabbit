@@ -45,10 +45,10 @@
 //! picked again, `rabbit_context_resume` returns to `schedule`, the handler
 //! returns, and `iretq` restores the interrupted registers.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
-use rabbit_sched::{Context, Priority, RunQueue, ThreadState};
+use rabbit_sched::{Context, Priority, RunQueue, ThreadState, MAX_THREADS};
 
 use crate::percpu::{self, NO_THREAD};
 use crate::sync;
@@ -358,6 +358,45 @@ pub fn yield_now() {
     let flags = sync::interrupt_save_disable();
     schedule();
     sync::interrupt_restore(flags);
+}
+
+/// The threads that are only waiting for something: they hold the processor to
+/// look again, not to work.
+static WAITING: [AtomicBool; MAX_THREADS] = [const { AtomicBool::new(false) }; MAX_THREADS];
+
+/// One turn of a wait that looks again instead of blocking: the other threads of
+/// this processor run, and then it halts until an interrupt, but not while one of
+/// them has work to do. A thread that halted in every turn of its wait took that
+/// much from whoever was working.
+///
+/// `still_waiting` is asked again after the other threads ran. Called with
+/// interrupts masked, which they are again on return: they open with the `hlt`,
+/// so that the one awaited cannot slip in before it.
+pub fn wait_turn(still_waiting: impl FnOnce() -> bool) {
+    let Some(current) = current_id() else {
+        return;
+    };
+    WAITING[current].store(true, Ordering::Relaxed);
+    yield_now();
+    if still_waiting() {
+        let others_work = {
+            let processor = percpu::this();
+            let _guard = processor.lock_queue();
+            // SAFETY: the guard owns the queue lock.
+            unsafe { processor.queue_mut() }.any(|id| !WAITING[id].load(Ordering::Relaxed))
+        };
+        if others_work {
+            // No halt, but what is pending is still taken: a processor that
+            // only went round with interrupts masked would not answer a TLB
+            // shootdown.
+            cpu::enable_interrupts();
+            core::hint::spin_loop();
+        } else {
+            cpu::enable_interrupts_and_hlt();
+        }
+        cpu::disable_interrupts();
+    }
+    WAITING[current].store(false, Ordering::Relaxed);
 }
 
 /// Remove the running thread from the run queue and mark it blocked.

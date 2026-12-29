@@ -3664,11 +3664,7 @@ fn sys_wait4(pid: u64, status: u64, options: u64) -> i64 {
                 // interrupt that says it ended ends the `hlt` when it is on
                 // another one. Interrupts are masked up to the `hlt`, so that
                 // one cannot slip in before it.
-                crate::sched::yield_now();
-                if !super::process::has_ended(pid) {
-                    cpu::enable_interrupts_and_hlt();
-                    cpu::disable_interrupts();
-                }
+                crate::sched::wait_turn(|| !super::process::has_ended(pid));
             }
         }
     }
@@ -3968,13 +3964,7 @@ pub(super) fn sleep_nanoseconds(nanoseconds: u64) {
     };
     let until = now().saturating_add(nanoseconds);
     while now() < until && !interrupted() {
-        // Another thread of this processor runs first. Only when this one is
-        // back, or alone, does the processor stop.
-        crate::sched::yield_now();
-        if now() < until {
-            cpu::enable_interrupts_and_hlt();
-            cpu::disable_interrupts();
-        }
+        crate::sched::wait_turn(|| now() < until);
     }
 }
 
