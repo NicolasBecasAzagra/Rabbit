@@ -68,7 +68,7 @@ posix:
 # line is given `signal=off` so that Ctrl+C goes to the guest and not to QEMU.
 SHELL_COMMAND = $(QEMU) -M q35 -cpu Skylake-Client -smp $(SMP) -m $(or $(QEMU_MEM),512M) \
 	-kernel $(KERNEL) -initrd $(POSIX_DIR)/initramfs.cpio \
-	-append "rabbit.tty -- shell" -display none -no-reboot \
+	-append "rabbit.tty$(if $(KBD), rabbit.kbd=$(KBD)) -- shell" -display none -no-reboot \
 	-chardev stdio,id=line,signal=off -serial chardev:line \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
@@ -97,7 +97,7 @@ USB_IMAGE := $(USB_DIR)/rabbit.img
 usb: uefi shell-image
 	@mkdir -p $(USB_DIR)
 	@python3 bench/mkimage.py $(USB_IMAGE) --efi $(UEFI_EFI) \
-		--initramfs $(POSIX_DIR)/initramfs.cpio --cmdline "rabbit.tty -- shell"
+		--initramfs $(POSIX_DIR)/initramfs.cpio --cmdline "rabbit.tty$(if $(KBD), rabbit.kbd=$(KBD)) -- shell"
 	@echo "image: $(USB_IMAGE)"
 
 # The same image booted as a machine would: by UEFI, from a stick on USB, typed

@@ -134,6 +134,16 @@ pub fn asks_for_terminal(cmdline: &[u8]) -> bool {
         .any(|word| word == b"rabbit.tty")
 }
 
+/// The layout of the keyboard the word `rabbit.kbd=` names, if it is there
+/// before the arguments of the program.
+pub fn keyboard_layout(cmdline: &[u8]) -> Option<&[u8]> {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .take_while(|word| *word != b"--")
+        .find_map(|word| word.strip_prefix(b"rabbit.kbd="))
+}
+
 /// Reasons why a start info block is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -230,6 +240,15 @@ mod tests {
         assert!(asks_for_terminal(b"console=ttyS0 rabbit.tty -- shell\0"));
         assert!(!asks_for_terminal(b"console=ttyS0 -- rabbit.tty\0"));
         assert!(!asks_for_terminal(b"rabbit.ttyx\0"));
+    }
+
+    #[test]
+    fn the_layout_of_the_keyboard_is_a_word_of_the_kernel() {
+        assert_eq!(
+            keyboard_layout(b"rabbit.tty rabbit.kbd=es -- shell\0"),
+            Some(&b"es"[..])
+        );
+        assert_eq!(keyboard_layout(b"rabbit.tty -- rabbit.kbd=es"), None);
     }
 
     #[test]

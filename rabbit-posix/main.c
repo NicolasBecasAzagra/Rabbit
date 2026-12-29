@@ -42,8 +42,8 @@ static void link_commands(void)
 		"awk",	 "cat",	  "chmod",  "clear", "cp",    "cut",   "date",
 		"dd",	 "df",	  "diff",   "du",    "echo",  "env",   "find",
 		"free",	 "grep",  "head",   "hexdump", "kill", "less", "ln",
-		"ls",	 "md5sum", "mkdir", "mv",    "nproc", "od",    "ps",
-		"pwd",	 "rm",	  "rmdir",  "sed",   "seq",   "sha256sum", "sleep",
+		"ls",	 "md5sum", "mkdir", "mv",    "nproc", "od",    "poweroff", "ps",
+		"pwd",	 "reboot", "rm",	  "rmdir",  "sed",   "seq",   "sha256sum", "sleep",
 		"sort",	 "stat",  "tail",   "tee",   "top",   "touch", "tr",
 		"uname", "uniq",  "uptime", "vi",    "wc",    "xargs",
 	};
@@ -54,6 +54,8 @@ static void link_commands(void)
 		snprintf(path, sizeof path, "tools/%s", names[at]);
 		(void)!symlink("../busybox", path);
 	}
+	// This program under another name: it tells them apart by it.
+	(void)!symlink("../bench", "tools/keymap");
 }
 
 // What someone at the shell sees first: the logo of the project, two ears, with
@@ -174,9 +176,13 @@ static void write_profile(void)
 		"  printf '\\033[1;37m  System\\033[0m     ps  top  free  df  uptime  uname  kill  nproc\\n'\n"
 		"  printf '\\033[1;37m  Text\\033[0m       head  tail  sort  uniq  wc  cut  sed  awk  tr\\n'\n"
 		"  printf '\\033[1;37m  Keys\\033[0m       Ctrl+C stops   Ctrl+Z suspends (then fg or bg)\\n'\n"
-		"  printf '             Ctrl+D ends input        arrows recall\\n\\n'\n"
+		"  printf '             Ctrl+D ends input        arrows recall\\n'\n"
+		"  printf '\\033[1;37m  Machine\\033[0m    keymap es (keymap lists)   poweroff   reboot\\n\\n'\n"
 		"}\n"
 		"alias ll='ls -l'\n"
+		// Without `-f` busybox asks an init that is not there.
+		"alias poweroff='poweroff -f'\n"
+		"alias reboot='reboot -f'\n"
 		"alias la='ls -A'\n";
 	int file = open(".rabbitrc", O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
@@ -201,8 +207,33 @@ static void shell(void)
 	say("shell status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
 }
 
+// `keymap`: the layout of the keyboard, or the one to change to. The two
+// requests are Rabbit's own.
+static int keymap(const char *wanted)
+{
+	char list[128] = { 0 }, name[16] = { 0 };
+
+	if (!wanted) {
+		if (ioctl(0, 0x5260, list) != 0) {
+			perror("keymap");
+			return 1;
+		}
+		printf("layout: %s\nlayouts: %s\n", list, list + strlen(list) + 1);
+		return 0;
+	}
+	strncpy(name, wanted, sizeof name - 1);
+	if (ioctl(0, 0x5261, name) != 0) {
+		fprintf(stderr, "keymap: no layout \"%s\" (run keymap to see them)\n", wanted);
+		return 1;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	const char *called = strrchr(argv[0], '/');
+	if (!strcmp(called ? called + 1 : argv[0], "keymap"))
+		return keymap(argc > 1 ? argv[1] : 0);
 	// `shell`: a shell for whoever is at the serial line, with `rabbit.tty`.
 	if (argc == 2 && !strcmp(argv[1], "shell")) {
 		char *arguments[] = { "sh", "-i", 0 };
