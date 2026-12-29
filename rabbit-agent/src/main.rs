@@ -1362,15 +1362,16 @@ fn main() {
         .collect();
     // Under the name `ask` this program is a command of the shell.
     let called = std::env::args_os().next().unwrap_or_default();
-    if std::path::Path::new(&called).file_name() == Some("ask".as_ref()) {
-        let status = match ask::run(&arguments) {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("ask: {error}");
-                1
-            }
+    let called = std::path::Path::new(&called).file_name();
+    if let Some(command @ ("ask" | "models")) = called.and_then(|name| name.to_str()) {
+        let done = match command {
+            "ask" => ask::run(&arguments),
+            _ => ask::manage(&arguments),
         };
-        std::process::exit(status);
+        if let Err(error) = &done {
+            eprintln!("{command}: {error}");
+        }
+        std::process::exit(i32::from(done.is_err()));
     }
     let mut endpoint = match Endpoint::load() {
         Ok(endpoint) => endpoint,

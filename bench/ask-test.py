@@ -49,6 +49,12 @@ def main() -> int:
 
     try:
         expect(SHELL)
+        type_(b"models\r")
+        expect(b"* smollm2")
+        expect(SHELL)
+        type_(b"models use nothing || echo refused-$?\r")
+        expect(b"refused-1")
+        expect(SHELL)
         type_(b"ask\r")
         expect(CHAT)
         type_(b"What is the capital of France?\r")
@@ -56,6 +62,9 @@ def main() -> int:
         expect(CHAT)
         type_(b"And of Italy?\r")
         expect(b"Rome")
+        expect(CHAT)
+        type_(b"/models\r")
+        expect(b"* smollm2")
         expect(CHAT)
         type_(b"\r")
         expect(SHELL)

@@ -244,13 +244,23 @@ The keyboard starts with the US layout. `keymap es` changes it, `keymap` lists t
 `make shell KBD=es` or `make usb KBD=es` boots with one. `poweroff` turns the machine off
 and `reboot` starts it again.
 
-The shell can ask a model. `make chat` fetches SmolLM2-135M-Instruct (270 MB, Apache 2.0) at a
-pinned revision, quantizes it to eight bits and starts the shell with it: `ask what is a kernel`
-answers one question, `ask` alone keeps a conversation. It is a very small model: it answers
-simple things in English and is often wrong.
+The shell can ask a model. `make chat` starts it with two, fetched at pinned revisions and
+quantized to eight bits: Qwen3-0.6B and SmolLM2-135M-Instruct, both Apache 2.0.
+
+```sh
+ask what is the capital of France      # one question
+ask                                    # a conversation: /help, /new, /model NAME, /exit
+models                                 # the models there are
+models use smollm2                     # the one `ask` takes from now on
+```
+
+They are small models and are often wrong. `make menu` asks which ones go into an image
+(`bench/models.py list` says which there are), and `make image MODELS="qwen3 /path/to/yours"`
+takes a model of your own: a folder with `config.json`, `vocab.json`, `merges.txt` and
+safetensors weights, of the Llama family (SmolLM2) or Qwen3. Other families are not supported.
 
 To try it on a machine with UEFI, `make image` builds the image of a stick that boots into
-that shell, with the model, and says where it is (`make usb` builds it without). Writing it
+that shell, with the models, and says where it is (`make usb` builds it without). Writing it
 destroys what the stick holds, so check the device twice:
 
 ```sh
