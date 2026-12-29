@@ -998,7 +998,7 @@ pub fn read_at(descriptor: u64, buffer: &mut [u8], offset: u64) -> i64 {
 /// `pwrite64`: write at `offset` of a file and leave the offset of the
 /// descriptor where it was. As on Linux, a descriptor that appends writes at the
 /// end whatever the offset says.
-pub fn write_at(descriptor: u64, bytes: &[u8], offset: u64) -> i64 {
+pub fn write_at(descriptor: u64, bytes: &[u8], offset: u64, noappend: bool) -> i64 {
     let guard = lock();
     let Some(kind) = guard.table.kind(descriptor) else {
         return EBADF;
@@ -1008,7 +1008,7 @@ pub fn write_at(descriptor: u64, bytes: &[u8], offset: u64) -> i64 {
     };
     match kind {
         Kind::Ram(handle) if handle.write => {
-            let at = if handle.append {
+            let at = if handle.append && !noappend {
                 ramfs::size(handle.slot)
             } else {
                 start

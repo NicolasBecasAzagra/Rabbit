@@ -231,6 +231,13 @@ static void changes(void)
 	(void)!pread(file, seen, 3, 10);
 	say("files pwrite landed=%s\n", seen);
 
+	// An offset is where the bytes go, on a file opened to append too.
+	int appending = open("posix.tmp", O_WRONLY | O_APPEND);
+	long before = length_of(file);
+	say("files pwrite appending=%ld grew=%ld\n", (long)pwrite(appending, "xy", 2, 0),
+	    length_of(file) - before);
+	close(appending);
+
 	say("files fsync=%d fdatasync=%d\n", failed(fsync(file)), failed(fdatasync(file)));
 
 	reading = open("posix.tmp", O_RDONLY);
