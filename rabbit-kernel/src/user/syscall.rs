@@ -2615,6 +2615,13 @@ fn terminal_ioctl(request: u32, argument: u64) -> Option<i64> {
     const TIOCSPGRP: u32 = 0x5410;
     const TIOCGWINSZ: u32 = 0x5413;
     const FIONREAD: u32 = 0x541b;
+    // The same with the two speeds after, which glibc 2.42 asks with.
+    const TCGETS2: u32 = 0x802c_542a;
+    const TCSETS2: u32 = 0x402c_542b;
+    const TCSETSW2: u32 = 0x402c_542c;
+    const TCSETSF2: u32 = 0x402c_542d;
+    /// `B38400`, as the settings say.
+    const SPEED: u32 = 38_400;
     let written = |bytes: &[u8]| {
         if write_user_bytes(argument, bytes) {
             0
@@ -2624,13 +2631,23 @@ fn terminal_ioctl(request: u32, argument: u64) -> Option<i64> {
     };
     Some(match request {
         TCGETS => written(&super::tty::settings()),
-        TCSETS | TCSETSW | TCSETSF => match read_user::<[u8; super::tty::TERMIOS]>(argument) {
-            Some(settings) => {
-                super::tty::set_settings(settings, request == TCSETSF);
-                0
+        TCGETS2 => {
+            let mut block = [0u8; super::tty::TERMIOS + 8];
+            block[..super::tty::TERMIOS].copy_from_slice(&super::tty::settings());
+            for speed in block[super::tty::TERMIOS..].chunks_mut(4) {
+                speed.copy_from_slice(&SPEED.to_le_bytes());
             }
-            None => EFAULT,
-        },
+            written(&block)
+        }
+        TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 => {
+            match read_user::<[u8; super::tty::TERMIOS]>(argument) {
+                Some(settings) => {
+                    super::tty::set_settings(settings, matches!(request, TCSETSF | TCSETSF2));
+                    0
+                }
+                None => EFAULT,
+            }
+        }
         TIOCGPGRP => written(&(super::tty::foreground() as u32).to_le_bytes()),
         TIOCSPGRP => match read_user::<i32>(argument).map(usize::try_from) {
             Some(Ok(group)) if group != 0 => {

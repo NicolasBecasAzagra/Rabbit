@@ -141,6 +141,9 @@ def main() -> int:
     finally:
         if guest.poll() is None:
             guest.kill()
+    if b"job control turned off" in output:
+        print("the shell found no terminal to control its jobs")
+        return 1
     if b"not-2-reached" in output:
         print("Ctrl+C did not stop the line")
         return 1
