@@ -288,6 +288,13 @@ impl RunQueue {
         self.len == 0
     }
 
+    /// Whether any queued identifier `matches`.
+    pub fn any(&self, mut matches: impl FnMut(usize) -> bool) -> bool {
+        self.entries[..self.len]
+            .iter()
+            .any(|entry| matches(entry.id))
+    }
+
     /// `true` when `id` is queued.
     pub fn contains(&self, id: usize) -> bool {
         self.entries[..self.len].iter().any(|entry| entry.id == id)
