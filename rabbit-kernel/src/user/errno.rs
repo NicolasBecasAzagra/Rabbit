@@ -105,3 +105,6 @@ pub const ENOLCK: i64 = -37;
 
 /// The protocol has no such option.
 pub const ENOPROTOOPT: i64 = -92;
+
+/// The two names are not on one file system.
+pub const EXDEV: i64 = -18;
