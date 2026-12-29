@@ -573,6 +573,7 @@ pub fn schedule() {
     if let Some(next) = next {
         if processor.tick_stopped.swap(false, Ordering::Relaxed) {
             crate::lapic::resume_timer();
+            crate::user::cputime::resumed();
         }
         if current_slot.is_some() {
             thread::set_state(current, ThreadState::Runnable);
