@@ -8,7 +8,7 @@
 //! name or when a file lives under it, so a program can create `agent/out.txt`
 //! next to `agent/hello.txt` and `list_dir` shows both.
 //!
-//! The store is small on purpose and says so: [`MAX_FILES`] files of at most
+//! The store is bounded and says so: [`MAX_FILES`] files of at most
 //! [`MAX_FILE_BYTES`] each, and [`MAX_TOTAL_BYTES`] in all. A write beyond them
 //! answers `EFBIG` or `ENOSPC`. The policy decides who may write where; this
 //! module only keeps the bytes.
@@ -29,9 +29,9 @@ use super::errno::{EFBIG, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC};
 /// Most files the store keeps.
 pub const MAX_FILES: usize = 1024;
 /// Largest file.
-pub const MAX_FILE_BYTES: usize = 1 << 20;
+pub const MAX_FILE_BYTES: usize = 64 << 20;
 /// Most bytes in all the files.
-pub const MAX_TOTAL_BYTES: usize = 8 << 20;
+pub const MAX_TOTAL_BYTES: usize = 256 << 20;
 /// Longest normalized path.
 pub const MAX_NAME: usize = 255;
 
@@ -89,12 +89,22 @@ impl Content {
 
     /// Have at least `count` frames, the new ones full of zeros.
     fn reserve(&mut self, count: usize) -> Result<(), i64> {
-        let more = count.saturating_sub(self.frames.len());
-        self.frames.try_reserve(more).map_err(|_| ENOMEM)?;
+        let held = self.frames.len();
+        self.frames
+            .try_reserve(count.saturating_sub(held))
+            .map_err(|_| ENOMEM)?;
         while self.frames.len() < count {
-            let frame = memory::with(|manager| manager.alloc_user_zeroed_frame())
-                .flatten()
-                .ok_or(ENOMEM)?;
+            // A large file takes long, with interrupts off: another processor
+            // that waits for this one to drop a translation is answered.
+            crate::tlb::service_pending();
+            // Not from the reserve of the kernel: the store is full before that.
+            let Some(frame) = memory::with(|manager| manager.alloc_user_zeroed_frame()).flatten()
+            else {
+                for frame in self.frames.drain(held..) {
+                    let _ = memory::with(|manager| manager.free_frame(frame));
+                }
+                return Err(ENOSPC);
+            };
             self.frames.push(frame);
         }
         Ok(())

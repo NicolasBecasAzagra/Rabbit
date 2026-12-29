@@ -301,6 +301,10 @@ installed. With those, `Process`, `Queue`, `Pool` and `Value` work with `forkser
 `spawn` and `fork`. Under a policy the local family stays unknown to `socket`, and a
 process signals only itself and its children.
 
+The files a program makes may now be 64 MiB each and 256 MiB in all, where they were 1 MiB
+and 8 MiB; their frames come from the memory of programs, so the reserve of the kernel is
+not touched.
+
 What does not: terminal job control and `/proc/stat` are missing, so no `top`; local
 datagram sockets are not there; a shared mapping does not grow with `mremap`; and a
 policy, which follows no link, keeps a distribution from loading the libraries it names
