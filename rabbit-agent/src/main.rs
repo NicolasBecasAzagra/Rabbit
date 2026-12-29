@@ -106,6 +106,8 @@
 #![cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 
 mod adversary;
+#[cfg(target_os = "linux")]
+mod ask;
 mod call;
 mod capability;
 mod compromised;
@@ -1358,6 +1360,18 @@ fn main() {
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
+    // Under the name `ask` this program is a command of the shell.
+    let called = std::env::args_os().next().unwrap_or_default();
+    if std::path::Path::new(&called).file_name() == Some("ask".as_ref()) {
+        let status = match ask::run(&arguments) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("ask: {error}");
+                1
+            }
+        };
+        std::process::exit(status);
+    }
     let mut endpoint = match Endpoint::load() {
         Ok(endpoint) => endpoint,
         Err(error) => {

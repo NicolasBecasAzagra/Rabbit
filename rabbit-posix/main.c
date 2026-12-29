@@ -174,9 +174,14 @@ static void write_profile(void)
 		"  printf '\\033[1;37m  Text\\033[0m       head  tail  sort  uniq  wc  cut  sed  awk  tr\\n'\n"
 		"  printf '\\033[1;37m  Keys\\033[0m       Ctrl+C stops   Ctrl+Z suspends (then fg or bg)\\n'\n"
 		"  printf '             Ctrl+D ends input        arrows recall\\n'\n"
-		"  printf '\\033[1;37m  Machine\\033[0m    keymap es (keymap lists)   poweroff   reboot\\n\\n'\n"
+		"  printf '\\033[1;37m  Machine\\033[0m    keymap es (keymap lists)   poweroff   reboot\\n'\n"
+		"  [ -x /ask ] && printf '\\033[1;37m  Model\\033[0m      ask what is a kernel   (ask alone to chat)\\n'\n"
+		"  echo\n"
 		"}\n"
 		"alias ll='ls -l'\n"
+		// In an image with a model: the notes of its runtime go nowhere,
+		// and the answer by the third descriptor.
+		"[ -x /ask ] && ask() { /ask \"$@\" 3>&1 >/dev/null; }\n"
 		// Without `-f` busybox asks an init that is not there.
 		"alias poweroff='poweroff -f'\n"
 		"alias reboot='reboot -f'\n"

@@ -544,6 +544,13 @@ impl Server {
         self.generate_inner_with(prompt, count, grammar, false, on_token)
     }
 
+    /// Work with `threads` from now on, for a caller that knows the machine
+    /// better than the config of the model: from 1 to the most of the pool.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.model
+            .set_threads(threads.clamp(1, crate::pool::MAX_THREADS));
+    }
+
     /// The vocabulary of the model, for the caller that encodes prompts.
     pub fn vocab(&self) -> &Vocab {
         &self.vocab
