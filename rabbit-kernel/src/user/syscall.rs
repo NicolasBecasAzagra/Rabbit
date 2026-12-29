@@ -99,6 +99,7 @@ const SYS_WRITE: u64 = 1;
 /// `pread64`: `read` at an offset, which the loader of glibc uses.
 const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
+const SYS_PWRITEV2: u64 = 328;
 const SYS_FSYNC: u64 = 74;
 const SYS_FDATASYNC: u64 = 75;
 const SYS_TRUNCATE: u64 = 76;
@@ -564,7 +565,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_READ => sys_read(argument1, argument2, argument3),
         SYS_WRITE => sys_write(argument1, argument2, argument3),
         SYS_PREAD64 => sys_pread(argument1, argument2, argument3, argument4),
-        SYS_PWRITE64 => sys_pwrite(argument1, argument2, argument3, argument4),
+        SYS_PWRITE64 => sys_pwrite(argument1, argument2, argument3, argument4, false),
+        SYS_PWRITEV2 => sys_pwritev2(argument1, argument2, argument3, argument4, argument6),
         SYS_FTRUNCATE => match usize::try_from(argument2 as i64) {
             Ok(length) => fd::truncate_descriptor(argument1, length),
             Err(_) => EINVAL,
@@ -900,7 +902,7 @@ fn sys_write(descriptor: u64, buffer: u64, length: u64) -> i64 {
 }
 
 /// `pwrite64`: as [`sys_write`], at an offset of the file.
-fn sys_pwrite(descriptor: u64, buffer: u64, length: u64, offset: u64) -> i64 {
+fn sys_pwrite(descriptor: u64, buffer: u64, length: u64, offset: u64, noappend: bool) -> i64 {
     if i64::try_from(offset).is_err() {
         return EINVAL;
     }
@@ -913,7 +915,12 @@ fn sys_pwrite(descriptor: u64, buffer: u64, length: u64, offset: u64) -> i64 {
             return EFAULT;
         };
         let result = if copy_in(source, &mut bounce[..count]) {
-            fd::write_at(descriptor, &bounce[..count], offset + written as u64)
+            fd::write_at(
+                descriptor,
+                &bounce[..count],
+                offset + written as u64,
+                noappend,
+            )
         } else {
             EFAULT
         };
@@ -925,6 +932,51 @@ fn sys_pwrite(descriptor: u64, buffer: u64, length: u64, offset: u64) -> i64 {
             return written as i64;
         }
     }
+}
+
+/// `pwritev2`, which is how musl writes at an offset: each buffer of the vector
+/// after the one before. `RWF_NOAPPEND` writes at the offset even where the file
+/// was opened to append; the flags about durability say nothing of a store in
+/// memory, and the others are refused.
+fn sys_pwritev2(descriptor: u64, vector: u64, count: u64, offset: u64, flags: u64) -> i64 {
+    const RWF_HIPRI: u64 = 0x01;
+    const RWF_DSYNC: u64 = 0x02;
+    const RWF_SYNC: u64 = 0x04;
+    const RWF_NOAPPEND: u64 = 0x20;
+    if flags & !(RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOAPPEND) != 0 {
+        return EOPNOTSUPP;
+    }
+    if count > MAX_IOVEC {
+        return EINVAL;
+    }
+    // An offset of -1 is the position of the open file.
+    if offset == u64::MAX {
+        return sys_writev(descriptor, vector, count);
+    }
+    if i64::try_from(offset).is_err() {
+        return EINVAL;
+    }
+    let mut written = 0u64;
+    for index in 0..count {
+        let Some([base, length]) = read_user::<[u64; 2]>(vector + index * 16) else {
+            return EFAULT;
+        };
+        let result = sys_pwrite(
+            descriptor,
+            base,
+            length,
+            offset.saturating_add(written),
+            flags & RWF_NOAPPEND != 0,
+        );
+        if result < 0 {
+            return if written == 0 { result } else { written as i64 };
+        }
+        written += result as u64;
+        if (result as u64) < length {
+            break;
+        }
+    }
+    written as i64
 }
 
 /// The most `struct iovec` a `readv` or `writev` reads: with 4096 bytes moved per
