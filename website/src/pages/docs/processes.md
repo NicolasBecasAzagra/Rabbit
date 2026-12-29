@@ -353,6 +353,14 @@ waits. `Ctrl+Z` suspends the group in the foreground and a group that reads the 
 from behind is stopped. `SIGTTOU` is not sent to one that writes. The first process is not
 stopped.
 
+## Priorities
+
+`nice`, `getpriority` and `setpriority` are kept, inherited and shown in `/proc`. They change
+the turn of a thread on its processor: one that gives way has a tick where a plain one has
+two, and a favoured one up to six times a plain one. That is coarser than Linux, where 19
+against 0 is a few per cent and here about a third. Under a policy a program may only give
+way.
+
 ## What this does not show
 
 The dynamic program runs with the loader of `musl` and, since 2026-12-24, with that of `glibc`;

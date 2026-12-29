@@ -48,7 +48,7 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
-use rabbit_sched::{Context, Priority, RunQueue, ThreadState, MAX_THREADS};
+use rabbit_sched::{Context, Priority, RunQueue, Slice, ThreadState, MAX_THREADS};
 
 use crate::percpu::{self, NO_THREAD};
 use crate::sync;
@@ -62,6 +62,15 @@ use crate::thread::Start;
 /// processor for at most this long; a shorter slice bounds the tail of a thread
 /// that becomes runnable behind it.
 pub const SLICE_TICKS: u64 = 2;
+
+/// The turn of a thread whose program has `nice`: half a plain one when it gives
+/// way, longer the more it is favoured. Coarser than the weights of Linux.
+fn slice_for(nice: isize) -> u64 {
+    match nice {
+        1.. => SLICE_TICKS / 2,
+        _ => SLICE_TICKS + nice.unsigned_abs() as u64 / 2,
+    }
+}
 
 extern "C" {
     /// Save the first context into RDI and load the second from RSI.
@@ -598,9 +607,11 @@ pub fn schedule() {
         processor
             .process
             .store(thread::process(next).unwrap_or(0), Ordering::Release);
+        // How long it may keep the processor goes by the `nice` of its program.
+        let ticks = slice_for(crate::user::nice_of(thread::process(next).unwrap_or(0)));
         // SAFETY: interrupts are disabled and the counter is not borrowed
         // anywhere, so this is the only access.
-        unsafe { processor.slice_mut().reset() };
+        unsafe { *processor.slice_mut() = Slice::new(ticks) };
 
         let (Some(old_context), Some(new_context)) = (
             thread::context_mut_ptr(current),

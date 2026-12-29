@@ -233,7 +233,8 @@ fn stat(text: &mut Text<'_>, slot: usize) {
         user / cputime::PER_HUNDREDTH,
         system / cputime::PER_HUNDREDTH
     );
-    let _ = write!(text, " 20 0 {}", process.threads);
+    let nice = process::nice_of(slot);
+    let _ = write!(text, " {} {nice} {}", 20 + nice, process.threads);
     for _ in 21..=52 {
         text.bytes(b" 0");
     }

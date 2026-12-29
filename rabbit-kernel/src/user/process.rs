@@ -9,7 +9,7 @@
 //! the address space is). There is still only the first process, so nothing a
 //! program can see has changed.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Number of processes the table holds, the first one included.
 pub const MAX_PROCESSES: usize = 64;
@@ -51,6 +51,8 @@ struct Slot {
     owned_space: AtomicUsize,
     /// Threads of the process that have not ended.
     threads: AtomicUsize,
+    /// `nice`, from -20, the most favoured, to 19.
+    nice: AtomicIsize,
     /// The signal that stopped the process, zero while it may run.
     stopped: AtomicU64,
     /// A stop or a continuation that `wait4` has not told the parent, as a
@@ -75,6 +77,7 @@ impl Slot {
             // The first process has its boot thread; the others start with the
             // one `create` counts.
             threads: AtomicUsize::new(1),
+            nice: AtomicIsize::new(0),
             stopped: AtomicU64::new(0),
             news: AtomicU64::new(0),
             status: AtomicU64::new(0),
@@ -226,6 +229,47 @@ pub fn group_exit() -> u64 {
         .map_or(0, |slot| slot.group_exit.load(Ordering::Acquire))
 }
 
+/// The `nice` of the process in `slot`.
+pub fn nice_of(slot: usize) -> isize {
+    TABLE
+        .get(slot)
+        .map_or(0, |slot| slot.nice.load(Ordering::Relaxed))
+}
+
+/// Give `nice` to the processes `who` names: one (`0` for the caller), or with
+/// `group` those of a group. `false` when there is none.
+pub fn set_nice(who: usize, group: bool, nice: isize) -> bool {
+    let mut any = false;
+    for slot in nice_targets(who, group) {
+        TABLE[slot]
+            .nice
+            .store(nice.clamp(-20, 19), Ordering::Relaxed);
+        any = true;
+    }
+    any
+}
+
+/// The most favoured `nice` of the processes `who` names, as [`set_nice`] does.
+pub fn lowest_nice(who: usize, group: bool) -> Option<isize> {
+    nice_targets(who, group).map(nice_of).min()
+}
+
+fn nice_targets(who: usize, group: bool) -> impl Iterator<Item = usize> {
+    let wanted = match (who, group) {
+        (0, false) => current_pid(),
+        (0, true) => group_of(current_slot()),
+        _ => who,
+    };
+    (0..MAX_PROCESSES).filter(move |&slot| {
+        exists(slot)
+            && if group {
+                group_of(slot) == wanted
+            } else {
+                slot + 1 == wanted
+            }
+    })
+}
+
 /// The wait status of a child that went on after a stop.
 const CONTINUED: u64 = 0xffff;
 
@@ -329,6 +373,7 @@ pub fn create() -> Option<usize> {
                 .store(session_of(current_slot()), Ordering::Release);
             slot.group_exit.store(0, Ordering::Release);
             slot.status.store(0, Ordering::Release);
+            slot.nice.store(nice_of(current_slot()), Ordering::Release);
             slot.stopped.store(0, Ordering::Release);
             slot.news.store(0, Ordering::Release);
             slot.threads.store(1, Ordering::Release);
