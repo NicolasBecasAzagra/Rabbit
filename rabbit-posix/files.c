@@ -1452,6 +1452,32 @@ static void paused(void)
 	sigaction(SIGALRM, &before, NULL);
 }
 
+// A file of some megabytes, written in pieces and lengthened.
+static void large_file(void)
+{
+	static char piece[65536];
+	const long pieces = 128; // 8 MiB
+	int file = open("posix.large", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (file < 0)
+		return;
+	long written = 0;
+	for (long at = 0; at < pieces; at++) {
+		memset(piece, 'a' + at % 26, sizeof piece);
+		written += write(file, piece, sizeof piece);
+	}
+	char first = 0, last = 0;
+	(void)!pread(file, &first, 1, 0);
+	(void)!pread(file, &last, 1, written - 1);
+	say("files large written=%ld first=%c last=%c\n", written, first, last);
+	int longer = failed(ftruncate(file, 16 << 20));
+	char added = 1;
+	(void)!pread(file, &added, 1, (16 << 20) - 1);
+	say("files large lengthened=%d length=%ld added=%d\n", longer, length_of(file),
+	    added);
+	close(file);
+	unlink("posix.large");
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1531,4 +1557,5 @@ void files(void)
 	passed_files();
 	grandchild();
 	paused();
+	large_file();
 }
