@@ -10,7 +10,7 @@ use core::fmt::{self, Write};
 use core::cell::UnsafeCell;
 
 use rabbit_bootinfo::screen::Screen;
-use rabbit_drivers::text::TextScreen;
+use rabbit_drivers::text::{Cell, TextScreen};
 use rabbit_drivers::uart::{Uart16550, COM1};
 use rabbit_mm::phys_to_virt;
 
@@ -37,6 +37,11 @@ static SCREEN: Shown = Shown(UnsafeCell::new(None));
 /// `screen` must describe a framebuffer that the direct map reaches, that is not
 /// memory the allocator owns, and that nothing else writes.
 pub unsafe fn show_on(screen: Screen) -> Option<(usize, usize)> {
+    // What each cell shows, so that the text can move without reading video memory.
+    let (columns, rows) = TextScreen::fits(screen.width as usize, screen.height as usize);
+    let mut cells = alloc::vec::Vec::new();
+    cells.try_reserve_exact(columns * rows).ok()?;
+    cells.resize(columns * rows, Cell::BLANK);
     // SAFETY: the caller answers for the range.
     let text = unsafe {
         TextScreen::new(
@@ -44,6 +49,8 @@ pub unsafe fn show_on(screen: Screen) -> Option<(usize, usize)> {
             screen.width as usize,
             screen.height as usize,
             screen.stride as usize,
+            screen.red_first,
+            cells.leak(),
         )
     }?;
     let size = text.size();
@@ -51,6 +58,12 @@ pub unsafe fn show_on(screen: Screen) -> Option<(usize, usize)> {
     // SAFETY: `CONSOLE_LOCK` is held.
     unsafe { *SCREEN.0.get() = Some(text) };
     Some(size)
+}
+
+/// The columns and lines of the screen, if there is one.
+pub fn screen_size() -> Option<(usize, usize)> {
+    let _guard = CONSOLE_LOCK.lock();
+    screen().map(|screen| screen.size())
 }
 
 /// The screen, if there is one. The caller holds `CONSOLE_LOCK`.

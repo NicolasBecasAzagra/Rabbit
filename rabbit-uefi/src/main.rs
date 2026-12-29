@@ -315,6 +315,8 @@ fn find_screen(bs: &BootServices) -> Option<Screen> {
         width: info.horizontal_resolution,
         height: info.vertical_resolution,
         stride: info.pixels_per_scan_line,
+        // `PixelRedGreenBlueReserved8BitPerColor` is the format 0.
+        red_first: info.pixel_format == 0,
     };
     (info.pixel_format < 3 && screen.bytes() <= mode.frame_buffer_size as u64).then_some(screen)
 }

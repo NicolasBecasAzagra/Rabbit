@@ -21,6 +21,8 @@ pub struct Screen {
     pub height: u32,
     /// Pixels from the start of a line to the start of the next.
     pub stride: u32,
+    /// Red is the lowest byte of a pixel rather than blue.
+    pub red_first: bool,
 }
 
 impl Screen {
@@ -52,6 +54,11 @@ impl Screen {
             width: fields.next()?.parse().ok()?,
             height: fields.next()?.parse().ok()?,
             stride: fields.next()?.parse().ok()?,
+            red_first: match fields.next() {
+                None | Some("bgr") => false,
+                Some("rgb") => true,
+                Some(_) => return None,
+            },
         };
         (fields.next().is_none() && screen.plausible()).then_some(screen)
     }
@@ -77,8 +84,12 @@ impl Screen {
         let mut cursor = Cursor(out, 0);
         write!(
             cursor,
-            "rabbit.screen={:x},{},{},{} ",
-            self.base, self.width, self.height, self.stride
+            "rabbit.screen={:x},{},{},{},{} ",
+            self.base,
+            self.width,
+            self.height,
+            self.stride,
+            if self.red_first { "rgb" } else { "bgr" }
         )
         .ok()?;
         Some(cursor.1)
@@ -94,6 +105,7 @@ mod tests {
         width: 1280,
         height: 800,
         stride: 1280,
+        red_first: false,
     };
 
     #[test]

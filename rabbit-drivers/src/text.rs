@@ -1,123 +1,150 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Text on a linear framebuffer, for a machine with no serial port (issue 26).
 //!
-//! The font is drawn for this project: 5 by 7 dots in a cell of 6 by 9, doubled.
-//! White and black have the same value in every byte order a framebuffer uses,
-//! so the pixel format does not matter. The screen is never read back (reading
-//! video memory is very slow), so it does not scroll: after the last line the
-//! text starts again at the top, clearing each line before it writes it.
+//! The font is drawn for this project: 5 by 7 dots, and two more rows for what
+//! hangs under a line, in a cell of 6 by 10, doubled.
+//! The screen is never read back (reading video memory is very slow): what each
+//! cell shows is kept in memory, and after the last line a quarter of the screen
+//! is scrolled at once, drawing only the cells that changed.
 
 /// Dots of a glyph, and pixels of a dot.
-const GLYPH_ROWS: usize = 7;
+const GLYPH_ROWS: usize = 9;
 const SCALE: usize = 2;
 /// Pixels of a character cell.
 pub const CELL_WIDTH: usize = 6 * SCALE;
-pub const CELL_HEIGHT: usize = 9 * SCALE;
+pub const CELL_HEIGHT: usize = 10 * SCALE;
 
-const INK: u32 = 0x00ff_ffff;
-const PAPER: u32 = 0;
+/// The sixteen colours, as red, green and blue: the eight of a terminal, then
+/// their bright ones. The first is the background.
+const PALETTE: [u32; 16] = [
+    0x0b0e14, 0xe06c75, 0x8fd694, 0xe5c07b, 0x61afef, 0xc678dd, 0x56d4dd, 0xd7dae0, 0x5c6370,
+    0xff7b85, 0xa9f0a9, 0xffd787, 0x82c4ff, 0xdf9bf0, 0x7ee8f0, 0xffffff,
+];
+/// The colour of text nothing chose one for, and of the cursor.
+const INK: u8 = 7;
+const PAPER: u8 = 0;
+const CURSOR: u8 = 14;
+
+/// Lines of pixels of a cell under its glyph where the cursor is drawn.
+const CURSOR_ROWS: core::ops::Range<usize> = 17..19;
+
+/// What a cell shows: a byte, its colour in the low half of `colours` and the
+/// colour behind it in the high one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Cell {
+    byte: u8,
+    colours: u8,
+}
+
+impl Cell {
+    pub const BLANK: Self = Self {
+        byte: b' ',
+        colours: INK | PAPER << 4,
+    };
+}
 
 /// The first byte the font has a glyph for. It ends at `~`.
 pub const FIRST: u8 = 0x20;
 
-/// One glyph per printable ASCII byte: seven rows, bit 4 the leftmost dot.
+/// One glyph per printable ASCII byte: nine rows, the last two below the line,
+/// bit 4 the leftmost dot.
 #[rustfmt::skip]
 pub const FONT: [[u8; GLYPH_ROWS]; 95] = [
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // space
-    [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04], // !
-    [0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00], // "
-    [0x0a, 0x1f, 0x0a, 0x0a, 0x0a, 0x1f, 0x0a], // #
-    [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04], // $
-    [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03], // %
-    [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d], // &
-    [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00], // '
-    [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02], // (
-    [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08], // )
-    [0x00, 0x0a, 0x04, 0x1f, 0x04, 0x0a, 0x00], // *
-    [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00], // +
-    [0x00, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x08], // ,
-    [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00], // -
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c], // .
-    [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00], // /
-    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e], // 0
-    [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e], // 1
-    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f], // 2
-    [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e], // 3
-    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02], // 4
-    [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e], // 5
-    [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e], // 6
-    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], // 7
-    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e], // 8
-    [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c], // 9
-    [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00], // :
-    [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x04, 0x08], // ;
-    [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02], // <
-    [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00], // =
-    [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08], // >
-    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04], // ?
-    [0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e], // @
-    [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11], // A
-    [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e], // B
-    [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e], // C
-    [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c], // D
-    [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f], // E
-    [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10], // F
-    [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f], // G
-    [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11], // H
-    [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e], // I
-    [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c], // J
-    [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11], // K
-    [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f], // L
-    [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11], // M
-    [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11], // N
-    [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e], // O
-    [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10], // P
-    [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d], // Q
-    [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11], // R
-    [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e], // S
-    [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // T
-    [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e], // U
-    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04], // V
-    [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a], // W
-    [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11], // X
-    [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04], // Y
-    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f], // Z
-    [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e], // [
-    [0x00, 0x10, 0x08, 0x04, 0x02, 0x01, 0x00], // backslash
-    [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e], // ]
-    [0x04, 0x0a, 0x11, 0x00, 0x00, 0x00, 0x00], // ^
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f], // _
-    [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00], // `
-    [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f], // a
-    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1e], // b
-    [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e], // c
-    [0x01, 0x01, 0x0d, 0x13, 0x11, 0x11, 0x0f], // d
-    [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e], // e
-    [0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x08], // f
-    [0x00, 0x0f, 0x11, 0x11, 0x0f, 0x01, 0x0e], // g
-    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11], // h
-    [0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e], // i
-    [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c], // j
-    [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12], // k
-    [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e], // l
-    [0x00, 0x00, 0x1a, 0x15, 0x15, 0x15, 0x15], // m
-    [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11], // n
-    [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e], // o
-    [0x00, 0x00, 0x1e, 0x11, 0x1e, 0x10, 0x10], // p
-    [0x00, 0x00, 0x0f, 0x11, 0x0f, 0x01, 0x01], // q
-    [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10], // r
-    [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e], // s
-    [0x08, 0x08, 0x1c, 0x08, 0x08, 0x09, 0x06], // t
-    [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d], // u
-    [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04], // v
-    [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a], // w
-    [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11], // x
-    [0x00, 0x00, 0x11, 0x11, 0x0f, 0x01, 0x0e], // y
-    [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f], // z
-    [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02], // {
-    [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // |
-    [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08], // }
-    [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00], // ~
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // space
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04, 0x00, 0x00], // !
+    [0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // "
+    [0x0a, 0x1f, 0x0a, 0x0a, 0x0a, 0x1f, 0x0a, 0x00, 0x00], // #
+    [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04, 0x00, 0x00], // $
+    [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03, 0x00, 0x00], // %
+    [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d, 0x00, 0x00], // &
+    [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // '
+    [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02, 0x00, 0x00], // (
+    [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08, 0x00, 0x00], // )
+    [0x00, 0x0a, 0x04, 0x1f, 0x04, 0x0a, 0x00, 0x00, 0x00], // *
+    [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00, 0x00, 0x00], // +
+    [0x00, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x08, 0x00, 0x00], // ,
+    [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00], // -
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c, 0x00, 0x00], // .
+    [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00, 0x00, 0x00], // /
+    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e, 0x00, 0x00], // 0
+    [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e, 0x00, 0x00], // 1
+    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f, 0x00, 0x00], // 2
+    [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e, 0x00, 0x00], // 3
+    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02, 0x00, 0x00], // 4
+    [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e, 0x00, 0x00], // 5
+    [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e, 0x00, 0x00], // 6
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08, 0x00, 0x00], // 7
+    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e, 0x00, 0x00], // 8
+    [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c, 0x00, 0x00], // 9
+    [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00, 0x00, 0x00], // :
+    [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x04, 0x08, 0x00, 0x00], // ;
+    [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02, 0x00, 0x00], // <
+    [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x00], // =
+    [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08, 0x00, 0x00], // >
+    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04, 0x00, 0x00], // ?
+    [0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e, 0x00, 0x00], // @
+    [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11, 0x00, 0x00], // A
+    [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e, 0x00, 0x00], // B
+    [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e, 0x00, 0x00], // C
+    [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c, 0x00, 0x00], // D
+    [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f, 0x00, 0x00], // E
+    [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10, 0x00, 0x00], // F
+    [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f, 0x00, 0x00], // G
+    [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11, 0x00, 0x00], // H
+    [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e, 0x00, 0x00], // I
+    [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c, 0x00, 0x00], // J
+    [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11, 0x00, 0x00], // K
+    [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f, 0x00, 0x00], // L
+    [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11, 0x00, 0x00], // M
+    [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x00, 0x00], // N
+    [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e, 0x00, 0x00], // O
+    [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10, 0x00, 0x00], // P
+    [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d, 0x00, 0x00], // Q
+    [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11, 0x00, 0x00], // R
+    [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e, 0x00, 0x00], // S
+    [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x00], // T
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e, 0x00, 0x00], // U
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04, 0x00, 0x00], // V
+    [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a, 0x00, 0x00], // W
+    [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11, 0x00, 0x00], // X
+    [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04, 0x00, 0x00], // Y
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f, 0x00, 0x00], // Z
+    [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e, 0x00, 0x00], // [
+    [0x00, 0x10, 0x08, 0x04, 0x02, 0x01, 0x00, 0x00, 0x00], // backslash
+    [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e, 0x00, 0x00], // ]
+    [0x04, 0x0a, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // ^
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f, 0x00, 0x00], // _
+    [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // `
+    [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f, 0x00, 0x00], // a
+    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1e, 0x00, 0x00], // b
+    [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e, 0x00, 0x00], // c
+    [0x01, 0x01, 0x0d, 0x13, 0x11, 0x11, 0x0f, 0x00, 0x00], // d
+    [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e, 0x00, 0x00], // e
+    [0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x08, 0x00, 0x00], // f
+    [0x00, 0x00, 0x0f, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e], // g
+    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11, 0x00, 0x00], // h
+    [0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e, 0x00, 0x00], // i
+    [0x02, 0x00, 0x06, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c], // j
+    [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12, 0x00, 0x00], // k
+    [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e, 0x00, 0x00], // l
+    [0x00, 0x00, 0x1a, 0x15, 0x15, 0x15, 0x15, 0x00, 0x00], // m
+    [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11, 0x00, 0x00], // n
+    [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e, 0x00, 0x00], // o
+    [0x00, 0x00, 0x1e, 0x11, 0x11, 0x11, 0x1e, 0x10, 0x10], // p
+    [0x00, 0x00, 0x0f, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x01], // q
+    [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10, 0x00, 0x00], // r
+    [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e, 0x00, 0x00], // s
+    [0x08, 0x08, 0x1c, 0x08, 0x08, 0x09, 0x06, 0x00, 0x00], // t
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d, 0x00, 0x00], // u
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04, 0x00, 0x00], // v
+    [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a, 0x00, 0x00], // w
+    [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x00, 0x00], // x
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e], // y
+    [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f, 0x00, 0x00], // z
+    [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02, 0x00, 0x00], // {
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x00], // |
+    [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08, 0x00, 0x00], // }
+    [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00], // ~
 ];
 
 /// A text console over a framebuffer of 32 bit pixels.
@@ -128,8 +155,12 @@ pub struct TextScreen {
     rows: usize,
     column: usize,
     row: usize,
-    /// The line has not been cleared since the cursor reached it.
-    stale: bool,
+    cells: &'static mut [Cell],
+    /// Whether red is the lowest byte of a pixel rather than blue.
+    red_first: bool,
+    foreground: u8,
+    background: u8,
+    bold: bool,
     escape: Escape,
 }
 
@@ -139,8 +170,13 @@ enum Escape {
     No,
     /// After `ESC`.
     Started,
-    /// After `ESC [`, until the byte that ends it.
-    Sequence,
+    /// After `ESC [`, until the byte that ends it: the numbers read so far, how
+    /// many, and whether it is a private one, which does nothing here.
+    Sequence {
+        numbers: [u16; 4],
+        count: usize,
+        private: bool,
+    },
 }
 
 // SAFETY: the pointer is to video memory that only this value writes, and the
@@ -148,8 +184,14 @@ enum Escape {
 unsafe impl Send for TextScreen {}
 
 impl TextScreen {
+    /// The columns and lines a picture of `width` by `height` holds.
+    pub const fn fits(width: usize, height: usize) -> (usize, usize) {
+        (width / CELL_WIDTH, height / CELL_HEIGHT)
+    }
+
     /// A console over `height` lines of `width` visible pixels, `stride` pixels
-    /// apart. `None` when not even one cell fits or the sizes disagree.
+    /// apart, that remembers its cells in `cells`: as many lines as those hold.
+    /// `None` when not even one line fits or the sizes disagree.
     ///
     /// # Safety
     ///
@@ -160,11 +202,18 @@ impl TextScreen {
         width: usize,
         height: usize,
         stride: usize,
+        red_first: bool,
+        cells: &'static mut [Cell],
     ) -> Option<Self> {
-        let (columns, rows) = (width / CELL_WIDTH, height / CELL_HEIGHT);
-        if pixels.is_null() || columns == 0 || rows == 0 || stride < width {
+        let (columns, rows) = Self::fits(width, height);
+        if pixels.is_null() || columns == 0 || stride < width {
             return None;
         }
+        let rows = rows.min(cells.len() / columns);
+        if rows == 0 {
+            return None;
+        }
+        cells.fill(Cell::BLANK);
         let mut screen = Self {
             pixels,
             stride,
@@ -172,12 +221,21 @@ impl TextScreen {
             rows,
             column: 0,
             row: 0,
-            stale: false,
+            cells,
+            red_first,
+            foreground: INK,
+            background: PAPER,
+            bold: false,
             escape: Escape::No,
         };
-        for row in 0..rows {
-            screen.clear_line(row);
+        // The margins too, so that nothing of the firmware stays around.
+        let paper = screen.pixel_of(PAPER);
+        for y in 0..height {
+            for x in 0..width {
+                screen.pixel(x, y, paper);
+            }
         }
+        screen.cursor(true);
         Some(screen)
     }
 
@@ -186,103 +244,229 @@ impl TextScreen {
         (self.columns, self.rows)
     }
 
-    /// Show `bytes`. A newline ends the line, a carriage return is ignored (the
-    /// serial console sends both), a backspace goes one cell back and a byte
-    /// with no glyph shows as `?`. Of the control sequences of a terminal only
-    /// `ESC [ J` and `ESC [ K`, which erase from the cursor to the end of the
-    /// line, do anything: the others are not shown.
+    /// Show `bytes`. A newline ends the line, a carriage return goes to its
+    /// start, a backspace one cell back and a byte with no glyph shows as `?`.
+    /// Of the control sequences of a terminal, those that move the cursor, erase
+    /// and choose colours do so; the others are not shown.
     pub fn write(&mut self, bytes: &[u8]) {
+        self.cursor(false);
         for &byte in bytes {
             match self.escape {
                 Escape::Started => {
                     self.escape = if byte == b'[' {
-                        Escape::Sequence
+                        Escape::Sequence {
+                            numbers: [0; 4],
+                            count: 0,
+                            private: false,
+                        }
                     } else {
                         Escape::No
                     };
-                    continue;
                 }
-                Escape::Sequence => {
+                Escape::Sequence {
+                    mut numbers,
+                    mut count,
+                    mut private,
+                } => {
                     if (0x40..=0x7e).contains(&byte) {
-                        if byte == b'J' || byte == b'K' {
-                            self.erase_rest();
-                        }
                         self.escape = Escape::No;
+                        if !private {
+                            self.control(byte, &numbers[..(count + 1).min(numbers.len())]);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Escape::No => {}
-            }
-            match byte {
-                b'\n' => self.next_line(),
-                b'\r' => {}
-                0x08 => self.column = self.column.saturating_sub(1),
-                0x07 => {}
-                0x1b => self.escape = Escape::Started,
-                b'\t' => {
-                    for _ in 0..4 {
-                        self.put(b' ');
+                    match byte {
+                        b'0'..=b'9' if count < numbers.len() => {
+                            numbers[count] = numbers[count]
+                                .saturating_mul(10)
+                                .saturating_add(u16::from(byte - b'0'));
+                        }
+                        b';' => count += 1,
+                        _ => private = true,
                     }
+                    self.escape = Escape::Sequence {
+                        numbers,
+                        count,
+                        private,
+                    };
                 }
-                _ => self.put(byte),
+                Escape::No => match byte {
+                    b'\n' => self.next_line(),
+                    b'\r' => self.column = 0,
+                    0x08 => self.column = self.column.saturating_sub(1),
+                    0x07 => {}
+                    0x1b => self.escape = Escape::Started,
+                    b'\t' => {
+                        for _ in 0..8 - self.column % 8 {
+                            self.put(b' ');
+                        }
+                    }
+                    _ => self.put(byte),
+                },
             }
+        }
+        self.cursor(true);
+    }
+
+    /// Carry out the sequence that ends with `last`.
+    fn control(&mut self, last: u8, numbers: &[u16]) {
+        let first = usize::from(numbers.first().copied().unwrap_or(0));
+        let count = first.max(1);
+        match last {
+            b'A' => self.row = self.row.saturating_sub(count),
+            b'B' => self.row = (self.row + count).min(self.rows - 1),
+            b'C' => self.column = (self.column + count).min(self.columns - 1),
+            b'D' => self.column = self.column.saturating_sub(count),
+            b'G' => self.column = (count - 1).min(self.columns - 1),
+            b'H' | b'f' => {
+                self.row = (count - 1).min(self.rows - 1);
+                let column = usize::from(numbers.get(1).copied().unwrap_or(0)).max(1);
+                self.column = (column - 1).min(self.columns - 1);
+            }
+            b'J' => {
+                let at = self.row * self.columns + self.column.min(self.columns);
+                let all = self.rows * self.columns;
+                match first {
+                    0 => self.erase(at, all),
+                    1 => self.erase(0, at),
+                    _ => self.erase(0, all),
+                }
+            }
+            b'K' => {
+                let start = self.row * self.columns;
+                let at = start + self.column.min(self.columns);
+                match first {
+                    0 => self.erase(at, start + self.columns),
+                    1 => self.erase(start, at),
+                    _ => self.erase(start, start + self.columns),
+                }
+            }
+            b'm' => {
+                for &number in numbers {
+                    self.choose(number);
+                }
+            }
+            _ => {}
         }
     }
 
-    /// Blank the cells from the cursor to the end of its line.
-    fn erase_rest(&mut self) {
-        self.ensure_clear();
-        for y in self.row * CELL_HEIGHT..(self.row + 1) * CELL_HEIGHT {
-            for x in self.column * CELL_WIDTH..self.columns * CELL_WIDTH {
-                self.pixel(x, y, PAPER);
-            }
+    /// One number of `ESC [ m`.
+    fn choose(&mut self, number: u16) {
+        let low = (number % 10) as u8;
+        match number {
+            0 => (self.foreground, self.background, self.bold) = (INK, PAPER, false),
+            1 => self.bold = true,
+            22 => self.bold = false,
+            7 => (self.foreground, self.background) = (self.background, self.foreground),
+            30..=37 => self.foreground = low,
+            39 => self.foreground = INK,
+            40..=47 => self.background = low,
+            49 => self.background = PAPER,
+            90..=97 => self.foreground = low + 8,
+            100..=107 => self.background = low + 8,
+            _ => {}
+        }
+    }
+
+    /// A cell of the colours chosen. Bold is the bright twin of a colour.
+    fn cell(&self, byte: u8) -> Cell {
+        let bright = self.bold && self.foreground < 8;
+        let foreground = self.foreground + if bright { 8 } else { 0 };
+        Cell {
+            byte,
+            colours: foreground | self.background << 4,
+        }
+    }
+
+    fn erase(&mut self, from: usize, to: usize) {
+        let blank = self.cell(b' ');
+        for index in from..to {
+            self.set(index, blank);
         }
     }
 
     fn next_line(&mut self) {
-        // A line left empty is cleared too, or an old one would show in it.
-        self.ensure_clear();
         self.column = 0;
-        self.row = (self.row + 1) % self.rows;
-        self.stale = true;
-    }
-
-    fn ensure_clear(&mut self) {
-        if self.stale {
-            self.clear_line(self.row);
-            // The line after the cursor is blank too, which marks where the
-            // newest text ends once the screen has wrapped.
-            self.clear_line((self.row + 1) % self.rows);
-            self.stale = false;
+        if self.row + 1 < self.rows {
+            self.row += 1;
+            return;
         }
+        // Many lines at once: one at a time would draw the screen for each.
+        let lines = (self.rows / 4).max(1);
+        let moved = (self.rows - lines) * self.columns;
+        for index in 0..self.rows * self.columns {
+            let cell = if index < moved {
+                self.cells[index + lines * self.columns]
+            } else {
+                Cell::BLANK
+            };
+            self.set(index, cell);
+        }
+        self.row = self.rows - lines;
     }
 
     fn put(&mut self, byte: u8) {
         if self.column == self.columns {
             self.next_line();
         }
-        self.ensure_clear();
-        let glyph = byte
+        let cell = self.cell(byte);
+        self.set(self.row * self.columns + self.column, cell);
+        self.column += 1;
+    }
+
+    /// Make the cell `index` show `cell`, drawing it only if it does not yet.
+    fn set(&mut self, index: usize, cell: Cell) {
+        if self.cells[index] != cell {
+            self.cells[index] = cell;
+            self.draw(index);
+        }
+    }
+
+    fn draw(&mut self, index: usize) {
+        let cell = self.cells[index];
+        let ink = self.pixel_of(cell.colours & 0x0f);
+        let paper = self.pixel_of(cell.colours >> 4);
+        let glyph = cell
+            .byte
             .checked_sub(FIRST)
-            .and_then(|index| FONT.get(usize::from(index)))
+            .and_then(|at| FONT.get(usize::from(at)))
             .unwrap_or(&FONT[usize::from(b'?' - FIRST)]);
-        let (left, top) = (self.column * CELL_WIDTH, self.row * CELL_HEIGHT);
+        let left = index % self.columns * CELL_WIDTH;
+        let top = index / self.columns * CELL_HEIGHT;
         for y in 0..CELL_HEIGHT {
             let bits = glyph.get(y / SCALE).copied().unwrap_or(0);
             for x in 0..CELL_WIDTH {
                 let dot = x / SCALE;
-                let ink = dot < 5 && bits & (0x10 >> dot) != 0;
-                self.pixel(left + x, top + y, if ink { INK } else { PAPER });
+                let lit = dot < 5 && bits & (0x10 >> dot) != 0;
+                self.pixel(left + x, top + y, if lit { ink } else { paper });
             }
         }
-        self.column += 1;
     }
 
-    fn clear_line(&mut self, row: usize) {
-        for y in row * CELL_HEIGHT..(row + 1) * CELL_HEIGHT {
-            for x in 0..self.columns * CELL_WIDTH {
-                self.pixel(x, y, PAPER);
+    /// Draw or take away the line under the cell the next byte goes to.
+    fn cursor(&mut self, shown: bool) {
+        let column = self.column.min(self.columns - 1);
+        let index = self.row * self.columns + column;
+        if !shown {
+            self.draw(index);
+            return;
+        }
+        let colour = self.pixel_of(CURSOR);
+        let (left, top) = (column * CELL_WIDTH, self.row * CELL_HEIGHT);
+        for y in CURSOR_ROWS {
+            for x in 0..CELL_WIDTH - SCALE {
+                self.pixel(left + x, top + y, colour);
             }
+        }
+    }
+
+    /// The word of video memory of a colour of the palette.
+    fn pixel_of(&self, colour: u8) -> u32 {
+        let value = PALETTE[usize::from(colour & 0x0f)];
+        if self.red_first {
+            value >> 16 & 0xff | value & 0xff00 | (value & 0xff) << 16
+        } else {
+            value
         }
     }
 
@@ -300,17 +484,18 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    /// Read the text of a line back by matching each cell with the font.
+    /// Read the text of a line back by matching each cell with the font: what is
+    /// lit is what differs from the last pixel of the cell, which nothing draws.
     fn line(pixels: &[u32], stride: usize, columns: usize, row: usize) -> String {
         (0..columns)
             .map(|column| {
+                let left = column * CELL_WIDTH;
+                let paper = pixels[(row * CELL_HEIGHT + CELL_HEIGHT - 1) * stride + left];
                 let mut glyph = [0u8; GLYPH_ROWS];
                 for (y, bits) in glyph.iter_mut().enumerate() {
                     for dot in 0..5 {
-                        let at = (row * CELL_HEIGHT + y * SCALE) * stride
-                            + column * CELL_WIDTH
-                            + dot * SCALE;
-                        if pixels[at] != PAPER {
+                        let at = (row * CELL_HEIGHT + y * SCALE) * stride + left + dot * SCALE;
+                        if pixels[at] != paper {
                             *bits |= 0x10 >> dot;
                         }
                     }
@@ -326,8 +511,10 @@ mod tests {
         // A stride wider than the picture, and dirt in the memory.
         let stride = width + 3;
         let mut pixels = vec![0x1234u32; stride * height];
+        let cells = vec![Cell::BLANK; columns * rows].leak();
         // SAFETY: the buffer holds `stride * height` words and outlives the screen.
-        let screen = unsafe { TextScreen::new(pixels.as_mut_ptr(), width, height, stride) };
+        let screen =
+            unsafe { TextScreen::new(pixels.as_mut_ptr(), width, height, stride, false, cells) };
         (pixels, screen.expect("fits"), stride)
     }
 
@@ -343,18 +530,17 @@ mod tests {
     }
 
     #[test]
-    fn writes_wraps_and_starts_again_at_the_top() {
+    fn writes_wraps_and_scrolls() {
         let (pixels, mut screen, stride) = screen(8, 4);
         screen.write(b"Rabbit\r\nboot OK");
         assert_eq!(line(&pixels, stride, 8, 0), "Rabbit  ");
         assert_eq!(line(&pixels, stride, 8, 1), "boot OK ");
-        // A long line wraps, and after the last row the top one is reused.
+        // A long line wraps, and after the last row the text moves up.
         screen.write(b"\n0123456789\nlast");
-        assert_eq!(line(&pixels, stride, 8, 2), "01234567");
-        assert_eq!(line(&pixels, stride, 8, 3), "89      ");
-        assert_eq!(line(&pixels, stride, 8, 0), "last    ");
-        // The line after the newest one is blank.
-        assert_eq!(line(&pixels, stride, 8, 1), "        ");
+        assert_eq!(line(&pixels, stride, 8, 0), "boot OK ");
+        assert_eq!(line(&pixels, stride, 8, 1), "01234567");
+        assert_eq!(line(&pixels, stride, 8, 2), "89      ");
+        assert_eq!(line(&pixels, stride, 8, 3), "last    ");
         // The pixels past the visible width are never written.
         assert!(pixels
             .chunks(stride)
@@ -362,25 +548,43 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_does_not_fit_and_shows_unknown_bytes() {
-        let mut small = [0u32; 4];
-        // SAFETY: four words, and the call refuses before writing.
-        assert!(unsafe { TextScreen::new(small.as_mut_ptr(), 2, 2, 2) }.is_none());
-        let (pixels, mut screen, stride) = screen(3, 2);
-        screen.write(&[0x80, b'a', 0x01]);
-        assert_eq!(line(&pixels, stride, 3, 0), "?a?");
-    }
-
-    #[test]
-    fn takes_back_and_erases_and_hides_control_sequences() {
+    fn takes_back_erases_and_moves() {
         let (pixels, mut screen, stride) = screen(8, 2);
         screen.write(b"sumz\x08 \x08med\x1b[6n");
         assert_eq!(line(&pixels, stride, 8, 0), "summed  ");
         screen.write(b"\x08\x08\x08\x1b[J");
         assert_eq!(line(&pixels, stride, 8, 0), "sum     ");
-        // A sequence cut in two writes is still one.
+        // A sequence cut in two writes is still one, and a private one is hidden.
         screen.write(b"\x1b[1;");
-        screen.write(b"32mok");
+        screen.write(b"32mok\x1b[?25l");
         assert_eq!(line(&pixels, stride, 8, 0), "sumok   ");
+        screen.write(b"\x1b[2J\x1b[2;3Hat\x1b[1;1Htop");
+        assert_eq!(line(&pixels, stride, 8, 0), "top     ");
+        assert_eq!(line(&pixels, stride, 8, 1), "  at    ");
+    }
+
+    #[test]
+    fn colours_are_chosen_and_the_byte_order_followed() {
+        let (pixels, mut screen, stride) = screen(3, 1);
+        // Red on blue: the letter `I` has its second dot of the first row lit.
+        screen.write(b"\x1b[31;44mI\x1b[0mI");
+        assert_eq!(pixels[2], PALETTE[1]);
+        assert_eq!(pixels[0], PALETTE[4]);
+        assert_eq!(pixels[CELL_WIDTH + 2], PALETTE[7]);
+        screen.red_first = true;
+        screen.write(b"\x1b[31mI");
+        assert_eq!(pixels[2 * CELL_WIDTH + 2], 0x756ce0);
+        assert_eq!(stride, 3 * CELL_WIDTH + 3);
+    }
+
+    #[test]
+    fn refuses_what_does_not_fit_and_shows_unknown_bytes() {
+        let mut small = [0u32; 4];
+        let cells = vec![Cell::BLANK; 4].leak();
+        // SAFETY: four words, and the call refuses before writing.
+        assert!(unsafe { TextScreen::new(small.as_mut_ptr(), 2, 2, 2, false, cells) }.is_none());
+        let (pixels, mut screen, stride) = screen(3, 2);
+        screen.write(&[0x80, b'a', 0x01]);
+        assert_eq!(line(&pixels, stride, 3, 0), "?a?");
     }
 }

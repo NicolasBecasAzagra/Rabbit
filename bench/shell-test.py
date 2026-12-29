@@ -76,6 +76,10 @@ def main() -> int:
         guest.stdin.flush()
 
     try:
+        expect(b"R A B B I T")
+        expect(b"# ")
+        type_(b"help\r")
+        expect(b"Ctrl+C stops")
         expect(b"# ")
         type_(b"echo answer $((6*7))\r")
         expect(b"answer 42")
