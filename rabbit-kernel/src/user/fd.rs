@@ -132,7 +132,7 @@ pub const O_NOFOLLOW: u64 = 0o400000;
 /// `O_TRUNC`: empty the file when it is opened for writing.
 const O_TRUNC: u64 = 0o1000;
 /// `O_APPEND`: every write goes to the end.
-const O_APPEND: u64 = 0o2000;
+pub const O_APPEND: u64 = 0o2000;
 /// `O_DIRECTORY`: the path has to name a directory.
 const O_DIRECTORY: u64 = 0o200000;
 /// `S_IFDIR`: directory.
