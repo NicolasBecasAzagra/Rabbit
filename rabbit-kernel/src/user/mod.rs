@@ -49,6 +49,7 @@ pub(crate) mod signal;
 pub(crate) mod space;
 mod stack;
 mod syscall;
+pub(crate) mod tty;
 pub(crate) mod vm;
 
 mod alarm;
@@ -237,6 +238,7 @@ pub(crate) fn on_tick() {
     futex::on_tick();
     devices::on_tick();
     alarm::on_tick();
+    tty::on_tick();
 }
 
 /// Stop the calling user thread if its program is exiting.

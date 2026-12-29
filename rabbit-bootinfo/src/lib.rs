@@ -124,6 +124,16 @@ pub fn program_arguments(cmdline: &[u8]) -> impl Iterator<Item = &[u8]> {
     words
 }
 
+/// Whether the command line has the word `rabbit.tty` before the arguments of
+/// the program.
+pub fn asks_for_terminal(cmdline: &[u8]) -> bool {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .take_while(|word| *word != b"--")
+        .any(|word| word == b"rabbit.tty")
+}
+
 /// Reasons why a start info block is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -213,6 +223,13 @@ mod tests {
         let words: std::vec::Vec<&[u8]> =
             program_arguments(b"console=ttyS0 -- 1  mmap+mlock\0 ignored").collect();
         assert_eq!(words, [b"1".as_slice(), b"mmap+mlock"]);
+    }
+
+    #[test]
+    fn a_terminal_is_asked_for_by_a_word_of_the_kernel() {
+        assert!(asks_for_terminal(b"console=ttyS0 rabbit.tty -- shell\0"));
+        assert!(!asks_for_terminal(b"console=ttyS0 -- rabbit.tty\0"));
+        assert!(!asks_for_terminal(b"rabbit.ttyx\0"));
     }
 
     #[test]

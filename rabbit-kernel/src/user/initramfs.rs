@@ -118,15 +118,17 @@ pub fn resolve(path: &[u8]) -> Result<Option<Entry<'static>>, PathError> {
     // The name and the answer are in the log: a program that opens a file
     // that is in the archive needs to know what the kernel looked for. The
     // program chose the name, so it is sanitized before it is printed.
-    crate::kprintln!(
-        "initramfs resolve: name={} found={}",
-        super::policy::Sanitized(path),
-        match &result {
-            Ok(Some(entry)) => entry.name_str().unwrap_or("<not utf8>"),
-            Ok(None) => "none",
-            Err(_) => "error",
-        }
-    );
+    if !super::tty::enabled() {
+        crate::kprintln!(
+            "initramfs resolve: name={} found={}",
+            super::policy::Sanitized(path),
+            match &result {
+                Ok(Some(entry)) => entry.name_str().unwrap_or("<not utf8>"),
+                Ok(None) => "none",
+                Err(_) => "error",
+            }
+        );
+    }
     result
 }
 

@@ -513,6 +513,13 @@ pub fn kill_many(group: Option<usize>, signal: u64) -> Result<(), SignalError> {
     result
 }
 
+/// A signal of the terminal to the processes of `group`.
+pub fn raise_group(group: usize, signal: u64) {
+    for slot in members(group) {
+        raise(slot, signal);
+    }
+}
+
 /// Send `signal` to the process `pid`. With a handler it waits for it; else it
 /// ends the process, whose threads stop at their next system call or interrupt.
 /// Every program runs as root, so with no policy it may signal any process, as

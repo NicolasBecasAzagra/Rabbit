@@ -388,6 +388,10 @@ unsafe extern "C" fn _start(
                 debug_exit::exit(debug_exit::EXIT_USER_FAILED);
             };
             kprintln!("[user] program: /{} ({} bytes)", file.name, file.data.len());
+            // Input from the serial line, for someone at the other end.
+            if rabbit_bootinfo::asks_for_terminal(&command_line) {
+                user::tty::enable();
+            }
             let mut arguments: [&[u8]; user::MAX_ARGUMENTS] = [&[]; user::MAX_ARGUMENTS];
             let mut count = 0;
             for word in rabbit_bootinfo::program_arguments(&command_line) {

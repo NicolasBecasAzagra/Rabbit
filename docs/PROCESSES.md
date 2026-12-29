@@ -314,6 +314,18 @@ What does not: terminal job control is missing; local datagram sockets are not t
 policy, which follows no link, keeps a distribution from loading the libraries it names
 through one.
 
+## A shell at the serial line (2026-12-29)
+
+With `rabbit.tty` on the command line of the kernel, the serial line is read and the standard
+input is a terminal: lines can be edited, `Ctrl+C` and `Ctrl+\` signal the group in the
+foreground, `Ctrl+D` ends the file, and the `ioctl` requests of a terminal answer. `make
+shell` builds the archive of the suite and starts `busybox sh` in it under QEMU; `exit` ends
+the boot. `make run-shell`, which CI runs, types at it and checks what comes back.
+
+Without the word nothing changes: the standard input is empty, which is what the boots that
+run by themselves expect. There is no job control (nothing can stop a process), the window is
+taken to be 80 by 24, and only the serial line is read: a keyboard of a machine is not.
+
 ## What this does not show
 
 The dynamic program runs with the loader of `musl` and, since 2026-12-24, with that of `glibc`;

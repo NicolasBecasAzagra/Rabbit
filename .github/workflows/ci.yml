@@ -829,6 +829,12 @@ jobs:
           # needs memory of its own for. Errors are fine, a halted kernel is not.
           timeout 600 make run-hog
 
+      - name: A shell that is typed at through the serial line
+        run: |
+          # With `rabbit.tty` the kernel reads the serial line: an interpreter of
+          # busybox, line editing, Ctrl+C on a program and an end of file.
+          timeout 600 make run-shell
+
       - name: The hardware matrix has a log for every row
         run: |
           # Issue 38: a machine is listed only with the log of its boot.

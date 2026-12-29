@@ -807,7 +807,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_SYSINFO => sys_sysinfo(argument1),
         SYS_MEMBARRIER => 0,
         _ => {
-            crate::kprintln!("syscall unimplemented: {}", number);
+            if !super::tty::enabled() {
+                crate::kprintln!("syscall unimplemented: {}", number);
+            }
             ENOSYS
         }
     };
@@ -1086,7 +1088,7 @@ fn sys_readv(descriptor: u64, vector: u64, count: u64) -> i64 {
 /// the root of the archive. The mode is ignored: nothing can be created.
 fn sys_open(path: u64, flags: u64, permissions: u64) -> i64 {
     let result = sys_openat(AT_FDCWD as u64, path, flags, permissions);
-    if result < 0 {
+    if result < 0 && !super::tty::enabled() {
         crate::kprintln!("open failed: number=2 path={path:#x} flags={flags:#x} error={result}");
     }
     result
@@ -1128,10 +1130,12 @@ fn sys_openat(dirfd: u64, address: u64, flags: u64, permissions: u64) -> i64 {
         // The name is in the log: a program that opens a file that is there
         // and does not find it needs to know which name it asked for. The
         // program chose the name, so it is sanitized before it is printed.
-        crate::kprintln!(
-            "open failed: number=257 address={address:#x} error={result} name={}",
-            policy::Sanitized(path)
-        );
+        if !super::tty::enabled() {
+            crate::kprintln!(
+                "open failed: number=257 address={address:#x} error={result} name={}",
+                policy::Sanitized(path)
+            );
+        }
     }
     result
 }
@@ -2600,6 +2604,48 @@ fn sys_sendfile(to: u64, from: u64, offset_address: u64, count: u64) -> i64 {
 /// to see its signals in between.
 const SENDFILE_MAX: u64 = 1 << 20;
 
+/// The requests of a terminal, or `None` for one that is not among them.
+fn terminal_ioctl(request: u32, argument: u64) -> Option<i64> {
+    const TCGETS: u32 = 0x5401;
+    const TCSETS: u32 = 0x5402;
+    const TCSETSW: u32 = 0x5403;
+    const TCSETSF: u32 = 0x5404;
+    const TIOCGPGRP: u32 = 0x540f;
+    const TIOCSPGRP: u32 = 0x5410;
+    const TIOCGWINSZ: u32 = 0x5413;
+    const FIONREAD: u32 = 0x541b;
+    let written = |bytes: &[u8]| {
+        if write_user_bytes(argument, bytes) {
+            0
+        } else {
+            EFAULT
+        }
+    };
+    Some(match request {
+        TCGETS => written(&super::tty::settings()),
+        TCSETS | TCSETSW | TCSETSF => match read_user::<[u8; super::tty::TERMIOS]>(argument) {
+            Some(settings) => {
+                super::tty::set_settings(settings, request == TCSETSF);
+                0
+            }
+            None => EFAULT,
+        },
+        TIOCGPGRP => written(&(super::tty::foreground() as u32).to_le_bytes()),
+        TIOCSPGRP => match read_user::<i32>(argument).map(usize::try_from) {
+            Some(Ok(group)) if group != 0 => {
+                super::tty::set_foreground(group);
+                0
+            }
+            Some(_) => EINVAL,
+            None => EFAULT,
+        },
+        // 24 lines of 80 columns: the line says nothing of the other end.
+        TIOCGWINSZ => written(&[24, 0, 80, 0, 0, 0, 0, 0]),
+        FIONREAD => written(&(super::tty::pending() as u32).to_le_bytes()),
+        _ => return None,
+    })
+}
+
 /// `ioctl`: the requests any descriptor takes, which set the flags `fcntl`
 /// sets. There is no terminal or device to answer the others.
 fn sys_ioctl(descriptor: u64, request: u64, argument: u64) -> i64 {
@@ -2608,6 +2654,11 @@ fn sys_ioctl(descriptor: u64, request: u64, argument: u64) -> i64 {
     const FIOCLEX: u32 = 0x5451;
     if !fd::is_open(descriptor) {
         return EBADF;
+    }
+    if fd::is_terminal(descriptor) {
+        if let Some(result) = terminal_ioctl(request as u32, argument) {
+            return result;
+        }
     }
     match request as u32 {
         FIOCLEX => fd::fcntl(descriptor, F_SETFD, 1),
@@ -2694,12 +2745,16 @@ fn sys_mmap(
             // The program only sees that the mapping failed. The reason is in
             // the log, because an allocation that fails with no explanation
             // is the hardest kind of failure to fix.
-            crate::kprintln!(
+            if !super::tty::enabled() {
+                crate::kprintln!(
                 "mmap failed: address={address:#x} length={length:#x} flags={flags:#x} error={error} free_frames={}",
                 crate::memory::with(|manager| manager.free_frames()).unwrap_or(0)
             );
+            }
             let (in_use, capacity) = crate::user::mappings::usage();
-            crate::kprintln!("mmap failed: mappings in use={in_use} of {capacity}");
+            if !super::tty::enabled() {
+                crate::kprintln!("mmap failed: mappings in use={in_use} of {capacity}");
+            }
             error
         }
     }
@@ -3266,7 +3321,9 @@ fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => futex::wake(address, expected),
         _ => {
-            crate::kprintln!("syscall unimplemented: {} (futex {})", SYS_FUTEX, operation);
+            if !super::tty::enabled() {
+                crate::kprintln!("syscall unimplemented: {} (futex {})", SYS_FUTEX, operation);
+            }
             ENOSYS
         }
     }
@@ -3309,11 +3366,13 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
     let exit_signal = flags & 0xff;
     let flags = flags & !0xff;
     if flags & !CLONE_SUPPORTED != 0 {
-        crate::kprintln!(
-            "syscall unimplemented: {} (clone flags {:#x})",
-            SYS_CLONE,
-            flags
-        );
+        if !super::tty::enabled() {
+            crate::kprintln!(
+                "syscall unimplemented: {} (clone flags {:#x})",
+                SYS_CLONE,
+                flags
+            );
+        }
         return EINVAL;
     }
     let is_thread = flags & CLONE_THREAD != 0;

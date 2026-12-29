@@ -13,6 +13,8 @@ const DIVISOR_115200: u16 = 1;
 
 /// Line status register: transmit holding register is empty.
 const LSR_THRE: u8 = 1 << 5;
+/// Line status register: a received byte is waiting.
+const LSR_DR: u8 = 1 << 0;
 /// Line status register: transmitter is completely empty.
 const LSR_TEMT: u8 = 1 << 6;
 
@@ -73,6 +75,11 @@ impl Uart16550 {
         while port::inb(self.base + REG_LSR) & LSR_TEMT == 0 {
             core::hint::spin_loop();
         }
+    }
+
+    /// The next byte that was received, if one waits.
+    pub fn read_byte(&self) -> Option<u8> {
+        (port::inb(self.base + REG_LSR) & LSR_DR != 0).then(|| port::inb(self.base + REG_DATA))
     }
 
     /// Send one byte, blocking while the FIFO is full.
