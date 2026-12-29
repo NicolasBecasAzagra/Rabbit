@@ -26,7 +26,7 @@
       { "name": "marker-fill", "value": "opacity 0 to 1, scale 0.4 to 1, scroll-driven (view timeline)", "purpose": "The one authored moment; final state under reduced motion." }
     ],
     "breakpoints": [
-      { "name": "seam-ears", "value": "1100px" },
+      { "name": "seam-mark", "value": "1100px" },
       { "name": "ledger-collapse", "value": "960px" },
       { "name": "ledger-line", "value": "640px" },
       { "name": "narrow", "value": "480px" }
@@ -58,20 +58,20 @@
       "css": ".ds-ledger{list-style:none;padding:0;margin:0;border-top:1px solid #000;font-family:'Inter Variable',system-ui,sans-serif} .ds-ledger li{border-bottom:1px solid rgba(111,69,40,.18)} .ds-row{display:grid;grid-template-columns:auto 1fr auto;gap:1rem 1.5rem;align-items:start;padding:1.5rem .5rem;color:#000;text-decoration:none} .ds-row:hover{background:#F7F2ED} .ds-row b{display:block;font-size:1.0625rem;font-weight:500;line-height:1.1;letter-spacing:-.01em} .ds-row small{display:block;margin-top:.25rem;font-size:.875rem;color:#4A3B32} .ds-row u{font-size:.875rem;font-weight:500;white-space:nowrap}"
     },
     {
-      "name": "Ears", "kind": "custom", "refersTo": "ears",
+      "name": "Rabbit mark", "kind": "custom", "refersTo": "mark",
       "description": "The mark: two tall capsules as negative space.",
-      "html": "<svg class=\"ds-ears\" viewBox=\"0 0 32 32\" width=\"64\" height=\"64\"><path d=\"M9 4.5a2.5 2.5 0 0 1 5 0v23a2.5 2.5 0 0 1-5 0zM18 4.5a2.5 2.5 0 0 1 5 0v23a2.5 2.5 0 0 1-5 0z\" fill=\"currentColor\"/></svg>",
-      "css": ".ds-ears{color:#000;display:block}"
+      "html": "<svg class=\"ds-mark\" viewBox=\"8 8.5 48 48\" width=\"64\" height=\"64\"><path d=\"M15.3 14.54A4.7 4.7 0 0 1 24.56 12.91L27.86 31.62A4.7 4.7 0 0 1 18.6 33.25Z\" fill=\"currentColor\"/><path d=\"M39.42 13.08A4.7 4.7 0 0 1 48.68 14.71L45.38 33.43A4.7 4.7 0 0 1 36.12 31.79Z\" fill=\"currentColor\"/><path d=\"M14 42a18 14 0 1 1 36 0a18 14 0 1 1 -36 0ZM22.5 40.5A1.5 1.5 0 0 0 22.5 43.5L27.5 43.5A1.5 1.5 0 0 0 27.5 40.5ZM36.5 40.5A1.5 1.5 0 0 0 36.5 43.5L41.5 43.5A1.5 1.5 0 0 0 41.5 40.5ZM29.8 48.5a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0Z\" fill=\"currentColor\"/></svg>",
+      "css": ".ds-mark{color:#000;display:block}"
     }
   ],
   "narrative": {
     "northStar": "The Ledger of Verdicts",
-    "overview": "The site is a ledger, not a brochure. Every claim sits in a row with its evidence in the same glance, and the page is built from full-width slabs: white leads, brown marks chapters and black closes the page. There is no shadow and no illustration: state is carried by three squares, and the mark is a pair of ears.",
+    "overview": "The site is a ledger, not a brochure. Every claim sits in a row with its evidence in the same glance, and the page is built from full-width slabs: white leads, brown marks chapters and black closes the page. There is no shadow and no illustration: state is carried by three squares, and the mark is a sleeping rabbit.",
     "keyCharacteristics": [
       "White first, brown second, black third; brown is the only hue.",
       "Slabs (.on-paper, .on-ink, .on-black) that swap the semantic palette in scope.",
       "One marker system, three squares, always labelled.",
-      "Ears as the chapter mark.",
+      "The rabbit as the chapter mark.",
       "Hairlines instead of shadows."
     ],
     "rules": [
@@ -87,7 +87,7 @@
       "Do let white lead, use brown slabs for chapters and black for the footer, and let variables do the theming.",
       "Do pair every marker with a label and every row with a link to its file.",
       "Do keep \"QEMU TCG, an emulator\" beside every benchmark figure, and call ENOSYS unavailable (hatch), never protection.",
-      "Do keep text out of the corner where the seam ears reach."
+      "Do keep text out of the corner where the seam mark reaches."
     ],
     "donts": [
       "Don't add a second hue, a shadow or a gradient to the chrome.",

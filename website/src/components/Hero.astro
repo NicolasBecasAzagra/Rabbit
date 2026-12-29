@@ -1,7 +1,7 @@
 ---
 import { meta } from '../data/project';
 import { url } from '../lib/paths';
-import EarsMark from './EarsMark.astro';
+import RabbitMark from './RabbitMark.astro';
 
 // Copied from the real serial log of docs/BOOT.md, in its order.
 const bootLog = [
@@ -22,7 +22,7 @@ const bootLog = [
   <div class="wrapper hero-grid">
     <div class="hero-lockup">
       <h1 id="hero-title" class="hero-word">Rabbit</h1>
-      <EarsMark class="hero-ears" />
+      <RabbitMark class="hero-mark" />
     </div>
 
     <div class="hero-main">
@@ -74,7 +74,7 @@ const bootLog = [
     }
   }
 
-  /* The word and the ears are one mark */
+  /* The word and the rabbit are one mark */
   .hero-lockup {
     grid-area: lockup;
     display: flex;
@@ -91,12 +91,12 @@ const bootLog = [
     padding-block: 0.12em 0.06em;
   }
 
-  /* The drawing has wide empty margins; pull them in */
-  .hero-lockup :global(.hero-ears) {
+  /* It stands on the baseline, a little after the word */
+  .hero-lockup :global(.hero-mark) {
     flex: none;
-    width: 1.1em;
-    height: 1.1em;
-    margin-inline-start: -0.2em;
+    width: 1em;
+    height: 1em;
+    margin-inline-start: 0;
     margin-block-end: -0.06em;
     fill: var(--accent);
   }
