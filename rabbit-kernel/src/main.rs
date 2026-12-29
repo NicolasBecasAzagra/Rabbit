@@ -59,6 +59,7 @@ mod smp;
 mod sync;
 mod thread;
 mod tlb;
+mod usb;
 mod user;
 mod vectors;
 mod virtio;
@@ -502,6 +503,11 @@ unsafe extern "C" fn _start(
             kprintln!("[time] RTC {unix} seconds since 1970");
         }
         None => kprintln!("[time] RTC has no date: CLOCK_REALTIME counts from boot"),
+    }
+    // A machine can have a keyboard on USB only. Its setup waits on the clock,
+    // and comes after the IOMMU is there.
+    if user::tty::enabled() {
+        usb::init();
     }
 
     // Enable the vector state before any thread exists, and before the other

@@ -241,6 +241,7 @@ pub fn on_tick() {
         };
         arrived(byte);
     }
+    crate::usb::poll(typed_key);
     if !KEYBOARD.load(Ordering::Acquire) {
         return;
     }
@@ -248,9 +249,14 @@ pub fn on_tick() {
         let Some(code) = ps2::scan_code() else {
             break;
         };
-        if let Some(typed) = with(|state| state.keyboard.take(code)) {
-            typed.bytes().iter().for_each(|&byte| arrived(byte));
-        }
+        typed_key(code);
+    }
+}
+
+/// One scan code of a keyboard, through the line discipline.
+fn typed_key(code: u8) {
+    if let Some(typed) = with(|state| state.keyboard.take(code)) {
+        typed.bytes().iter().for_each(|&byte| arrived(byte));
     }
 }
 

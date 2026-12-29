@@ -332,8 +332,10 @@ run by themselves expect. Job control is there, and the window is taken to be 80
 there is no screen.
 
 A keyboard behind an 8042 controller is read the same way, with the layout of a US keyboard,
-for the day the console is on a screen: many laptops emulate one. A keyboard on USB only is
-not read. The console of the screen takes a backspace and erases, and does not show the other
+for the day the console is on a screen: many laptops emulate one. A keyboard on USB is read
+through the first xHCI controller, when it uses the boot protocol and is plugged into a port
+of the controller itself: one behind a hub is not found, and neither is one plugged in after
+the boot. The console of the screen takes a backspace and erases, and does not show the other
 control sequences.
 
 The console of the screen now has sixteen colours, a cursor, and scrolls a quarter of the

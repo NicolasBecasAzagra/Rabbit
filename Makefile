@@ -80,9 +80,14 @@ shell-image: build posix
 shell: shell-image
 	@$(SHELL_COMMAND) -monitor none; status=$$?; [ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }
 
+# The same twice: with the keyboard of the machine, PS/2, and with one on USB,
+# which the monitor then types at.
 run-shell: shell-image
 	@python3 bench/shell-test.py $(POSIX_DIR)/monitor.sock \
 		$(SHELL_COMMAND) -monitor unix:$(POSIX_DIR)/monitor.sock,server=on,wait=off
+	@python3 bench/shell-test.py $(POSIX_DIR)/monitor.sock \
+		$(SHELL_COMMAND) -device qemu-xhci -device usb-kbd \
+		-monitor unix:$(POSIX_DIR)/monitor.sock,server=on,wait=off
 
 run-posix: build posix
 	@mkdir -p $(POSIX_DIR)/tmp
