@@ -64,11 +64,11 @@ POSIX_DIR := $(TARGET_DIR)/posix
 posix:
 	sh rabbit-posix/build.sh $(POSIX_DIR)
 
-# A shell in the guest, typed at through the serial line. `exit` ends it. The
+# A shell in the guest, typed at through the serial line or a keyboard. `exit` ends it. The
 # line is given `signal=off` so that Ctrl+C goes to the guest and not to QEMU.
 SHELL_COMMAND = $(QEMU) -M q35 -cpu Skylake-Client -m $(or $(QEMU_MEM),512M) \
 	-kernel $(KERNEL) -initrd $(POSIX_DIR)/initramfs.cpio \
-	-append "rabbit.tty -- shell" -display none -monitor none -no-reboot \
+	-append "rabbit.tty -- shell" -display none -no-reboot \
 	-chardev stdio,id=line,signal=off -serial chardev:line \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
@@ -78,10 +78,11 @@ shell-image: build posix
 		sh bench/mkinitramfs.sh $(POSIX_DIR)/initramfs.cpio $(POSIX_DIR)/posix
 
 shell: shell-image
-	@$(SHELL_COMMAND); status=$$?; [ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }
+	@$(SHELL_COMMAND) -monitor none; status=$$?; [ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }
 
 run-shell: shell-image
-	@python3 bench/shell-test.py $(SHELL_COMMAND)
+	@python3 bench/shell-test.py $(POSIX_DIR)/monitor.sock \
+		$(SHELL_COMMAND) -monitor unix:$(POSIX_DIR)/monitor.sock,server=on,wait=off
 
 run-posix: build posix
 	@mkdir -p $(POSIX_DIR)/tmp

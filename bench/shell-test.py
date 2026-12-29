@@ -2,23 +2,55 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Type at a shell inside Rabbit and check what it answers.
 
-Usage: shell-test.py QEMU_COMMAND...
+Usage: shell-test.py MONITOR_SOCKET QEMU_COMMAND...
 
-The command has to put the serial line of the guest on its standard streams.
+The command has to put the serial line of the guest on its standard streams, and
+the monitor on the socket, through which keys of the keyboard are pressed.
 """
 
 import os
 import select
+import socket
 import subprocess
 import sys
 import time
 
 DEADLINE = 120
 
+# What the monitor of QEMU calls the keys that are not a letter or a digit.
+KEY_NAMES = {
+    " ": "spc",
+    "\n": "ret",
+    "-": "minus",
+    "_": "shift-minus",
+    "!": "shift-1",
+    "|": "shift-backslash",
+    "/": "slash",
+    "\b": "backspace",
+}
+
+
+def press(monitor_path: str, text: str) -> None:
+    """Press the keys that type `text` on the keyboard of the guest."""
+    with socket.socket(socket.AF_UNIX) as monitor:
+        monitor.connect(monitor_path)
+        for character in text:
+            if character in KEY_NAMES:
+                key = KEY_NAMES[character]
+            elif character.isupper():
+                key = f"shift-{character.lower()}"
+            else:
+                key = character
+            monitor.sendall(f"sendkey {key} 20\n".encode())
+            time.sleep(0.08)
+
 
 def main() -> int:
+    monitor_path = sys.argv[1]
+    if os.path.exists(monitor_path):
+        os.remove(monitor_path)
     guest = subprocess.Popen(
-        sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
     output = bytearray()
     seen = 0
@@ -78,6 +110,10 @@ def main() -> int:
         expect(b"# ")
         type_(b"free | grep -c Mem && echo free-ran\r")
         expect(b"\nfree-ran")
+        expect(b"# ")
+        # The same from the keyboard: shift, a key taken back and a pipe.
+        press(monitor_path, "echo Key_q\b1! | tr K k\n")
+        expect(b"\nkey_1!")
         expect(b"# ")
         type_(b"exit\r")
         expect(b"Rabbit: boot OK")
