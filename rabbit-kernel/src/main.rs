@@ -187,16 +187,14 @@ unsafe extern "C" fn _start(
     kprintln!("[mm] direct map: 0x{:016x}", DIRECT_MAP_BASE);
 
     // The trampoline maps the physical memory the boot information reports, up
-    // to the page directories it reserved. More RAM than that has no direct map
-    // entry, so refuse the guest before any frame is handed out.
+    // to the page directories it reserved. What is past them is never handed
+    // out, so a machine with more memory boots and uses the part below.
     if highest_ram > DIRECT_MAP_SPAN {
         kprintln!(
-            "Rabbit: boot FAILED: the guest has {} MiB of physical memory, the direct map describes at most {} MiB",
+            "[mm] memory reaches {} MiB, only the first {} MiB are used",
             highest_ram / (1024 * 1024),
             DIRECT_MAP_SPAN / (1024 * 1024)
         );
-        uart.flush();
-        debug_exit::exit(debug_exit::EXIT_MEMORY_FAILED);
     }
 
     if !memory::direct_map_probe_matches(probe, observed) {

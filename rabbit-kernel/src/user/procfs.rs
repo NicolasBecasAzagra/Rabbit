@@ -174,7 +174,7 @@ pub fn lookup(key: &[u8]) -> Lookup {
 /// The bytes of physical memory, and those no program has.
 pub fn memory() -> (u64, u64) {
     let (total, free) =
-        crate::memory::with(|manager| (manager.managed_frames(), manager.free_frames()))
+        crate::memory::with(|manager| (manager.ram_frames(), manager.free_frames()))
             .unwrap_or((0, 0));
     let size = rabbit_mm::FRAME_SIZE as u64;
     (
