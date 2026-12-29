@@ -30,9 +30,13 @@ const SIGNALS: usize = 64;
 
 /// `SIGKILL` and `SIGSTOP`, which no program can catch, block or ignore.
 const UNCATCHABLE: u64 = (1 << 8) | (1 << 18);
+/// `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`, which stop by default.
+const STOPPING: u64 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21);
 
 /// `SIGSEGV`, what a program gets when its signal frame cannot be written.
 pub const SIGSEGV: u64 = 11;
+pub const SIGCONT: u64 = 18;
+const SIGSTOP: u64 = 19;
 
 /// `SIG_DFL` and `SIG_IGN`, the two handler values that are not addresses.
 const SIG_DFL: u64 = 0;
@@ -228,6 +232,22 @@ pub fn reset_on_exec(slot: usize) {
 }
 
 /// `true` when the process in `slot` asked for `signal` to be ignored.
+/// Drop what is pending of the signals that stop, when the process goes on.
+pub fn forget_stops(slot: usize) {
+    PENDING[slot].fetch_and(!STOPPING, Ordering::AcqRel);
+}
+
+/// Whether `signal` is ignored or blocked, so that it does nothing now.
+pub fn held_off(signal: u64) -> bool {
+    ignores(super::process::current_slot(), signal) || mask() & bit(signal) != 0
+}
+
+/// Whether the process in `slot` is not to be told that a child stopped.
+pub fn silent_about_stops(slot: usize) -> bool {
+    const SA_NOCLDSTOP: u64 = 1;
+    action_of(slot, 17).flags & SA_NOCLDSTOP != 0
+}
+
 pub fn ignores(slot: usize, signal: u64) -> bool {
     action_of(slot, signal).handler == SIG_IGN
 }
@@ -263,6 +283,8 @@ pub enum Fate {
     Nothing,
     /// The process ends with the signal.
     Ends,
+    /// The process stops until `SIGCONT`.
+    Stops,
     /// A handler of the program will run.
     Handled,
 }
@@ -270,6 +292,9 @@ pub enum Fate {
 /// Decide what `signal` does to the process in `slot`, and make it pending
 /// when a handler is to run.
 pub fn send(slot: usize, signal: u64) -> Fate {
+    if signal == SIGSTOP {
+        return Fate::Stops;
+    }
     if bit(signal) & UNCATCHABLE != 0 {
         return Fate::Ends;
     }
@@ -277,6 +302,7 @@ pub fn send(slot: usize, signal: u64) -> Fate {
     match action.handler {
         SIG_IGN => Fate::Nothing,
         SIG_DFL if bit(signal) & IGNORED_BY_DEFAULT != 0 => Fate::Nothing,
+        SIG_DFL if bit(signal) & STOPPING != 0 => Fate::Stops,
         SIG_DFL => Fate::Ends,
         _ => {
             SENDER[slot][signal as usize - 1]

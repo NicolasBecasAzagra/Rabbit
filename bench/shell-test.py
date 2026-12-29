@@ -79,7 +79,7 @@ def main() -> int:
         expect(b"R A B B I T")
         expect(b"# ")
         type_(b"help\r")
-        expect(b"Ctrl+C stops")
+        expect(b"Ctrl+Z suspends")
         expect(b"# ")
         type_(b"echo answer $((6*7))\r")
         expect(b"answer 42")
@@ -119,12 +119,31 @@ def main() -> int:
         press(monitor_path, "echo Key_q\b1! | tr K k\n")
         expect(b"\nkey_1!")
         expect(b"# ")
+        # A job suspended, sent on behind, listed, brought back and ended.
+        type_(b"sleep 60\r")
+        time.sleep(1)
+        type_(b"\x1a")
+        expect(b"Stopped")
+        expect(b"# ")
+        type_(b"bg; jobs\r")
+        expect(b"Running")
+        expect(b"# ")
+        type_(b"fg\r")
+        time.sleep(1)
+        type_(b"\x03")
+        expect(b"# ")
+        type_(b"jobs | wc -l; echo jobs-$((3+4))\r")
+        expect(b"jobs-7")
+        expect(b"# ")
         type_(b"exit\r")
         expect(b"Rabbit: boot OK")
         status = guest.wait(timeout=30)
     finally:
         if guest.poll() is None:
             guest.kill()
+    if b"job control turned off" in output:
+        print("the shell found no terminal to control its jobs")
+        return 1
     if b"not-2-reached" in output:
         print("Ctrl+C did not stop the line")
         return 1

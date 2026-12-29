@@ -89,7 +89,8 @@ static void write_profile(void)
 		"  printf '\\n\\033[1;37m  Files\\033[0m      ls  cd  cat  cp  mv  rm  mkdir  find  grep  vi\\n'\n"
 		"  printf '\\033[1;37m  System\\033[0m     ps  top  free  df  uptime  uname  kill  nproc\\n'\n"
 		"  printf '\\033[1;37m  Text\\033[0m       head  tail  sort  uniq  wc  cut  sed  awk  tr\\n'\n"
-		"  printf '\\033[1;37m  Keys\\033[0m       Ctrl+C stops   Ctrl+D ends input   arrows recall\\n\\n'\n"
+		"  printf '\\033[1;37m  Keys\\033[0m       Ctrl+C stops   Ctrl+Z suspends (then fg or bg)\\n'\n"
+		"  printf '             Ctrl+D ends input        arrows recall\\n\\n'\n"
 		"}\n"
 		"alias ll='ls -l'\n"
 		"alias la='ls -A'\n";

@@ -1560,6 +1560,50 @@ static void works_while_others_wait(void)
 	say("files cpu given to the one that works=%d\n", WEXITSTATUS(status));
 }
 
+// A child is stopped, stays where it was, and goes on: what a shell does with
+// `Ctrl+Z`, `fg` and `bg`.
+static void job_control(void)
+{
+	volatile long *turns = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	int status = 0;
+	if (turns == MAP_FAILED)
+		return;
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		for (;;) {
+			(*turns)++;
+			usleep(1000);
+		}
+	}
+	while (!*turns)
+		usleep(1000);
+	int sent = failed(kill(child, SIGSTOP));
+	pid_t told = waitpid(child, &status, WUNTRACED);
+	say("files job stop=%d told=%d stopped=%d by=%d\n", sent, told == child,
+	    WIFSTOPPED(status), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
+	usleep(20000);
+	long before = *turns;
+	usleep(100000);
+	say("files job stands still=%d once told=%d\n", *turns == before,
+	    (int)waitpid(child, &status, WUNTRACED | WNOHANG));
+	sent = failed(kill(child, SIGCONT));
+	told = waitpid(child, &status, WCONTINUED);
+	usleep(100000);
+	say("files job continue=%d told=%d continued=%d moves=%d\n", sent,
+	    told == child, WIFCONTINUED(status), *turns > before);
+	// The same through the signal a terminal sends, and ended while stopped.
+	kill(child, SIGTSTP);
+	waitpid(child, &status, WUNTRACED);
+	int by = WIFSTOPPED(status) ? WSTOPSIG(status) : 0;
+	kill(child, SIGKILL);
+	waitpid(child, &status, 0);
+	say("files job tstp=%d killed while stopped=%d\n", by,
+	    WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+	munmap((void *)turns, 4096);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1641,5 +1685,6 @@ void files(void)
 	paused();
 	large_file();
 	times_of_processors();
+	job_control();
 	works_while_others_wait();
 }

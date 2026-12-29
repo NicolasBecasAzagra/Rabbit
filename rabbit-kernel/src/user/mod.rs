@@ -243,6 +243,7 @@ pub(crate) fn on_tick() {
 
 /// Stop the calling user thread if its program is exiting.
 pub(crate) fn stop_if_exiting() {
+    process::park_while_stopped();
     syscall::stop_if_exiting();
 }
 
