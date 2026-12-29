@@ -315,6 +315,8 @@ const SYS_FACCESSAT2: u64 = 439;
 const AT_REMOVEDIR: u64 = 0x200;
 /// `fork` system call number.
 const SYS_FORK: u64 = 57;
+/// `pause` system call number.
+const SYS_PAUSE: u64 = 34;
 /// `vfork` system call number.
 const SYS_VFORK: u64 = 58;
 /// `rt_sigsuspend` system call number.
@@ -740,6 +742,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_FORK => sys_clone(SIGCHLD, 0, 0, 0, 0),
         SYS_VFORK => sys_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0),
         SYS_RT_SIGSUSPEND => sys_rt_sigsuspend(argument1),
+        SYS_PAUSE => sleep_until_signal(),
         SYS_EXIT => sys_exit(argument1),
         SYS_EXIT_GROUP => sys_exit_group(argument1),
         SYS_GETPID => super::process::current_pid() as i64,
@@ -2818,6 +2821,11 @@ fn sys_rt_sigsuspend(mask: u64) -> i64 {
         return EFAULT;
     }
     super::signal::suspend(u64::from_le_bytes(bytes));
+    sleep_until_signal()
+}
+
+/// `pause`, and the end of `rt_sigsuspend`.
+fn sleep_until_signal() -> i64 {
     while !interrupted() {
         sleep_nanoseconds(1_000_000);
     }
