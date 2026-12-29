@@ -968,6 +968,20 @@ static void socket_pairs(void)
 	(void)!fstat(ends[0], &found);
 	say("files pair is a socket=%d seek=%d\n", S_ISSOCK(found.st_mode),
 	    lseek(ends[0], 0, SEEK_CUR) < 0 ? errno : 0);
+	// What a runtime asks of a descriptor before it takes it for a socket.
+	struct sockaddr_storage name;
+	socklen_t length = sizeof name;
+	int named = getsockname(ends[0], (struct sockaddr *)&name, &length);
+	say("files pair name=%d family=%d length=%u\n", named, name.ss_family, length);
+	length = sizeof name;
+	named = getpeername(ends[0], (struct sockaddr *)&name, &length);
+	say("files pair peer=%d family=%d length=%u\n", named, name.ss_family, length);
+	int type = 0, domain = 0, pending = 1;
+	length = sizeof type;
+	(void)!getsockopt(ends[0], SOL_SOCKET, SO_TYPE, &type, &length);
+	(void)!getsockopt(ends[0], SOL_SOCKET, SO_DOMAIN, &domain, &length);
+	(void)!getsockopt(ends[0], SOL_SOCKET, SO_ERROR, &pending, &length);
+	say("files pair type=%d domain=%d error=%d\n", type, domain, pending);
 	say("files pair at the end=%ld\n", (long)read(ends[0], got, 4));
 	say("files pair write to nobody=%d\n", failed(write(ends[0], "x", 1)));
 	close(ends[0]);

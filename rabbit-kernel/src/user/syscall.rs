@@ -165,6 +165,8 @@ const SYS_BIND: u64 = 49;
 const SYS_LISTEN: u64 = 50;
 /// `getsockname` system call number.
 const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_GETSOCKOPT: u64 = 55;
 /// `setsockopt` system call number.
 const SYS_SETSOCKOPT: u64 = 54;
 /// `clone` system call number.
@@ -769,6 +771,8 @@ pub extern "C" fn rabbit_syscall_dispatch(
             argument1, argument2, argument3, argument4, argument5, argument6,
         ),
         SYS_GETSOCKNAME => sys_getsockname(argument1, argument2, argument3),
+        SYS_GETPEERNAME => sys_getpeername(argument1, argument2, argument3),
+        SYS_GETSOCKOPT => sys_getsockopt(argument1, argument2, argument3, argument4, argument5),
         SYS_SETSOCKOPT => sys_setsockopt(argument1),
         SYS_SHUTDOWN => sys_shutdown(argument1, argument2),
         SYS_NANOSLEEP => sys_nanosleep(argument1, argument2),
@@ -1866,8 +1870,82 @@ fn sys_recvfrom(
     i64::try_from(received.length).unwrap_or(i64::MAX)
 }
 
+/// The address of an end of a `socketpair`: the family and no name.
+fn write_unnamed(address: u64, address_length: u64) -> i64 {
+    let Some(room) = read_user::<u32>(address_length) else {
+        return EFAULT;
+    };
+    let family = (AF_UNIX as u16).to_le_bytes();
+    let count = (room as usize).min(family.len());
+    if !write_user_bytes(address, &family[..count])
+        || !write_user_bytes(address_length, &(family.len() as u32).to_le_bytes())
+    {
+        return EFAULT;
+    }
+    0
+}
+
+/// `getpeername`: the other end of a connected socket.
+fn sys_getpeername(descriptor: u64, address: u64, length: u64) -> i64 {
+    if fd::is_pair(descriptor) {
+        return write_unnamed(address, length);
+    }
+    let index = match fd::socket_index(descriptor) {
+        Ok(index) => index,
+        Err(error) => return error,
+    };
+    match net::socket_peer(index) {
+        Ok((peer_address, peer_port)) => write_sockaddr(address, length, peer_address, peer_port),
+        Err(error) => socket_errno(error),
+    }
+}
+
+/// `getsockopt`, for what a runtime asks of a socket it is handed: its family,
+/// type and protocol, and whether an error waits. None is ever kept.
+fn sys_getsockopt(descriptor: u64, level: u64, option: u64, value: u64, length: u64) -> i64 {
+    const SOL_SOCKET: u64 = 1;
+    const SO_TYPE: u64 = 3;
+    const SO_ERROR: u64 = 4;
+    const SO_PROTOCOL: u64 = 38;
+    const SO_DOMAIN: u64 = 39;
+    let (domain, kind, protocol) = if fd::is_pair(descriptor) {
+        (AF_UNIX as u32, u32::from(SOCK_STREAM), 0)
+    } else {
+        let index = match fd::socket_index(descriptor) {
+            Ok(index) => index,
+            Err(error) => return error,
+        };
+        match net::socket_type(index) {
+            Ok(net::SocketType::Stream) => (u32::from(AF_INET), u32::from(SOCK_STREAM), 6),
+            Ok(net::SocketType::Datagram) => (u32::from(AF_INET), u32::from(SOCK_DGRAM), 17),
+            Err(error) => return socket_errno(error),
+        }
+    };
+    let answer = match (level, option) {
+        (SOL_SOCKET, SO_TYPE) => kind,
+        (SOL_SOCKET, SO_ERROR) => 0,
+        (SOL_SOCKET, SO_PROTOCOL) => protocol,
+        (SOL_SOCKET, SO_DOMAIN) => domain,
+        _ => return ENOPROTOOPT,
+    };
+    let Some(room) = read_user::<u32>(length) else {
+        return EFAULT;
+    };
+    let bytes = answer.to_le_bytes();
+    let count = (room as usize).min(bytes.len());
+    if !write_user_bytes(value, &bytes[..count])
+        || !write_user_bytes(length, &(count as u32).to_le_bytes())
+    {
+        return EFAULT;
+    }
+    0
+}
+
 /// `getsockname`: report the local address and port of a socket.
 fn sys_getsockname(descriptor: u64, address: u64, length: u64) -> i64 {
+    if fd::is_pair(descriptor) {
+        return write_unnamed(address, length);
+    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
