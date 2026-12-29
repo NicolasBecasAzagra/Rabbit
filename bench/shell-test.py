@@ -172,6 +172,12 @@ def main() -> int:
             raise SystemExit("a sleeping program used the processor")
         type_(b"kill $!\r")
         expect(PROMPT)
+        # A loop that never stops shows in the load average.
+        type_(b"while :; do :; done &\r")
+        expect(PROMPT)
+        type_(b"sleep 12; awk '{ print \"load-\" ($1 >= 0.1 ? \"up\" : \"none\") }' /proc/loadavg; kill $!\r")
+        expect(b"load-up\n")
+        expect(PROMPT)
         # Another layout, typed on the keyboard: the n with tilde, AltGr and
         # 2, and a dead accent before its letter.
         type_(b"keymap es\r")

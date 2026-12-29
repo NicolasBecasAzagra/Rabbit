@@ -416,6 +416,22 @@ pub fn wait_turn(still_waiting: impl FnOnce() -> bool) {
     WAITING[current].store(false, Ordering::Relaxed);
 }
 
+/// The threads that run or would if there were a processor for each: neither
+/// blocked, nor in a turn of a wait, nor the idle loop of a processor.
+pub fn busy_threads() -> usize {
+    let idles = |id| {
+        (1..percpu::MAX_CPUS).any(|index| {
+            percpu::get(index).is_some_and(|cpu| {
+                cpu.online.load(Ordering::Acquire) && cpu.idle_thread.load(Ordering::Acquire) == id
+            })
+        })
+    };
+    (0..MAX_THREADS)
+        .filter(|&id| thread::state(id).is_some_and(ThreadState::is_runnable))
+        .filter(|&id| !WAITING[id].load(Ordering::Relaxed) && !idles(id))
+        .count()
+}
+
 /// Remove the running thread from the run queue and mark it blocked.
 ///
 /// The thread keeps its stack and its processor identifier, so the wakeup

@@ -37,6 +37,7 @@ mod errno;
 mod fd;
 pub(crate) mod futex;
 mod layout;
+pub(crate) mod load;
 mod loader;
 mod mappings;
 mod paging;
@@ -240,6 +241,7 @@ pub(crate) fn on_tick() {
     devices::on_tick();
     alarm::on_tick();
     tty::on_tick();
+    load::on_tick();
 }
 
 /// Stop the calling user thread if its program is exiting.
