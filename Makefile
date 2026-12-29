@@ -128,7 +128,7 @@ ask-root: posix agent
 	rm -rf $(ASK_DIR)/root
 	mkdir -p $(ASK_DIR)/root
 	cp -R $(POSIX_DIR)/root/. $(ASK_DIR)/root/
-	cp $(ASK_DIR)/model/*.json $(ASK_MODEL)/vocab.json $(ASK_MODEL)/merges.txt \
+	cp $(ASK_DIR)/model/*.json $(ASK_DIR)/model/merges.txt \
 		$(ASK_DIR)/model/model.safetensors $(ASK_DIR)/root/
 	cp $(AGENT_ELF) $(ASK_DIR)/root/ask
 	@python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["int8"]=True; json.dump(c,open(p,"w"),indent=1)' \
