@@ -138,6 +138,16 @@ def main() -> int:
         type_(b"jobs | wc -l; echo jobs-$((3+4))\r")
         expect(b"jobs-7")
         expect(PROMPT)
+        # A program that sleeps costs no processor, on whichever it runs.
+        type_(b"sleep 30 &\r")
+        expect(PROMPT)
+        type_(b"sleep 4; awk '{ print \"spent-\" ($14 + $15 < 100 ? \"little\" : \"much\") }' /proc/$!/stat\r")
+        expect(b"\nspent-")
+        expect(b"\n")
+        if not output[:seen].rstrip().endswith(b"spent-little"):
+            raise SystemExit("a sleeping program used the processor")
+        type_(b"kill $!\r")
+        expect(PROMPT)
         type_(b"exit\r")
         expect(b"Rabbit: boot OK")
         status = guest.wait(timeout=30)

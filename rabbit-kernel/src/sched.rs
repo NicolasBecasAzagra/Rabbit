@@ -390,9 +390,17 @@ pub fn wait_turn(still_waiting: impl FnOnce() -> bool) {
     if still_waiting() {
         let others_work = {
             let processor = percpu::this();
+            // The idle loop of another processor than the first waits in the
+            // queue, never picked: it has nothing to do. The one of the first is
+            // the thread the kernel started, which runs the program.
+            let idle = match processor.index {
+                0 => NO_THREAD,
+                _ => processor.idle_thread.load(Ordering::Acquire),
+            };
             let _guard = processor.lock_queue();
             // SAFETY: the guard owns the queue lock.
-            unsafe { processor.queue_mut() }.any(|id| !WAITING[id].load(Ordering::Relaxed))
+            unsafe { processor.queue_mut() }
+                .any(|id| id != idle && !WAITING[id].load(Ordering::Relaxed))
         };
         if others_work {
             // No halt, but what is pending is still taken: a processor that

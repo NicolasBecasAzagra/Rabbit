@@ -315,6 +315,11 @@ now halts only when every queued thread is waiting too, and the loop got 99%. Th
 form of that fix failed in CI under KVM, with a TLB shootdown nobody answered: a wait that
 does not halt must still open interrupts in each turn.
 
+The same fix left a fault on the other processors than the first, found from `top` in a
+capture: their idle loop waits in the queue and was counted as work, so a program that only
+slept kept a processor spinning. With four processors and a `sleep`, QEMU took 102% of a
+host core, and 15% once corrected (one run each, TCG). `make run-shell` checks it now.
+
 What does not: a shared mapping does not grow with `mremap`; and a
 policy, which follows no link, keeps a distribution from loading the libraries it names
 through one.
