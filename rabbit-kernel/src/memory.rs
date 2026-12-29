@@ -89,6 +89,9 @@ static HEAP: HeapCell = HeapCell(UnsafeCell::new(SizeClassHeap::new()));
 pub struct MemoryManager {
     frames: BuddyAllocator<SliceStore>,
     heap: &'static mut SizeClassHeap,
+    /// Frames of RAM there are below the span of the direct map. The frames
+    /// managed also count the holes of the memory map.
+    ram: usize,
 }
 
 struct ManagerCell(UnsafeCell<Option<MemoryManager>>);
@@ -112,10 +115,6 @@ static MANAGER_LOCK: IrqSpinLock = IrqSpinLock::new("memory manager");
 pub enum MemoryError {
     /// The memory map does not contain a single usable RAM entry.
     NoUsableRam,
-    /// The physical memory exceeds what the direct map, and therefore the
-    /// metadata, can describe. `required` is the highest RAM end, `available`
-    /// the span the boot code mapped.
-    MemoryTooLarge { required: u64, available: u64 },
     /// No RAM region can hold the frame metadata.
     MetadataRegionUnavailable { size: usize, highest: u64 },
     /// The frame allocator rejected an operation.
@@ -142,15 +141,6 @@ impl fmt::Display for MemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoUsableRam => write!(f, "the memory map has no usable RAM"),
-            Self::MemoryTooLarge {
-                required,
-                available,
-            } => write!(
-                f,
-                "the guest has {} MiB of physical memory but the kernel describes at most {} MiB",
-                required / (1024 * 1024),
-                available / (1024 * 1024)
-            ),
             Self::MetadataRegionUnavailable { size, highest } => write!(
                 f,
                 "no RAM region can hold the {size} byte frame metadata below 0x{highest:x}"
@@ -311,6 +301,11 @@ impl MemoryManager {
     pub fn managed_frames(&self) -> usize {
         self.frames.managed_frames()
     }
+
+    /// Frames of RAM the manager looks after, the holes of the map not counted.
+    pub fn ram_frames(&self) -> usize {
+        self.ram
+    }
 }
 
 /// Move the initramfs down to a 2 MiB boundary and update its module record.
@@ -429,17 +424,10 @@ pub fn init(boot_info: &BootInfo<'_>) -> Result<(), MemoryError> {
         return Err(MemoryError::NoUsableRam);
     }
 
-    let managed = div_ceil(highest, FRAME_SIZE as u64) as usize;
-
     // The direct map covers a fixed span and the metadata describes one byte
-    // per frame, so a guest above the span would stay partly unmapped. Refuse
-    // it here instead of handing out frames that fault on first touch.
-    if managed > MAX_FRAMES {
-        return Err(MemoryError::MemoryTooLarge {
-            required: highest,
-            available: DIRECT_MAP_SPAN,
-        });
-    }
+    // per frame. What a machine has above it is left alone, so that a machine
+    // with more memory boots and uses the part below.
+    let managed = div_ceil(highest.min(DIRECT_MAP_SPAN), FRAME_SIZE as u64) as usize;
 
     let layout = KernelLayout::read();
 
@@ -538,7 +526,17 @@ pub fn init(boot_info: &BootInfo<'_>) -> Result<(), MemoryError> {
         core::slice::from_raw_parts_mut(table, slabs)
     };
     heap.set_slab_table(table);
-    let manager = MemoryManager { frames, heap };
+    let ram = boot_info
+        .ram_regions()
+        .map(|region| {
+            let size = region
+                .end()
+                .min(DIRECT_MAP_SPAN)
+                .saturating_sub(region.addr);
+            (size / FRAME_SIZE as u64) as usize
+        })
+        .sum();
+    let manager = MemoryManager { frames, heap, ram };
 
     // SAFETY: the manager slot is empty during boot and is written once, after
     // the single-threaded init path. No other reference to the slot exists.
@@ -911,7 +909,7 @@ fn carve_top(region: &HvmMemmapEntry, size: u64, reserved: &[Range]) -> Option<R
     let page = FRAME_SIZE as u64;
     let size = size.next_multiple_of(page);
     let floor = div_ceil(region.addr, page) * page;
-    let mut end = region.end() / page * page;
+    let mut end = region.end().min(DIRECT_MAP_SPAN) / page * page;
 
     loop {
         if end < floor.saturating_add(size) {
@@ -938,7 +936,7 @@ fn release_usable(
 ) -> Result<(), MemoryError> {
     let page = FRAME_SIZE as u64;
     let first = div_ceil(region.addr, page);
-    let end = region.end() / page;
+    let end = region.end().min(DIRECT_MAP_SPAN) / page;
     if end <= first {
         return Ok(());
     }

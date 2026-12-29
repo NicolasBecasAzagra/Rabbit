@@ -1099,7 +1099,9 @@ fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
     };
     if let Some((file, length)) = open_file(root, &INITRAMFS_PATH) {
         let pages = length.div_ceil(PAGE_SIZE).max(1);
-        match allocate_pages(bs, alloc_type::ANY_PAGES, LOADER_DATA, 0, pages) {
+        // Below 4 GiB: firmware hands out from the top, and on a machine with
+        // much memory that is past what the kernel maps.
+        match allocate_pages(bs, alloc_type::MAX_ADDRESS, LOADER_DATA, 0xffff_ffff, pages) {
             Ok(address) => {
                 if read_file(file, address as *mut u8, length) {
                     serial_str("rabbit-uefi: initramfs ");

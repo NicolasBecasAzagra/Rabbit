@@ -175,8 +175,8 @@ long_mode_start:
  *   R12 = value read at R14 while the identity map was still active
  *
  * The unclamped highest RAM end is kept in `boot_highest_ram`, so the Rust
- * entry point can refuse a guest the reserved page directories cannot map
- * instead of running with part of its memory unreachable.
+ * entry point can say how much of the memory it leaves alone, which is what the
+ * reserved page directories cannot map.
  */
     .global switch_to_higher_half
     .type switch_to_higher_half, @function
@@ -288,7 +288,7 @@ switch_to_higher_half:
     cmpl $(512 * KERNEL_PAGE_TABLES), %ecx
     jb 6b
 
-    /* Keep the unclamped highest RAM end for the Rust refusal check, then
+    /* Keep the unclamped highest RAM end for the Rust entry point to report, then
      * limit the mapping to the page directories this file reserves. */
     movq %r13, boot_highest_ram(%rip)
     movabsq $DIRECT_MAP_MAX, %rax

@@ -249,6 +249,10 @@ Limits of this first stage:
   `make run-uefi-nvme` adds an NVMe disk; both run in the CI. No physical machine
   has booted it.
 
+The kernel maps the first 32 GiB of physical memory and leaves what is past them alone, so a
+machine with more boots and uses those. The loader puts the initramfs below 4 GiB, since
+firmware hands out memory from the top. Both were run in QEMU with 40 GiB.
+
 ## The screen
 
 A small computer often has no serial port. The loader asks the firmware for its
