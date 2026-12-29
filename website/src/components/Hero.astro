@@ -1,7 +1,7 @@
 ---
 import { meta } from '../data/project';
 import { url } from '../lib/paths';
-import EarsMark from './EarsMark.astro';
+import RabbitMark from './RabbitMark.astro';
 
 // Copied from the real serial log of docs/BOOT.md, in its order.
 const bootLog = [
@@ -22,7 +22,7 @@ const bootLog = [
   <div class="wrapper hero-grid">
     <div class="hero-lockup">
       <h1 id="hero-title" class="hero-word">Rabbit</h1>
-      <EarsMark class="hero-ears" />
+      <RabbitMark class="hero-mark" />
     </div>
 
     <div class="hero-main">
@@ -92,7 +92,7 @@ const bootLog = [
   }
 
   /* It stands on the baseline, a little after the word */
-  .hero-lockup :global(.hero-ears) {
+  .hero-lockup :global(.hero-mark) {
     flex: none;
     width: 1em;
     height: 1em;

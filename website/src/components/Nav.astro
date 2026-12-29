@@ -1,7 +1,7 @@
 ---
 import { url } from '../lib/paths';
 import { meta } from '../data/project';
-import EarsMark from './EarsMark.astro';
+import RabbitMark from './RabbitMark.astro';
 
 const pathname = Astro.url.pathname.replace(/\/$/, '') || url('');
 const home = url('/');
@@ -23,7 +23,7 @@ const isPage = (link: { page?: string }) => Boolean(link.page && pathname.starts
 <header class="site-header">
   <div class="wrapper header-inner">
     <a class="wordmark" href={url('/')} aria-label={`${meta.name} home`}>
-      <EarsMark class="wordmark-icon" />
+      <RabbitMark class="wordmark-icon" />
       <span class="wordmark-text">{meta.name}</span>
     </a>
 

@@ -1,7 +1,7 @@
 ---
 import { url } from '../lib/paths';
 import { meta } from '../data/project';
-import EarsMark from './EarsMark.astro';
+import RabbitMark from './RabbitMark.astro';
 
 const year = new Date().getFullYear();
 
@@ -67,7 +67,7 @@ const groups = [
   <div class="footer-mark" aria-hidden="true">
     <div class="footer-lockup">
       <span class="footer-word">Rabbit</span>
-      <EarsMark class="footer-ears" />
+      <RabbitMark class="footer-mark-art" />
     </div>
   </div>
 </footer>
@@ -150,7 +150,7 @@ const groups = [
     margin-inline-start: -0.04em;
   }
 
-  .footer-lockup :global(.footer-ears) {
+  .footer-lockup :global(.footer-mark-art) {
     position: absolute;
     inset-block-start: -0.1em;
     inset-inline-start: calc(100% + 0.1em);
