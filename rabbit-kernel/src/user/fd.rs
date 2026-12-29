@@ -47,9 +47,9 @@ use crate::net;
 use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{
-    EACCES, EAGAIN, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, ELOOP, EMFILE, ENAMETOOLONG, ENFILE,
-    ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE,
-    EROFS, ESPIPE, EXDEV,
+    EACCES, EADDRINUSE, EAGAIN, EBADF, ECONNREFUSED, EEXIST, EINTR, EINVAL, EIO, EISCONN, EISDIR,
+    ELOOP, EMFILE, ENAMETOOLONG, ENFILE, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN, ENOTDIR,
+    ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, EPIPE, EROFS, ESPIPE, EXDEV,
 };
 use super::process::MAX_PROCESSES;
 use super::procfs;
@@ -229,6 +229,9 @@ enum Kind {
     Pair(usize, usize),
     /// A set of descriptors to wait on.
     Epoll(usize),
+    /// A local stream socket that is not connected: new, bound or listening.
+    /// A connected one is a [`Kind::Pair`].
+    Local(usize),
     /// Write end of a pipe.
     PipeWrite(usize),
     /// One file of the initramfs archive.
@@ -251,6 +254,32 @@ struct Pipe {
 }
 
 /// An open file: what descriptors name.
+/// Local sockets that are not connected, over the whole system.
+const MAX_LOCALS: usize = 16;
+/// Connections that wait for their `accept` on one listening socket. Linux
+/// makes a `connect` past the backlog wait; here it is answered `EAGAIN`.
+const BACKLOG: usize = 16;
+/// The bytes of `sun_path`.
+pub const LOCAL_NAME: usize = 108;
+
+/// The name a local socket is bound to: a path of the writable store, or an
+/// abstract name, which starts with a zero byte and is in no directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Name {
+    pub bytes: [u8; LOCAL_NAME],
+    pub length: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Local {
+    name: Option<Name>,
+    listening: bool,
+    /// The pipes of the server end of each connection not yet accepted, the
+    /// oldest first.
+    waiting: [(usize, usize); BACKLOG],
+    queued: usize,
+}
+
 #[derive(Clone, Copy)]
 struct OpenFile {
     kind: Kind,
@@ -268,6 +297,7 @@ struct Table {
     /// For each process, a bit for each descriptor that `execve` closes.
     close_on_exec: [Bits; MAX_PROCESSES],
     pipes: [Option<Pipe>; MAX_PIPES],
+    locals: [Option<Local>; MAX_LOCALS],
 }
 
 /// What is left to do, outside the lock, when an open file goes away.
@@ -302,6 +332,7 @@ impl Table {
             descriptors,
             close_on_exec: [Bits::NONE; MAX_PROCESSES],
             pipes: [const { None }; MAX_PIPES],
+            locals: [None; MAX_LOCALS],
         }
     }
 
@@ -404,6 +435,15 @@ impl Table {
             Kind::Pair(reads, writes) => {
                 self.close_side(reads, false);
                 self.close_side(writes, true);
+            }
+            Kind::Local(local) => {
+                // Those who connected and were never accepted see the end.
+                if let Some(gone) = self.locals[local].take() {
+                    for &(reads, writes) in &gone.waiting[..gone.queued] {
+                        self.close_side(reads, false);
+                        self.close_side(writes, true);
+                    }
+                }
             }
             _ => {}
         }
@@ -735,6 +775,7 @@ pub fn write(descriptor: u64, bytes: &[u8]) -> i64 {
         };
         let kind = file.kind;
         return match kind {
+            Kind::Local(_) => ENOTCONN,
             Kind::Console(_) => {
                 // The serial line is slow and interrupts are off, so a shootdown
                 // is answered between the chunks.
@@ -855,6 +896,7 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
                 i64::try_from(buffer.len()).unwrap_or(i64::MAX)
             }
             Kind::PipeWrite(_) => EBADF,
+            Kind::Local(_) => ENOTCONN,
             Kind::Epoll(_) => EINVAL,
             Kind::Dir(_) => EISDIR,
             Kind::Ram(mut handle) => {
@@ -1230,6 +1272,160 @@ pub fn own_file(descriptor: u64) -> Option<(usize, bool)> {
     }
 }
 
+/// `socket` of the local family.
+pub fn local_socket(flags: u64) -> i64 {
+    let guard = lock();
+    let Some(free) = guard.table.locals.iter().position(Option::is_none) else {
+        return ENFILE;
+    };
+    match guard.table.open(Kind::Local(free), flags) {
+        Ok(descriptor) => {
+            guard.table.locals[free] = Some(Local {
+                name: None,
+                listening: false,
+                waiting: [(0, 0); BACKLOG],
+                queued: 0,
+            });
+            descriptor as i64
+        }
+        Err(error) => error,
+    }
+}
+
+/// The local socket behind `descriptor`, if it is one that is not connected.
+pub fn local_of(descriptor: u64) -> Option<usize> {
+    match lock().table.kind(descriptor) {
+        Some(Kind::Local(local)) => Some(local),
+        _ => None,
+    }
+}
+
+/// The name of the local socket `local`.
+pub fn local_name(local: usize) -> Option<Name> {
+    lock().table.locals[local].and_then(|local| local.name)
+}
+
+/// Give the socket `local` the name `name`. A path is in the store already, made
+/// for this call, so whoever had the name before loses it.
+pub fn local_bind(local: usize, name: Name) -> i64 {
+    let guard = lock();
+    if guard.table.locals[local].is_none_or(|local| local.name.is_some()) {
+        return EINVAL;
+    }
+    let is_path = name.bytes[0] != 0;
+    for other in guard.table.locals.iter_mut().flatten() {
+        if other.name == Some(name) {
+            if !is_path {
+                return EADDRINUSE;
+            }
+            other.name = None;
+        }
+    }
+    if let Some(local) = &mut guard.table.locals[local] {
+        local.name = Some(name);
+    }
+    0
+}
+
+/// `listen` on a bound local socket.
+pub fn local_listen(local: usize) -> i64 {
+    match &mut lock().table.locals[local] {
+        Some(local) if local.name.is_some() => {
+            local.listening = true;
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
+/// `connect`: the socket behind `descriptor` becomes an end of two pipes, and
+/// the other end waits on the listener for its `accept`.
+pub fn local_connect(descriptor: u64, name: &Name) -> i64 {
+    // Outside the lock, as in `create_pipe`.
+    let (first, second) = match new_pipe().and_then(|first| Ok((first, new_pipe()?))) {
+        Ok(pipes) => pipes,
+        Err(error) => return error,
+    };
+    let guard = lock();
+    let Some(file) = guard.table.file_index(descriptor) else {
+        return EBADF;
+    };
+    let Some(Kind::Local(client)) = guard.table.kind(descriptor) else {
+        return EISCONN;
+    };
+    let listener =
+        guard.table.locals.iter().position(|local| {
+            local.is_some_and(|local| local.listening && local.name == Some(*name))
+        });
+    let Some(listener) = listener else {
+        return ECONNREFUSED;
+    };
+    if guard.table.locals[listener].is_some_and(|local| local.queued == BACKLOG) {
+        return EAGAIN;
+    }
+    let mut free = guard
+        .table
+        .pipes
+        .iter()
+        .enumerate()
+        .filter(|(_, pipe)| pipe.is_none())
+        .map(|(index, _)| index);
+    let (Some(there), Some(back)) = (free.next(), free.next()) else {
+        return ENFILE;
+    };
+    drop(free);
+    guard.table.pipes[there] = Some(first);
+    guard.table.pipes[back] = Some(second);
+    if let Some(local) = &mut guard.table.locals[listener] {
+        local.waiting[local.queued] = (there, back);
+        local.queued += 1;
+    }
+    if let Some(open) = &mut guard.table.files[file] {
+        open.kind = Kind::Pair(back, there);
+    }
+    guard.table.locals[client] = None;
+    0
+}
+
+/// `accept`: the oldest connection that waits, as a new descriptor. Waits for one
+/// unless the listener does not block.
+pub fn local_accept(descriptor: u64, flags: u64) -> i64 {
+    loop {
+        let guard = lock();
+        let Some(file) = guard.table.file(descriptor) else {
+            return EBADF;
+        };
+        let Kind::Local(listener) = file.kind else {
+            return EINVAL;
+        };
+        let Some(local) = guard.table.locals[listener].filter(|local| local.listening) else {
+            return EINVAL;
+        };
+        if local.queued != 0 {
+            let (reads, writes) = local.waiting[0];
+            return match guard.table.open(Kind::Pair(reads, writes), flags) {
+                Ok(accepted) => {
+                    if let Some(local) = &mut guard.table.locals[listener] {
+                        local.waiting.copy_within(1.., 0);
+                        local.queued -= 1;
+                    }
+                    accepted as i64
+                }
+                Err(error) => error,
+            };
+        }
+        let nonblocking = file.nonblocking;
+        drop(guard);
+        if nonblocking {
+            return EAGAIN;
+        }
+        if super::syscall::interrupted() {
+            return EINTR;
+        }
+        super::syscall::sleep_nanoseconds(PIPE_WAIT_NS);
+    }
+}
+
 /// Whether `descriptor` is an end of a `socketpair`.
 pub fn is_pair(descriptor: u64) -> bool {
     matches!(lock().table.kind(descriptor), Some(Kind::Pair(..)))
@@ -1444,7 +1640,7 @@ pub fn fcntl(descriptor: u64, command: u64, argument: u64) -> i64 {
                             access | if handle.append { O_APPEND } else { 0 }
                         }
                         Kind::PipeWrite(_) => O_WRONLY,
-                        Kind::Pair(..) | Kind::Epoll(_) => 2,
+                        Kind::Pair(..) | Kind::Epoll(_) | Kind::Local(_) => 2,
                         Kind::Socket(_) => 2,
                         Kind::Console(_)
                         | Kind::Null
@@ -1478,6 +1674,7 @@ pub fn stat(descriptor: u64) -> Result<[u8; STAT_SIZE], i64> {
         Kind::Console(mode) => (mode, 0, 1),
         Kind::PipeRead(pipe) | Kind::PipeWrite(pipe) => (S_IFIFO | 0o600, 0, 2 + pipe as u64),
         Kind::Pair(reads, _) => (S_IFSOCK | 0o600, 0, 2 + reads as u64),
+        Kind::Local(local) => (S_IFSOCK | 0o600, 0, 200 + local as u64),
         // No kind of file, as Linux says of one.
         Kind::Epoll(set) => (0o600, 0, 48 + set as u64),
         Kind::Proc(..) => (S_IFREG | 0o444, 0, PROC_INODE),
@@ -1650,6 +1847,12 @@ pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
             if let Some(times) = ramfs::times(slot) {
                 put_times(&mut block, times);
             }
+            return Ok(block);
+        }
+        if ramfs::is_socket(&key) {
+            let slot = ramfs::find(&key).unwrap_or(0);
+            let mut block = stat_block(S_IFSOCK | 0o600, 1, 0, STORE_INODE + slot as u64);
+            put_store(&mut block, slot);
             return Ok(block);
         }
         if let Some(slot) = ramfs::find(&key) {
@@ -1908,6 +2111,9 @@ fn readable_kind(kind: Option<Kind>) -> bool {
             | Kind::Random
             | Kind::Dir(_),
         ) => true,
+        Some(Kind::Local(local)) => {
+            lock().table.locals[local].is_some_and(|local| local.queued != 0)
+        }
         Some(Kind::PipeRead(index) | Kind::Pair(index, _)) => {
             let guard = lock();
             // Data, or the end of it.
@@ -1944,7 +2150,8 @@ fn writable_kind(kind: Option<Kind>) -> bool {
             | Kind::Disk(_)
             | Kind::Dir(_)
             | Kind::Proc(..)
-            | Kind::Epoll(_),
+            | Kind::Epoll(_)
+            | Kind::Local(_),
         ) => false,
         Some(Kind::Socket(index)) => net::socket_writable(index),
         None => false,
@@ -2016,6 +2223,7 @@ pub fn can_wait(descriptor: u64) -> Result<bool, i64> {
             Kind::PipeRead(_)
             | Kind::PipeWrite(_)
             | Kind::Pair(..)
+            | Kind::Local(_)
             | Kind::Socket(_)
             | Kind::Console(_),
         ) => Ok(true),

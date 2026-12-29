@@ -19,6 +19,9 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <stddef.h>
+#include <poll.h>
+#include <sys/un.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1237,6 +1240,76 @@ static void copied_by_the_kernel(void)
 	unlink("posix.to");
 }
 
+static socklen_t local_name(struct sockaddr_un *name, const char *text, int abstract)
+{
+	memset(name, 0, sizeof *name);
+	name->sun_family = AF_UNIX;
+	memcpy(name->sun_path + abstract, text, strlen(text));
+	return offsetof(struct sockaddr_un, sun_path) + abstract + strlen(text) +
+	       !abstract;
+}
+
+// A server and its client that meet by name, in a directory or in no directory.
+static void meet_by_name(const char *what, const char *text, int abstract)
+{
+	struct sockaddr_un name;
+	socklen_t length = local_name(&name, text, abstract);
+	struct sockaddr *at = (struct sockaddr *)&name;
+	struct pollfd watched;
+	char seen[8] = { 0 };
+	int server = socket(AF_UNIX, SOCK_STREAM, 0);
+	int early = socket(AF_UNIX, SOCK_STREAM, 0);
+	int none = failed(connect(early, at, length));
+	int bound = failed(bind(server, at, length));
+	int listening = failed(listen(server, 1));
+	int twice = failed(bind(early, at, length));
+	say("files local %s nobody=%d bind=%d listen=%d taken=%d\n", what, none, bound,
+	    listening, twice);
+	watched = (struct pollfd){ .fd = server, .events = POLLIN };
+	int idle = poll(&watched, 1, 0);
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		int client = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (connect(client, at, length) || write(client, "ping", 4) != 4 ||
+		    read(client, seen, 4) != 4)
+			_exit(1);
+		_exit(strcmp(seen, "pong") ? 2 : 0);
+	}
+	int ready = poll(&watched, 1, 5000);
+	int accepted = accept(server, NULL, NULL);
+	(void)!read(accepted, seen, 4);
+	(void)!write(accepted, "pong", 4);
+	int status = 0;
+	waitpid(child, &status, 0);
+	say("files local %s idle=%d ready=%d got=%s child=%d end=%ld\n", what, idle, ready,
+	    seen, WEXITSTATUS(status), (long)read(accepted, seen, 4));
+	close(accepted);
+	close(server);
+	close(early);
+}
+
+static void local_sockets(void)
+{
+	struct stat found;
+	unlink("posix.sock");
+	meet_by_name("path", "posix.sock", 0);
+	say("files local node is a socket=%d\n",
+	    !stat("posix.sock", &found) && S_ISSOCK(found.st_mode));
+	struct sockaddr_un name;
+	socklen_t length = local_name(&name, "posix.sock", 0);
+	int client = socket(AF_UNIX, SOCK_STREAM, 0);
+	int closed = failed(connect(client, (struct sockaddr *)&name, length));
+	unlink("posix.sock");
+	say("files local after close=%d unlinked=%d\n", closed,
+	    failed(connect(client, (struct sockaddr *)&name, length)));
+	close(client);
+	// The abstract names of Linux are shared with the whole machine.
+	char text[32];
+	snprintf(text, sizeof text, "rabbit-%d", (int)getpid());
+	meet_by_name("abstract", text, 1);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1312,4 +1385,5 @@ void files(void)
 	hard_links();
 	ioctl_flags();
 	copied_by_the_kernel();
+	local_sockets();
 }

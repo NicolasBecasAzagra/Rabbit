@@ -1641,6 +1641,16 @@ fn sys_epoll_wait(epoll: u64, events: u64, most: u64, timeout: u64) -> i64 {
 /// the error of the family or of the protocol. The type may carry the
 /// `SOCK_CLOEXEC` and `SOCK_NONBLOCK` bits, which the standard library adds.
 fn sys_socket(domain: u64, socket_type: u64, protocol: u64) -> i64 {
+    // A policy lists what a program may reach, and a local socket is not on the
+    // list: under one the family stays unknown.
+    if domain == AF_UNIX && !policy::is_installed() {
+        if (protocol != 0 && protocol != AF_UNIX)
+            || socket_type & SOCK_TYPE_MASK != u64::from(SOCK_STREAM)
+        {
+            return EPROTONOSUPPORT;
+        }
+        return fd::local_socket(socket_type & (fd::O_NONBLOCK | fd::O_CLOEXEC));
+    }
     if domain != u64::from(AF_INET) {
         return EAFNOSUPPORT;
     }
@@ -1659,8 +1669,103 @@ fn sys_socket(domain: u64, socket_type: u64, protocol: u64) -> i64 {
     fd::socket(kind, socket_type & (fd::O_NONBLOCK | fd::O_CLOEXEC))
 }
 
+/// The name in a `sockaddr_un`, a path made absolute from the working directory.
+fn local_address(address: u64, length: u64) -> Result<fd::Name, i64> {
+    let length = usize::try_from(length).map_err(|_| EINVAL)?;
+    if !(3..=2 + fd::LOCAL_NAME).contains(&length) {
+        return Err(EINVAL);
+    }
+    if u64::from(read_user::<u16>(address).ok_or(EFAULT)?) != AF_UNIX {
+        return Err(EINVAL);
+    }
+    let mut name = fd::Name {
+        bytes: [0; fd::LOCAL_NAME],
+        length: length - 2,
+    };
+    if !copy_in(address + 2, &mut name.bytes[..length - 2]) {
+        return Err(EFAULT);
+    }
+    // An abstract name is all of the bytes, zeros included.
+    if name.bytes[0] == 0 {
+        return Ok(name);
+    }
+    let end = name.bytes[..length - 2]
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(length - 2);
+    let mut joined = alloc::vec::Vec::new();
+    if name.bytes[0] != b'/' {
+        joined.push(b'/');
+        joined.extend(super::cwd::get());
+        joined.push(b'/');
+    }
+    joined.extend_from_slice(&name.bytes[..end]);
+    let key = super::ramfs::key(&joined).map_err(|_| ENOENT)?;
+    if key.is_empty() || key.len() > fd::LOCAL_NAME {
+        return Err(ENAMETOOLONG);
+    }
+    name.bytes = [0; fd::LOCAL_NAME];
+    name.bytes[..key.len()].copy_from_slice(&key);
+    name.length = key.len();
+    Ok(name)
+}
+
+/// `bind` of a local socket. A path becomes a file of the store.
+fn bind_local(local: usize, address: u64, length: u64) -> i64 {
+    if policy::is_installed() {
+        return EACCES;
+    }
+    let name = match local_address(address, length) {
+        Ok(name) => name,
+        Err(error) => return error,
+    };
+    if fd::local_name(local).is_some() {
+        return EINVAL;
+    }
+    if name.bytes[0] != 0 {
+        let key = &name.bytes[..name.length];
+        if super::ramfs::kind(key).is_some()
+            || super::initramfs::resolve(key).is_ok_and(|e| e.is_some())
+        {
+            return EADDRINUSE;
+        }
+        if !super::ramfs::is_directory(super::ramfs::parent(key)) {
+            return ENOENT;
+        }
+        if let Err(error) = super::ramfs::make_socket(key, 0o777 & !super::cwd::mask()) {
+            return error;
+        }
+    }
+    fd::local_bind(local, name)
+}
+
+/// `connect` of a local socket.
+fn connect_local(descriptor: u64, address: u64, length: u64) -> i64 {
+    if policy::is_installed() {
+        return EACCES;
+    }
+    let name = match local_address(address, length) {
+        Ok(name) => name,
+        Err(error) => return error,
+    };
+    if name.bytes[0] != 0 {
+        let key = &name.bytes[..name.length];
+        if !super::ramfs::is_socket(key) {
+            return if super::ramfs::kind(key).is_some() {
+                ECONNREFUSED
+            } else {
+                ENOENT
+            };
+        }
+    }
+    fd::local_connect(descriptor, &name)
+}
+
 /// `bind`: give a socket its local address and port.
 fn sys_bind(descriptor: u64, address: u64, length: u64) -> i64 {
+    if let Some(local) = fd::local_of(descriptor) {
+        return bind_local(local, address, length);
+    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
@@ -1684,6 +1789,9 @@ fn sys_bind(descriptor: u64, address: u64, length: u64) -> i64 {
 
 /// `connect`: choose the other end of a socket.
 fn sys_connect(descriptor: u64, address: u64, length: u64) -> i64 {
+    if fd::local_of(descriptor).is_some() {
+        return connect_local(descriptor, address, length);
+    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
@@ -1921,7 +2029,8 @@ fn sys_getsockopt(descriptor: u64, level: u64, option: u64, value: u64, length: 
     const SO_ERROR: u64 = 4;
     const SO_PROTOCOL: u64 = 38;
     const SO_DOMAIN: u64 = 39;
-    let (domain, kind, protocol) = if fd::is_pair(descriptor) {
+    let (domain, kind, protocol) = if fd::is_pair(descriptor) || fd::local_of(descriptor).is_some()
+    {
         (AF_UNIX as u32, u32::from(SOCK_STREAM), 0)
     } else {
         let index = match fd::socket_index(descriptor) {
@@ -1956,7 +2065,9 @@ fn sys_getsockopt(descriptor: u64, level: u64, option: u64, value: u64, length: 
 
 /// `getsockname`: report the local address and port of a socket.
 fn sys_getsockname(descriptor: u64, address: u64, length: u64) -> i64 {
-    if fd::is_pair(descriptor) {
+    if fd::local_of(descriptor).is_some_and(|local| fd::local_name(local).is_none())
+        || fd::is_pair(descriptor)
+    {
         return write_unnamed(address, length);
     }
     let index = match fd::socket_index(descriptor) {
@@ -1975,6 +2086,9 @@ fn sys_getsockname(descriptor: u64, address: u64, length: u64) -> i64 {
 /// A datagram socket has no connection to wait for, so the call is refused
 /// with the error Linux uses for an operation a socket type does not support.
 fn sys_listen(descriptor: u64, _backlog: u64) -> i64 {
+    if let Some(local) = fd::local_of(descriptor) {
+        return fd::local_listen(local);
+    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
@@ -2000,6 +2114,17 @@ fn sys_listen(descriptor: u64, _backlog: u64) -> i64 {
 fn sys_accept(descriptor: u64, address: u64, length: u64, flags: u64) -> i64 {
     if flags & !(fd::O_NONBLOCK | fd::O_CLOEXEC) != 0 {
         return EINVAL;
+    }
+    if fd::local_of(descriptor).is_some() {
+        let accepted = fd::local_accept(descriptor, flags);
+        // The one that connected has no name.
+        if accepted >= 0 && address != 0 {
+            let result = write_unnamed(address, length);
+            if result != 0 {
+                return result;
+            }
+        }
+        return accepted;
     }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
