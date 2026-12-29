@@ -315,7 +315,7 @@ now halts only when every queued thread is waiting too, and the loop got 99%. Th
 form of that fix failed in CI under KVM, with a TLB shootdown nobody answered: a wait that
 does not halt must still open interrupts in each turn.
 
-What does not: local datagram sockets are not there; a shared mapping does not grow with `mremap`; and a
+What does not: a shared mapping does not grow with `mremap`; and a
 policy, which follows no link, keeps a distribution from loading the libraries it names
 through one.
 
@@ -360,6 +360,12 @@ the turn of a thread on its processor: one that gives way has a tick where a pla
 two, and a favoured one up to six times a plain one. That is coarser than Linux, where 19
 against 0 is a few per cent and here about a third. Under a policy a program may only give
 way.
+
+## Local datagrams
+
+`AF_UNIX` datagram sockets and `socketpair` of datagrams keep the ends of each message: by
+name or between the two of a pair, up to 4096 bytes a message and eight waiting on a socket,
+with `MSG_PEEK`, `MSG_TRUNC` and `MSG_DONTWAIT`. No descriptors are passed over them.
 
 ## What this does not show
 

@@ -31,6 +31,7 @@
 pub(crate) mod cputime;
 mod cwd;
 mod devices;
+mod dgram;
 mod disk;
 mod errno;
 mod fd;

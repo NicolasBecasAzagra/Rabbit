@@ -1651,6 +1651,52 @@ static void priorities(void)
 	munmap((void *)turns, 4096);
 }
 
+// Messages that keep their ends, by name and between the two of a pair.
+static void datagrams(void)
+{
+	struct sockaddr_un server, client, from;
+	socklen_t size;
+	char seen[16] = { 0 };
+	int ends[2];
+	unlink("posix.dgram");
+	socklen_t at = local_name(&server, "posix.dgram", 0);
+	int one = socket(AF_UNIX, SOCK_DGRAM, 0);
+	int other = socket(AF_UNIX, SOCK_DGRAM, 0);
+	int unsent = failed(sendto(other, "x", 1, 0, (struct sockaddr *)&server, at));
+	int bound = failed(bind(one, (struct sockaddr *)&server, at));
+	say("files datagram nobody=%d bind=%d unconnected=%d\n", unsent, bound,
+	    failed(send(other, "x", 1, 0)));
+	char text[32];
+	snprintf(text, sizeof text, "rabbit-d-%d", (int)getpid());
+	socklen_t mine = local_name(&client, text, 1);
+	(void)!bind(other, (struct sockaddr *)&client, mine);
+	long first = sendto(other, "first", 5, 0, (struct sockaddr *)&server, at);
+	(void)!connect(other, (struct sockaddr *)&server, at);
+	long second = send(other, "second", 6, 0);
+	size = sizeof from;
+	long got = recvfrom(one, seen, 3, MSG_TRUNC, (struct sockaddr *)&from, &size);
+	say("files datagram sent=%ld %ld cut=%ld %.3s from=%d\n", first, second, got, seen,
+	    size == mine && !memcmp(&from, &client, mine));
+	memset(seen, 0, sizeof seen);
+	got = recv(one, seen, sizeof seen, 0);
+	int empty = failed(recv(one, seen, sizeof seen, MSG_DONTWAIT));
+	say("files datagram next=%ld %s empty=%d\n", got, seen, empty);
+	close(one);
+	close(other);
+	unlink("posix.dgram");
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, ends))
+		return;
+	(void)!write(ends[0], "ab", 2);
+	(void)!write(ends[0], "cde", 3);
+	memset(seen, 0, sizeof seen);
+	long a = read(ends[1], seen, sizeof seen);
+	long b = read(ends[1], seen, sizeof seen);
+	close(ends[1]);
+	say("files datagram pair=%ld %ld closed=%d\n", a, b,
+	    failed(send(ends[0], "x", 1, 0)));
+	close(ends[0]);
+}
+
 // Nothing printed holds a pid: they differ between the two systems.
 static void process_groups(void)
 {
@@ -1734,5 +1780,6 @@ void files(void)
 	times_of_processors();
 	job_control();
 	priorities();
+	datagrams();
 	works_while_others_wait();
 }

@@ -1508,13 +1508,21 @@ fn sys_socketpair(domain: u64, socket_type: u64, protocol: u64, descriptors: u64
     if protocol != 0 && protocol != AF_UNIX {
         return EPROTONOSUPPORT;
     }
-    if socket_type & SOCK_TYPE_MASK != u64::from(SOCK_STREAM) {
+    let kind = socket_type & SOCK_TYPE_MASK;
+    let datagrams = kind == u64::from(SOCK_DGRAM);
+    if !datagrams && kind != u64::from(SOCK_STREAM) {
         return EOPNOTSUPP;
     }
     if user_range_writable(descriptors, 8).is_none() {
         return EFAULT;
     }
-    match fd::pair(socket_type & (fd::O_NONBLOCK | fd::O_CLOEXEC)) {
+    let flags = socket_type & (fd::O_NONBLOCK | fd::O_CLOEXEC);
+    let made = if datagrams {
+        fd::datagram_pair(flags)
+    } else {
+        fd::pair(flags)
+    };
+    match made {
         Ok((one, other)) => {
             let mut bytes = [0u8; 8];
             bytes[..4].copy_from_slice(&(one as u32).to_le_bytes());
@@ -1666,12 +1674,15 @@ fn sys_socket(domain: u64, socket_type: u64, protocol: u64) -> i64 {
     // A policy lists what a program may reach, and a local socket is not on the
     // list: under one the family stays unknown.
     if domain == AF_UNIX && !policy::is_installed() {
-        if (protocol != 0 && protocol != AF_UNIX)
-            || socket_type & SOCK_TYPE_MASK != u64::from(SOCK_STREAM)
-        {
+        if protocol != 0 && protocol != AF_UNIX {
             return EPROTONOSUPPORT;
         }
-        return fd::local_socket(socket_type & (fd::O_NONBLOCK | fd::O_CLOEXEC));
+        let flags = socket_type & (fd::O_NONBLOCK | fd::O_CLOEXEC);
+        return match socket_type & SOCK_TYPE_MASK {
+            value if value == u64::from(SOCK_STREAM) => fd::local_socket(flags),
+            value if value == u64::from(SOCK_DGRAM) => fd::datagram_socket(flags),
+            _ => EPROTONOSUPPORT,
+        };
     }
     if domain != u64::from(AF_INET) {
         return EAFNOSUPPORT;
@@ -1734,6 +1745,14 @@ fn local_address(address: u64, length: u64) -> Result<fd::Name, i64> {
 
 /// `bind` of a local socket. A path becomes a file of the store.
 fn bind_local(local: usize, address: u64, length: u64) -> i64 {
+    bind_name(address, length, fd::local_name(local).is_some(), |name| {
+        fd::local_bind(local, name)
+    })
+}
+
+/// The name of a `sockaddr_un` given to a socket by `give`, with its file when
+/// it is a path.
+fn bind_name(address: u64, length: u64, bound: bool, give: impl FnOnce(fd::Name) -> i64) -> i64 {
     if policy::is_installed() {
         return EACCES;
     }
@@ -1741,7 +1760,7 @@ fn bind_local(local: usize, address: u64, length: u64) -> i64 {
         Ok(name) => name,
         Err(error) => return error,
     };
-    if fd::local_name(local).is_some() {
+    if bound {
         return EINVAL;
     }
     if name.bytes[0] != 0 {
@@ -1758,7 +1777,27 @@ fn bind_local(local: usize, address: u64, length: u64) -> i64 {
             return error;
         }
     }
-    fd::local_bind(local, name)
+    give(name)
+}
+
+/// The name of a `sockaddr_un` to send to, whose file has to be there when it is
+/// a path.
+fn peer_name(address: u64, length: u64) -> Result<fd::Name, i64> {
+    if policy::is_installed() {
+        return Err(EACCES);
+    }
+    let name = local_address(address, length)?;
+    if name.bytes[0] != 0 {
+        let key = &name.bytes[..name.length];
+        if !super::ramfs::is_socket(key) {
+            return Err(if super::ramfs::kind(key).is_some() {
+                ECONNREFUSED
+            } else {
+                ENOENT
+            });
+        }
+    }
+    Ok(name)
 }
 
 /// `connect` of a local socket.
@@ -1788,6 +1827,12 @@ fn sys_bind(descriptor: u64, address: u64, length: u64) -> i64 {
     if let Some(local) = fd::local_of(descriptor) {
         return bind_local(local, address, length);
     }
+    if let Some((socket, _)) = fd::datagram_of(descriptor) {
+        let bound = super::dgram::name(socket).is_some();
+        return bind_name(address, length, bound, |name| {
+            super::dgram::bind(socket, name)
+        });
+    }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
         Err(error) => return error,
@@ -1813,6 +1858,12 @@ fn sys_bind(descriptor: u64, address: u64, length: u64) -> i64 {
 fn sys_connect(descriptor: u64, address: u64, length: u64) -> i64 {
     if fd::local_of(descriptor).is_some() {
         return connect_local(descriptor, address, length);
+    }
+    if let Some((socket, _)) = fd::datagram_of(descriptor) {
+        return match peer_name(address, length) {
+            Ok(name) => super::dgram::connect(socket, name),
+            Err(error) => error,
+        };
     }
     let index = match fd::socket_index(descriptor) {
         Ok(index) => index,
@@ -1845,6 +1896,25 @@ fn sys_sendto(
     address: u64,
     address_length: u64,
 ) -> i64 {
+    if let Some((socket, nonblocking)) = fd::datagram_of(descriptor) {
+        let to = if address == 0 {
+            None
+        } else {
+            match peer_name(address, address_length) {
+                Ok(name) => Some(name),
+                Err(error) => return error,
+            }
+        };
+        if length > super::dgram::MESSAGE as u64 {
+            return EMSGSIZE;
+        }
+        let mut bounce = [0u8; super::dgram::MESSAGE];
+        if !copy_in(buffer, &mut bounce[..length as usize]) {
+            return EFAULT;
+        }
+        let nonblocking = nonblocking || _flags & MSG_DONTWAIT != 0;
+        return fd::datagram_send(socket, to, &bounce[..length as usize], nonblocking);
+    }
     // The two ends of a `socketpair` are connected: there is nowhere else to
     // send to.
     if fd::is_pair(descriptor) {
@@ -1928,6 +1998,41 @@ fn sys_recvfrom(
     address: u64,
     address_length: u64,
 ) -> i64 {
+    if let Some((socket, nonblocking)) = fd::datagram_of(descriptor) {
+        const MSG_PEEK: u64 = 0x2;
+        const MSG_TRUNC: u64 = 0x20;
+        let mut bounce = [0u8; super::dgram::MESSAGE];
+        let room = length.min(super::dgram::MESSAGE as u64) as usize;
+        let nonblocking = nonblocking || _flags & MSG_DONTWAIT != 0;
+        let (count, whole, from) = match fd::datagram_receive(
+            socket,
+            &mut bounce[..room],
+            nonblocking,
+            _flags & MSG_PEEK != 0,
+        ) {
+            Ok(taken) => taken,
+            Err(error) => return error,
+        };
+        if !write_user_bytes(buffer, &bounce[..count]) {
+            return EFAULT;
+        }
+        if address != 0 {
+            let written = match from {
+                Some(name) => write_local_name(&name, address, address_length),
+                // A sender with no name leaves no address.
+                None if write_user_bytes(address_length, &0u32.to_le_bytes()) => 0,
+                None => EFAULT,
+            };
+            if written != 0 {
+                return written;
+            }
+        }
+        return if _flags & MSG_TRUNC != 0 {
+            whole as i64
+        } else {
+            count as i64
+        };
+    }
     if fd::is_pair(descriptor) {
         return sys_read(descriptor, buffer, length);
     }
