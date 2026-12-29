@@ -300,8 +300,17 @@ The files a program makes may now be 64 MiB each and 256 MiB in all, where they 
 and 8 MiB; their frames come from the memory of programs, so the reserve of the kernel is
 not touched.
 
-What does not: terminal job control and `/proc/stat` are missing, so no `top`; local
-datagram sockets are not there; a shared mapping does not grow with `mremap`; and a
+`top` of `busybox` runs: `/proc/stat`, `/proc/uptime` and the time of each process are
+counted at each tick of the timer, by the clock. Load averages are not counted.
+
+`top` then showed that a busy loop, alone on one processor but for three threads that were
+waiting, got 26% of it (TCG, one run). A wait that looks again (`wait4`, a pipe,
+`nanosleep`, `poll`) yielded and then halted the processor, with work queued or not. It
+now halts only when every queued thread is waiting too, and the loop got 99%. The first
+form of that fix failed in CI under KVM, with a TLB shootdown nobody answered: a wait that
+does not halt must still open interrupts in each turn.
+
+What does not: terminal job control is missing; local datagram sockets are not there; a shared mapping does not grow with `mremap`; and a
 policy, which follows no link, keeps a distribution from loading the libraries it names
 through one.
 
