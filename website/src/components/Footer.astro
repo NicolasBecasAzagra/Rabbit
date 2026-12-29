@@ -127,7 +127,7 @@ const groups = [
     font-size: var(--text-sm);
   }
 
-  /* The word, as in the hero, cropped by the bottom edge, with the ears beside it */
+  /* The word, as in the hero, cropped by the bottom edge, with the rabbit beside it */
   .footer-mark {
     margin-block-start: var(--space-xl);
     font-size: clamp(3.5rem, 24vw, 19rem);
@@ -157,13 +157,7 @@ const groups = [
     width: 1.15em;
     height: 1.15em;
     max-width: none;
-    fill: none;
-    stroke: var(--accent);
-    stroke-width: 3px;
-  }
-
-  .footer-lockup :global(.footer-ears path) {
-    vector-effect: non-scaling-stroke;
+    fill: var(--accent);
   }
 
   @media (max-width: 760px) {

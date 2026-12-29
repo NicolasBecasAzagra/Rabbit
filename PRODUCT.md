@@ -32,7 +32,7 @@ The site is an Astro project in website/, deployed to GitHub Pages from main on 
 
 ## Brand Commitments
 
-- Daylight: a cool blue-white page (#EEF3FB), white surfaces, navy (#0C1A40) for text and slabs, cobalt (#2B47F5) as the accent, teal (#007A6E) for ahead or allowed and orange (#C4400F) for behind or blocked. Headings in Bricolage Grotesque, prose in Inter, code and data in JetBrains Mono. The word Rabbit and two ears as negative space are the mark.
+- Daylight: a cool blue-white page (#EEF3FB), white surfaces, navy (#0C1A40) for text and slabs, cobalt (#2B47F5) as the accent, teal (#007A6E) for ahead or allowed and orange (#C4400F) for behind or blocked. Headings in Bricolage Grotesque, prose in Inter, code and data in JetBrains Mono. The word Rabbit and a rabbit asleep, two ears and a face cut out of the head, are the mark. It comes from the rabbit in text of the first terminal.
 - Honesty rules, binding for all site work: no invented numbers; every benchmark figure says where it was measured ("QEMU TCG, an emulator", or a KVM virtual machine on a physical server), and Rabbit is never said to run on bare metal; ENOSYS answers are called unavailable, never protection; never claim to be the first or the only one, and cite prior art (Governed MCP arXiv 2604.16870, Agate at the AgenticOS workshop of SOSP 2026, Before the Tool Call arXiv 2603.20953).
 - Only real data and logs: the boot log, tables and charts come from files of the repository, never illustrative.
 

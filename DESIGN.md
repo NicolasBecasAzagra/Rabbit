@@ -1,6 +1,6 @@
 ---
 name: Rabbit
-description: "Daylight: a cool blue-white page, white surfaces, navy text and slabs, one cobalt accent, carried by drawn state signs and a pair of ears."
+description: "Daylight: a cool blue-white page, white surfaces, navy text and slabs, one cobalt accent, carried by drawn state signs and a sleeping rabbit."
 colors:
   page: "#EEF3FB"
   surface: "#FFFFFF"
@@ -40,7 +40,7 @@ rounded:
 
 **Creative North Star: "Daylight"**
 
-The page explains first and proves second. It reads in the order a new visitor asks: what it is, which models it ran, what was measured on a physical server (inside a virtual machine), then the older emulator figures, closed. Losses sit beside wins with the same weight. The mark is the word Rabbit and two ears.
+The page explains first and proves second. It reads in the order a new visitor asks: what it is, which models it ran, what was measured on a physical server (inside a virtual machine), then the older emulator figures, closed. Losses sit beside wins with the same weight. The mark is the word Rabbit and a sleeping rabbit.
 
 ## Colors
 
@@ -49,7 +49,7 @@ Values live in `website/src/styles/global.css`; `website/scripts/contrast-check.
 - **Page** #EEF3FB, **surface** #FFFFFF, **raised** #E2E9F7.
 - **Navy** #0C1A40: text, and the slabs (`.on-ink`: hero console, run section, footer).
 - **Secondary text** #4A5A82.
-- **Cobalt** #2B47F5: actions, links, focus, the ears.
+- **Cobalt** #2B47F5: actions, links, focus, the rabbit.
 - **Teal** #007A6E: ahead, works, allowed. Text only on page, surface or its soft tint.
 - **Orange** #C4400F: behind, fails, blocked. Same rule.
 - There is no dark mode: the owner chose the light palette, and the site shows it whatever the system theme. Code blocks and the navy slabs stay dark.

@@ -74,7 +74,7 @@ const bootLog = [
     }
   }
 
-  /* The word and the ears are one mark */
+  /* The word and the rabbit are one mark */
   .hero-lockup {
     grid-area: lockup;
     display: flex;
@@ -91,12 +91,12 @@ const bootLog = [
     padding-block: 0.12em 0.06em;
   }
 
-  /* The drawing has wide empty margins; pull them in */
+  /* It stands on the baseline, a little after the word */
   .hero-lockup :global(.hero-ears) {
     flex: none;
-    width: 1.1em;
-    height: 1.1em;
-    margin-inline-start: -0.2em;
+    width: 1em;
+    height: 1em;
+    margin-inline-start: 0;
     margin-block-end: -0.06em;
     fill: var(--accent);
   }

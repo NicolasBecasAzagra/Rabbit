@@ -56,7 +56,7 @@ static void link_commands(void)
 	}
 }
 
-// What someone at the shell sees first: the logo of the project, two ears, with
+// What someone at the shell sees first: the logo of the project, a rabbit, with
 // what the machine says of itself beside it.
 #define BLUE "\033[34m"
 #define TITLE "\033[1;32m"
@@ -64,23 +64,20 @@ static void link_commands(void)
 #define OFF "\033[0m"
 
 static const char *const logo[] = {
-	" ⢀⣤⣶⣦⣄     ⣠⣴⣶⣤⡀ ",
-	" ⣾⣿⣿⣿⣿⡆   ⢰⣿⣿⣿⣿⣷ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⣿⣿⣿⣿⣿⡇   ⢸⣿⣿⣿⣿⣿ ",
-	" ⢿⣿⣿⣿⣿⠇   ⠸⣿⣿⣿⣿⡿ ",
-	" ⠈⠛⠿⠟⠋     ⠙⠻⠿⠛⠁ ",
+	"  ⢀⣤⣤⡀       ⢀⣠⣤⣀  ",
+	" ⢠⣿⣿⣿⣿       ⣾⣿⣿⣿⡆ ",
+	" ⠈⣿⣿⣿⣿⡆     ⢀⣿⣿⣿⣿⠇ ",
+	"  ⣿⣿⣿⣿⣇     ⢸⣿⣿⣿⣿  ",
+	"  ⢸⣿⣿⣿⣿     ⣼⣿⣿⣿⡟  ",
+	"  ⠘⣿⣿⣿⣿⡄⢀⣀⣀ ⣿⣿⣿⣿⡇  ",
+	"   ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠁  ",
+	"  ⣠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣆  ",
+	" ⢰⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣇ ",
+	" ⣿⣿⣿⠏⠉⠉⠉⢻⣿⣿⠉⠉⠉⠙⣿⣿⣿ ",
+	" ⢻⣿⣿⣷⣶⣶⣶⣿⡿⣿⣶⣶⣶⣶⣿⣿⣿ ",
+	" ⠈⢿⣿⣿⣿⣿⣿⡇ ⠈⣿⣿⣿⣿⣿⣿⠃ ",
+	"  ⠈⠻⣿⣿⣿⣿⣷⣤⣾⣿⣿⣿⣿⠟⠁  ",
+	"     ⠉⠛⠻⠿⠿⠿⠿⠛⠋     ",
 };
 
 // The name of the processor, as it says it itself.
@@ -149,7 +146,7 @@ static void welcome(void)
 	facts(lines);
 	// Clear the notes of the boot away; the serial line keeps them.
 	printf("\033[2J\033[H\n");
-	for (int row = 0; row < 17; row++) {
+	for (unsigned row = 0; row < sizeof logo / sizeof *logo; row++) {
 		printf("  " BLUE "%s" OFF "   ", logo[row]);
 		if (row < FACTS) {
 			printf("%s", lines[row]);
