@@ -2639,8 +2639,15 @@ fn terminal_ioctl(request: u32, argument: u64) -> Option<i64> {
             Some(_) => EINVAL,
             None => EFAULT,
         },
-        // 24 lines of 80 columns: the line says nothing of the other end.
-        TIOCGWINSZ => written(&[24, 0, 80, 0, 0, 0, 0, 0]),
+        // The size of the screen; the serial line says nothing of the other
+        // end, so without one it is 24 lines of 80 columns.
+        TIOCGWINSZ => {
+            let (columns, lines) = crate::console::screen_size().unwrap_or((80, 24));
+            let mut size = [0u8; 8];
+            size[..2].copy_from_slice(&(lines as u16).to_le_bytes());
+            size[2..4].copy_from_slice(&(columns as u16).to_le_bytes());
+            written(&size)
+        }
         FIONREAD => written(&(super::tty::pending() as u32).to_le_bytes()),
         _ => return None,
     })

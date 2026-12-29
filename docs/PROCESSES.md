@@ -329,7 +329,13 @@ taken to be 80 by 24.
 A keyboard behind an 8042 controller is read the same way, with the layout of a US keyboard,
 for the day the console is on a screen: many laptops emulate one. A keyboard on USB only is
 not read. The console of the screen takes a backspace and erases, and does not show the other
-control sequences. All of this was tried in QEMU, not on a machine.
+control sequences.
+
+The console of the screen now has sixteen colours, a cursor, and scrolls a quarter of the
+screen at a time, since video memory is never read back; the letters that hang under a line
+do. It follows the sequences that move the cursor, erase and choose colours. The shell
+greets with the version, the processors and the memory, and `help` lists what there is. All
+of this was tried in QEMU, not on a machine.
 
 ## What this does not show
 

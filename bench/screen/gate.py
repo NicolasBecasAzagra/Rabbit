@@ -24,7 +24,7 @@ with open(font_source) as source:
     table = source.read().split("pub const FONT", 1)[1].split("];\n", 1)[0]
 glyphs = {
     tuple(int(value, 16) for value in row.split(",")): chr(0x20 + index)
-    for index, row in enumerate(re.findall(r"\[((?:0x[0-9a-f]{2}, ){6}0x[0-9a-f]{2})\]", table))
+    for index, row in enumerate(re.findall(r"\[((?:0x[0-9a-f]{2}, ){8}0x[0-9a-f]{2})\]", table))
 }
 assert len(glyphs) == 95, len(glyphs)
 
@@ -66,14 +66,14 @@ with open(picture, "rb") as file:
 assert magic == b"P6" and depth == b"255"
 width, height = map(int, size.split())
 lines = []
-for row in range(height // 18):
+for row in range(height // 20):
     line = ""
     for column in range(width // 12):
         rows = []
-        for y in range(7):
+        for y in range(9):
             bits = 0
             for dot in range(5):
-                at = 3 * ((row * 18 + 2 * y) * width + column * 12 + 2 * dot)
+                at = 3 * ((row * 20 + 2 * y) * width + column * 12 + 2 * dot)
                 if pixels[at] > 127:
                     bits |= 0x10 >> dot
             rows.append(bits)
