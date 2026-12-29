@@ -102,7 +102,7 @@ pub(super) const O_CLOEXEC: u64 = 0o2000000;
 /// `FD_CLOEXEC`, the descriptor flag of `fcntl`.
 const FD_CLOEXEC: u64 = 1;
 /// `SIGPIPE`.
-const SIGPIPE: u64 = 13;
+pub const SIGPIPE: u64 = 13;
 
 /// Bytes of a file `read` copies at a time.
 const FILE_CHUNK: usize = 1 << 20;
@@ -251,6 +251,8 @@ struct Pipe {
     length: usize,
     read_open: bool,
     write_open: bool,
+    /// Bytes read out of it since it was made: where its passed files are.
+    taken: u64,
 }
 
 /// An open file: what descriptors name.
@@ -280,6 +282,24 @@ struct Local {
     queued: usize,
 }
 
+/// The most files one message passes.
+pub const MAX_PASSED: usize = 16;
+/// Messages with files that can be on their way, over the whole system.
+const MAX_IN_FLIGHT: usize = 16;
+
+/// Files sent with a byte of a `socketpair` and not yet received. Each holds a
+/// reference of its open file.
+#[derive(Clone, Copy)]
+struct Passed {
+    pipe: usize,
+    /// The byte of the pipe they go with, counted as [`Pipe::taken`] does.
+    at: u64,
+    /// The first byte after the message: a read stops there.
+    end: u64,
+    files: [usize; MAX_PASSED],
+    count: usize,
+}
+
 #[derive(Clone, Copy)]
 struct OpenFile {
     kind: Kind,
@@ -298,6 +318,7 @@ struct Table {
     close_on_exec: [Bits; MAX_PROCESSES],
     pipes: [Option<Pipe>; MAX_PIPES],
     locals: [Option<Local>; MAX_LOCALS],
+    passed: [Option<Passed>; MAX_IN_FLIGHT],
 }
 
 /// What is left to do, outside the lock, when an open file goes away.
@@ -333,6 +354,7 @@ impl Table {
             close_on_exec: [Bits::NONE; MAX_PROCESSES],
             pipes: [const { None }; MAX_PIPES],
             locals: [None; MAX_LOCALS],
+            passed: [None; MAX_IN_FLIGHT],
         }
     }
 
@@ -401,7 +423,25 @@ impl Table {
     }
 
     /// Nobody holds the writing or the reading side of a pipe any more.
+    /// Drop the files that go with bytes of `pipe` before `end`: nobody asked
+    /// for them, or nobody can any more.
+    fn discard(&mut self, pipe: usize, end: u64) {
+        for index in 0..MAX_IN_FLIGHT {
+            let Some(passed) = self.passed[index].filter(|p| p.pipe == pipe && p.at < end) else {
+                continue;
+            };
+            self.passed[index] = None;
+            for &file in &passed.files[..passed.count] {
+                // No socket of the card is passed, so there is none to close.
+                let _ = self.drop_reference(file);
+            }
+        }
+    }
+
     fn close_side(&mut self, pipe: usize, write: bool) {
+        if !write {
+            self.discard(pipe, u64::MAX);
+        }
         if let Some(state) = &mut self.pipes[pipe] {
             if write {
                 state.write_open = false;
@@ -960,6 +1000,9 @@ pub fn read(descriptor: u64, buffer: &mut [u8]) -> i64 {
                 }
                 pipe.read = (pipe.read + count) % PIPE_CAPACITY;
                 pipe.length -= count;
+                pipe.taken += count as u64;
+                let taken = pipe.taken;
+                guard.table.discard(pipe_index, taken);
                 i64::try_from(count).unwrap_or(i64::MAX)
             }
             Kind::Disk(handle) => {
@@ -1426,6 +1469,163 @@ pub fn local_accept(descriptor: u64, flags: u64) -> i64 {
     }
 }
 
+/// `sendmsg` of files over a `socketpair`: all of `bytes` goes in at once, with
+/// the files of `descriptors` beside its first byte.
+pub fn send_files(descriptor: u64, bytes: &[u8], descriptors: &[u64], dontwait: bool) -> i64 {
+    loop {
+        let guard = lock();
+        let Some(file) = guard.table.file(descriptor) else {
+            return EBADF;
+        };
+        let Kind::Pair(_, writes) = file.kind else {
+            return ENOTSOCK;
+        };
+        let mut files = [0; MAX_PASSED];
+        for (held, &sent) in files.iter_mut().zip(descriptors) {
+            let Some(index) = guard.table.file_index(sent) else {
+                return EBADF;
+            };
+            // A socket of the card is closed outside this lock, which a file
+            // dropped on the way could not do.
+            if matches!(guard.table.kind(sent), Some(Kind::Socket(_))) {
+                return EOPNOTSUPP;
+            }
+            *held = index;
+        }
+        let free = guard.table.passed.iter().position(Option::is_none);
+        let Some(pipe) = &mut guard.table.pipes[writes] else {
+            return EPIPE;
+        };
+        if !pipe.read_open {
+            drop(guard);
+            return EPIPE;
+        }
+        let room = PIPE_CAPACITY - pipe.length;
+        let Some(free) = free.filter(|_| room >= bytes.len()) else {
+            drop(guard);
+            if file.nonblocking || dontwait {
+                return EAGAIN;
+            }
+            if super::syscall::interrupted() {
+                return EINTR;
+            }
+            super::syscall::sleep_nanoseconds(PIPE_WAIT_NS);
+            continue;
+        };
+        let at = pipe.taken + pipe.length as u64;
+        for &byte in bytes {
+            pipe.buffer[(pipe.read + pipe.length) % PIPE_CAPACITY] = byte;
+            pipe.length += 1;
+        }
+        for &index in &files[..descriptors.len()] {
+            if let Some(held) = &mut guard.table.files[index] {
+                held.references += 1;
+            }
+        }
+        guard.table.passed[free] = Some(Passed {
+            pipe: writes,
+            at,
+            end: at + bytes.len() as u64,
+            files,
+            count: descriptors.len(),
+        });
+        return bytes.len() as i64;
+    }
+}
+
+/// What a `recvmsg` of a `socketpair` took.
+pub struct Received {
+    pub length: usize,
+    pub descriptors: [u64; MAX_PASSED],
+    pub count: usize,
+    /// Some of the files had no room and were closed.
+    pub truncated: bool,
+}
+
+/// `recvmsg` of a `socketpair`: bytes, and the files that came with them, at
+/// most `room` of them. As on Linux it takes no bytes past a message with
+/// files.
+pub fn receive_files(
+    descriptor: u64,
+    buffer: &mut [u8],
+    room: usize,
+    close_on_exec: bool,
+    dontwait: bool,
+) -> Result<Received, i64> {
+    let mut received = Received {
+        length: 0,
+        descriptors: [0; MAX_PASSED],
+        count: 0,
+        truncated: false,
+    };
+    loop {
+        let guard = lock();
+        let Some(file) = guard.table.file(descriptor) else {
+            return Err(EBADF);
+        };
+        let Kind::Pair(reads, _) = file.kind else {
+            return Err(ENOTSOCK);
+        };
+        let Some(pipe) = &guard.table.pipes[reads] else {
+            return Err(EBADF);
+        };
+        if pipe.length == 0 {
+            if !pipe.write_open || buffer.is_empty() {
+                return Ok(received);
+            }
+            drop(guard);
+            if file.nonblocking || dontwait {
+                return Err(EAGAIN);
+            }
+            if super::syscall::interrupted() {
+                return Err(EINTR);
+            }
+            super::syscall::sleep_nanoseconds(PIPE_WAIT_NS);
+            continue;
+        }
+        let start = pipe.taken;
+        let mut count = pipe.length.min(buffer.len());
+        // The oldest message with files that is not read yet.
+        let first = guard
+            .table
+            .passed
+            .iter()
+            .enumerate()
+            .filter_map(|(index, passed)| passed.map(|passed| (index, passed)))
+            .filter(|(_, passed)| passed.pipe == reads)
+            .min_by_key(|(_, passed)| passed.at);
+        if let Some((_, passed)) = first {
+            count = count.min(usize::try_from(passed.end - start).unwrap_or(usize::MAX));
+        }
+        if let Some(pipe) = &mut guard.table.pipes[reads] {
+            for byte in &mut buffer[..count] {
+                *byte = pipe.buffer[pipe.read];
+                pipe.read = (pipe.read + 1) % PIPE_CAPACITY;
+                pipe.length -= 1;
+            }
+            pipe.taken += count as u64;
+        }
+        received.length = count;
+        let due = first.filter(|(_, passed)| passed.at < start + count as u64);
+        if let Some(passed) = due.and_then(|(index, _)| guard.table.passed[index].take()) {
+            for &index in &passed.files[..passed.count] {
+                let free = guard.table.free_from(0).filter(|_| received.count < room);
+                match free {
+                    Some(descriptor) => {
+                        guard.table.attach(descriptor, index, close_on_exec);
+                        received.descriptors[received.count] = descriptor as u64;
+                        received.count += 1;
+                    }
+                    None => received.truncated = true,
+                }
+                // The reference it held on the way.
+                let _ = guard.table.drop_reference(index);
+            }
+        }
+        return Ok(received);
+    }
+}
+
 /// Whether `descriptor` is an end of a `socketpair`.
 pub fn is_pair(descriptor: u64) -> bool {
     matches!(lock().table.kind(descriptor), Some(Kind::Pair(..)))
@@ -1563,6 +1763,7 @@ fn new_pipe() -> Result<Pipe, i64> {
         length: 0,
         read_open: true,
         write_open: true,
+        taken: 0,
     })
 }
 

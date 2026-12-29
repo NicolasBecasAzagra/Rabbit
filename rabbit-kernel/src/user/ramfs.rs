@@ -385,6 +385,11 @@ pub fn share_frames(slot: usize, first: usize, count: usize) -> Result<Vec<u64>,
     })
 }
 
+/// Bytes of frames all the files hold.
+pub fn held_bytes() -> usize {
+    with_store(|store| store.held())
+}
+
 /// Empty the file in `slot`.
 pub fn truncate(slot: usize) {
     with_store(|store| {

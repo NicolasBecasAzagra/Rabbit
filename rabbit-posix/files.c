@@ -19,6 +19,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/statfs.h>
 #include <stddef.h>
 #include <poll.h>
 #include <sys/un.h>
@@ -1265,6 +1266,14 @@ static void meet_by_name(const char *what, const char *text, int abstract)
 	int twice = failed(bind(early, at, length));
 	say("files local %s nobody=%d bind=%d listen=%d taken=%d\n", what, none, bound,
 	    listening, twice);
+	struct sockaddr_un given;
+	socklen_t size = sizeof given;
+	memset(&given, 0, sizeof given);
+	int named = failed(getsockname(server, (struct sockaddr *)&given, &size));
+	// A path is given back as it was bound, which was from here.
+	if (abstract)
+		say("files local %s name=%d same=%d\n", what, named,
+		    size == length && !memcmp(&given, &name, length));
 	watched = (struct pollfd){ .fd = server, .events = POLLIN };
 	int idle = poll(&watched, 1, 0);
 	fflush(stdout);
@@ -1294,6 +1303,10 @@ static void local_sockets(void)
 	struct stat found;
 	unlink("posix.sock");
 	meet_by_name("path", "posix.sock", 0);
+	struct statfs room;
+	int asked = failed(statfs("/dev/shm", &room));
+	say("files statfs=%d block=%d room=%d missing=%d\n", asked,
+	    (int)room.f_bsize, room.f_bavail > 16, failed(statfs("posix.none", &room)));
 	say("files local node is a socket=%d\n",
 	    !stat("posix.sock", &found) && S_ISSOCK(found.st_mode));
 	struct sockaddr_un name;
@@ -1308,6 +1321,89 @@ static void local_sockets(void)
 	char text[32];
 	snprintf(text, sizeof text, "rabbit-%d", (int)getpid());
 	meet_by_name("abstract", text, 1);
+}
+
+static long send_with(int to, const char *text, const int *files, int count)
+{
+	char control[CMSG_SPACE(4 * sizeof(int))] = { 0 };
+	struct iovec part = { .iov_base = (char *)text, .iov_len = strlen(text) };
+	struct msghdr message = { .msg_iov = &part, .msg_iovlen = 1 };
+	if (count) {
+		message.msg_control = control;
+		message.msg_controllen = CMSG_SPACE(count * sizeof(int));
+		struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+		header->cmsg_level = SOL_SOCKET;
+		header->cmsg_type = SCM_RIGHTS;
+		header->cmsg_len = CMSG_LEN(count * sizeof(int));
+		memcpy(CMSG_DATA(header), files, count * sizeof(int));
+	}
+	return sendmsg(to, &message, 0);
+}
+
+// Returns the bytes, and leaves the files that came in `files`.
+static long receive_with(int from, char *seen, int size, int *files, int room,
+			 int *count, int *cut)
+{
+	char control[CMSG_SPACE(4 * sizeof(int))] = { 0 };
+	struct iovec part = { .iov_base = seen, .iov_len = size };
+	struct msghdr message = { .msg_iov = &part, .msg_iovlen = 1 };
+	message.msg_control = control;
+	message.msg_controllen = CMSG_LEN(room * sizeof(int));
+	long got = recvmsg(from, &message, 0);
+	struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+	*count = header ? (header->cmsg_len - CMSG_LEN(0)) / sizeof(int) : 0;
+	if (header)
+		memcpy(files, CMSG_DATA(header), *count * sizeof(int));
+	*cut = !!(message.msg_flags & MSG_CTRUNC);
+	return got;
+}
+
+// Descriptors sent from a process to another over a socket.
+static void passed_files(void)
+{
+	int ends[2], inner[2], count, cut, status = 0;
+	int files[4];
+	char seen[32] = { 0 };
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends))
+		return;
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		// A pipe the parent never had: it can only come by the socket.
+		if (pipe(inner))
+			_exit(1);
+		(void)!write(ends[1], "ab", 2);
+		if (send_with(ends[1], "cd", inner, 2) != 2)
+			_exit(2);
+		(void)!write(ends[1], "ef", 2);
+		close(inner[0]);
+		close(inner[1]);
+		if (send_with(ends[1], "gh", &ends[1], 1) != 2)
+			_exit(3);
+		_exit(0);
+	}
+	waitpid(child, &status, 0);
+	// Plain bytes, then the ones with files, and no further.
+	long got = receive_with(ends[0], seen, 16, files, 4, &count, &cut);
+	say("files passed child=%d got=%ld %s files=%d cut=%d\n", WEXITSTATUS(status),
+	    got, seen, count, cut);
+	if (count == 2) {
+		char back[4] = { 0 };
+		(void)!write(files[1], "own", 3);
+		(void)!read(files[0], back, 3);
+		close(files[1]);
+		say("files passed through=%s end=%ld\n", back,
+		    (long)read(files[0], back, 3));
+		close(files[0]);
+	}
+	// No room for the file of the last message: it is closed and said.
+	memset(seen, 0, sizeof seen);
+	got = receive_with(ends[0], seen, 16, files, 0, &count, &cut);
+	say("files passed no room got=%ld %s files=%d cut=%d\n", got, seen, count, cut);
+	// Nothing left, and the reference it held is gone: the end is seen.
+	close(ends[1]);
+	say("files passed after=%ld\n", (long)read(ends[0], seen, 4));
+	close(ends[0]);
 }
 
 // Nothing printed holds a pid: they differ between the two systems.
@@ -1386,4 +1482,5 @@ void files(void)
 	ioctl_flags();
 	copied_by_the_kernel();
 	local_sockets();
+	passed_files();
 }

@@ -160,6 +160,10 @@ const SYS_ACCEPT4: u64 = 288;
 /// `sendto` system call number.
 const SYS_SENDTO: u64 = 44;
 const SYS_SENDFILE: u64 = 40;
+const SYS_SENDMSG: u64 = 46;
+const SYS_STATFS: u64 = 137;
+const SYS_FSTATFS: u64 = 138;
+const SYS_RECVMSG: u64 = 47;
 /// `recvfrom` system call number.
 const SYS_RECVFROM: u64 = 45;
 /// `shutdown` system call number.
@@ -675,6 +679,12 @@ pub extern "C" fn rabbit_syscall_dispatch(
         ),
         // As for `ppoll`, the signal mask of the sixth argument is not applied.
         SYS_PSELECT6 => sys_select(argument1, [argument2, argument3, argument4], argument5, 1),
+        // As `stat`, it says nothing of a path that is not there.
+        SYS_STATFS => sys_statfs_path(argument1, argument2),
+        SYS_FSTATFS if fd::is_open(argument1) => sys_statfs(argument2),
+        SYS_FSTATFS => EBADF,
+        SYS_SENDMSG => sys_sendmsg(argument1, argument2, argument3),
+        SYS_RECVMSG => sys_recvmsg(argument1, argument2, argument3),
         SYS_SENDFILE => sys_sendfile(argument1, argument2, argument3, argument4),
         SYS_IOCTL => sys_ioctl(argument1, argument2, argument3),
         SYS_FCNTL if matches!(argument2, F_GETLK | F_SETLK | F_SETLKW) => {
@@ -2006,6 +2016,85 @@ fn write_unnamed(address: u64, address_length: u64) -> i64 {
     0
 }
 
+/// The `sockaddr_un` of a bound socket: a path is given from the root, an
+/// abstract name as it is.
+fn write_local_name(name: &fd::Name, address: u64, address_length: u64) -> i64 {
+    let Some(room) = read_user::<u32>(address_length) else {
+        return EFAULT;
+    };
+    let mut block = [0u8; 2 + 1 + fd::LOCAL_NAME + 1];
+    block[..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+    let abstracted = name.bytes[0] == 0;
+    let start = if abstracted {
+        2
+    } else {
+        block[2] = b'/';
+        3
+    };
+    block[start..start + name.length].copy_from_slice(&name.bytes[..name.length]);
+    // A path is counted with the zero that ends it.
+    let length = start + name.length + usize::from(!abstracted);
+    let count = (room as usize).min(length);
+    if !write_user_bytes(address, &block[..count])
+        || !write_user_bytes(address_length, &(length as u32).to_le_bytes())
+    {
+        return EFAULT;
+    }
+    0
+}
+
+/// `statfs`: the path has to be there to be read, as for `stat`.
+fn sys_statfs_path(path: u64, address: u64) -> i64 {
+    let mut copy = [0u8; PATH_COPY_LEN];
+    let mut normalized = [0u8; PATH_COPY_LEN];
+    let found = checked_path(
+        AT_FDCWD as u64,
+        path,
+        false,
+        true,
+        &mut copy,
+        &mut normalized,
+    )
+    .and_then(|path| fd::stat_path(path, true).map(|_| ()));
+    match found {
+        Ok(()) => sys_statfs(address),
+        Err(error) => error,
+    }
+}
+
+/// `statfs` and `fstatfs`: one file system, in memory, whose room is that of the
+/// writable store.
+fn sys_statfs(address: u64) -> i64 {
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const BLOCK: u64 = 4096;
+    let blocks = super::ramfs::MAX_TOTAL_BYTES as u64 / BLOCK;
+    let free = blocks.saturating_sub(super::ramfs::held_bytes() as u64 / BLOCK);
+    let files = super::ramfs::MAX_FILES as u64;
+    let mut block = [0u8; 120];
+    for (at, value) in [
+        TMPFS_MAGIC,
+        BLOCK,
+        blocks,
+        free,
+        free,
+        files,
+        files.saturating_sub(super::ramfs::names().len() as u64),
+        0,
+        super::ramfs::MAX_NAME as u64,
+        BLOCK,
+    ]
+    .iter()
+    .enumerate()
+    {
+        block[at * 8..at * 8 + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    if write_user_bytes(address, &block) {
+        0
+    } else {
+        EFAULT
+    }
+}
+
 /// `getpeername`: the other end of a connected socket.
 fn sys_getpeername(descriptor: u64, address: u64, length: u64) -> i64 {
     if fd::is_pair(descriptor) {
@@ -2024,7 +2113,6 @@ fn sys_getpeername(descriptor: u64, address: u64, length: u64) -> i64 {
 /// `getsockopt`, for what a runtime asks of a socket it is handed: its family,
 /// type and protocol, and whether an error waits. None is ever kept.
 fn sys_getsockopt(descriptor: u64, level: u64, option: u64, value: u64, length: u64) -> i64 {
-    const SOL_SOCKET: u64 = 1;
     const SO_TYPE: u64 = 3;
     const SO_ERROR: u64 = 4;
     const SO_PROTOCOL: u64 = 38;
@@ -2065,9 +2153,13 @@ fn sys_getsockopt(descriptor: u64, level: u64, option: u64, value: u64, length: 
 
 /// `getsockname`: report the local address and port of a socket.
 fn sys_getsockname(descriptor: u64, address: u64, length: u64) -> i64 {
-    if fd::local_of(descriptor).is_some_and(|local| fd::local_name(local).is_none())
-        || fd::is_pair(descriptor)
-    {
+    if let Some(local) = fd::local_of(descriptor) {
+        return match fd::local_name(local) {
+            Some(name) => write_local_name(&name, address, length),
+            None => write_unnamed(address, length),
+        };
+    }
+    if fd::is_pair(descriptor) {
         return write_unnamed(address, length);
     }
     let index = match fd::socket_index(descriptor) {
@@ -2280,6 +2372,162 @@ fn sys_fstat(descriptor: u64, address: u64) -> i64 {
         }
         Err(error) => error,
     }
+}
+
+/// `struct msghdr`: the address and its length, the buffers and how many, the
+/// control data and its length, and the flags.
+type Message = [u64; 7];
+
+const SOL_SOCKET: u64 = 1;
+const SCM_RIGHTS: u64 = 1;
+const MSG_CTRUNC: u64 = 0x8;
+const MSG_DONTWAIT: u64 = 0x40;
+const MSG_NOSIGNAL: u64 = 0x4000;
+const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+/// A `struct cmsghdr` before its data.
+const CONTROL_HEADER: u64 = 16;
+
+/// `sendmsg` over a `socketpair` or a connected local socket, with the files of
+/// `SCM_RIGHTS` if it has any. The sockets of the card have no such call here.
+fn sys_sendmsg(descriptor: u64, message: u64, flags: u64) -> i64 {
+    if !fd::is_pair(descriptor) {
+        return ENOSYS;
+    }
+    let Some([_, _, vector, count, control, control_length, _]) = read_user::<Message>(message)
+    else {
+        return EFAULT;
+    };
+    if count > MAX_IOVEC {
+        return EINVAL;
+    }
+    let mut bounce = [0u8; fd::PIPE_BUF];
+    let mut filled = 0;
+    for index in 0..count {
+        let Some([base, length]) = read_user::<[u64; 2]>(vector + index * 16) else {
+            return EFAULT;
+        };
+        let take = usize::try_from(length)
+            .unwrap_or(usize::MAX)
+            .min(fd::PIPE_BUF - filled);
+        if !copy_in(base, &mut bounce[filled..filled + take]) {
+            return EFAULT;
+        }
+        filled += take;
+    }
+    let mut files = [0u64; fd::MAX_PASSED];
+    let mut passed = 0;
+    if control_length >= CONTROL_HEADER {
+        let Some([length, what]) = read_user::<[u64; 2]>(control) else {
+            return EFAULT;
+        };
+        // The level in the low half, the type in the high one.
+        if what != SOL_SOCKET | SCM_RIGHTS << 32
+            || !(CONTROL_HEADER..=control_length).contains(&length)
+        {
+            return EINVAL;
+        }
+        let asked = (length - CONTROL_HEADER) / 4;
+        if asked > fd::MAX_PASSED as u64 {
+            return EINVAL;
+        }
+        for index in 0..asked {
+            let Some(number) = read_user::<i32>(control + CONTROL_HEADER + index * 4) else {
+                return EFAULT;
+            };
+            let Ok(number) = u64::try_from(number) else {
+                return EBADF;
+            };
+            files[passed] = number;
+            passed += 1;
+        }
+    }
+    let bytes = &bounce[..filled];
+    let sent = if passed != 0 && filled != 0 {
+        fd::send_files(
+            descriptor,
+            bytes,
+            &files[..passed],
+            flags & MSG_DONTWAIT != 0,
+        )
+    } else {
+        fd::write(descriptor, bytes)
+    };
+    if sent == EPIPE && passed != 0 && flags & MSG_NOSIGNAL == 0 {
+        let _ = super::process::kill(super::process::current_pid(), fd::SIGPIPE);
+    }
+    sent
+}
+
+/// `recvmsg`, the other side of [`sys_sendmsg`].
+fn sys_recvmsg(descriptor: u64, address: u64, flags: u64) -> i64 {
+    if !fd::is_pair(descriptor) {
+        return ENOSYS;
+    }
+    let Some([_, _, vector, count, control, control_length, _]) = read_user::<Message>(address)
+    else {
+        return EFAULT;
+    };
+    if count > MAX_IOVEC {
+        return EINVAL;
+    }
+    let mut buffers = [[0u64; 2]; MAX_IOVEC as usize];
+    let mut capacity = 0usize;
+    for index in 0..count {
+        let Some(entry) = read_user::<[u64; 2]>(vector + index * 16) else {
+            return EFAULT;
+        };
+        buffers[index as usize] = entry;
+        capacity = capacity.saturating_add(usize::try_from(entry[1]).unwrap_or(usize::MAX));
+    }
+    let room = control_length.saturating_sub(CONTROL_HEADER) / 4;
+    let room = room.min(fd::MAX_PASSED as u64) as usize;
+    let mut bounce = [0u8; BOUNCE];
+    let received = match fd::receive_files(
+        descriptor,
+        &mut bounce[..capacity.min(BOUNCE)],
+        room,
+        flags & MSG_CMSG_CLOEXEC != 0,
+        flags & MSG_DONTWAIT != 0,
+    ) {
+        Ok(received) => received,
+        Err(error) => return error,
+    };
+    let mut done = 0;
+    for [base, length] in buffers.into_iter().take(count as usize) {
+        let take = usize::try_from(length)
+            .unwrap_or(usize::MAX)
+            .min(received.length - done);
+        if !write_user_bytes(base, &bounce[done..done + take]) {
+            return EFAULT;
+        }
+        done += take;
+    }
+    let mut used = 0u64;
+    if received.count != 0 {
+        let length = CONTROL_HEADER + received.count as u64 * 4;
+        let mut block = [0u8; CONTROL_HEADER as usize + 4 * fd::MAX_PASSED];
+        block[..8].copy_from_slice(&length.to_le_bytes());
+        block[8..12].copy_from_slice(&(SOL_SOCKET as u32).to_le_bytes());
+        block[12..16].copy_from_slice(&(SCM_RIGHTS as u32).to_le_bytes());
+        for (at, &number) in received.descriptors[..received.count].iter().enumerate() {
+            let at = CONTROL_HEADER as usize + at * 4;
+            block[at..at + 4].copy_from_slice(&(number as u32).to_le_bytes());
+        }
+        if !write_user_bytes(control, &block[..length as usize]) {
+            return EFAULT;
+        }
+        // Rounded up to the next header, as far as there was room.
+        used = length.next_multiple_of(8).min(control_length);
+    }
+    let what = if received.truncated { MSG_CTRUNC } else { 0 };
+    // `msg_namelen`, `msg_controllen` and `msg_flags`.
+    if !write_user_bytes(address + 8, &0u32.to_le_bytes())
+        || !write_user_bytes(address + 40, &used.to_le_bytes())
+        || !write_user_bytes(address + 48, &(what as u32).to_le_bytes())
+    {
+        return EFAULT;
+    }
+    received.length as i64
 }
 
 /// `sendfile`: copy from a file to another descriptor without going through the
