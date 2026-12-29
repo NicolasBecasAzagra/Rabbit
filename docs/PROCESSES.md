@@ -310,7 +310,7 @@ now halts only when every queued thread is waiting too, and the loop got 99%. Th
 form of that fix failed in CI under KVM, with a TLB shootdown nobody answered: a wait that
 does not halt must still open interrupts in each turn.
 
-What does not: terminal job control is missing; local datagram sockets are not there; a shared mapping does not grow with `mremap`; and a
+What does not: local datagram sockets are not there; a shared mapping does not grow with `mremap`; and a
 policy, which follows no link, keeps a distribution from loading the libraries it names
 through one.
 
@@ -323,8 +323,8 @@ shell` builds the archive of the suite and starts `busybox sh` in it under QEMU;
 the boot. `make run-shell`, which CI runs, types at it and checks what comes back.
 
 Without the word nothing changes: the standard input is empty, which is what the boots that
-run by themselves expect. There is no job control (nothing can stop a process), the window is
-taken to be 80 by 24.
+run by themselves expect. Job control is there, and the window is taken to be 80 by 24 where
+there is no screen.
 
 A keyboard behind an 8042 controller is read the same way, with the layout of a US keyboard,
 for the day the console is on a screen: many laptops emulate one. A keyboard on USB only is
@@ -336,6 +336,15 @@ screen at a time, since video memory is never read back; the letters that hang u
 do. It follows the sequences that move the cursor, erase and choose colours. The shell
 greets with the version, the processors and the memory, and `help` lists what there is. All
 of this was tried in QEMU, not on a machine.
+
+## Job control (2026-12-29)
+
+`SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` stop a process and `SIGCONT` lets it go on;
+`wait4` reports both to the parent, which gets `SIGCHLD`. A stopped process stays where it
+was: its threads are held in the kernel on their way back to the program and inside their
+waits. `Ctrl+Z` suspends the group in the foreground and a group that reads the terminal
+from behind is stopped. `SIGTTOU` is not sent to one that writes. The first process is not
+stopped.
 
 ## What this does not show
 

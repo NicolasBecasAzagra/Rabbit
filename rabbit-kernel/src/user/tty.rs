@@ -4,9 +4,9 @@
 //! It is there only when the command line asks for it with `rabbit.tty`: else
 //! the standard input is empty, as the boots that run by themselves expect. Both
 //! are read at each tick of the boot processor. In canonical mode a line can
-//! be edited and is given out when it ends; `Ctrl+C` and `Ctrl+\` send their
-//! signal to the group in the foreground. Nothing stops a process, so there is no
-//! job control.
+//! be edited and is given out when it ends; `Ctrl+C`, `Ctrl+\` and `Ctrl+Z` send
+//! their signal to the group in the foreground, and a group that reads from
+//! behind is stopped.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +15,7 @@ use rabbit_drivers::ps2::{self, Keyboard};
 
 use crate::sync::IrqSpinLock;
 
-use super::errno::{EAGAIN, EINTR};
+use super::errno::{EAGAIN, EINTR, EIO};
 use super::process;
 
 /// Bytes of a line being edited.
@@ -39,9 +39,12 @@ const VERASE: usize = 2;
 const VKILL: usize = 3;
 const VEOF: usize = 4;
 const VMIN: usize = 6;
+const VSUSP: usize = 10;
 
 const SIGINT: u64 = 2;
 const SIGQUIT: u64 = 3;
+const SIGTSTP: u64 = 20;
+const SIGTTIN: u64 = 21;
 
 /// The settings of a terminal as Linux opens one.
 const fn defaults() -> [u8; TERMIOS] {
@@ -62,8 +65,9 @@ const fn defaults() -> [u8; TERMIOS] {
         }
         index += 1;
     }
-    // Interrupt, quit, erase, kill, end of file, time, minimum.
-    let characters = [3, 0x1c, 0x7f, 0x15, 4, 0, 1];
+    // Interrupt, quit, erase, kill, end of file, time, minimum, switch, start,
+    // stop and suspend.
+    let characters = [3, 0x1c, 0x7f, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a];
     let mut at = 0;
     while at < characters.len() {
         block[CC + at] = characters[at];
@@ -123,6 +127,8 @@ impl State {
                 Some(SIGINT)
             } else if byte == self.character(VQUIT) {
                 Some(SIGQUIT)
+            } else if byte == self.character(VSUSP) {
+                Some(SIGTSTP)
             } else {
                 None
             };
@@ -130,7 +136,10 @@ impl State {
                 self.length = 0;
                 self.count = 0;
                 if echo {
-                    crate::console::write_bytes(b"^C\n");
+                    crate::console::write_bytes(match signal {
+                        Some(SIGTSTP) => b"^Z\n",
+                        _ => b"^C\n",
+                    });
                 }
                 return signal;
             }
@@ -270,6 +279,20 @@ pub fn read(buffer: &mut [u8], nonblocking: bool) -> i64 {
         return 0;
     }
     loop {
+        // What is typed is for the group in the foreground: another one that
+        // reads is stopped until it is brought there.
+        let group = process::group_id(0).unwrap_or(0);
+        if group != foreground() {
+            if super::signal::held_off(SIGTTIN) {
+                return EIO;
+            }
+            process::raise_group(group, SIGTTIN);
+            if super::syscall::interrupted() {
+                return EINTR;
+            }
+            super::syscall::sleep_nanoseconds(10_000_000);
+            continue;
+        }
         let taken = with(|state| {
             let canonical = state.flag(3, ICANON);
             if state.count == 0 {

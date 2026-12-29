@@ -813,6 +813,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
             ENOSYS
         }
     };
+    super::process::park_while_stopped();
     stop_if_exiting();
     let restart = (result == EINTR && restarts(number, argument4)).then_some(number);
     deliver_signal(result, restart)
@@ -3711,7 +3712,7 @@ const WNOHANG: u64 = 1;
 fn sys_wait4(pid: u64, status: u64, options: u64) -> i64 {
     let pid = i64::from(pid as u32 as i32);
     loop {
-        match super::process::reap(pid) {
+        match super::process::reap(pid, options) {
             super::process::Reaped::Child(child, wait_status) => {
                 if status != 0 && !write_user_bytes(status, &(wait_status as u32).to_le_bytes()) {
                     return EFAULT;
@@ -3730,7 +3731,7 @@ fn sys_wait4(pid: u64, status: u64, options: u64) -> i64 {
                 // interrupt that says it ended ends the `hlt` when it is on
                 // another one. Interrupts are masked up to the `hlt`, so that
                 // one cannot slip in before it.
-                crate::sched::wait_turn(|| !super::process::has_ended(pid));
+                crate::sched::wait_turn(|| !super::process::has_news(pid, options));
             }
         }
     }
@@ -3825,6 +3826,10 @@ pub(super) fn stop_if_exiting() {
 /// finished.
 fn leave(status: u64) -> ! {
     let mut deadline = None;
+    // Whoever closes the shell closes what it left running or stopped.
+    if super::tty::enabled() {
+        super::process::end_all();
+    }
     while thread::live_user_threads() > 0 {
         // Without `exit_group` the others may run for as long as they like.
         if exit_requested()
@@ -3891,18 +3896,10 @@ fn sys_pipe2(address: u64, flags: u64) -> i64 {
 
 /// `kill`: end the process `pid` with `signal`.
 ///
-/// No handler is run yet, so a signal either ends the process or does nothing:
-/// the ones whose default is to be ignored do nothing, and `SIGKILL` and the
-/// rest end it. The ones that stop a process are refused, because nothing can
-/// stop one. A process can signal itself and its children and no one else, and
-/// the first process, the one the kernel started, is not ended by a signal.
+/// `kill`. A process signals itself and, under a policy, only its children; the
+/// first process, the one the kernel started, is neither ended nor stopped.
 fn sys_kill(pid: u64, signal: u64) -> i64 {
-    /// `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`: stop by default.
-    const STOPPING: [u64; 4] = [19, 20, 21, 22];
     if signal > 64 {
-        return EINVAL;
-    }
-    if STOPPING.contains(&signal) {
         return EINVAL;
     }
     // `pid_t` is 32 bits wide, whatever the upper half of the register holds.
@@ -4030,6 +4027,8 @@ pub(super) fn sleep_nanoseconds(nanoseconds: u64) {
     };
     let until = now().saturating_add(nanoseconds);
     while now() < until && !interrupted() {
+        // A stopped process goes no further with what it was waiting for.
+        super::process::park_while_stopped();
         crate::sched::wait_turn(|| now() < until);
     }
 }

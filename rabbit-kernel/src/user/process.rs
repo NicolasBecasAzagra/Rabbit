@@ -51,6 +51,11 @@ struct Slot {
     owned_space: AtomicUsize,
     /// Threads of the process that have not ended.
     threads: AtomicUsize,
+    /// The signal that stopped the process, zero while it may run.
+    stopped: AtomicU64,
+    /// A stop or a continuation that `wait4` has not told the parent, as a
+    /// wait status, zero when there is none.
+    news: AtomicU64,
     /// Wait status of a zombie, as `wait4` reports it: the exit code shifted
     /// left by eight bits.
     status: AtomicU64,
@@ -70,6 +75,8 @@ impl Slot {
             // The first process has its boot thread; the others start with the
             // one `create` counts.
             threads: AtomicUsize::new(1),
+            stopped: AtomicU64::new(0),
+            news: AtomicU64::new(0),
             status: AtomicU64::new(0),
             group_exit: AtomicU64::new(0),
         }
@@ -219,6 +226,63 @@ pub fn group_exit() -> u64 {
         .map_or(0, |slot| slot.group_exit.load(Ordering::Acquire))
 }
 
+/// The wait status of a child that went on after a stop.
+const CONTINUED: u64 = 0xffff;
+
+/// Tell the parent of the process in `slot` that it stopped or went on.
+fn report(slot: usize, news: u64) {
+    TABLE[slot].news.store(news, Ordering::Release);
+    let parent = TABLE[slot].parent.load(Ordering::Acquire);
+    if parent != 0 && !super::signal::silent_about_stops(parent - 1) {
+        let _ = super::signal::send(parent - 1, SIGCHLD);
+    }
+    if crate::lapic::timer_active() {
+        crate::lapic::broadcast_ipi(crate::vectors::IPI_RESCHEDULE_VECTOR);
+    }
+}
+
+/// Stop the process in `slot`: its threads stay in the kernel from their next
+/// way back to the program. The first process is not stopped, since nothing
+/// would be left to make it go on.
+fn stop(slot: usize, signal: u64) {
+    if slot != 0 && TABLE[slot].stopped.swap(signal, Ordering::AcqRel) == 0 {
+        report(slot, signal << 8 | 0x7f);
+    }
+}
+
+/// `SIGCONT`: let the process in `slot` go on.
+fn resume(slot: usize) {
+    super::signal::forget_stops(slot);
+    if TABLE[slot].stopped.swap(0, Ordering::AcqRel) != 0 {
+        report(slot, CONTINUED);
+    }
+}
+
+/// Whether the running process is stopped and is not ending.
+pub fn is_stopped() -> bool {
+    TABLE.get(current_slot()).is_some_and(|slot| {
+        slot.stopped.load(Ordering::Acquire) != 0 && slot.group_exit.load(Ordering::Acquire) == 0
+    })
+}
+
+/// Hold the calling thread while its process is stopped. Called with interrupts
+/// masked, at a place where it holds no lock.
+pub fn park_while_stopped() {
+    while is_stopped() {
+        crate::sched::wait_turn(is_stopped);
+    }
+}
+
+/// End every process but the first: what the end of the first one does when it
+/// is a shell someone closes.
+pub fn end_all() {
+    for slot in TABLE.iter().skip(1) {
+        if slot.state.load(Ordering::Acquire) == RUNNING {
+            end_slot(slot, 9);
+        }
+    }
+}
+
 /// What `/proc` says of the process in `slot`.
 pub struct Summary {
     pub parent: usize,
@@ -227,6 +291,7 @@ pub struct Summary {
     pub threads: usize,
     /// It ended and its parent has not collected the status.
     pub zombie: bool,
+    pub stopped: bool,
 }
 
 /// The process in `slot`, if there is one.
@@ -244,6 +309,7 @@ pub fn summary(slot: usize) -> Option<Summary> {
         session: session_of(slot),
         threads: entry.threads.load(Ordering::Acquire),
         zombie: state == ZOMBIE,
+        stopped: entry.stopped.load(Ordering::Acquire) != 0,
     })
 }
 
@@ -263,6 +329,8 @@ pub fn create() -> Option<usize> {
                 .store(session_of(current_slot()), Ordering::Release);
             slot.group_exit.store(0, Ordering::Release);
             slot.status.store(0, Ordering::Release);
+            slot.stopped.store(0, Ordering::Release);
+            slot.news.store(0, Ordering::Release);
             slot.threads.store(1, Ordering::Release);
             slot.released.store(false, Ordering::Release);
             slot.owned_space.store(0, Ordering::Release);
@@ -413,18 +481,33 @@ fn selects(pid: i64, slot: usize) -> bool {
     }
 }
 
-/// `true` when a child that [`reap`] would collect has ended.
-pub fn has_ended(pid: i64) -> bool {
+/// `WUNTRACED` and `WCONTINUED` of `wait4`.
+const WUNTRACED: u64 = 2;
+const WCONTINUED: u64 = 8;
+
+/// Whether `options` of `wait4` ask for the news of a child.
+fn wanted(news: u64, options: u64) -> bool {
+    match news {
+        0 => false,
+        CONTINUED => options & WCONTINUED != 0,
+        _ => options & WUNTRACED != 0,
+    }
+}
+
+/// `true` when a child that [`reap`] would answer for has something to say.
+pub fn has_news(pid: i64, options: u64) -> bool {
     let me = current_pid();
     TABLE.iter().enumerate().skip(1).any(|(index, slot)| {
         slot.parent.load(Ordering::Acquire) == me
-            && slot.state.load(Ordering::Acquire) == ZOMBIE
+            && (slot.state.load(Ordering::Acquire) == ZOMBIE
+                || wanted(slot.news.load(Ordering::Acquire), options))
             && selects(pid, index)
     })
 }
 
-/// Collect a zombie child that `pid` names, as [`selects`] reads it.
-pub fn reap(pid: i64) -> Reaped {
+/// Collect a zombie child that `pid` names, as [`selects`] reads it, or what
+/// `options` ask of one that stopped or went on.
+pub fn reap(pid: i64, options: u64) -> Reaped {
     let me = current_pid();
     let mut running = false;
     for (index, slot) in TABLE.iter().enumerate().skip(1) {
@@ -438,7 +521,18 @@ pub fn reap(pid: i64) -> Reaped {
                 slot.state.store(FREE, Ordering::Release);
                 return Reaped::Child(index + 1, status);
             }
-            RUNNING => running = true,
+            RUNNING => {
+                let news = slot.news.load(Ordering::Acquire);
+                if wanted(news, options)
+                    && slot
+                        .news
+                        .compare_exchange(news, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    return Reaped::Child(index + 1, news);
+                }
+                running = true;
+            }
             _ => {}
         }
     }
@@ -478,8 +572,13 @@ pub fn raise(slot: usize, signal: u64) {
         return;
     }
     // The first process is ended by no signal.
-    if super::signal::send(slot, signal) == super::signal::Fate::Ends && slot != 0 {
-        end_slot(entry, signal);
+    if signal == super::signal::SIGCONT {
+        resume(slot);
+    }
+    match super::signal::send(slot, signal) {
+        super::signal::Fate::Ends if slot != 0 => end_slot(entry, signal),
+        super::signal::Fate::Stops => stop(slot, signal),
+        _ => {}
     }
 }
 
@@ -542,8 +641,14 @@ pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
     }
     // A handler makes the signal pending; the others end the process, except
     // the first one, which no signal ends.
-    if super::signal::send(index, signal) == super::signal::Fate::Ends && !is_first {
-        end_slot(slot, signal);
+    // It goes on whatever it does with the signal, and first: a handler runs.
+    if signal == super::signal::SIGCONT {
+        resume(index);
+    }
+    match super::signal::send(index, signal) {
+        super::signal::Fate::Ends if !is_first => end_slot(slot, signal),
+        super::signal::Fate::Stops => stop(index, signal),
+        _ => {}
     }
     Ok(())
 }

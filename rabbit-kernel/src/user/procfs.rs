@@ -210,6 +210,7 @@ fn stat(text: &mut Text<'_>, slot: usize) {
     };
     let state = match () {
         () if process.zombie => 'Z',
+        () if process.stopped => 'T',
         () if slot == process::current_slot() => 'R',
         () => 'S',
     };
