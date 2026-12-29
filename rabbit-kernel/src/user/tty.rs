@@ -11,6 +11,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use rabbit_drivers::keymap::{self, LAYOUTS};
 use rabbit_drivers::ps2::{self, Keyboard};
 
 use crate::sync::IrqSpinLock;
@@ -116,6 +117,16 @@ impl State {
         self.length = 0;
     }
 
+    /// Take the last character off the line: all the bytes of one of UTF-8.
+    fn erase(&mut self) {
+        while self.length != 0 {
+            self.length -= 1;
+            if self.line[self.length] & 0xc0 != 0x80 {
+                break;
+            }
+        }
+    }
+
     /// Take one byte off the line. Returns the signal it asks for.
     fn take(&mut self, mut byte: u8) -> Option<u64> {
         if byte == b'\r' && self.flag(0, ICRNL) {
@@ -153,14 +164,14 @@ impl State {
         }
         if byte == self.character(VERASE) || byte == 8 {
             if self.length != 0 {
-                self.length -= 1;
+                self.erase();
                 if echo {
                     crate::console::write_bytes(b"\x08 \x08");
                 }
             }
         } else if byte == self.character(VKILL) {
             while self.length != 0 {
-                self.length -= 1;
+                self.erase();
                 if echo {
                     crate::console::write_bytes(b"\x08 \x08");
                 }
@@ -221,6 +232,40 @@ fn with<R>(body: impl FnOnce(&mut State) -> R) -> R {
 pub fn enable() {
     KEYBOARD.store(ps2::init(), Ordering::Release);
     ENABLED.store(true, Ordering::Release);
+}
+
+/// Type with the layout of that name from now on, if there is one.
+pub fn set_layout(name: &[u8]) -> bool {
+    let layout = keymap::named(name);
+    if let Some(layout) = layout {
+        with(|state| state.keyboard.set_layout(layout));
+    }
+    layout.is_some()
+}
+
+/// Bytes that hold what [`layouts`] writes.
+pub const LAYOUT_LIST: usize = 128;
+
+/// The layout in use, a NUL, then every name with a space after each.
+pub fn layouts() -> [u8; LAYOUT_LIST] {
+    let current = with(|state| state.keyboard.layout().name);
+    let mut list = [0; LAYOUT_LIST];
+    let mut at = 0;
+    let mut add = |bytes: &[u8]| {
+        for &byte in bytes {
+            if at + 1 < LAYOUT_LIST {
+                list[at] = byte;
+                at += 1;
+            }
+        }
+    };
+    add(current.as_bytes());
+    add(b"\0");
+    for layout in &LAYOUTS {
+        add(layout.name.as_bytes());
+        add(b" ");
+    }
+    list
 }
 
 /// Whether there is a terminal.

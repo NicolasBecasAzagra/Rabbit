@@ -50,6 +50,7 @@ mod pci;
 mod percpu;
 mod pic;
 mod pit;
+mod power;
 mod profile;
 mod random;
 mod rtc;
@@ -393,6 +394,11 @@ unsafe extern "C" fn _start(
             if rabbit_bootinfo::asks_for_terminal(&command_line) {
                 user::tty::enable();
             }
+            if let Some(name) = rabbit_bootinfo::keyboard_layout(&command_line) {
+                if !user::tty::set_layout(name) {
+                    kprintln!("[tty] rabbit.kbd: no such layout, kept us");
+                }
+            }
             let mut arguments: [&[u8]; user::MAX_ARGUMENTS] = [&[]; user::MAX_ARGUMENTS];
             let mut count = 0;
             for word in rabbit_bootinfo::program_arguments(&command_line) {
@@ -539,6 +545,7 @@ unsafe extern "C" fn _start(
     // boot processor keeps the loaded thread as its current context; every
     // other one enters an idle loop on its own stack.
     let online = smp::init(start.rsdp_paddr);
+    power::init(start.rsdp_paddr);
     if online > 1 {
         match smp::wake_test() {
             Some(target) => kprintln!("SMP wake cpu={} OK", target),

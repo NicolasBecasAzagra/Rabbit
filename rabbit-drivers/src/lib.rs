@@ -9,6 +9,7 @@ extern crate std;
 
 pub mod debug_exit;
 pub mod hid;
+pub mod keymap;
 pub mod ps2;
 pub mod text;
 pub mod uart;

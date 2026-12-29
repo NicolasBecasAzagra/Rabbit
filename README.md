@@ -236,8 +236,13 @@ make clippy-host    # the clippy of every crate, for the host
 
 To type at a program in the guest, `make shell` starts `busybox sh` on the serial line, with
 line editing, `Ctrl+C` and `Ctrl+D`; `exit` ends it. It needs the `musl` tools of the POSIX
-suite. A keyboard, PS/2 or on USB (US layout), is read too, for a machine that shows the console on its screen.
+suite. A keyboard, PS/2 or on USB, is read too, for a machine that shows the console on its screen.
 `Ctrl+Z`, `fg`, `bg` and `jobs` work.
+
+The keyboard starts with the US layout. `keymap es` changes it, `keymap` lists the others
+(`us`, `es`, `latam`, `uk`, `de`, `fr`, `it`, `pt`, `br`, `dvorak`, `colemak`), and
+`make shell KBD=es` or `make usb KBD=es` boots with one. `poweroff` turns the machine off
+and `reboot` starts it again.
 
 To try it on a machine with UEFI, `make usb` builds the image of a stick that boots into
 that shell, and says where it is. Writing it destroys what the stick holds, so check the
