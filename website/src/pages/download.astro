@@ -8,7 +8,7 @@ import { meta, build, repository } from '../data/project';
 
 const title = 'Download';
 const description =
-  'Build Rabbit from source; the kernel is compiled from the pinned Rust nightly toolchain.';
+  'An image of Rabbit for a USB stick, and how to build it from source.';
 
 const cloneCommand = `git clone ${meta.repo}.git`;
 ---
@@ -19,10 +19,11 @@ const cloneCommand = `git clone ${meta.repo}.git`;
     <section class="page-hero" aria-labelledby="download-title">
       <div class="wrapper">
         <header class="section-header">
-          <h1 id="download-title" class="text-display">Build it from source</h1>
+          <h1 id="download-title" class="text-display">Try it from a USB stick</h1>
           <p class="text-lead">
-            Rabbit is a research kernel in active development. There are no signed binaries, and the only
-            release is a pre-release, v0.1.0. The way to run the current code is to build it yourself.
+            <a href={`${meta.repo}/releases/tag/v0.2.0`}>v0.2.0</a> is an image that boots into a shell with
+            two small models to ask. It is a pre-release, not signed, and has run only in virtual machines:
+            no physical computer has booted it yet. The release page says how to write it and what is in it.
           </p>
         </header>
       </div>

@@ -259,6 +259,9 @@ They are small models and are often wrong. `make menu` asks which ones go into a
 takes a model of your own: a folder with `config.json`, `vocab.json`, `merges.txt` and
 safetensors weights, of the Llama family (SmolLM2) or Qwen3. Other families are not supported.
 
+The [v0.2.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.2.0) has that
+image already built, with the Spanish keyboard layout.
+
 To try it on a machine with UEFI, `make image` builds the image of a stick that boots into
 that shell, with the models, and says where it is (`make usb` builds it without). Writing it
 destroys what the stick holds, so check the device twice:
