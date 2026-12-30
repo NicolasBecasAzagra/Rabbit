@@ -280,7 +280,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image menu chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
+.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image menu chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -1047,6 +1047,26 @@ run-smp-user: build
 			{ echo "the program did not get its arguments"; exit 1; }; \
 		echo "boot OK with $(SMP) processors and the userland, exit mode $$mode (QEMU exit status $$status)"; \
 	done
+
+comma := ,
+
+# A guest with more memory than the direct map covers boots and uses what is
+# below. The memory is not reserved on a Linux host, which may have less than
+# the guest is told it has: the guest touches very little of it.
+BIG_MEMORY := 40G
+BIG_RESERVE := $(if $(filter Linux,$(shell uname)),$(comma)reserve=off)
+
+run-big-memory: build
+	@mkdir -p $(TARGET_DIR)
+	@$(QEMU) -M q35,memory-backend=ram -cpu Skylake-Client -m $(BIG_MEMORY) \
+		-object memory-backend-ram,id=ram,size=$(BIG_MEMORY)$(BIG_RESERVE) \
+		-kernel $(KERNEL) -display none -monitor none -no-reboot \
+		-serial file:$(TARGET_DIR)/big-memory.log \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
+	cat $(TARGET_DIR)/big-memory.log; \
+	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
+	grep -aF "[mm] memory reaches 43008 MiB, only the first 32768 MiB are used" $(TARGET_DIR)/big-memory.log >/dev/null \
+		|| { echo "no line of the memory left alone"; exit 1; }
 
 run: build
 	@$(QEMU) $(QEMU_FLAGS); status=$$?; \
