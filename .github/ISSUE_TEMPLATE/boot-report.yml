@@ -60,7 +60,7 @@ body:
     attributes:
       label: Image and SHA-256
       description: The file you wrote and the checksum you computed for the downloaded file, or the commit you built from.
-      placeholder: rabbit-0.3.0-es.img.gz 4be15dcc...
+      placeholder: rabbit-0.3.1-es.img.gz 2cedbe8a...
     validations:
       required: true
   - type: input
