@@ -365,48 +365,39 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
         if user_fault(frame, 0, PageFaultOutcome::Resolved) {
             return;
         }
-        crate::kprintln!(
-            "Rabbit: user program FAILED: exception {} {} RIP=0x{:016x}",
+        crate::console::fatal(format_args!(
+            "Rabbit: user program FAILED: exception {} {} RIP=0x{:016x}\r\n",
             vector,
             exception_name(vector),
             frame.rip
-        );
-        if vector == 14 {
-            crate::kprintln!("PAGEFAULT ADDR=0x{:016x}", cpu::read_cr2());
-        }
+        ));
         crate::user::report_denials();
         crate::console::console().flush();
         crate::debug_exit::exit(crate::debug_exit::EXIT_USER_FAILED);
     }
 
-    match vector {
-        0 => {
-            crate::kprintln!(
-                "EXCEPTION {} {} RIP=0x{:016x}",
-                vector,
-                exception_name(vector),
-                frame.rip
-            );
-            if crate::fault::resume_after_divide_by_zero(frame) {
-                return;
-            }
-        }
-        _ => {
-            crate::kprintln!(
-                "EXCEPTION {} {} RIP=0x{:016x} ERR=0x{:x} CS=0x{:x}",
-                vector,
-                exception_name(vector),
-                frame.rip,
-                frame.error_code,
-                frame.cs
-            );
-        }
+    let rip = frame.rip;
+    if vector == 0 && crate::fault::resume_after_divide_by_zero(frame) {
+        crate::kprintln!(
+            "EXCEPTION {} {} RIP=0x{:016x}",
+            vector,
+            exception_name(vector),
+            rip
+        );
+        return;
     }
 
     // An exception that cannot be recovered from stops the kernel. Returning
     // to the faulting instruction would repeat the same fault forever, so the
-    // only way out is to halt with the report already on the serial line.
-    crate::console::console().flush();
+    // only way out is to report it and halt.
+    crate::console::fatal(format_args!(
+        "\r\nEXCEPTION {} {} RIP=0x{:016x} ERR=0x{:x} CS=0x{:x}\r\n",
+        vector,
+        exception_name(vector),
+        rip,
+        frame.error_code,
+        frame.cs
+    ));
     cpu::halt_loop();
 }
 
@@ -421,12 +412,12 @@ pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
 #[cold]
 fn fatal_page_fault(frame: &InterruptFrame, address: u64, outcome: PageFaultOutcome) -> ! {
     if frame.cs & 3 == 3 {
-        crate::kprintln!(
-            "Rabbit: user program FAILED: page fault at 0x{:016x}: {} (RIP=0x{:016x})",
+        crate::console::fatal(format_args!(
+            "Rabbit: user program FAILED: page fault at 0x{:016x}: {} (RIP=0x{:016x})\r\n",
             address,
             outcome.describe(),
             frame.rip
-        );
+        ));
         crate::user::report_denials();
         crate::console::console().flush();
         crate::debug_exit::exit(crate::debug_exit::EXIT_USER_FAILED);
@@ -434,23 +425,22 @@ fn fatal_page_fault(frame: &InterruptFrame, address: u64, outcome: PageFaultOutc
 
     // The null page stays a kernel bug: no program can map it.
     if (PAGE_SIZE..USER_SPACE_END).contains(&address) {
-        crate::kprintln!(
-            "Rabbit: user program FAILED: kernel access to unmapped user memory at 0x{:016x}: {} (RIP=0x{:016x})",
+        crate::console::fatal(format_args!(
+            "Rabbit: user program FAILED: kernel access to unmapped user memory at 0x{:016x}: {} (RIP=0x{:016x})\r\n",
             address,
             outcome.describe(),
             frame.rip
-        );
+        ));
         crate::user::report_denials();
         crate::console::console().flush();
         crate::debug_exit::exit(crate::debug_exit::EXIT_USER_FAILED);
     }
 
-    crate::kprintln!(
-        "Rabbit: KERNEL BUG: page fault at 0x{:016x}: {} (RIP=0x{:016x})",
+    crate::console::fatal(format_args!(
+        "\r\nRabbit: KERNEL BUG: page fault at 0x{:016x}: {} (RIP=0x{:016x})\r\n",
         address,
         outcome.describe(),
         frame.rip
-    );
-    crate::console::console().flush();
+    ));
     cpu::halt_loop();
 }
