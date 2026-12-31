@@ -580,7 +580,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
     }
 
     stop_if_exiting();
-    let result = match number {
+    // What a futex wait asked for, to go back to it.
+    let mut waited = None;
+    let mut result = match number {
         SYS_READ => sys_read(argument1, argument2, argument3),
         SYS_WRITE => sys_write(argument1, argument2, argument3),
         SYS_PREAD64 => sys_pread(argument1, argument2, argument3, argument4),
@@ -741,7 +743,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_RABBIT_DEVICE => super::devices::call(
             argument1, argument2, argument3, argument4, argument5, argument6,
         ),
-        SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4),
+        SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4, &mut waited),
         SYS_EXECVE => sys_execve(argument1, argument2, argument3),
         SYS_WAIT4 => sys_wait4(argument1, argument2, argument3),
         SYS_CLONE => sys_clone(argument1, argument2, argument3, argument4, argument5),
@@ -821,10 +823,36 @@ pub extern "C" fn rabbit_syscall_dispatch(
             ENOSYS
         }
     };
-    super::process::park_while_stopped();
-    stop_if_exiting();
-    let restart = (result == EINTR && restarts(number, argument4)).then_some(number);
-    deliver_signal(result, restart)
+    loop {
+        super::process::park_while_stopped();
+        stop_if_exiting();
+        let restart = (result == EINTR && restarts(number, argument4)).then_some(number);
+        if let Some(result) = deliver_signal(result, restart) {
+            return result;
+        }
+        match waited {
+            // No handler runs on this thread: the signal that woke it was for
+            // another one, and the wait goes on to the same end.
+            Some(wait) if result == EINTR => result = wait_again(wait),
+            _ => return result,
+        }
+    }
+}
+
+/// A futex wait as it was asked for.
+#[derive(Clone, Copy)]
+struct Waited {
+    address: u64,
+    expected: u32,
+    /// Uptime in nanoseconds at which it gives up.
+    until: Option<u64>,
+}
+
+fn wait_again(wait: Waited) -> i64 {
+    let left = wait
+        .until
+        .map(|until| until.saturating_sub(crate::clock::uptime_nanoseconds()));
+    futex::wait(wait.address, wait.expected, left)
 }
 
 /// The calls that Linux runs again after a handler that asked with
@@ -851,9 +879,11 @@ fn restarts(number: u64, argument4: u64) -> bool {
 ///
 /// The registers are the ones the stub saved; the handler gets its own, and the
 /// result of the call is kept in the frame the handler returns through.
-fn deliver_signal(result: i64, restart: Option<u64>) -> i64 {
+///
+/// Returns what the call returns when a handler is to run, `None` when none is.
+fn deliver_signal(result: i64, restart: Option<u64>) -> Option<i64> {
     if !super::signal::deliverable() {
-        return result;
+        return None;
     }
     let frame = current_frame().cast_mut();
     // The slots of the frame, as `rabbit_syscall_entry` pushed them.
@@ -883,7 +913,7 @@ fn deliver_signal(result: i64, restart: Option<u64>) -> i64 {
         rsp: user_stack(),
     };
     if !super::signal::deliver(&mut regs, restart) {
-        return result;
+        return None;
     }
     // SAFETY: as above.
     let write = |index: usize, value: u64| unsafe { slot(index).write_volatile(value) };
@@ -896,7 +926,7 @@ fn deliver_signal(result: i64, restart: Option<u64>) -> i64 {
     if let Some(id) = crate::sched::current_id() {
         crate::thread::set_user_stack(id, regs.rsp);
     }
-    0
+    Some(0)
 }
 
 /// `true` when the program is exiting or a signal waits for it: what ends a
@@ -3561,7 +3591,13 @@ fn sys_sysinfo(address: u64) -> i64 {
 }
 
 /// `futex`: wait on or wake a futex word.
-fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
+fn sys_futex(
+    address: u64,
+    operation: u64,
+    expected: u64,
+    timeout: u64,
+    waited: &mut Option<Waited>,
+) -> i64 {
     if read_user_u32(address).is_none() {
         return EFAULT;
     }
@@ -3583,6 +3619,11 @@ fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
                 }),
                 _ => timeout,
             };
+            *waited = Some(Waited {
+                address,
+                expected,
+                until: timeout.map(|left| crate::clock::uptime_nanoseconds().saturating_add(left)),
+            });
             futex::wait(address, expected, timeout)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => futex::wake(address, expected),

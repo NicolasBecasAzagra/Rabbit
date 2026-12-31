@@ -980,6 +980,77 @@ static void long_arguments(void)
 	say("processes arguments without memory survived=%d\n", survived);
 }
 
+static uint32_t never_set;
+static volatile int came_back, came_interrupted, came_late;
+static long limit_ms;
+
+static long milliseconds(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void *raw_wait(void *argument)
+{
+	struct timespec limit = { 0, limit_ms * 1000000 };
+	long start = milliseconds();
+	long result = syscall(SYS_futex, &never_set, 0 /* FUTEX_WAIT */, 0, limit_ms ? &limit : 0,
+			      0, 0);
+
+	if (result && errno == EINTR)
+		__atomic_add_fetch(&came_interrupted, 1, __ATOMIC_SEQ_CST);
+	if (limit_ms && milliseconds() - start > limit_ms + 200)
+		__atomic_add_fetch(&came_late, 1, __ATOMIC_SEQ_CST);
+	__atomic_add_fetch(&came_back, 1, __ATOMIC_SEQ_CST);
+	return argument;
+}
+
+// One signal is for one thread. The others that wait on a futex do not hear of
+// it, and one that waits for a time still ends when it said.
+static void one_signal_many_waiters(void)
+{
+	static const struct { int flags, limit; } cases[] = {
+		{ SA_RESTART, 0 }, { 0, 0 }, { SA_RESTART, 600 },
+	};
+
+	for (int which = 0; which < 3; which++) {
+		struct sigaction action, before;
+		struct timespec pause = { 0, 300000000 };
+		sigset_t block, old;
+		pthread_t threads[4];
+
+		memset(&action, 0, sizeof action);
+		action.sa_handler = count_alarm;
+		action.sa_flags = cases[which].flags;
+		sigaction(SIGUSR1, &action, &before);
+		alarms = 0;
+		came_back = came_interrupted = came_late = 0;
+		never_set = 0;
+		limit_ms = cases[which].limit;
+		for (int i = 0; i < 4; i++)
+			pthread_create(&threads[i], 0, raw_wait, 0);
+		sigemptyset(&block);
+		sigaddset(&block, SIGUSR1);
+		sigprocmask(SIG_BLOCK, &block, &old);
+		nanosleep(&pause, 0);
+		kill(getpid(), SIGUSR1);
+		nanosleep(&pause, 0);
+		int early = limit_ms ? -1 : came_back;
+
+		never_set = 1;
+		syscall(SYS_futex, &never_set, 1 /* FUTEX_WAKE */, 4, 0, 0, 0);
+		for (int i = 0; i < 4; i++)
+			pthread_join(threads[i], 0);
+		sigprocmask(SIG_SETMASK, &old, 0);
+		sigaction(SIGUSR1, &before, 0);
+		say("processes one signal restart=%d timed=%d handled=%d back-early=%d interrupted=%d late=%d\n",
+		    cases[which].flags != 0, cases[which].limit != 0, alarms == 1, early,
+		    came_interrupted, came_late);
+	}
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
@@ -1005,4 +1076,5 @@ void processes(void)
 	futex_value();
 	given_back();
 	long_arguments();
+	one_signal_many_waiters();
 }
