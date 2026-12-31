@@ -10,19 +10,20 @@
 //!
 //! Until a policy is installed every request is allowed, which is what the
 //! kernel did before the policy existed. Once it is installed the rule is deny
-//! by default, and these calls answer `EACCES` unless the policy lists the
-//! request: `openat` (and `open`), `newfstatat` by path, `socket`, `connect`,
-//! `bind`, `sendto` with an address on a datagram socket, `listen` and
-//! `accept`.
+//! by default, and these are refused unless the policy lists the request: the
+//! calls that name a path, `execve`, `fork`, `socket`, `connect`, `bind`,
+//! `sendto` with an address on a datagram socket, `listen` and `accept`. A few
+//! calls are refused under any policy (a local socket, a signal to a stranger).
+//! Every refusal goes through [`deny`] or [`refuse`], which count it.
 //!
 //! `bind` is asked with the protocol and the port of the call, and port 0 stands
 //! for an ephemeral port. A socket that never calls `bind` gets an ephemeral
 //! port from `connect` or `sendto`, and those calls are checked as connect and
 //! sendto, not as a bind.
 //!
-//! Nothing else is checked. `recvfrom`, and the data calls on descriptors that
-//! were opened before the install (`read`, `write`, `sendto` without an
-//! address) are not asked, and neither is any other system call.
+//! `recvfrom` is not checked against the endpoints, and the data calls on a
+//! file opened before the install are not asked. A socket opened before it is
+//! refused.
 //!
 //! Each denial prints one line, with a limit, and the text that comes from the
 //! program is sanitized first so a program cannot forge a line of the log.
@@ -41,13 +42,8 @@ use super::syscall::user_range_faulted;
 
 /// The slot of the policy.
 ///
-/// There is one policy per boot: the kernel starts one program per boot and
-/// has no `execve`, so a second install answers `EPERM` by design.
-///
-/// Known limitation: the helpers that read user memory have no fault fixup, so
-/// a sibling thread that unmaps the range between the check and the copy can
-/// fault the kernel. Every system call that reads user memory has this
-/// property; it is not specific to this one.
+/// There is one policy per boot, for every process: a child and a program
+/// started by `execve` run under it, so a second install answers `EPERM`.
 struct Installed(UnsafeCell<Option<Policy>>);
 
 // SAFETY: the cell is only reached while `LOCK` is held, which also keeps
