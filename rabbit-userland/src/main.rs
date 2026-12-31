@@ -551,6 +551,11 @@ fn ramfs_roundtrip() -> Result<(), &'static str> {
 /// the same twice and not zero, in a short and in a long request, and a wall
 /// clock that says a date of this decade.
 fn entropy_and_time() -> Result<&'static str, &'static str> {
+    if !std::arch::is_x86_feature_detected!("rdrand")
+        && !std::arch::is_x86_feature_detected!("rdseed")
+    {
+        return no_entropy();
+    }
     let mut first = [0u8; 64];
     let mut second = [0u8; 64];
     // SAFETY: the call writes at most 64 bytes into each array, which are valid.
@@ -591,6 +596,31 @@ fn entropy_and_time() -> Result<&'static str, &'static str> {
     } else {
         "no-wall-clock"
     })
+}
+
+/// With no `RDSEED` or `RDRAND`, `getrandom` hands out nothing unless the
+/// caller says that weak numbers will do (`GRND_INSECURE`).
+fn no_entropy() -> Result<&'static str, &'static str> {
+    const GRND_NONBLOCK: usize = 1;
+    const GRND_INSECURE: usize = 4;
+    let mut bytes = [0u8; 64];
+    let mut get = |flags: usize| {
+        // SAFETY: the call writes at most 64 bytes into `bytes`.
+        unsafe {
+            syscall(
+                SYS_GETRANDOM,
+                [bytes.as_mut_ptr() as usize, 64, flags, 0, 0, 0],
+            )
+        }
+    };
+    (get(0) == -5).then_some(()).ok_or("getrandom-blocking")?;
+    (get(GRND_NONBLOCK) == -11)
+        .then_some(())
+        .ok_or("getrandom-nonblock")?;
+    (get(GRND_INSECURE) == 64)
+        .then_some(())
+        .ok_or("getrandom-insecure")?;
+    Ok("no-entropy-refused")
 }
 
 /// Install the policy encoded in `bytes`.

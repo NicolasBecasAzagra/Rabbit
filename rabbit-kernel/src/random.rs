@@ -8,11 +8,18 @@
 //! hardware: `RDSEED` when the processor has it, `RDRAND` otherwise, and `RDRAND`
 //! is mixed into the key again at every request. The counter of the time stamp is
 //! mixed in too, but it is not entropy: a machine with neither instruction has
-//! no source the kernel can name, says so in the log, and its numbers are not for
-//! cryptography.
+//! no source the kernel can name and says so in the log. There `getrandom` fails
+//! unless the caller asks for weak numbers (`GRND_INSECURE`): a program that
+//! wants a key gets an error and not a key that can be guessed. `/dev/urandom`
+//! and `AT_RANDOM` still answer, as they do on Linux before it has entropy, and
+//! what they give is not for cryptography.
+//!
+//! Every value of the two instructions is checked: all zeros, all ones (what
+//! some processors answer, as a success, after a suspend) and a repeat of the
+//! value before are taken for failures and asked again.
 
 use core::arch::x86_64::{_rdrand64_step, _rdseed64_step};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rabbit_arch::cpu;
 
@@ -43,6 +50,14 @@ static LOCK: IrqSpinLock = IrqSpinLock::new("random");
 
 /// A key of its own for [`boot_keyed`], drawn once by [`init`].
 static BOOT_KEY: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// The last value an instruction gave that passed [`healthy`].
+static LAST: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `value`, which an instruction reported as a success, can be random.
+fn healthy(value: u64) -> bool {
+    value != 0 && value != u64::MAX && LAST.swap(value, Ordering::Relaxed) != value
+}
 
 /// One quarter round of ChaCha20.
 fn quarter(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
@@ -88,7 +103,7 @@ pub fn chacha20_block(key: &[u32; 8], counter: u32, nonce: &[u32; 3]) -> [u8; 64
 unsafe fn rdseed() -> Option<u64> {
     for _ in 0..32 {
         let mut value = 0u64;
-        if _rdseed64_step(&mut value) == 1 {
+        if _rdseed64_step(&mut value) == 1 && healthy(value) {
             return Some(value);
         }
     }
@@ -100,7 +115,7 @@ unsafe fn rdseed() -> Option<u64> {
 unsafe fn rdrand() -> Option<u64> {
     for _ in 0..10 {
         let mut value = 0u64;
-        if _rdrand64_step(&mut value) == 1 {
+        if _rdrand64_step(&mut value) == 1 && healthy(value) {
             return Some(value);
         }
     }
@@ -192,7 +207,7 @@ pub fn init() {
         );
     } else {
         crate::kprintln!(
-            "[random] WARNING no RDSEED or RDRAND: the numbers are not for cryptography"
+            "[random] WARNING no working RDSEED or RDRAND: getrandom answers an error"
         );
     }
     drop(guard);
@@ -213,6 +228,13 @@ pub fn boot_keyed(counter: u32, nonce: &[u32; 3]) -> u32 {
     }
     let block = chacha20_block(&key, counter, nonce);
     u32::from_le_bytes([block[0], block[1], block[2], block[3]])
+}
+
+/// Whether the seed came from the hardware.
+pub fn seeded() -> bool {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held for the read.
+    unsafe { (*STATE.0.get()).hardware }
 }
 
 /// Fill `bytes` with random bytes.

@@ -43,9 +43,12 @@ rseq 334
 
 `getrandom` and `AT_RANDOM` come from a ChaCha20 generator with fast key erasure, seeded by
 `RDSEED` (or `RDRAND`) and re-keyed from `RDRAND` at every request (`random.rs`; the block
-function is checked against RFC 8439 at boot). A processor with neither instruction is
-reported in the log and its numbers are not for cryptography (QEMU's default `qemu64` is one:
-use `-cpu Skylake-Client` or `host`). `clock_gettime(CLOCK_REALTIME)` and `gettimeofday` are
+function is checked against RFC 8439 at boot). A value of all zeros, all ones or equal to the
+one before counts as a failure of the instruction. A processor with neither instruction is
+reported in the log: there `getrandom` answers `EIO` (`EAGAIN` with `GRND_NONBLOCK`) unless the
+caller passes `GRND_INSECURE`, and `/dev/urandom` and `AT_RANDOM` answer with numbers that are
+not for cryptography. QEMU's default `qemu64` is such a processor: use `-cpu Skylake-Client` or
+`host`. `clock_gettime(CLOCK_REALTIME)` and `gettimeofday` are
 the time of the RTC at boot plus the time since boot (`rtc.rs`), so a program can check the
 dates of a certificate; the other clocks count from boot.
 

@@ -736,7 +736,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_CLOCK_GETTIME => sys_clock_gettime(argument1, argument2),
         SYS_GETTIMEOFDAY => sys_gettimeofday(argument1, argument2),
         SYS_TIME => sys_time(argument1),
-        SYS_GETRANDOM => sys_getrandom(argument1, argument2),
+        SYS_GETRANDOM => sys_getrandom(argument1, argument2, argument3),
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
         SYS_RABBIT_DEVICE => super::devices::call(
             argument1, argument2, argument3, argument4, argument5, argument6,
@@ -3498,7 +3498,19 @@ fn nanoseconds_on(wall: bool) -> u64 {
 }
 
 /// `getrandom`: fill the user buffer from the pseudo random generator.
-fn sys_getrandom(buffer: u64, length: u64) -> i64 {
+fn sys_getrandom(buffer: u64, length: u64, flags: u64) -> i64 {
+    const GRND_NONBLOCK: u64 = 0x1;
+    const GRND_INSECURE: u64 = 0x4;
+    // With no source of entropy only a caller that says weak numbers will do
+    // gets them (see `random.rs`). Linux would block: there is nothing to wait
+    // for here.
+    if flags & GRND_INSECURE == 0 && !crate::random::seeded() {
+        return if flags & GRND_NONBLOCK != 0 {
+            EAGAIN
+        } else {
+            EIO
+        };
+    }
     let Some(length) = user_range(buffer, length) else {
         return EFAULT;
     };
