@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -600,6 +601,468 @@ static void timers(void)
 	sigaction(SIGALRM, &before, 0);
 }
 
+// Waits at most three seconds for a child, so one that never ends is reported
+// and not waited for.
+static int ends_in_time(pid_t child, int *status)
+{
+	struct timespec pause = { 0, 10000000 };
+
+	for (int tries = 0; tries < 300; tries++) {
+		if (waitpid(child, status, WNOHANG) == child)
+			return 1;
+		nanosleep(&pause, 0);
+	}
+	return 0;
+}
+
+static void *wait_for_nothing(void *argument)
+{
+	pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_cond_t never = PTHREAD_COND_INITIALIZER;
+
+	pthread_mutex_lock(&lock);
+	for (;;)
+		pthread_cond_wait(&never, &lock);
+	return argument;
+}
+
+static void *fault_soon(void *argument)
+{
+	struct timespec pause = { 0, 30000000 };
+
+	nanosleep(&pause, 0);
+	*(volatile int *)argument = 1;
+	return 0;
+}
+
+static void leave_seven(int signal)
+{
+	(void)signal;
+	_exit(7);
+}
+
+// A thread that waits for a lock or for another thread hears of what ends its
+// process: a `kill`, a fault of another thread, or a signal with a handler.
+static void signals_while_waiting(void)
+{
+	static const struct { const char *name; int signal; } cases[] = {
+		{ "kill", SIGKILL }, { "interrupt", SIGINT }, { "handler", SIGUSR1 },
+		{ "fault", 0 },
+	};
+
+	for (int which = 0; which < 4; which++) {
+		struct timespec pause = { 0, 50000000 };
+		int status = 0, ready[2];
+		char byte;
+		pid_t child;
+
+		(void)!pipe(ready);
+		child = fork();
+		if (child == 0) {
+			pthread_t thread;
+
+			signal(SIGINT, SIG_DFL);
+			signal(SIGUSR1, leave_seven);
+			if (!cases[which].signal) {
+				pthread_create(&thread, 0, fault_soon, (void *)16);
+				(void)!write(ready[1], "x", 1);
+				pthread_join(thread, 0);
+				_exit(1);
+			}
+			(void)!write(ready[1], "x", 1);
+			wait_for_nothing(0);
+		}
+		(void)!read(ready[0], &byte, 1);
+		nanosleep(&pause, 0);
+		if (cases[which].signal)
+			kill(child, cases[which].signal);
+		int ended = ends_in_time(child, &status);
+
+		say("processes waiting %s ended=%d status=%d\n", cases[which].name, ended,
+		    !ended ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
+		if (!ended) {
+			kill(child, SIGKILL);
+			ends_in_time(child, &status);
+		}
+		close(ready[0]);
+		close(ready[1]);
+	}
+}
+
+struct sharer {
+	int report;
+	char page[3 * 4096];
+};
+
+// Runs in the memory of a process that is gone, while others make new ones.
+static int outlive(void *argument)
+{
+	struct sharer *mine = argument;
+	struct timespec pause = { 0, 100000000 };
+	char good = 'y';
+
+	memset(mine->page, 'm', sizeof mine->page);
+	nanosleep(&pause, 0);
+	for (size_t i = 0; i < sizeof mine->page; i++)
+		if (mine->page[i] != 'm')
+			good = 'n';
+	(void)!write(mine->report, &good, 1);
+	return 0;
+}
+
+// A process that shares the memory of its parent keeps it when the parent ends
+// or starts another program.
+static void memory_outlives_its_maker(void)
+{
+	for (int how = 0; how < 2; how++) {
+		int report[2], status = 0;
+		char good = '?';
+		pid_t middle;
+
+		(void)!pipe(report);
+		middle = fork();
+		if (middle == 0) {
+			char *stack = mmap(0, 1 << 16, PROT_READ | PROT_WRITE,
+					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			struct sharer *shared = mmap(0, sizeof *shared, PROT_READ | PROT_WRITE,
+						     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			char *arguments[] = { "true", 0 }, *environment[] = { 0 };
+
+			close(report[0]);
+			shared->report = report[1];
+			if (clone(outlive, stack + (1 << 16), CLONE_VM | SIGCHLD, shared) < 0)
+				_exit(1);
+			if (how)
+				execve("busybox", arguments, environment);
+			_exit(0);
+		}
+		close(report[1]);
+		waitpid(middle, &status, 0);
+		for (int i = 0; i < 20; i++) {
+			pid_t other = fork();
+
+			if (other == 0) {
+				char *fresh = mmap(0, 1 << 20, PROT_READ | PROT_WRITE,
+						   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+				memset(fresh, 'z', 1 << 20);
+				_exit(0);
+			}
+			status_of(other);
+		}
+		(void)!read(report[0], &good, 1);
+		close(report[0]);
+		say("processes shared memory after the maker %s=%c\n",
+		    how ? "starts a program" : "ends", good);
+	}
+}
+
+// A signal with a handler does not end the wait of `vfork`: the handler runs
+// once the child is done with the memory.
+static void vfork_and_a_signal(void)
+{
+	struct sigaction action, before;
+	struct itimerval soon = { { 0, 0 }, { 0, 20000 } };
+	struct timespec pause = { 0, 100000000 };
+	volatile int seen = 0;
+	pid_t child;
+
+	memset(&action, 0, sizeof action);
+	action.sa_handler = count_alarm;
+	sigaction(SIGALRM, &action, &before);
+	alarms = 0;
+	setitimer(ITIMER_REAL, &soon, 0);
+	child = vfork();
+	if (child == 0) {
+		nanosleep(&pause, 0);
+		seen = 1;
+		_exit(0);
+	}
+	say("processes vfork under a signal saw=%d handled=%d\n", seen, alarms == 1);
+	status_of(child);
+	sigaction(SIGALRM, &before, 0);
+}
+
+static pid_t awaited;
+
+static void *await(void *argument)
+{
+	int status = 0;
+
+	*(int *)argument = waitpid(awaited, &status, 0) == awaited;
+	return 0;
+}
+
+// One child is collected once however many wait for it, and children that end
+// with their parent leave nothing behind.
+static void collected_once(void)
+{
+	int once = 0;
+
+	for (int round = 0; round < 100; round++) {
+		pthread_t other;
+		int first = 0, second = 0;
+
+		awaited = fork();
+		if (awaited == 0)
+			_exit(0);
+		pthread_create(&other, 0, await, &first);
+		await(&second);
+		pthread_join(other, 0);
+		once += first + second == 1;
+	}
+	say("processes collected once=%d\n", once);
+
+	int made = 0;
+
+	for (int round = 0; round < 300; round++) {
+		pid_t middle = fork();
+
+		if (middle == 0) {
+			if (fork() == 0)
+				_exit(0);
+			_exit(0);
+		}
+		made += status_of(middle) == 0;
+	}
+	say("processes orphans at the edge=%d\n", made);
+}
+
+// The value `FUTEX_WAIT` compares is 32 bits, whatever the register holds above.
+static void futex_value(void)
+{
+	uint32_t word = 0xffffffffu;
+	struct timespec brief = { 0, 1000000 };
+	long result = syscall(SYS_futex, &word, 0 /* FUTEX_WAIT */, -1L, &brief, 0, 0);
+
+	say("processes futex of all ones errno=%d\n", result < 0 ? errno : 0);
+
+	// Another process ends while this one waits: nothing woke it.
+	struct timespec while_it_ends = { 0, 300000000 }, soon = { 0, 50000000 };
+	pid_t child = fork();
+
+	if (child == 0) {
+		nanosleep(&soon, 0);
+		_exit(0);
+	}
+	result = syscall(SYS_futex, &word, 0 /* FUTEX_WAIT */, -1L, &while_it_ends, 0, 0);
+	say("processes futex while another ends errno=%d\n", result < 0 ? errno : 0);
+	status_of(child);
+}
+
+static int on_rabbit(void)
+{
+	struct utsname system;
+
+	return !uname(&system) && strstr(system.release, "rabbit");
+}
+
+static long free_bytes(void)
+{
+	struct sysinfo memory;
+
+	sysinfo(&memory);
+	return (long)memory.freeram * memory.mem_unit;
+}
+
+// Locked pages far up, and many pages apart from each other, all come back when
+// the process ends. Only Rabbit is asked about its memory.
+static void given_back(void)
+{
+	long before = free_bytes();
+	int good = 0;
+
+	for (int round = 0; round < 64; round++) {
+		pid_t child = fork();
+
+		if (child == 0) {
+			char *far = mmap((void *)0x500000000000ull, 1 << 20,
+					 PROT_READ | PROT_WRITE,
+					 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+
+			_exit(far == MAP_FAILED || mlock(far, 1 << 20) ? 1 : 0);
+		}
+		good += status_of(child) == 0;
+	}
+	say("processes locked far up=%d given back=%d\n", good,
+	    !on_rabbit() || before - free_bytes() < 16 << 20);
+
+	before = free_bytes();
+	good = 0;
+	for (int round = 0; round < 8; round++) {
+		pid_t child = fork();
+
+		if (child == 0) {
+			char *wide = mmap(0, 300 * 8192, PROT_NONE,
+					  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+			for (int i = 0; i < 300; i++) {
+				if (mprotect(wide + i * 8192, 4096, PROT_READ | PROT_WRITE))
+					_exit(1);
+				wide[i * 8192] = 1;
+			}
+			_exit(0);
+		}
+		good += status_of(child) == 0;
+	}
+	say("processes pages apart=%d given back=%d\n", good,
+	    !on_rabbit() || before - free_bytes() < 8 << 20);
+}
+
+// More arguments than the stack a program starts with holds, with enough memory
+// and, on Rabbit, with next to none: the call fails or the program runs.
+static void long_arguments(void)
+{
+	static char argument[4000];
+	static char *arguments[102];
+	char *environment[] = { 0 };
+	pid_t child;
+
+	memset(argument, 'a', sizeof argument - 1);
+	arguments[0] = "true";
+	for (int i = 1; i <= 100; i++)
+		arguments[i] = argument;
+	child = fork();
+	if (child == 0) {
+		execve("busybox", arguments, environment);
+		_exit(errno);
+	}
+	say("processes long arguments child=%d\n", status_of(child));
+
+	// Linux would have to run out of memory to say anything here.
+	int survived = 1;
+
+	if (on_rabbit()) {
+		child = fork();
+		if (child == 0) {
+			// The ones that try are made while there is memory, and
+			// wait to be told.
+			enum { ATTEMPTS = 40 };
+			int gates[ATTEMPTS][2];
+			pid_t attempts[ATTEMPTS];
+			char byte = 0;
+
+			for (int i = 0; i < ATTEMPTS; i++) {
+				if (pipe(gates[i]))
+					_exit(1);
+				attempts[i] = fork();
+				if (attempts[i] == 0) {
+					// So that the end of the maker ends the wait.
+					for (int gate = 0; gate <= i; gate++)
+						close(gates[gate][1]);
+					(void)!read(gates[i][0], &byte, 1);
+					execve("busybox", arguments, environment);
+					_exit(0);
+				}
+			}
+
+			// Rabbit keeps an eighth, at most 32 MiB, for itself: stop
+			// just above that.
+			struct sysinfo memory;
+			sysinfo(&memory);
+			long total = (long)memory.totalram * memory.mem_unit;
+			long floor = (total / 8 < 32 << 20 ? total / 8 : 32 << 20) + (64 << 10);
+			// Each other processor keeps some frames to itself.
+			floor += (sysconf(_SC_NPROCESSORS_ONLN) - 1) * (256 << 10);
+			size_t size = 1ul << 30, used = 0;
+			char *all = mmap(0, size, PROT_READ | PROT_WRITE,
+					 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+			if (all == MAP_FAILED)
+				_exit(1);
+			// Page by page at the end, so that what is left is known.
+			madvise(all, size, MADV_NOHUGEPAGE);
+			while (used < size && free_bytes() > floor) {
+				size_t step = free_bytes() > floor + (8 << 20) ? 4 << 20 : 4096;
+
+				memset(all + used, 1, step);
+				used += step;
+			}
+			// Each attempt finds a little more than the one before.
+			for (int i = 0; i < ATTEMPTS; i++) {
+				(void)!write(gates[i][1], "x", 1);
+				waitpid(attempts[i], 0, 0);
+				used -= 32768;
+				madvise(all + used, 32768, MADV_DONTNEED);
+			}
+			_exit(0);
+		}
+		survived = status_of(child) == 0;
+	}
+	say("processes arguments without memory survived=%d\n", survived);
+}
+
+static uint32_t never_set;
+static volatile int came_back, came_interrupted, came_late;
+static long limit_ms;
+
+static long milliseconds(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void *raw_wait(void *argument)
+{
+	struct timespec limit = { 0, limit_ms * 1000000 };
+	long start = milliseconds();
+	long result = syscall(SYS_futex, &never_set, 0 /* FUTEX_WAIT */, 0, limit_ms ? &limit : 0,
+			      0, 0);
+
+	if (result && errno == EINTR)
+		__atomic_add_fetch(&came_interrupted, 1, __ATOMIC_SEQ_CST);
+	if (limit_ms && milliseconds() - start > limit_ms + 200)
+		__atomic_add_fetch(&came_late, 1, __ATOMIC_SEQ_CST);
+	__atomic_add_fetch(&came_back, 1, __ATOMIC_SEQ_CST);
+	return argument;
+}
+
+// One signal is for one thread. The others that wait on a futex do not hear of
+// it, and one that waits for a time still ends when it said.
+static void one_signal_many_waiters(void)
+{
+	static const struct { int flags, limit; } cases[] = {
+		{ SA_RESTART, 0 }, { 0, 0 }, { SA_RESTART, 600 },
+	};
+
+	for (int which = 0; which < 3; which++) {
+		struct sigaction action, before;
+		struct timespec pause = { 0, 300000000 };
+		sigset_t block, old;
+		pthread_t threads[4];
+
+		memset(&action, 0, sizeof action);
+		action.sa_handler = count_alarm;
+		action.sa_flags = cases[which].flags;
+		sigaction(SIGUSR1, &action, &before);
+		alarms = 0;
+		came_back = came_interrupted = came_late = 0;
+		never_set = 0;
+		limit_ms = cases[which].limit;
+		for (int i = 0; i < 4; i++)
+			pthread_create(&threads[i], 0, raw_wait, 0);
+		sigemptyset(&block);
+		sigaddset(&block, SIGUSR1);
+		sigprocmask(SIG_BLOCK, &block, &old);
+		nanosleep(&pause, 0);
+		kill(getpid(), SIGUSR1);
+		nanosleep(&pause, 0);
+		int early = limit_ms ? -1 : came_back;
+
+		never_set = 1;
+		syscall(SYS_futex, &never_set, 1 /* FUTEX_WAKE */, 4, 0, 0, 0);
+		for (int i = 0; i < 4; i++)
+			pthread_join(threads[i], 0);
+		sigprocmask(SIG_SETMASK, &old, 0);
+		sigaction(SIGUSR1, &before, 0);
+		say("processes one signal restart=%d timed=%d handled=%d back-early=%d interrupted=%d late=%d\n",
+		    cases[which].flags != 0, cases[which].limit != 0, alarms == 1, early,
+		    came_interrupted, came_late);
+	}
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
@@ -618,4 +1081,12 @@ void processes(void)
 	shared_memory_child();
 	many();
 	run_again();
+	signals_while_waiting();
+	memory_outlives_its_maker();
+	vfork_and_a_signal();
+	collected_once();
+	futex_value();
+	given_back();
+	long_arguments();
+	one_signal_many_waiters();
 }

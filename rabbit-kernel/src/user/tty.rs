@@ -304,6 +304,74 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
 }
 
+/// Scan codes of the keyboards on USB that wait for the line discipline. A byte
+/// can send a signal, and sending one can switch to another thread: that must
+/// not happen inside `usb::poll`, which holds the lock of the controllers. The
+/// next tick, on the same processor, would spin on it for ever.
+struct Codes {
+    ring: [u8; CODES],
+    start: usize,
+    count: usize,
+}
+
+/// More than one round of every keyboard of every controller says.
+const CODES: usize = 2048;
+
+struct CodeCell(UnsafeCell<Codes>);
+
+// SAFETY: only reached with `CODES_LOCK` held.
+unsafe impl Sync for CodeCell {}
+
+static TYPED: CodeCell = CodeCell(UnsafeCell::new(Codes {
+    ring: [0; CODES],
+    start: 0,
+    count: 0,
+}));
+static CODES_LOCK: IrqSpinLock = IrqSpinLock::new("scan codes");
+
+fn codes<R>(act: impl FnOnce(&mut Codes) -> R) -> R {
+    let _guard = CODES_LOCK.lock();
+    // SAFETY: the lock is held for as long as the borrow lasts.
+    act(unsafe { &mut *TYPED.0.get() })
+}
+
+/// Give the scan codes that wait to the line discipline, one at a time and with
+/// no lock held: a thread that this leaves in the middle keeps their order, as
+/// the next tick takes from the same place.
+fn drain_codes() {
+    while let Some(code) = codes(|codes| {
+        (codes.count != 0).then(|| {
+            let code = codes.ring[codes.start];
+            codes.start = (codes.start + 1) % CODES;
+            codes.count -= 1;
+            code
+        })
+    }) {
+        typed_key(code);
+    }
+}
+
+/// Fetch what the keyboards on USB typed, and only keep it: see [`Codes`].
+fn poll_usb() {
+    // What an earlier tick left goes first, so there is room for a whole round.
+    drain_codes();
+    let mut lost = 0usize;
+    crate::usb::poll(|code| {
+        codes(|codes| {
+            if codes.count == CODES {
+                lost += 1;
+                return;
+            }
+            codes.ring[(codes.start + codes.count) % CODES] = code;
+            codes.count += 1;
+        });
+    });
+    if lost != 0 {
+        crate::kprintln!("[usb] {lost} scan codes lost: more was typed than fits");
+    }
+    drain_codes();
+}
+
 /// Take what arrived since the last tick.
 pub fn on_tick() {
     if !enabled() {
@@ -317,7 +385,7 @@ pub fn on_tick() {
         };
         arrived(byte);
     }
-    crate::usb::poll(typed_key);
+    poll_usb();
     if !KEYBOARD.load(Ordering::Acquire) {
         return;
     }
