@@ -46,9 +46,6 @@ struct Slot {
     /// Set when the process started another program: a parent that waits for a
     /// `CLONE_VFORK` child goes on from here.
     released: AtomicBool,
-    /// Address of the space the process made with `execve`, or zero while it
-    /// runs in the one of its parent: the space it gives back when it ends.
-    owned_space: AtomicUsize,
     /// Threads of the process that have not ended.
     threads: AtomicUsize,
     /// `nice`, from -20, the most favoured, to 19.
@@ -73,7 +70,6 @@ impl Slot {
             group: AtomicUsize::new(0),
             session: AtomicUsize::new(0),
             released: AtomicBool::new(false),
-            owned_space: AtomicUsize::new(0),
             // The first process has its boot thread; the others start with the
             // one `create` counts.
             threads: AtomicUsize::new(1),
@@ -378,7 +374,6 @@ pub fn create() -> Option<usize> {
             slot.news.store(0, Ordering::Release);
             slot.threads.store(1, Ordering::Release);
             slot.released.store(false, Ordering::Release);
-            slot.owned_space.store(0, Ordering::Release);
             super::signal::inherit(current_slot(), index);
             super::fd::inherit(current_slot(), index);
             super::cwd::inherit(current_slot(), index);
@@ -413,14 +408,14 @@ pub fn thread_started() {
 const SIGCHLD: u64 = 17;
 
 /// A thread of the running process ended with `status`. The last one ends the
-/// process, with the status `exit_group` chose if it was called: the call then
-/// gives back the address of the space the process made for itself (zero when it
-/// ran in the one of its parent), for [`end_of_process`].
-pub fn thread_ended(status: u64) -> Option<usize> {
+/// process, with the status `exit_group` chose if it was called.
+pub fn thread_ended(status: u64) {
     let index = current_slot();
-    let slot = TABLE.get(index)?;
+    let Some(slot) = TABLE.get(index) else {
+        return;
+    };
     if slot.threads.fetch_sub(1, Ordering::AcqRel) != 1 || index == 0 {
-        return None;
+        return;
     }
     let wait_status = match slot.group_exit.load(Ordering::Acquire) {
         0 => (status & 0xff) << 8,
@@ -433,8 +428,6 @@ pub fn thread_ended(status: u64) -> Option<usize> {
     // The devices the process had open go with it.
     super::devices::release_all(index + 1);
     super::alarm::set(index, 0, 0);
-    // Taken now: once the slot is free another processor can fill it.
-    let owned = slot.owned_space.swap(0, Ordering::AcqRel);
     orphan_children(index + 1);
     let parent = slot.parent.load(Ordering::Acquire);
     // Nobody collects an orphan, nor the child of a process that ignores
@@ -452,7 +445,6 @@ pub fn thread_ended(status: u64) -> Option<usize> {
             crate::lapic::broadcast_ipi(crate::vectors::IPI_RESCHEDULE_VECTOR);
         }
     }
-    Some(owned)
 }
 
 /// The children of a process that ends have no parent any more: the ones that
@@ -467,20 +459,6 @@ fn orphan_children(parent: usize) {
             .state
             .compare_exchange(ZOMBIE, FREE, Ordering::AcqRel, Ordering::Acquire);
     }
-}
-
-/// Give the process in `slot`, which has not run yet, a space of its own.
-pub fn give_space(slot: usize, address: usize) {
-    if let Some(slot) = TABLE.get(slot) {
-        slot.owned_space.store(address, Ordering::Release);
-    }
-}
-
-/// Note the space the running process made, and return the one it made before.
-pub fn set_owned_space(address: usize) -> usize {
-    TABLE
-        .get(current_slot())
-        .map_or(0, |slot| slot.owned_space.swap(address, Ordering::AcqRel))
 }
 
 /// `true` while the process in `slot` has neither ended nor started another
@@ -585,17 +563,6 @@ pub fn reap(pid: i64, options: u64) -> Reaped {
         Reaped::Running
     } else {
         Reaped::None
-    }
-}
-
-/// The last thread of a process calls this when it has nothing left to do in
-/// user memory: the space the process made is given back.
-pub fn end_of_process(owned: usize) {
-    if owned != 0 {
-        // SAFETY: the space was made for this process alone (by `fork` or
-        // `execve`), its last thread is the caller, which is leaving it for good,
-        // and a child that shared it has already started a program or ended.
-        unsafe { super::space::release(&*(owned as *const super::space::AddressSpace)) };
     }
 }
 

@@ -14,7 +14,7 @@
 
 use core::cell::UnsafeCell;
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rabbit_mm::mapping::MappingTable;
 use rabbit_mm::pin::PinTable;
@@ -55,6 +55,10 @@ pub struct AddressSpace {
     root: AtomicU64,
     /// Physical address of the root above, or zero while it is the boot table.
     root_physical: AtomicU64,
+    /// Threads that run in this space, of one process or of several that share
+    /// it. The last one to let go gives the memory back. Not counted for the
+    /// initial space, which stays.
+    users: AtomicUsize,
     /// Next address the bump allocator of anonymous mappings hands out.
     pub next_mapping: AtomicU64,
     /// Current program break, set by the loader before the program starts.
@@ -77,10 +81,16 @@ impl AddressSpace {
             pins_lock: IrqSpinLock::new("user pins"),
             root: AtomicU64::new(0),
             root_physical: AtomicU64::new(0),
+            users: AtomicUsize::new(1),
             next_mapping: AtomicU64::new(MMAP_BASE),
             program_break: AtomicU64::new(0),
             break_start: AtomicU64::new(0),
         }
+    }
+
+    /// One more thread runs in this space. [`release`] takes it off again.
+    pub(crate) fn retain(&self) {
+        self.users.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The top level page table of this space, as the kernel reaches it.
@@ -233,16 +243,28 @@ pub(crate) fn leave() {
     INITIAL.enter();
 }
 
-/// Give back the memory of a space and then the space: every page the program
-/// mapped, loaded or touched, the tables, the root and the value.
+/// Let go of one use of a space. The last one gives back its memory and then the
+/// space: every page the program mapped, loaded or touched, the tables, the
+/// root and the value. The initial space is never given back.
 ///
-/// The calling thread goes into the space for the unmapping and comes back to
-/// the space it left (or the initial one when that is the space itself).
+/// A calling thread that runs in the space leaves it for the initial one first:
+/// once its use is gone another processor may free the root. For the unmapping
+/// the thread goes into the space and then comes back.
 ///
 /// # Safety
 ///
-/// No other thread runs in it and none keeps its address.
+/// The use being let go is the caller's to give up, and it does not touch the
+/// space afterwards.
 pub(crate) unsafe fn release(space: &'static AddressSpace) {
+    if core::ptr::eq(space, &INITIAL) {
+        return;
+    }
+    if core::ptr::eq(space, current()) {
+        INITIAL.enter();
+    }
+    if space.users.fetch_sub(1, Ordering::AcqRel) != 1 {
+        return;
+    }
     let back = current_address();
     space.enter();
     // What `mlock` still holds goes first, or its frames would stay taken.
@@ -265,8 +287,7 @@ pub(crate) unsafe fn release(space: &'static AddressSpace) {
             done += chunk;
         }
     }
-    let own = space as *const AddressSpace as usize;
-    if back == own || back == 0 {
+    if back == 0 {
         INITIAL.enter();
     } else {
         // SAFETY: `back` is the address of a live space, the one the thread

@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -688,6 +689,100 @@ static void signals_while_waiting(void)
 	}
 }
 
+struct sharer {
+	int report;
+	char page[3 * 4096];
+};
+
+// Runs in the memory of a process that is gone, while others make new ones.
+static int outlive(void *argument)
+{
+	struct sharer *mine = argument;
+	struct timespec pause = { 0, 100000000 };
+	char good = 'y';
+
+	memset(mine->page, 'm', sizeof mine->page);
+	nanosleep(&pause, 0);
+	for (size_t i = 0; i < sizeof mine->page; i++)
+		if (mine->page[i] != 'm')
+			good = 'n';
+	(void)!write(mine->report, &good, 1);
+	return 0;
+}
+
+// A process that shares the memory of its parent keeps it when the parent ends
+// or starts another program.
+static void memory_outlives_its_maker(void)
+{
+	for (int how = 0; how < 2; how++) {
+		int report[2], status = 0;
+		char good = '?';
+		pid_t middle;
+
+		(void)!pipe(report);
+		middle = fork();
+		if (middle == 0) {
+			char *stack = mmap(0, 1 << 16, PROT_READ | PROT_WRITE,
+					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			struct sharer *shared = mmap(0, sizeof *shared, PROT_READ | PROT_WRITE,
+						     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			char *arguments[] = { "true", 0 }, *environment[] = { 0 };
+
+			close(report[0]);
+			shared->report = report[1];
+			if (clone(outlive, stack + (1 << 16), CLONE_VM | SIGCHLD, shared) < 0)
+				_exit(1);
+			if (how)
+				execve("busybox", arguments, environment);
+			_exit(0);
+		}
+		close(report[1]);
+		waitpid(middle, &status, 0);
+		for (int i = 0; i < 20; i++) {
+			pid_t other = fork();
+
+			if (other == 0) {
+				char *fresh = mmap(0, 1 << 20, PROT_READ | PROT_WRITE,
+						   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+				memset(fresh, 'z', 1 << 20);
+				_exit(0);
+			}
+			status_of(other);
+		}
+		(void)!read(report[0], &good, 1);
+		close(report[0]);
+		say("processes shared memory after the maker %s=%c\n",
+		    how ? "starts a program" : "ends", good);
+	}
+}
+
+// A signal with a handler does not end the wait of `vfork`: the handler runs
+// once the child is done with the memory.
+static void vfork_and_a_signal(void)
+{
+	struct sigaction action, before;
+	struct itimerval soon = { { 0, 0 }, { 0, 20000 } };
+	struct timespec pause = { 0, 100000000 };
+	volatile int seen = 0;
+	pid_t child;
+
+	memset(&action, 0, sizeof action);
+	action.sa_handler = count_alarm;
+	sigaction(SIGALRM, &action, &before);
+	alarms = 0;
+	setitimer(ITIMER_REAL, &soon, 0);
+	child = vfork();
+	if (child == 0) {
+		nanosleep(&pause, 0);
+		seen = 1;
+		_exit(0);
+	}
+	say("processes vfork under a signal saw=%d handled=%d\n", seen, alarms == 1);
+	status_of(child);
+	sigaction(SIGALRM, &before, 0);
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
@@ -707,4 +802,6 @@ void processes(void)
 	many();
 	run_again();
 	signals_while_waiting();
+	memory_outlives_its_maker();
+	vfork_and_a_signal();
 }

@@ -3778,10 +3778,14 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             crate::thread::set_process(id, slot);
             crate::thread::set_altstack(id, altstack);
         }
-        if let (Some(slot), Some(space)) = (child_slot, child_space) {
-            let address = space as *const super::space::AddressSpace as usize;
-            super::process::give_space(slot, address);
-            crate::thread::set_space(id, address, space.cr3());
+        match child_space {
+            // The use `fork` made the space with is the one of this thread.
+            Some(space) => {
+                let address = space as *const super::space::AddressSpace as usize;
+                crate::thread::set_space(id, address, space.cr3());
+            }
+            // Before the thread can run and let go of it.
+            None => super::space::current().retain(),
         }
         publish(id);
     };
@@ -3797,8 +3801,10 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
         Ok(id) => match child_slot {
             Some(slot) => {
                 if flags & CLONE_VFORK != 0 && !copy_memory {
-                    while super::process::holds_parent(slot) && !interrupted() {
-                        sleep_nanoseconds(1_000_000);
+                    // Only what ends the parent ends the wait: the child may
+                    // be on the parent's stack, and a handler runs after it.
+                    while super::process::holds_parent(slot) && !exit_requested() {
+                        crate::sched::wait_turn(|| super::process::holds_parent(slot));
                     }
                 }
                 (slot + 1) as i64
@@ -3817,9 +3823,7 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
                         unsafe { super::space::release(space) };
                     }
                 }
-                None => {
-                    let _ = super::process::thread_ended(0);
-                }
+                None => super::process::thread_ended(0),
             }
             // No thread has that identifier, so the word does not keep it.
             if set_parent_tid {
@@ -3943,14 +3947,9 @@ fn replace_program(path: u64, argv: u64, envp: u64) -> Result<super::UserStart, 
             if let Some(id) = crate::sched::current_id() {
                 crate::thread::set_altstack(id, (0, 0));
             }
-            let before = super::process::set_owned_space(new as *const _ as usize);
-            if before != 0 {
-                // SAFETY: made by an earlier `execve` of this process, which
-                // has one thread (this one) and now runs in the new space.
-                unsafe {
-                    super::space::release(&*(before as *const super::space::AddressSpace));
-                }
-            }
+            // SAFETY: this thread, the only one of the process, now runs in the
+            // new space; a process that shares the old one holds its own use.
+            unsafe { super::space::release(old) };
             Ok(start)
         }
         Err(_) => {
@@ -4032,16 +4031,20 @@ fn sys_exit(status: u64) -> ! {
             // Before the joiner wakes, so the thread it creates next sees this
             // processor as free.
             crate::sched::release_user_thread();
-            let ended = super::process::thread_ended(status);
+            super::process::thread_ended(status);
             if address != 0 && write_user_bytes(address, &0u32.to_le_bytes()) {
                 futex::wake(address, u64::MAX);
             }
-            if let Some(owned) = ended {
-                super::process::end_of_process(owned);
-            }
+            leave_space();
             crate::sched::retire_current()
         }
     }
+}
+
+/// The calling thread, which is about to retire, lets go of its address space.
+fn leave_space() {
+    // SAFETY: the thread is leaving for good and touches no user memory again.
+    unsafe { super::space::release(super::space::current()) };
 }
 
 /// `exit_group`: end every thread of the program.
@@ -4072,9 +4075,8 @@ pub(super) fn stop_if_exiting() {
         Some(0) | None => leave(0),
         Some(_) => {
             sched::release_user_thread();
-            if let Some(owned) = super::process::thread_ended(0) {
-                super::process::end_of_process(owned);
-            }
+            super::process::thread_ended(0);
+            leave_space();
             sched::retire_current()
         }
     }
