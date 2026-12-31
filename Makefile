@@ -83,12 +83,18 @@ shell: shell-image
 	@$(SHELL_COMMAND) -monitor none; status=$$?; [ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }
 
 # The same twice: with the keyboard of the machine, PS/2, and with one on USB,
-# which the monitor then types at.
+# which the monitor then types at. The one on USB is on the second controller,
+# after three mice and a hub, and that controller has a single pair of slots: it
+# is found only if the slots of the other devices are given back.
+USB_CROWD := -device qemu-xhci,id=first -device usb-mouse,bus=first.0 \
+	-device nec-usb-xhci,id=second,slots=2,p2=8 -device usb-mouse,bus=second.0 \
+	-device usb-mouse,bus=second.0 -device usb-mouse,bus=second.0 \
+	-device usb-hub,bus=second.0 -device usb-kbd,bus=second.0
 run-shell: shell-image
 	@python3 bench/shell-test.py $(POSIX_DIR)/monitor.sock \
 		$(SHELL_COMMAND) -monitor unix:$(POSIX_DIR)/monitor.sock,server=on,wait=off
 	@python3 bench/shell-test.py $(POSIX_DIR)/monitor.sock \
-		$(SHELL_COMMAND) -device qemu-xhci -device usb-kbd \
+		$(SHELL_COMMAND) $(USB_CROWD) \
 		-monitor unix:$(POSIX_DIR)/monitor.sock,server=on,wait=off
 
 # The image of a stick that boots into the shell, for a machine with UEFI. Write
