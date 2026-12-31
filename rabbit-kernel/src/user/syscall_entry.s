@@ -100,6 +100,7 @@ rabbit_enter_user_mode:
     xorl %r13d, %r13d
     xorl %r14d, %r14d
     xorl %r15d, %r15d
+    swapgs
     iretq
 
 /*
@@ -112,7 +113,6 @@ rabbit_enter_user_mode:
     .type rabbit_user_return, @function
 rabbit_user_return:
     movq %rdi, %rax
-    swapgs
     movq saved_kernel_rsp(%rip), %rsp
     movq saved_kernel_rbp(%rip), %rbp
     movq saved_kernel_rbx(%rip), %rbx
@@ -178,6 +178,9 @@ rabbit_syscall_entry:
 
     call rabbit_syscall_dispatch
 
+    /* No interrupt may arrive on the user stack or the program's GS base. */
+    cli
+
     /* Drop the stack argument, restore every register but RAX. */
     addq $8, %rsp
     popq %r15
@@ -239,6 +242,7 @@ rabbit_enter_user_thread:
     movq 112(%r11), %r9
     movq 120(%r11), %r10
 
+    swapgs
     iretq
 
 /*
@@ -280,4 +284,5 @@ rabbit_signal_return:
     movq 104(%r11), %rbx
     movq 112(%r11), %rax
     movq 32(%r11), %r11
+    swapgs
     iretq

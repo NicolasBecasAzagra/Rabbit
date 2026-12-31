@@ -70,6 +70,15 @@ HEADER
     .global isr_common
     .type isr_common, @function
 isr_common:
+    /*
+     * From ring 3 the GS base is the program's: a selector load zeroes it.
+     * The kernel keeps its own block in IA32_KERNEL_GS_BASE meanwhile.
+     * RSP points at the vector, so the saved CS is at 24.
+     */
+    testb $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:
     cld
     /* The gate keeps the program's alignment check flag, which lifts SMAP. */
     cmpb $0, rabbit_smap(%rip)
@@ -133,8 +142,14 @@ isr_common:
     popq %rax
 
     /* Drop the vector number and the error code, then return to the
-     * interrupted context. */
+     * interrupted context. A handler may have enabled interrupts, and none
+     * may arrive between swapgs and iretq. */
     addq $16, %rsp
+    cli
+    testb $3, 8(%rsp)
+    jz 1f
+    swapgs
+1:
     iretq
 
     .section .rodata.isr_table, "a", @progbits
