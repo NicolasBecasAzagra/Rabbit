@@ -4,9 +4,10 @@
 //!
 //! It serves one connection at a time and one request on each: every answer says
 //! `Connection: close`. That is the smallest server that a client of the protocol
-//! can use, and it is what the kernel's stream sockets carry today. A client that
-//! stops sending in the middle of a request holds the server until it closes; there
-//! is no timeout yet, so the server is for a trusted client on a private address.
+//! can use, and it is what the kernel's stream sockets carry today. Every read of
+//! a client has a deadline ([`Timed`]), so one that sends nothing or stops in the
+//! middle of a request is dropped instead of holding the server. The server is
+//! still for a trusted client on a private address.
 //!
 //! [`read_request`] reads with the incremental reader of `rabbit-http`, which
 //! checks every length before it reads. [`route_mcp`] is a pure function of a
@@ -33,9 +34,10 @@
 //! without the headers of the new one, and no session id is ever minted.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
-use std::time::Duration;
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use rabbit_http::{Error, MessageReader, Method, Progress};
 
@@ -47,6 +49,99 @@ const HEAD_BYTES: usize = 16 * 1024;
 const BODY_BYTES: usize = 1024 * 1024;
 /// Bytes of a refused request that are read and dropped after the answer.
 const DRAIN_BYTES: usize = 8 * 1024 * 1024;
+/// How long a client may take to send its first byte. A browser opens connections
+/// ahead of need and sends nothing on them; the next client waits this long.
+const FIRST_BYTE_TIME: Duration = Duration::from_secs(5);
+/// How long a client may take to send its whole request.
+const REQUEST_TIME: Duration = Duration::from_secs(30);
+/// How long a write may wait for a client that takes nothing.
+pub const WRITE_IDLE_TIME: Duration = Duration::from_secs(10);
+/// How long the rest of a refused request is read.
+const DRAIN_TIME: Duration = Duration::from_secs(5);
+
+/// `struct pollfd`.
+#[repr(C)]
+struct PollFd {
+    descriptor: i32,
+    events: i16,
+    returned: i16,
+}
+
+/// `nfds_t` of the C library.
+#[cfg(target_os = "linux")]
+type Descriptors = core::ffi::c_ulong;
+#[cfg(not(target_os = "linux"))]
+type Descriptors = core::ffi::c_uint;
+
+extern "C" {
+    fn poll(descriptors: *mut PollFd, count: Descriptors, milliseconds: i32) -> i32;
+}
+
+/// A stream whose reads end at a deadline.
+///
+/// It waits with `poll` and not with `SO_RCVTIMEO`: the Rabbit kernel accepts
+/// every socket option and applies none of them.
+pub struct Timed<'a> {
+    stream: &'a TcpStream,
+    /// The deadline of the whole exchange.
+    end: Instant,
+    /// The earlier deadline of the first byte, until it arrives.
+    first: Option<Instant>,
+}
+
+impl<'a> Timed<'a> {
+    /// Reads of `stream` that fail when `first` passes with no byte, or `whole`
+    /// passes at all.
+    pub fn new(stream: &'a TcpStream, first: Duration, whole: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            stream,
+            end: now + whole,
+            first: Some(now + first.min(whole)),
+        }
+    }
+
+    /// The deadlines of a request.
+    pub fn request(stream: &'a TcpStream) -> Self {
+        Self::new(stream, FIRST_BYTE_TIME, REQUEST_TIME)
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        /// `POLLIN`: data, or the end of it, may be read.
+        const POLLIN: i16 = 1;
+        let deadline = self.first.unwrap_or(self.end);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let mut entry = PollFd {
+                descriptor: self.stream.as_raw_fd(),
+                events: POLLIN,
+                returned: 0,
+            };
+            let milliseconds = i32::try_from(left.as_millis()).map_or(i32::MAX, |ms| ms.max(1));
+            // SAFETY: one valid entry, borrowed for the length of the call.
+            match unsafe { poll(&mut entry, 1, milliseconds) } {
+                0 => {}
+                ready if ready > 0 => break,
+                _ => {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let count = self.stream.read(buffer)?;
+        if count > 0 {
+            self.first = None;
+        }
+        Ok(count)
+    }
+}
 
 /// One request, with the names of its headers in lower case.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +179,8 @@ pub enum ReadError {
     TooLarge,
     /// The socket failed.
     Io,
+    /// The client did not send a whole request in time.
+    TimedOut,
 }
 
 /// Read one request from `stream`.
@@ -96,7 +193,12 @@ pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
     let mut chunk = [0u8; 4096];
     let mut received = 0usize;
     loop {
-        let count = stream.read(&mut chunk).map_err(|_| ReadError::Io)?;
+        let count = stream
+            .read(&mut chunk)
+            .map_err(|error| match error.kind() {
+                ErrorKind::TimedOut => ReadError::TimedOut,
+                _ => ReadError::Io,
+            })?;
         if count == 0 {
             return Err(ReadError::Closed);
         }
@@ -133,13 +235,27 @@ pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
     })
 }
 
+/// Make a write to `stream` fail when the client takes nothing for `idle`. The
+/// time starts again with each byte taken, so a long answer or a slow stream of
+/// events is not cut.
+///
+/// Linux applies it. The Rabbit kernel accepts the option and does not need it:
+/// it ends a `send` that is not acknowledged by itself, and its `poll` reports a
+/// connected stream as writable even with no room, so waiting on it would not
+/// help.
+pub fn bound_writes(stream: &TcpStream, idle: Duration) {
+    if let Err(error) = stream.set_write_timeout(Some(idle)) {
+        println!("SERVE write timeout not set: {error}");
+    }
+}
+
 /// Before the close of a connection whose request was not read to its end: say
 /// that the answer is over, then read and drop what the client still sends. A
 /// close with bytes still to read resets the connection, and the client loses the
 /// answer.
 pub fn linger(stream: &mut TcpStream) {
     let _ = stream.shutdown(Shutdown::Write);
-    let mut rest = stream.take(DRAIN_BYTES as u64);
+    let mut rest = Timed::new(stream, DRAIN_TIME, DRAIN_TIME).take(DRAIN_BYTES as u64);
     let _ = std::io::copy(&mut rest, &mut std::io::sink());
 }
 
@@ -233,7 +349,7 @@ pub fn read_failure(error: ReadError) -> Option<Reply> {
     match error {
         ReadError::Malformed => Some(Reply::rpc_error(400, -32700, "Bad request")),
         ReadError::TooLarge => Some(Reply::rpc_error(413, -32600, "The request is too large")),
-        ReadError::Closed | ReadError::Io => None,
+        ReadError::Closed | ReadError::Io | ReadError::TimedOut => None,
     }
 }
 
@@ -600,6 +716,41 @@ mod tests {
             drop(client);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_client_that_sends_nothing_or_half_a_request_times_out() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let short = Duration::from_millis(50);
+        let mut idle = Timed::new(&stream, short, short);
+        assert_eq!(read_request(&mut idle), Err(ReadError::TimedOut));
+        // The first byte lifts the first deadline, not the second.
+        client.write_all(b"POST /mcp HT").unwrap();
+        let mut half = Timed::new(&stream, short, short * 4);
+        let begin = Instant::now();
+        assert_eq!(read_request(&mut half), Err(ReadError::TimedOut));
+        assert!(begin.elapsed() >= short * 4);
+        client
+            .write_all(b"TP/1.1\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut rest = b"POST /mcp HT".chain(Timed::new(&stream, short, short * 4));
+        assert_eq!(read_request(&mut rest).unwrap().path(), "/mcp");
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_does_not_hold_a_write() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        bound_writes(&stream, Duration::from_millis(50));
+        let answer = Reply::json(200, "a".repeat(64 * BODY_BYTES));
+        let error = write_reply(&mut stream, &answer).unwrap_err();
+        assert!(
+            matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+            "{error}"
+        );
     }
 
     #[test]
