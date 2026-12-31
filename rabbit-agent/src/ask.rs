@@ -60,6 +60,34 @@ fn wants_usage(words: &[impl AsRef<str>]) -> bool {
     matches!(words.first().map(AsRef::as_ref), Some("-h" | "--help"))
 }
 
+/// What was typed without what the arrows and the other keys that write nothing
+/// send: the terminal hands their escape sequences over as part of the line.
+fn typed(line: &str) -> String {
+    let mut text = String::new();
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            // `ESC [` or `ESC O`, its parameters, and the byte that ends it.
+            '\u{1b}' => {
+                if characters
+                    .next_if(|&next| next == '[' || next == 'O')
+                    .is_some()
+                {
+                    while characters
+                        .next_if(|next| matches!(next, ' '..='?'))
+                        .is_some()
+                    {}
+                    characters.next_if(|next| matches!(next, '@'..='~'));
+                }
+            }
+            '\t' => text.push(' '),
+            other if other.is_control() => {}
+            other => text.push(other),
+        }
+    }
+    text.trim().to_string()
+}
+
 /// The names of the models there are, in order.
 fn models() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(MODELS)
@@ -186,7 +214,7 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 writeln!(out, "That was not UTF-8 text. Type it again.")?;
                 continue;
             };
-            let line = line.trim().to_string();
+            let line = typed(&line);
             let words: Vec<&str> = line.split_whitespace().collect();
             match words.as_slice() {
                 [] => continue,
@@ -226,7 +254,7 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             line
         } else {
-            words.join(" ")
+            typed(&words.join(" "))
         };
         // The history is only changed by a question that gets its answer.
         let mut asked = messages.clone();
@@ -301,7 +329,18 @@ fn fit(
 
 #[cfg(test)]
 mod tests {
-    use super::pick;
+    use super::{pick, typed};
+
+    #[test]
+    fn what_the_arrows_send_is_no_part_of_a_question() {
+        assert_eq!(
+            typed("\u{1b}[Dwhat\u{1b}[1;5C is\u{1b}OA it?\u{1b}[3~\n"),
+            "what is it?"
+        );
+        assert_eq!(typed("a\tb \u{1b}\u{1b}[A[c]\u{1b}"), "a b [c]");
+        assert_eq!(typed("¿qué es? ñ"), "¿qué es? ñ");
+        assert_eq!(typed("\u{1b}[A\r\n"), "");
+    }
 
     #[test]
     fn the_model_asked_for_then_the_chosen_then_the_default() {

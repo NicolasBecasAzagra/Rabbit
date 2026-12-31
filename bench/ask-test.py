@@ -66,7 +66,8 @@ def main() -> int:
         type_(b"And of Italy?\r")
         expect(b"Rome")
         expect(CHAT)
-        type_(b"/models\r")
+        # An arrow pressed by mistake is no part of the line.
+        type_(b"/models\x1b[D\r")
         expect(b"* smollm2")
         expect(CHAT)
         # Nothing of this ends the chat: an empty line, bytes that are no text,
