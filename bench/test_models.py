@@ -32,15 +32,16 @@ def byte_tokens():
     return [chr(byte) if byte in printable else chr(256 + other.index(byte)) for byte in range(256)]
 
 
-def vocabulary(tokens=None):
-    return json.dumps({token: at for at, token in enumerate(tokens or byte_tokens())})
+def vocabulary(tokens=None, markers=("<|im_start|>", "<|im_end|>")):
+    every = [*(tokens or byte_tokens()), *markers]
+    return json.dumps({token: at for at, token in enumerate(every)})
 
 
 def config(**changes):
     value = {
         "architectures": ["LlamaForCausalLM"], "model_type": "llama",
         "hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2,
-        "num_key_value_heads": 1, "intermediate_size": 64, "vocab_size": 256,
+        "num_key_value_heads": 1, "intermediate_size": 64, "vocab_size": 258,
         "rms_norm_eps": 1e-05, "rope_theta": 10000, "rope_scaling": None,
         "attention_bias": False, "tie_word_embeddings": True, "eos_token_id": 3,
     }
@@ -53,7 +54,7 @@ def qwen3_config(**changes):
                      "vocab_size": 260, **changes})
 
 
-def shapes(qwen3=False, vocab=256):
+def shapes(qwen3=False, vocab=258):
     found = {"model.embed_tokens.weight": [vocab, 64], "model.norm.weight": [64]}
     layer = {"self_attn.q_proj": [64, 64], "self_attn.k_proj": [32, 64], "self_attn.v_proj": [32, 64],
              "self_attn.o_proj": [64, 64], "mlp.gate_proj": [64, 64], "mlp.up_proj": [64, 64],
@@ -81,9 +82,9 @@ def folder(root, name, qwen3=False, settings=None, files=None):
     path.mkdir(parents=True)
     content = {
         "config.json": json.dumps(settings or (qwen3_config() if qwen3 else config())),
-        "vocab.json": vocabulary(),
+        "vocab.json": vocabulary(markers=()) if qwen3 else vocabulary(),
         "merges.txt": "#version: 0.2\na b\n",
-        "model.safetensors": safetensors(shapes(qwen3, 260 if qwen3 else 256)),
+        "model.safetensors": safetensors(shapes(qwen3, 260 if qwen3 else 258)),
     }
     if qwen3:
         markers = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
@@ -187,7 +188,7 @@ class Preflight(Case):
             ("rope_theta", {"rope_theta": "absent"}),
             ("num_key_value_heads", {"num_key_value_heads": "absent"}),
             ("eos_token_id", {"eos_token_id": "absent"}),
-            ("eos_token_id", {"eos_token_id": [1, 256]}),
+            ("eos_token_id", {"eos_token_id": [1, 258]}),
         ):
             self.refused(why, settings=config(**changes))
         self.refused("use_sliding_window", qwen3=True, settings=qwen3_config(use_sliding_window=True))
@@ -211,6 +212,9 @@ class Preflight(Case):
         # A SentencePiece vocabulary writes the space its own way.
         tokens[tokens.index("\u0120")] = "\u2581"
         self.refused("byte-level", files={"vocab.json": vocabulary(tokens)})
+
+    def test_a_llama_without_the_chat_markers_is_refused(self):
+        self.refused("<|im_start|>", files={"vocab.json": vocabulary(markers=("a0", "a1"))})
 
     def test_bytes_that_no_text_holds_may_be_missing(self):
         # SmolLM2 has no token for some control bytes, nor for 0xc0 or 0xff.

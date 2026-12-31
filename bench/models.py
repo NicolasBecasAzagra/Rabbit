@@ -268,6 +268,8 @@ def check_tokenizer(folder, model):
     if model["kind"] == "llama":
         need(len(tokens) == size and all(number < size for number in tokens),
              f"vocab.json does not cover the {size} ids of the model")
+        for marker in QWEN3_MARKERS[:2]:
+            need(marker in vocab, f"not a ChatML chat model: it has no {marker} token")
         return
     added = read_object(folder, "tokenizer_config.json").get("added_tokens_decoder")
     need(added, "tokenizer_config.json has no added_tokens_decoder")
