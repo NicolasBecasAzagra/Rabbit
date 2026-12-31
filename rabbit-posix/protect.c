@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -169,6 +170,57 @@ static void kernel_flags(void)
 	}
 }
 
+static volatile sig_atomic_t caught;
+
+static void note(int signal)
+{
+	(void)signal;
+	caught++;
+}
+
+// A program may load a selector into GS, which zeroes the base: the kernel must
+// not run on it, whether a tick, a call or a signal return comes next.
+static void user_gs(void)
+{
+	int status = 0;
+	pid_t child = fork();
+
+	if (child == 0) {
+		struct timespec start, now;
+		unsigned short data;
+
+		signal(SIGUSR1, note);
+		__asm__ volatile("mov %%ss, %0" : "=r"(data));
+		__asm__ volatile("mov %0, %%gs" : : "r"(data));
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		do // long enough for several timer ticks
+			clock_gettime(CLOCK_MONOTONIC, &now);
+		while ((now.tv_sec - start.tv_sec) * 1000000000L + now.tv_nsec - start.tv_nsec <
+		       100000000L);
+		__asm__ volatile("mov %0, %%gs" : : "r"(data));
+		raise(SIGUSR1); // returns through rt_sigreturn
+		__asm__ volatile("mov %0, %%gs" : : "r"(data));
+		_exit(getpid() > 0 && caught == 1 ? 0 : 1);
+	}
+	(void)!waitpid(child, &status, 0);
+	say("protect user gs=%d\n", WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+// The last page below the canonical hole stays unmapped: a `syscall` at its end
+// would have to return to an address the processor cannot hold. Only Rabbit is
+// asked: a Linux with five level paging maps it.
+static void last_user_page(void)
+{
+	void *page = mmap((void *)0x7ffffffff000UL, PAGE, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+
+	int refused = page == MAP_FAILED && errno == ENOMEM;
+	struct utsname system;
+
+	say("protect last page kept=%d\n",
+	    uname(&system) || !strstr(system.release, "rabbit") || refused);
+}
+
 void page_protections(void)
 {
 	struct sigaction action;
@@ -209,4 +261,6 @@ void page_protections(void)
 	signal(SIGSEGV, SIG_DFL);
 	placed_at_random();
 	kernel_flags();
+	user_gs();
+	last_user_page();
 }

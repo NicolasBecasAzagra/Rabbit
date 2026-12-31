@@ -275,10 +275,10 @@ pub fn init_bsp() {
 
 /// Install the `GS` bases of processor `index`.
 ///
-/// Both MSRs get the same value. In this milestone the kernel never uses a
-/// separate user `GS` base: the user runtime uses `FS` for thread local
-/// storage, so `swapgs` in the system call stub is a no-op and `GS` always
-/// names the local block.
+/// Both MSRs get the same value. In ring 0 `IA32_GS_BASE` names the local
+/// block; in ring 3 it is the program's, which may zero it by loading a
+/// selector, and `IA32_KERNEL_GS_BASE` holds the block. Every entry from and
+/// return to ring 3 therefore does `swapgs`.
 pub fn load_base(index: usize) {
     let Some(base) = BASES.get(index).map(|slot| slot.load(Ordering::Acquire)) else {
         return;

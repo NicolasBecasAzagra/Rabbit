@@ -2998,9 +2998,8 @@ fn sys_mremap(address: u64, old_length: u64, new_length: u64, flags: u64, new_ad
 
 /// `arch_prctl`: set or read the thread local storage base.
 ///
-/// `ARCH_SET_GS` is rejected: this kernel keeps its per-CPU area in the GS base
-/// that `swapgs` exchanges, so a user value there would replace the kernel
-/// pointer on the next system call.
+/// `ARCH_SET_GS` is rejected: a context switch rewrites both GS bases with the
+/// per-CPU area, so a user value there would not last.
 fn sys_arch_prctl(operation: u64, address: u64) -> i64 {
     match operation {
         ARCH_SET_FS => {
