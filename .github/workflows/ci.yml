@@ -45,6 +45,9 @@ jobs:
       - name: Host tests
         run: make test
 
+      - name: Tests of the model catalogue
+        run: python3 -I bench/test_models.py
+
       - name: Golden tokens of llama.cpp
         run: |
           # The tests of `golden_compare` again, to show the GOLDEN lines that

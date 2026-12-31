@@ -540,6 +540,8 @@ pub extern "C" fn ap_main(index: u64) -> ! {
     }
     crate::kprintln!("SMP cpu {} CR0.WP set", index);
     let (smep, umip, smap) = cpu::protect_supervisor();
+    // The firmware's setting does not survive the INIT that started this one.
+    cpu::enable_machine_check();
     // Before this processor reads a table of a program that has the bit set.
     cpu::enable_no_execute();
     crate::kprintln!(

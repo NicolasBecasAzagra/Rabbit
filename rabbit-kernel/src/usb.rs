@@ -1117,6 +1117,28 @@ pub fn init() {
     READY.store(true, Ordering::Release);
 }
 
+/// Halt every controller: one that runs keeps reading its schedules and writing
+/// events to memory, which the firmware of the next boot takes for its own.
+pub fn stop() {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = LOCK.lock();
+    READY.store(false, Ordering::Release);
+    // SAFETY: the lock is held.
+    let controllers = unsafe { &mut *DRIVEN.0.get() };
+    for controller in controllers.iter().flatten() {
+        write32(controller.operational + USBCMD as u64, 0);
+        // A controller halts within 16 ms (xHCI 5.4.1); one that does not is
+        // left to the reset of the machine.
+        let _ = wait(100, || {
+            // Interrupts are off here, and another processor may be waiting.
+            crate::tlb::service_pending();
+            read32(controller.operational + USBSTS as u64) & STS_HALTED != 0
+        });
+    }
+}
+
 /// Give the scan codes of what was typed since the last time to `take`.
 pub fn poll(mut take: impl FnMut(u8)) {
     if !READY.load(Ordering::Acquire) {

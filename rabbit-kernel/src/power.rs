@@ -24,18 +24,21 @@ fn tables() -> Option<acpi::Power> {
     acpi::power(RSDP.load(Ordering::Acquire)).ok().flatten()
 }
 
-/// Give the machine a while to do what it was asked.
+/// Give the machine a while to do what it was asked, answering the other
+/// processors meanwhile: interrupts are off.
 fn settle() {
     // Without the counter the clock counts ticks, which stand still while
     // interrupts are off.
     if crate::clock::tsc_hz() == 0 {
         for _ in 0..50_000_000 {
+            crate::tlb::service_pending();
             core::hint::spin_loop();
         }
         return;
     }
     let end = crate::clock::uptime_nanoseconds() + 500_000_000;
     while crate::clock::uptime_nanoseconds() < end {
+        crate::tlb::service_pending();
         core::hint::spin_loop();
     }
 }
@@ -48,9 +51,21 @@ fn stop(message: &str) -> ! {
     }
 }
 
+/// Stop whatever may still write to memory on its own before the machine is given
+/// back to the firmware: the drivers first, then bus mastering, and the IOMMU
+/// last, when nothing is left for it to hold back.
+fn quiesce() {
+    crate::usb::stop();
+    crate::nvme::stop();
+    crate::user::stop_devices();
+    crate::pci::stop_claimed();
+    crate::iommu::disable();
+}
+
 /// The state off of ACPI, S5.
 pub fn off() -> ! {
     kprintln!("Rabbit: power off");
+    quiesce();
     if let Some(power) = tables() {
         if let Some((command, value)) = power.enable {
             if port::inw(power.control[0]) & ACPI_ENABLED == 0 {
@@ -71,6 +86,7 @@ pub fn off() -> ! {
 /// The reset register of ACPI, then the line of the keyboard controller.
 pub fn restart() -> ! {
     kprintln!("Rabbit: restart");
+    quiesce();
     if let Some((register, value)) = tables().and_then(|power| power.reset) {
         port::outb(register, value);
         settle();

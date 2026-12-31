@@ -3,12 +3,13 @@
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_elf::USER_SPACE_END;
 use rabbit_mm::paging::PAGE_SIZE;
 
-use crate::gdt::{CODE_SELECTOR, DOUBLE_FAULT_IST};
+use crate::gdt::{CODE_SELECTOR, DOUBLE_FAULT_IST, MACHINE_CHECK_IST, NMI_IST};
 use crate::lapic;
 use crate::pic;
 use crate::pit;
@@ -117,9 +118,15 @@ fn build() {
     // below is smaller than that length.
     let table = unsafe { &mut *IDT.0.get() };
     for (vector, handler) in handlers.iter().enumerate() {
-        // The double fault runs on IST1 so that a corrupt kernel stack does not
-        // turn the fault into a triple fault.
-        let ist = if vector == 8 { DOUBLE_FAULT_IST } else { 0 };
+        // These three can arrive with any stack and any GS base, so each has
+        // its own stack and the `isr_paranoid` entry. A corrupt kernel stack
+        // then does not turn a double fault into a triple fault.
+        let ist = match vector {
+            2 => NMI_IST,
+            8 => DOUBLE_FAULT_IST,
+            18 => MACHINE_CHECK_IST,
+            _ => 0,
+        };
         table[vector] = IdtEntry::new(*handler, ist);
     }
 }
@@ -153,6 +160,7 @@ const ALIGNMENT_CHECK: u64 = 1 << 18;
 fn exception_name(vector: u64) -> &'static str {
     match vector {
         0 => "DIV0",
+        2 => "NMI",
         6 => "INVALIDOP",
         8 => "DOUBLEFAULT",
         13 => "GP",
@@ -259,6 +267,22 @@ fn user_fault(frame: &mut InterruptFrame, address: u64, outcome: PageFaultOutcom
 #[no_mangle]
 pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
     let vector = frame.vector;
+
+    // A machine check is the hardware's failure, whatever was running: it is
+    // not reported as a fault of a program, and nothing goes on after it.
+    if vector == 18 {
+        // It can reach every processor at once: the first one reports, so that
+        // the lines do not run into each other.
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        if REPORTED.swap(true, Ordering::SeqCst) {
+            cpu::halt_loop();
+        }
+        crate::console::fatal(format_args!(
+            "\r\nRabbit: machine check: the hardware reported an error it could not correct, RIP=0x{:016x} CS=0x{:x}\r\n",
+            frame.rip, frame.cs
+        ));
+        cpu::halt_loop();
+    }
 
     // The local APIC timer of this processor drives preemption. The end of
     // interrupt comes first: the switch may keep this thread off the CPU for a

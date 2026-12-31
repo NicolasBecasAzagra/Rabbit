@@ -105,6 +105,32 @@ pub fn claimed(id: u16) -> bool {
         .any(|slot| slot.load(core::sync::atomic::Ordering::SeqCst) == value)
 }
 
+/// Take bus mastering from every function a driver of the kernel owns, so that
+/// none of them reaches memory any more.
+pub fn stop_claimed() {
+    const COMMAND_REGISTER: u8 = 0x04;
+    const BUS_MASTER: u32 = 1 << 2;
+    for slot in &CLAIMED {
+        let Some(id) = slot
+            .load(core::sync::atomic::Ordering::SeqCst)
+            .checked_sub(1)
+        else {
+            continue;
+        };
+        let (bus, device, function) = ((id >> 8) as u8, (id >> 3) as u8 & 0x1f, id as u8 & 7);
+        if let Ok(command) = read_register(bus, device, function, COMMAND_REGISTER) {
+            // The upper half is the status, which a written one would clear.
+            write_register(
+                bus,
+                device,
+                function,
+                COMMAND_REGISTER,
+                command & 0xffff & !BUS_MASTER,
+            );
+        }
+    }
+}
+
 /// A function of a device: where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Function {

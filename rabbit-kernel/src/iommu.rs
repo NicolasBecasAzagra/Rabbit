@@ -330,6 +330,21 @@ pub fn enabled() -> bool {
     unsafe { (*STATE.0.get()).is_some() }
 }
 
+/// Turn translation off and leave the unit as the firmware gave it, which is what
+/// the next boot expects. No device may still be doing DMA: it would reach memory
+/// unchecked. The Linux driver does the same when the machine goes down.
+pub fn disable() {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let Some(state) = (unsafe { (*STATE.0.get()).take() }) else {
+        return;
+    };
+    let control =
+        read64(state.base, REG_CONTROL) & !(CONTROL_COMMAND_BUFFER_EN | CONTROL_EVENT_LOG_EN);
+    write64(state.base, REG_CONTROL, control);
+    write64(state.base, REG_CONTROL, control & !CONTROL_IOMMU_EN);
+}
+
 /// Page table of three levels: 9 bits each over a 4 KiB page, so 39 bits of address.
 const PAGE_TABLE_MODE: u64 = 3;
 const IOVA_LIMIT: u64 = 1 << 39;
