@@ -291,7 +291,7 @@ differs from the embeddings it is tied to. The name of the folder is the name of
 must have no space, since `MODELS` is split on spaces, and no `$`, backtick, `"` or `\`. The check
 does not measure memory: whether a large model fits in the machine is not tested.
 
-The [v0.2.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.2.0) has that
+The [v0.3.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.3.0) has that
 image already built, with the Spanish keyboard layout.
 
 To try it on a machine with UEFI, follow
@@ -427,8 +427,8 @@ all it is tested on: an emulated firmware. It reads `\initramfs.cpio` and
 `\cmdline.txt` from the disk it was started from and hands them over as the
 module and the command line (`make run-uefi-user` boots the user program that
 way, and the CI checks its arguments and the exit status). It needs `0x100000`
-and the page at `0x8000` to be free. The loader reports its own errors on COM1
-only; from the memory manager on, the kernel writes on the framebuffer of the
+and the page at `0x8000` to be free. The loader reports its progress and errors on
+the screen and on COM1; the kernel writes on the framebuffer of the
 firmware too ([the screen](docs/BOOT.md#the-screen)). No physical machine has
 booted it.
 
