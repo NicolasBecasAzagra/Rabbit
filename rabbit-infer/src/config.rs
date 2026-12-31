@@ -212,7 +212,7 @@ pub struct Config {
     pub vocab_size: usize,
     /// `true` when the output projection reuses the embedding matrix.
     pub tie_word_embeddings: bool,
-    /// Token that ends generation.
+    /// Token that ends generation, the first one when the file lists several.
     pub eos_token_id: u32,
     /// `true` for interleaved RoPE pairs, `false` for `(i, i + d/2)`.
     pub rope_interleaved: bool,
@@ -258,6 +258,8 @@ pub struct Config {
     /// `false` leaves the weights on 4 KiB pages, with no `MADV_HUGEPAGE`
     /// advice on the mapping. On when the file says nothing.
     pub huge: Option<bool>,
+    /// The ids after the first of an `eos_token_id` list.
+    more_eos: Vec<u32>,
     generation_eos: Vec<u32>,
     sources: [Source; 13],
 }
@@ -289,6 +291,7 @@ impl Default for Config {
             avx512: None,
             pin: None,
             huge: None,
+            more_eos: Vec::new(),
             generation_eos: Vec::new(),
             sources: [Source::Default; 13],
         }
@@ -382,9 +385,12 @@ impl Config {
                     config.set(Field::TieWordEmbeddings);
                 }
                 "eos_token_id" => {
-                    config.eos_token_id = u32::try_from(scanner.parse_usize()?)
-                        .map_err(|_| Error::new("config: eos_token_id does not fit u32"))?;
-                    config.set(Field::EosTokenId);
+                    let mut ids = parse_eos(&mut scanner)?.into_iter();
+                    if let Some(first) = ids.next() {
+                        config.eos_token_id = first;
+                        config.more_eos = ids.collect();
+                        config.set(Field::EosTokenId);
+                    }
                 }
                 "rope_interleaved" => flat_interleaved = Some(scanner.parse_bool()?),
                 "rope_parameters" => {
@@ -558,16 +564,7 @@ impl Config {
             scanner.expect(b':')?;
             scanner.skip_whitespace();
             if key == "eos_token_id" {
-                let ids = match scanner.peek() {
-                    Some(b'[') => scanner.parse_usize_array()?,
-                    Some(b'n') => return scanner.skip_value(),
-                    _ => vec![scanner.parse_usize()?],
-                };
-                self.generation_eos = ids
-                    .into_iter()
-                    .map(u32::try_from)
-                    .collect::<core::result::Result<_, _>>()
-                    .map_err(|_| Error::new("config: eos_token_id does not fit u32"))?;
+                self.generation_eos = parse_eos(&mut scanner)?;
                 return Ok(());
             }
             scanner.skip_value()?;
@@ -585,7 +582,9 @@ impl Config {
 
     /// `true` when `token` ends a generation.
     pub fn is_eos(&self, token: u32) -> bool {
-        token == self.eos_token_id || self.generation_eos.contains(&token)
+        token == self.eos_token_id
+            || self.more_eos.contains(&token)
+            || self.generation_eos.contains(&token)
     }
 
     /// Where one field came from.
@@ -669,9 +668,9 @@ impl Config {
         if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
             return Err(Error::new("config: rope_theta must be positive"));
         }
-        if usize::try_from(self.eos_token_id)
-            .ok()
-            .is_none_or(|id| id >= self.vocab_size)
+        if core::iter::once(&self.eos_token_id)
+            .chain(&self.more_eos)
+            .any(|&id| usize::try_from(id).map_or(true, |id| id >= self.vocab_size))
         {
             return Err(Error::new("config: eos_token_id is outside the vocabulary"));
         }
@@ -788,6 +787,23 @@ fn parse_first_string(scanner: &mut Scanner<'_>) -> Result<Option<String>> {
     }
 }
 
+/// Parse an `eos_token_id`: one id, a list of them, or `null`, which is none.
+fn parse_eos(scanner: &mut Scanner<'_>) -> Result<Vec<u32>> {
+    scanner.skip_whitespace();
+    match scanner.peek() {
+        Some(b'[') => parse_id_array(scanner),
+        Some(b'n') => {
+            scanner.skip_value()?;
+            Ok(Vec::new())
+        }
+        _ => {
+            let id = u32::try_from(scanner.parse_usize()?)
+                .map_err(|_| Error::new("config: eos_token_id does not fit u32"))?;
+            Ok(vec![id])
+        }
+    }
+}
+
 /// Parse one array of token ids.
 fn parse_id_array(scanner: &mut Scanner<'_>) -> Result<Vec<u32>> {
     let values = scanner.parse_usize_array()?;
@@ -866,6 +882,39 @@ mod tests {
         Architecture, Config, Field, Source, DEFAULT_HIDDEN_SIZE, DEFAULT_NUM_HIDDEN_LAYERS,
         DEFAULT_RMS_NORM_EPS, DEFAULT_ROPE_THETA, DEFAULT_VOCAB_SIZE,
     };
+
+    #[test]
+    fn an_eos_token_id_list_ends_on_every_id() {
+        let config = Config::parse(br#"{"eos_token_id":[2,4,7]}"#).unwrap();
+        assert_eq!(config.eos_token_id, 2);
+        assert_eq!(config.source(Field::EosTokenId), Source::Config);
+        assert!([2, 4, 7].into_iter().all(|id| config.is_eos(id)));
+        assert!(!config.is_eos(3));
+    }
+
+    #[test]
+    fn a_generation_config_adds_to_the_eos_list_of_the_config() {
+        let mut config = Config::parse(br#"{"eos_token_id":[2,4]}"#).unwrap();
+        config
+            .read_generation_config(br#"{"eos_token_id":9}"#)
+            .unwrap();
+        assert!([2, 4, 9].into_iter().all(|id| config.is_eos(id)));
+    }
+
+    #[test]
+    fn a_null_or_empty_eos_token_id_keeps_the_default() {
+        for text in [r#"{"eos_token_id":null}"#, r#"{"eos_token_id":[]}"#] {
+            let config = Config::parse(text.as_bytes()).unwrap();
+            assert_eq!(config.source(Field::EosTokenId), Source::Default);
+        }
+    }
+
+    #[test]
+    fn every_eos_id_of_a_list_is_inside_the_vocabulary() {
+        let text = br#"{"vocab_size":8,"eos_token_id":[2,8]}"#;
+        let error = Config::parse(text).unwrap_err().to_string();
+        assert!(error.contains("eos_token_id"), "{error}");
+    }
 
     #[test]
     fn reads_every_field_and_skips_unknown_ones() {
