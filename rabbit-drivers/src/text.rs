@@ -18,6 +18,7 @@ const GLYPH_ROWS: usize = 9;
 /// the signs that are not made of dots.
 const DOT: usize = 2;
 const GRID_WIDTH: usize = 6 * DOT;
+const GRID_HEIGHT: usize = 10 * DOT;
 /// Pixels of a dot at most.
 const MAX_SCALE: usize = 16;
 /// Columns and lines a screen keeps before its text grows.
@@ -45,22 +46,24 @@ const RUN: usize = 256;
 
 /// Glyphs from here are the 256 patterns of braille, drawn as dots.
 const BRAILLE: u16 = 0x100;
+/// Glyphs from here are lines from the middle of a cell to its sides, one bit
+/// of the offset for each side: [`LEFT`], [`RIGHT`], [`UP`] and [`DOWN`].
+const BOX: u16 = 0x200;
+const LEFT: u8 = 1;
+const RIGHT: u8 = 2;
+const UP: u8 = 4;
+const DOWN: u8 = 8;
+/// Glyphs from here are the block elements, in the order they have from U+2580.
+const BLOCK: u16 = 0x210;
 /// Glyphs from here are drawn from [`SIGNS`].
-const SIGN: u16 = 0x200;
+const SIGN: u16 = 0x230;
 /// Glyphs from here are drawn from [`EXTRA`].
 const LATIN: u16 = 0x300;
 
-/// The characters past ASCII a prompt and a picture use.
-const SIGNS: [char; 10] = [
-    '\u{2500}', // line across
-    '\u{2502}', // line down
-    '\u{250c}', // corner top left
-    '\u{2514}', // corner bottom left
+/// The signs of a prompt that are drawn finer than by dots.
+const SIGNS: [char; 3] = [
     '\u{279c}', // arrow
     '\u{27a4}', // arrowhead
-    '\u{2588}', // full block
-    '\u{2580}', // upper half
-    '\u{2584}', // lower half
     '\u{00b7}', // middle dot
 ];
 
@@ -68,8 +71,8 @@ const SIGNS: [char; 10] = [
 /// colour behind it in the high one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cell {
-    /// A byte of ASCII, or [`BRAILLE`] plus its dots, or one of [`SIGNS`] or of
-    /// [`EXTRA`].
+    /// A byte of ASCII, or [`BRAILLE`] plus its dots, [`BOX`] plus its sides,
+    /// [`BLOCK`] plus its number, or one of [`SIGNS`] or of [`EXTRA`].
     glyph: u16,
     colours: u8,
 }
@@ -185,9 +188,10 @@ pub const FONT: [[u8; GLYPH_ROWS]; 95] = [
     [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00], // ~
 ];
 
-/// The letters and signs past ASCII that the layouts of a keyboard type.
+/// The letters and signs past ASCII that the layouts of a keyboard type, then
+/// the punctuation and the signs a model writes.
 #[rustfmt::skip]
-const EXTRA: [(char, [u8; GLYPH_ROWS]); 84] = [
+const EXTRA: [(char, [u8; GLYPH_ROWS]); 111] = [
     ('¡', [0x04, 0x00, 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x00]),
     ('¢', [0x00, 0x04, 0x0e, 0x14, 0x14, 0x0e, 0x04, 0x00, 0x00]),
     ('£', [0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x1f, 0x00, 0x00]),
@@ -272,45 +276,180 @@ const EXTRA: [(char, [u8; GLYPH_ROWS]); 84] = [
     ('Ć', [0x02, 0x04, 0x0e, 0x11, 0x10, 0x11, 0x0e, 0x00, 0x00]),
     ('ć', [0x02, 0x04, 0x00, 0x0e, 0x10, 0x11, 0x0e, 0x00, 0x00]),
     ('€', [0x07, 0x08, 0x1e, 0x08, 0x1e, 0x08, 0x07, 0x00, 0x00]),
+    ('…', [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00]),
+    ('•', [0x00, 0x00, 0x0e, 0x1f, 0x1f, 0x0e, 0x00, 0x00, 0x00]),
+    ('←', [0x00, 0x00, 0x04, 0x08, 0x1f, 0x08, 0x04, 0x00, 0x00]),
+    ('→', [0x00, 0x00, 0x04, 0x02, 0x1f, 0x02, 0x04, 0x00, 0x00]),
+    ('↑', [0x04, 0x0e, 0x15, 0x04, 0x04, 0x04, 0x04, 0x00, 0x00]),
+    ('↓', [0x04, 0x04, 0x04, 0x04, 0x15, 0x0e, 0x04, 0x00, 0x00]),
+    ('↔', [0x00, 0x00, 0x00, 0x0a, 0x1f, 0x0a, 0x00, 0x00, 0x00]),
+    ('⇐', [0x00, 0x00, 0x04, 0x0f, 0x10, 0x0f, 0x04, 0x00, 0x00]),
+    ('⇒', [0x00, 0x00, 0x04, 0x1e, 0x01, 0x1e, 0x04, 0x00, 0x00]),
+    ('⇔', [0x00, 0x00, 0x0a, 0x1f, 0x00, 0x1f, 0x0a, 0x00, 0x00]),
+    ('✓', [0x00, 0x00, 0x01, 0x02, 0x14, 0x08, 0x00, 0x00, 0x00]),
+    ('✗', [0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x00, 0x00, 0x00]),
+    ('≤', [0x02, 0x04, 0x08, 0x04, 0x02, 0x00, 0x0e, 0x00, 0x00]),
+    ('≥', [0x08, 0x04, 0x02, 0x04, 0x08, 0x00, 0x0e, 0x00, 0x00]),
+    ('≠', [0x00, 0x02, 0x1f, 0x04, 0x1f, 0x08, 0x00, 0x00, 0x00]),
+    ('≈', [0x00, 0x08, 0x15, 0x02, 0x08, 0x15, 0x02, 0x00, 0x00]),
+    ('√', [0x03, 0x02, 0x02, 0x02, 0x12, 0x0a, 0x04, 0x00, 0x00]),
+    ('∞', [0x00, 0x00, 0x0a, 0x15, 0x15, 0x0a, 0x00, 0x00, 0x00]),
+    ('■', [0x00, 0x00, 0x1f, 0x1f, 0x1f, 0x1f, 0x1f, 0x00, 0x00]),
+    ('□', [0x00, 0x00, 0x1f, 0x11, 0x11, 0x11, 0x1f, 0x00, 0x00]),
+    ('▶', [0x00, 0x08, 0x0c, 0x0e, 0x0c, 0x08, 0x00, 0x00, 0x00]),
+    ('◀', [0x00, 0x02, 0x06, 0x0e, 0x06, 0x02, 0x00, 0x00, 0x00]),
+    ('▲', [0x00, 0x00, 0x04, 0x0e, 0x0e, 0x1f, 0x1f, 0x00, 0x00]),
+    ('▼', [0x00, 0x00, 0x1f, 0x1f, 0x0e, 0x0e, 0x04, 0x00, 0x00]),
+    ('○', [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e, 0x00, 0x00]),
+    ('●', [0x00, 0x00, 0x0e, 0x1f, 0x1f, 0x1f, 0x0e, 0x00, 0x00]),
+    ('◆', [0x00, 0x04, 0x0e, 0x1f, 0x0e, 0x04, 0x00, 0x00, 0x00]),
 ];
 
-/// The glyph of a character, `?` for one there is none for.
-fn glyph_of(value: u32) -> u16 {
-    if let 0x2800..=0x28ff = value {
-        return BRAILLE + (value - 0x2800) as u16;
+/// A character drawn as another that the font has.
+const fn alike(value: u32) -> u32 {
+    let to = match value {
+        // Quotes, primes, hyphens, spaces and other forms of ASCII.
+        0x2018..=0x201b | 0x2032 => '\'',
+        0x201c..=0x201f | 0x2033 => '"',
+        0x2010..=0x2013 | 0x2212 => '-',
+        0x00a0 | 0x2000..=0x200a | 0x202f | 0x205f | 0x3000 => ' ',
+        0x2039 => '<',
+        0x203a => '>',
+        0x2044 | 0x2215 => '/',
+        0x2217 => '*',
+        // A long dash is a line across the cell.
+        0x2014 | 0x2015 => '\u{2500}',
+        0x2219 | 0x22c5 => '\u{00b7}',
+        0x2023 | 0x25b8 | 0x25ba => '\u{25b6}',
+        0x25c2 | 0x25c4 => '\u{25c0}',
+        0x25b4 => '\u{25b2}',
+        0x25be => '\u{25bc}',
+        0x25aa | 0x25fc | 0x25fe => '\u{25a0}',
+        0x25ab | 0x25fb | 0x25fd | 0x2610 => '\u{25a1}',
+        0x25e6 => '\u{25cb}',
+        0x2714 | 0x2705 => '\u{2713}',
+        0x2718 | 0x274c | 0x2715 | 0x2716 => '\u{2717}',
+        0x2794 | 0x27f6 => '\u{2192}',
+        0x27f5 => '\u{2190}',
+        0x27f9 => '\u{21d2}',
+        _ => return value,
+    };
+    to as u32
+}
+
+/// Whether a character takes no room: joiners, marks of direction and of the
+/// look of the one before, and combining accents.
+const fn takes_no_room(value: u32) -> bool {
+    matches!(
+        value,
+        0x00ad | 0x0300..=0x036f | 0x200b..=0x200f | 0x2060 | 0xfe00..=0xfe0f | 0xfeff
+    )
+}
+
+/// The sides the lines of a box drawing character reach. A heavy, double,
+/// dashed or rounded line is drawn as a plain one.
+const fn sides(value: u32) -> u8 {
+    match value {
+        0x2500 | 0x2501 | 0x2504 | 0x2505 | 0x2508 | 0x2509 => LEFT | RIGHT,
+        0x254c | 0x254d | 0x2550 | 0x257c | 0x257e => LEFT | RIGHT,
+        0x2502 | 0x2503 | 0x2506 | 0x2507 | 0x250a | 0x250b => UP | DOWN,
+        0x254e | 0x254f | 0x2551 | 0x257d | 0x257f => UP | DOWN,
+        0x250c..=0x250f | 0x2552..=0x2554 | 0x256d => RIGHT | DOWN,
+        0x2510..=0x2513 | 0x2555..=0x2557 | 0x256e => LEFT | DOWN,
+        0x2514..=0x2517 | 0x2558..=0x255a | 0x2570 => RIGHT | UP,
+        0x2518..=0x251b | 0x255b..=0x255d | 0x256f => LEFT | UP,
+        0x251c..=0x2523 | 0x255e..=0x2560 => RIGHT | UP | DOWN,
+        0x2524..=0x252b | 0x2561..=0x2563 => LEFT | UP | DOWN,
+        0x252c..=0x2533 | 0x2564..=0x2566 => LEFT | RIGHT | DOWN,
+        0x2534..=0x253b | 0x2567..=0x2569 => LEFT | RIGHT | UP,
+        0x2574 | 0x2578 => LEFT,
+        0x2575 | 0x2579 => UP,
+        0x2576 | 0x257a => RIGHT,
+        0x2577 | 0x257b => DOWN,
+        _ => LEFT | RIGHT | UP | DOWN,
     }
-    if let 0x20..=0x7e = value {
-        return value as u16;
+}
+
+/// The glyph of a character: `?` for one there is none for, and `None` for one
+/// that takes no room.
+fn glyph_of(value: u32) -> Option<u16> {
+    if takes_no_room(value) {
+        return None;
     }
-    if let Some(at) = EXTRA.iter().position(|&(sign, _)| u32::from(sign) == value) {
-        return LATIN + at as u16;
+    let value = match alike(value) {
+        // The three diagonals of the box drawing block.
+        0x2571 => u32::from('/'),
+        0x2572 => u32::from('\\'),
+        0x2573 => u32::from('X'),
+        other => other,
+    };
+    Some(match value {
+        0x2800..=0x28ff => BRAILLE + (value - 0x2800) as u16,
+        0x2500..=0x257f => BOX + u16::from(sides(value)),
+        0x2580..=0x259f => BLOCK + (value - 0x2580) as u16,
+        0x20..=0x7e => value as u16,
+        _ => {
+            if let Some(at) = EXTRA.iter().position(|&(sign, _)| u32::from(sign) == value) {
+                LATIN + at as u16
+            } else {
+                SIGNS
+                    .iter()
+                    .position(|&sign| u32::from(sign) == value)
+                    .map_or(u16::from(b'?'), |at| SIGN + at as u16)
+            }
+        }
+    })
+}
+
+/// Whether the square `x`, `y` of the grid is in the block element `number`.
+fn block(number: u16, x: usize, y: usize) -> bool {
+    let number = usize::from(number);
+    // The pattern of a shade goes by squares of a dot.
+    let (odd_column, odd_row) = (x / DOT % 2 == 1, y / DOT % 2 == 1);
+    match number {
+        0 => y < GRID_HEIGHT / 2,
+        // Eighths from the bottom, then from the left.
+        1..=8 => y >= GRID_HEIGHT - (number * GRID_HEIGHT + 4) / 8,
+        9..=15 => x < ((16 - number) * GRID_WIDTH + 4) / 8,
+        16 => x >= GRID_WIDTH / 2,
+        17 => !odd_column && !odd_row,
+        18 => odd_column == odd_row,
+        19 => !(odd_column && odd_row),
+        20 => y < GRID_HEIGHT / 8,
+        21 => x >= GRID_WIDTH - DOT,
+        _ => {
+            // Quadrants: top left, top right, bottom left, bottom right.
+            const QUADRANTS: [u8; 10] = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14];
+            let quadrant = u8::from(x >= GRID_WIDTH / 2) + 2 * u8::from(y >= GRID_HEIGHT / 2);
+            QUADRANTS
+                .get(number - 22)
+                .is_some_and(|set| set >> quadrant & 1 != 0)
+        }
     }
-    SIGNS
-        .iter()
-        .position(|&sign| u32::from(sign) == value)
-        .map_or(u16::from(b'?'), |at| SIGN + at as u16)
 }
 
 /// Whether the square at `x`, `y` of the grid of `glyph` is ink.
 fn lit(glyph: u16, x: usize, y: usize) -> bool {
-    if (SIGN..LATIN).contains(&glyph) {
+    if (BOX..BLOCK).contains(&glyph) {
         // The middle of the cell, where the lines of neighbours meet.
         let (across, down) = ((5..7).contains(&x), (9..11).contains(&y));
-        return match usize::from(glyph - SIGN) {
-            0 => down,
-            1 => across,
-            2 => down && x >= 5 || across && y >= 9,
-            3 => down && x >= 5 || across && y < 11,
+        let reaches = |side: u8| (glyph - BOX) as u8 & side != 0;
+        return down && (reaches(LEFT) && x < 7 || reaches(RIGHT) && x >= 5)
+            || across && (reaches(UP) && y < 11 || reaches(DOWN) && y >= 9);
+    }
+    if (BLOCK..SIGN).contains(&glyph) {
+        return block(glyph - BLOCK, x, y);
+    }
+    if (SIGN..LATIN).contains(&glyph) {
+        let (across, down) = ((5..7).contains(&x), (9..11).contains(&y));
+        return match glyph - SIGN {
             // A shaft and a head.
-            4 => down && x < 9 || x >= 5 && x + y.abs_diff(10) <= 11 && y.abs_diff(10) <= 5,
-            5 => x >= 1 && y.abs_diff(10) * 3 <= (11 - x) * 2,
-            6 => true,
-            7 => y < 10,
-            8 => y >= 10,
+            0 => down && x < 9 || x >= 5 && x + y.abs_diff(10) <= 11 && y.abs_diff(10) <= 5,
+            1 => x >= 1 && y.abs_diff(10) * 3 <= (11 - x) * 2,
             _ => across && down,
         };
     }
-    if (BRAILLE..SIGN).contains(&glyph) {
+    if (BRAILLE..BOX).contains(&glyph) {
         // Two dots across and four down, with a gap between them.
         let (column, row) = (x / 6, y / 5);
         if x % 6 >= 4 || y % 5 >= 4 {
@@ -547,7 +686,11 @@ impl TextScreen {
                             self.put(u16::from(b' '));
                         }
                     }
-                    0x20..=0x7e => self.put(u16::from(byte)),
+                    0x20..=0x7e => {
+                        // A character cut short is dropped.
+                        self.pending = (0, 0);
+                        self.put(u16::from(byte));
+                    }
                     _ => self.decode(byte),
                 },
             }
@@ -564,8 +707,9 @@ impl TextScreen {
             let value = value << 6 | u32::from(byte & 0x3f);
             self.pending = (value, left - 1);
             if left == 1 {
-                let glyph = glyph_of(value);
-                self.put(glyph);
+                if let Some(glyph) = glyph_of(value) {
+                    self.put(glyph);
+                }
             }
             return;
         }
@@ -1027,6 +1171,44 @@ mod tests {
     }
 
     #[test]
+    fn what_a_model_writes_has_a_glyph() {
+        let sample = "\u{2018}It\u{2019}s\u{2019} \u{201c}done\u{201d} \u{2013} or \u{2014} not\u{2026} \
+            \u{2022} one \u{2192} two \u{21d2} \u{2190}\u{2191}\u{2193}\u{2194} \u{2264}\u{2265}\u{2260}\u{2248} \u{221a} \u{2212}5\u{00a0}\u{00b0} \
+            \u{2713}\u{2714}\u{2717}\u{2705}\u{274c} \u{25aa}\u{25e6}\u{2023} \u{256d}\u{2500}\u{256e} \u{2551}\u{2550}\u{256c} \u{251c}\u{2524}\u{252c}\u{2534}\u{253c} \u{258f}\u{2588}\u{2591}";
+        for character in sample.chars() {
+            assert!(
+                glyph_of(character.into()) != Some(u16::from(b'?')),
+                "{:x} shows as ?",
+                u32::from(character)
+            );
+        }
+        // The whole of the box drawing and block elements, and every glyph of
+        // them has ink.
+        for value in 0x2500..=0x259f {
+            let glyph = glyph_of(value).expect("takes room");
+            assert_ne!(glyph, u16::from(b'?'), "{value:x}");
+            assert!(
+                (0..GRID_HEIGHT).any(|y| (0..GRID_WIDTH).any(|x| lit(glyph, x, y))),
+                "{value:x} is blank"
+            );
+        }
+        // Joiners and the marks of an emoji take no cell.
+        let (pixels, mut screen, stride) = screen(4, 1);
+        screen.write("a\u{200d}\u{fe0f}b\u{4e2d}".as_bytes());
+        assert_eq!(line(&pixels, stride, 4, 0), "ab? ");
+    }
+
+    #[test]
+    fn corners_of_a_box_meet_their_lines() {
+        let ink = |character: char, x, y| lit(glyph_of(character.into()).expect("drawn"), x, y);
+        // The right end of the top left corner meets the line across, and its
+        // bottom the line down.
+        assert!(ink('\u{250c}', 11, 9) && ink('\u{2500}', 0, 9) && !ink('\u{250c}', 0, 9));
+        assert!(ink('\u{2518}', 0, 9) && ink('\u{2518}', 5, 0) && !ink('\u{2518}', 11, 9));
+        assert!(ink('\u{250c}', 5, 19) && ink('\u{2502}', 5, 0) && !ink('\u{250c}', 5, 0));
+    }
+
+    #[test]
     fn each_dot_of_braille_is_where_it_belongs() {
         let dots = [
             (0, 0),
@@ -1058,7 +1240,7 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    character == '?' || glyph_of(character.into()) != u16::from(b'?'),
+                    character == '?' || glyph_of(character.into()) != Some(u16::from(b'?')),
                     "{} types {character}, which shows as ?",
                     layout.name
                 );
@@ -1069,7 +1251,7 @@ mod tests {
     #[test]
     fn a_letter_with_an_accent_is_drawn_as_the_font_has_it() {
         for &(character, rows) in &EXTRA {
-            let glyph = glyph_of(character.into());
+            let glyph = glyph_of(character.into()).expect("takes room");
             for y in 0..GLYPH_ROWS * DOT {
                 for x in 0..CELL_WIDTH {
                     let dot = x / DOT;
