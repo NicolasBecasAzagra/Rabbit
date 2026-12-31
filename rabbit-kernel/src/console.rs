@@ -8,6 +8,7 @@
 use core::fmt::{self, Write};
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 
 use rabbit_bootinfo::screen::Screen;
 use rabbit_drivers::text::{Cell, TextScreen};
@@ -30,6 +31,18 @@ unsafe impl Sync for Shown {}
 
 static SCREEN: Shown = Shown(UnsafeCell::new(None));
 
+/// Cells of the largest screen that uses all its lines: 3840 by 2160 pixels.
+const MAX_CELLS: usize = 320 * 108;
+
+/// What each cell shows, so that the text can move without reading video memory.
+/// Static, so the screen works before there is a heap.
+struct Cells(UnsafeCell<MaybeUninit<[Cell; MAX_CELLS]>>);
+
+// SAFETY: only reached with `CONSOLE_LOCK` held, once, by `show_on`.
+unsafe impl Sync for Cells {}
+
+static CELLS: Cells = Cells(UnsafeCell::new(MaybeUninit::uninit()));
+
 /// Write the console on `screen` too, and answer the columns and lines it has.
 ///
 /// # Safety
@@ -37,11 +50,18 @@ static SCREEN: Shown = Shown(UnsafeCell::new(None));
 /// `screen` must describe a framebuffer that the direct map reaches, that is not
 /// memory the allocator owns, and that nothing else writes.
 pub unsafe fn show_on(screen: Screen) -> Option<(usize, usize)> {
-    // What each cell shows, so that the text can move without reading video memory.
-    let (columns, rows) = TextScreen::fits(screen.width as usize, screen.height as usize);
-    let mut cells = alloc::vec::Vec::new();
-    cells.try_reserve_exact(columns * rows).ok()?;
-    cells.resize(columns * rows, Cell::BLANK);
+    let _guard = CONSOLE_LOCK.lock();
+    // A second call would borrow the cells twice.
+    if self::screen().is_some() {
+        return None;
+    }
+    let first = CELLS.0.get().cast::<Cell>();
+    for index in 0..MAX_CELLS {
+        // SAFETY: inside the array, and nothing else refers to it yet.
+        unsafe { first.add(index).write(Cell::BLANK) };
+    }
+    // SAFETY: just initialised, and this is the only borrow ever made.
+    let cells = unsafe { core::slice::from_raw_parts_mut(first, MAX_CELLS) };
     // SAFETY: the caller answers for the range.
     let text = unsafe {
         TextScreen::new(
@@ -50,11 +70,10 @@ pub unsafe fn show_on(screen: Screen) -> Option<(usize, usize)> {
             screen.height as usize,
             screen.stride as usize,
             screen.red_first,
-            cells.leak(),
+            cells,
         )
     }?;
     let size = text.size();
-    let _guard = CONSOLE_LOCK.lock();
     // SAFETY: `CONSOLE_LOCK` is held.
     unsafe { *SCREEN.0.get() = Some(text) };
     Some(size)
