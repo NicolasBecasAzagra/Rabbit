@@ -96,6 +96,36 @@ def folder(root, name, qwen3=False, settings=None, files=None):
     return path
 
 
+def gguf(tensors=(("token_embd.weight", 8),), **changes):
+    """A GGUF file of metadata and a tensor directory. A key changed to None is left out."""
+    def string(value):
+        return struct.pack("<Q", len(value.encode())) + value.encode()
+
+    def value(item):
+        if isinstance(item, bool):
+            return struct.pack("<I?", 7, item)
+        if isinstance(item, int):
+            return struct.pack("<II", 4, item)
+        if isinstance(item, str):
+            return struct.pack("<I", 8) + string(item)
+        if isinstance(item, bytes):
+            return struct.pack("<IIQ", 9, 5, len(item) // 4) + item
+        return struct.pack("<IIQ", 9, 8, len(item)) + b"".join(map(string, item))
+
+    found = {"general.architecture": "llama", "tokenizer.ggml.model": "gpt2",
+             "tokenizer.ggml.pre": "smollm",
+             "tokenizer.ggml.tokens": ["a", "<|im_start|>", "<|im_end|>"],
+             "tokenizer.ggml.token_type": bytes(12), "tokenizer.ggml.merges": ["a a"],
+             "tokenizer.chat_template": "<|im_start|><|im_end|>"}
+    found.update({key.replace("__", "."): item for key, item in changes.items()})
+    found = {key: item for key, item in found.items() if item is not None}
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(found))
+    out += b"".join(string(key) + value(item) for key, item in found.items())
+    for name, kind in tensors:
+        out += string(name) + struct.pack("<IQIQ", 1, 32, kind, 0)
+    return out
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -289,6 +319,42 @@ class Staging(Case):
         staged = self.stage(source) / "mine"
         self.assertEqual((staged / "generation_config.json").read_text(), '{"eos_token_id": [3, 2]}')
         self.assertIs(json.loads((staged / "config.json").read_text())["int8"], True)
+
+
+class Gguf(Case):
+    def file(self, data, name="Tiny-Q8_0.gguf"):
+        path = pathlib.Path(self.root) / name
+        path.write_bytes(data)
+        return path
+
+    def test_a_file_is_a_model_named_after_it(self):
+        path = self.file(gguf(general__architecture="llama"))
+        output = pathlib.Path(self.root) / "out"
+        models.stage(output, [str(path)])
+        staged = output / "models" / "tiny-q8_0"
+        self.assertEqual((staged / "model.gguf").read_bytes(), path.read_bytes())
+        self.assertEqual(json.loads((staged / "config.json").read_text()), {"int8": True})
+        self.assertEqual((output / "models" / "default").read_text(), "tiny-q8_0\n")
+
+    def test_what_cannot_run_is_refused_in_one_line(self):
+        for data, why in (
+            (b"not a model", "not a GGUF file"),
+            (gguf()[:60], "truncated"),
+            (gguf(general__architecture="mamba"), "architecture 'mamba'"),
+            (gguf(tensors=(("blk.0.attn_q.weight", 2),)), "ggml type 2"),
+            (gguf(tokenizer__ggml__model="llama"), "tokenizer 'llama'"),
+            (gguf(tokenizer__ggml__pre="llama-bpe"), "pre-tokenizer 'llama-bpe'"),
+            (gguf(tokenizer__ggml__add_bos_token=True), "add_bos_token"),
+            (gguf(tokenizer__ggml__merges=None), "merges"),
+            (gguf(tokenizer__ggml__tokens=["a"]), "not a ChatML chat model"),
+            (gguf(tokenizer__chat_template="[INST]"), "not ChatML"),
+            (gguf(tokenizer__chat_template=None), "no chat template"),
+            (gguf(general__architecture="qwen3"), "<think>"),
+        ):
+            with self.assertRaises(SystemExit) as stopped:
+                models.preflight_gguf(self.file(data))
+            self.assertIn(why, str(stopped.exception))
+            self.assertNotIn("\n", str(stopped.exception))
 
 
 class Converter(Case):

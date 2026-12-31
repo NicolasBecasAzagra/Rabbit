@@ -5,13 +5,16 @@
 Usage:
   models.py list
   models.py menu                      ask which, and print their names
-  models.py stage OUTPUT NAME|DIR...  fetch, quantize and lay them out
+  models.py stage OUTPUT NAME|DIR|FILE.gguf...  fetch, quantize and lay them out
 
 A NAME is one of `models.json`, which pins the repository, the revision and the
 digest of every file. A DIR is a model of your own: config.json, vocab.json,
 merges.txt and safetensors weights in F32, BF16 or F16, of the Llama family
 (SmolLM2) or Qwen3, which also needs tokenizer_config.json. The folder is checked
 before anything is quantized; the converter checks the values of the weights.
+A FILE.gguf is a whole model, weights and tokenizer, named as the file. It goes
+in as it is. It takes the llama and qwen3 architectures, F32, F16, Q8_0, Q5_0,
+Q4_K and Q6_K tensors, a byte level BPE tokenizer and a ChatML chat template.
 `stage` writes OUTPUT/models/<name>/ with the weights in eight bits, and
 OUTPUT/models/default with the first name. The weights are kept under CACHE.
 """
@@ -47,6 +50,13 @@ BITS = 8
 FORMAT = f"q{BITS}b32-1"
 # Weights in one block of the quantized format.
 BLOCK = 32
+# The bytes of each fixed type of a GGUF value, and the codes of a string and an array.
+GGUF_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+GGUF_STRING, GGUF_ARRAY = 8, 9
+# The ggml types gguf_model.rs binds: F32, F16, Q5_0, Q8_0, Q4_K and Q6_K.
+GGUF_TENSORS = (0, 1, 6, 8, 12, 14)
+# The pre-tokenizers gguf_vocab.rs splits with.
+GGUF_PRE = ("gpt-2", "qwen2", "smollm")
 
 
 class Refused(Exception):
@@ -364,6 +374,90 @@ def preflight(folder):
         raise SystemExit(f"models: {folder}: a JSON file of the model is not laid out as expected") from None
 
 
+def read_gguf(path):
+    """The metadata a check asks for and the type of every tensor of a GGUF file."""
+    size = path.stat().st_size
+    with open(path, "rb") as source:
+        def take(count):
+            need(0 <= count <= size - source.tell(), "it is truncated or not a GGUF file")
+            return source.read(count)
+
+        def number(layout):
+            return struct.unpack(layout, take(struct.calcsize(layout)))[0]
+
+        def text():
+            return take(number("<Q")).decode("utf-8", "replace")
+
+        def value(kind, depth=0):
+            if kind == GGUF_STRING:
+                return text()
+            if kind == GGUF_ARRAY:
+                element, count = number("<I"), number("<Q")
+                need(depth < 4 and count <= size, "it is truncated or not a GGUF file")
+                if element in GGUF_SIZES:
+                    return take(count * GGUF_SIZES[element])
+                return [value(element, depth + 1) for _ in range(count)]
+            need(kind in GGUF_SIZES, "it is not a GGUF file of little endian version 2 or 3")
+            raw = take(GGUF_SIZES[kind])
+            return int.from_bytes(raw, "little")
+
+        need(take(4) == b"GGUF" and number("<I") in (2, 3),
+             "it is not a GGUF file of little endian version 2 or 3")
+        tensors, keys = number("<Q"), number("<Q")
+        need(tensors <= size and keys <= size, "it is truncated or not a GGUF file")
+        metadata = {}
+        for _ in range(keys):
+            key = text()
+            metadata[key] = value(number("<I"))
+        types = []
+        for _ in range(tensors):
+            name = text()
+            take(8 * number("<I"))
+            types.append((name, number("<I")))
+            take(8)
+    return metadata, types
+
+
+def check_gguf(path):
+    """Refuse what gguf_model.rs and gguf_vocab.rs would."""
+    metadata, types = read_gguf(path)
+    architecture = metadata.get("general.architecture")
+    need(architecture in MODEL_TYPES, f"architecture {architecture!r} is not supported (llama or qwen3)")
+    for name, kind in types:
+        need(kind in GGUF_TENSORS,
+             f"tensor {name} has ggml type {kind}, only F32, F16, Q8_0, Q5_0, Q4_K and Q6_K are read")
+    model = metadata.get("tokenizer.ggml.model")
+    need(model == "gpt2", f"tokenizer {model!r} is not supported, only byte-level BPE ('gpt2')")
+    pre = metadata.get("tokenizer.ggml.pre")
+    need(pre in GGUF_PRE, f"pre-tokenizer {pre!r} is not supported ({', '.join(GGUF_PRE)})")
+    for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
+        need(not metadata.get(key), f"{key} is not supported")
+    tokens, merges = metadata.get("tokenizer.ggml.tokens"), metadata.get("tokenizer.ggml.merges")
+    need(isinstance(tokens, list) and isinstance(merges, list)
+         and "tokenizer.ggml.token_type" in metadata, "it has no tokens, token types or merges")
+    markers = QWEN3_MARKERS if architecture == "qwen3" else QWEN3_MARKERS[:2]
+    known = set(tokens)
+    for marker in markers:
+        need(marker in known, f"not a ChatML chat model: it has no {marker} token")
+    template = metadata.get("tokenizer.chat_template")
+    need(template is not None, "it has no chat template (a base model cannot be asked questions)")
+    need("<|im_start|>" in template and "<|im_end|>" in template
+         and "<|im_sep|>" not in template and "<end_of_utterance>" not in template,
+         "its chat template is not ChatML")
+
+
+def preflight_gguf(path):
+    """Refuse, in one line, a GGUF file the runtime would not take."""
+    try:
+        check_gguf(path)
+    except Refused as why:
+        raise SystemExit(f"models: {path}: {why}") from None
+    except OSError as error:
+        raise SystemExit(f"models: {path}: cannot read: {error.strerror}") from None
+    except (struct.error, TypeError, MemoryError, OverflowError):
+        raise SystemExit(f"models: {path}: it is not laid out as a GGUF file") from None
+
+
 def safe_path(path):
     """The path goes through a make variable into a shell command."""
     if any(character in str(path) for character in UNSAFE):
@@ -402,23 +496,33 @@ def stage(output, wanted):
     for item in wanted:
         if item in CATALOGUE:
             name, source = item, None
+        elif item.lower().endswith(".gguf") and pathlib.Path(item).expanduser().is_file():
+            source = pathlib.Path(item).expanduser().resolve()
+            name = source.stem.lower()
         elif (pathlib.Path(item).expanduser() / "config.json").is_file():
             source = pathlib.Path(item).expanduser().resolve()
             name = source.name.lower()
         else:
-            raise SystemExit(f"models: {item!r} is neither a model of the list nor a folder with a config.json"
-                             " (a path with a space cannot go through MODELS)")
+            raise SystemExit(f"models: {item!r} is neither a model of the list, a .gguf file nor a folder"
+                             " with a config.json (a path with a space cannot go through MODELS)")
         if len(name) > 40 or not all(c.isascii() and (c.isalnum() or c in "-_.") for c in name) or name == "default":
             raise SystemExit(f"models: {name!r} is not a name a model can have here, rename the folder")
         if name in chosen:
             raise SystemExit(f"models: two models are named {name!r}, rename one of the folders")
         if source:
             safe_path(source)
-            preflight(source)
+            (preflight_gguf if source.is_file() else preflight)(source)
         chosen[name] = source
 
     root.mkdir(parents=True, exist_ok=True)
     for name, source in chosen.items():
+        if source and source.is_file():
+            target = root / name
+            target.mkdir()
+            shutil.copy(source, target / "model.gguf")
+            # Only the run fields are read beside a GGUF file.
+            (target / "config.json").write_text(json.dumps({"int8": True}))
+            continue
         if source is None:
             source = fetch(name)
             preflight(source)
