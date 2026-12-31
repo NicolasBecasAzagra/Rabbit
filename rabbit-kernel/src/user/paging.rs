@@ -150,6 +150,14 @@ fn present_entries(table: *mut u64, count: usize) -> impl Iterator<Item = (u64, 
 /// whether it is a 2 MiB leaf over allocated memory or a frame of one that was
 /// split.
 pub fn for_each_leaf(mut visit: impl FnMut(u64, u64, bool)) {
+    walk_leaves(|address, size, split| {
+        visit(address, size, split);
+        true
+    });
+}
+
+/// [`for_each_leaf`] that ends at the first leaf `visit` answers `false` for.
+pub fn walk_leaves(mut visit: impl FnMut(u64, u64, bool) -> bool) {
     let root = space::current().root();
     // The lower half of the PML4 is the user half.
     for (first, entry) in present_entries(root, paging::ENTRIES / 2) {
@@ -160,13 +168,17 @@ pub fn for_each_leaf(mut visit: impl FnMut(u64, u64, bool)) {
                 let span = (first << 39) | (second << 30) | (third << 21);
                 if entry & paging::LARGE_PAGE != 0 {
                     let copied = !memory::is_archive(entry_address(entry));
-                    visit(span, paging::LARGE_PAGE_SIZE, copied);
+                    if !visit(span, paging::LARGE_PAGE_SIZE, copied) {
+                        return;
+                    }
                     continue;
                 }
                 let table = table_pointer(entry_address(entry));
                 for (fourth, entry) in present_entries(table, paging::ENTRIES) {
                     let split = entry & paging::SPLIT != 0;
-                    visit(span | (fourth << 12), paging::PAGE_SIZE, split);
+                    if !visit(span | (fourth << 12), paging::PAGE_SIZE, split) {
+                        return;
+                    }
                 }
             }
         }

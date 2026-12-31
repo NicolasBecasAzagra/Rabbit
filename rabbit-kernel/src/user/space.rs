@@ -298,20 +298,19 @@ fn unmap_all() {
     loop {
         let mut spans = [(0u64, 0u64); SPANS];
         let mut count = 0;
-        // Once a span did not fit, no later leaf joins the last one.
-        let mut full = false;
-        super::paging::for_each_leaf(|address, size, _| {
-            if full {
-                return;
-            }
+        // The walk ends at the first span that does not fit: going on over the
+        // rest of the space in every batch would take as long as it has pages
+        // times the batches, with interrupts masked.
+        super::paging::walk_leaves(|address, size, _| {
             match spans[..count].last_mut() {
                 Some((start, length)) if *start + *length == address => *length += size,
                 _ if count < SPANS => {
                     spans[count] = (address, size);
                     count += 1;
                 }
-                _ => full = true,
+                _ => return false,
             }
+            true
         });
         // Nothing left, or an unmapping was refused and going on would not end.
         if count == 0 || before == Some(spans[0]) {
