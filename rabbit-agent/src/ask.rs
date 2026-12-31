@@ -272,7 +272,14 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "{USAGE}")?;
         return Ok(());
     }
-    let chatting = words.is_empty();
+    // No words is a conversation; words with nothing in them are a mistake, told
+    // before the wait for the model.
+    let question = (!words.is_empty()).then(|| typed(&words.join(" ")));
+    if question.as_deref() == Some("") {
+        writeln!(out, "{USAGE}")?;
+        return Ok(());
+    }
+    let chatting = question.is_none();
     if models.is_empty() && !root_model() {
         return Err(NO_MODEL.into());
     }
@@ -286,7 +293,9 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "Ask anything. /help lists what else there is.")?;
     }
     loop {
-        let question = if chatting {
+        let question = if let Some(question) = &question {
+            question.clone()
+        } else {
             write!(out, "\n> ")?;
             out.flush()?;
             let mut bytes = Vec::new();
@@ -337,8 +346,6 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             line
-        } else {
-            typed(&words.join(" "))
         };
         // The history is only changed by a question that gets its answer.
         let mut asked = messages.clone();
