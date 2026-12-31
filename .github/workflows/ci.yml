@@ -187,8 +187,14 @@ jobs:
           # The policy refuses what it does not list and lets through what it
           # does, with a socket, which the card of this boot provides.
           grep -qE "^POLICY ENFORCE OK outside=-13 missing=-[0-9]+ traversal=-13 write=-13 stream=-13 datagram=[0-9]+ connect=-?[0-9]+ sendto=-13 bind_fixed=-13 bind_ephemeral=0 flood=20 stat=-13 long=-13$" serial-clean.log
-          # More than sixteen denials: the log keeps their count (issue 24).
-          grep -qE "^POLICY deny total=(1[7-9]|[2-9][0-9]|[1-9][0-9]{2,}) suppressed=[1-9][0-9]*$" serial-clean.log
+          # A root that only allows writing gives no reading, a descriptor
+          # that only reads changes nothing, and the calls refused under any
+          # policy answer their error.
+          grep -qxF "POLICY ACCESS OK prepared=1 wronly=0 fchmod_written=0 rdwr=-13 mode3=-13 rename_exposing=-13 rename_within=0 rename_readable=0 rdonly=0 fchmod=-13 fchown=-13 futimens=-13 unix=-97 local_connect=-13 nice=-13 reboot=-1 kill=-1" serial-clean.log
+          # More than sixteen denials: the log keeps their count (issue 24),
+          # and every refusal of the policy is in it. The number is the one of
+          # the checks of the program: change it with them.
+          grep -qxF "POLICY deny total=41 suppressed=25" serial-clean.log
           grep -q "SCHED OK" serial-clean.log
           # Interleaving proof: every demo thread must appear in the log.
           grep -q "^T1 " serial-clean.log

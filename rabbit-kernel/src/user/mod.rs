@@ -43,6 +43,7 @@ mod mappings;
 mod paging;
 mod pins;
 mod policy;
+pub(crate) use policy::Sanitized;
 pub(crate) mod process;
 mod procfs;
 mod ramfs;

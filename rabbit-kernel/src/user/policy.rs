@@ -10,19 +10,20 @@
 //!
 //! Until a policy is installed every request is allowed, which is what the
 //! kernel did before the policy existed. Once it is installed the rule is deny
-//! by default, and these calls answer `EACCES` unless the policy lists the
-//! request: `openat` (and `open`), `newfstatat` by path, `socket`, `connect`,
-//! `bind`, `sendto` with an address on a datagram socket, `listen` and
-//! `accept`.
+//! by default, and these are refused unless the policy lists the request: the
+//! calls that name a path, `execve`, `fork`, `socket`, `connect`, `bind`,
+//! `sendto` with an address on a datagram socket, `listen` and `accept`. A few
+//! calls are refused under any policy (a local socket, a signal to a stranger).
+//! Every refusal goes through [`deny`] or [`refuse`], which count it.
 //!
 //! `bind` is asked with the protocol and the port of the call, and port 0 stands
 //! for an ephemeral port. A socket that never calls `bind` gets an ephemeral
 //! port from `connect` or `sendto`, and those calls are checked as connect and
 //! sendto, not as a bind.
 //!
-//! Nothing else is checked. `recvfrom`, and the data calls on descriptors that
-//! were opened before the install (`read`, `write`, `sendto` without an
-//! address) are not asked, and neither is any other system call.
+//! `recvfrom` is not checked against the endpoints, and the data calls on a
+//! file opened before the install are not asked. A socket opened before it is
+//! refused.
 //!
 //! Each denial prints one line, with a limit, and the text that comes from the
 //! program is sanitized first so a program cannot forge a line of the log.
@@ -31,7 +32,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use rabbit_policy::{Policy, Protocol, Reason, Verdict, MAX_ENCODED_LEN, PATH_BUFFER_LEN};
+use rabbit_policy::{Access, Policy, Protocol, Reason, Verdict, MAX_ENCODED_LEN, PATH_BUFFER_LEN};
 
 use crate::net::SocketType;
 use crate::sync::IrqSpinLock;
@@ -41,13 +42,8 @@ use super::syscall::user_range_faulted;
 
 /// The slot of the policy.
 ///
-/// There is one policy per boot: the kernel starts one program per boot and
-/// has no `execve`, so a second install answers `EPERM` by design.
-///
-/// Known limitation: the helpers that read user memory have no fault fixup, so
-/// a sibling thread that unmaps the range between the check and the copy can
-/// fault the kernel. Every system call that reads user memory has this
-/// property; it is not specific to this one.
+/// There is one policy per boot, for every process: a child and a program
+/// started by `execve` run under it, so a second install answers `EPERM`.
 struct Installed(UnsafeCell<Option<Policy>>);
 
 // SAFETY: the cell is only reached while `LOCK` is held, which also keeps
@@ -69,13 +65,14 @@ const MAX_LOGGED_PATH: usize = 48;
 /// Denials seen so far, printed or not.
 static DENIALS: AtomicU64 = AtomicU64::new(0);
 
-/// A path from user memory, as text that is safe to print.
+/// Bytes the kernel did not write (a path of the program, a payload of the
+/// network), as text that is safe to print.
 ///
 /// Only the first [`MAX_LOGGED_PATH`] bytes are shown and every byte that is
 /// not printable ASCII is shown as `?`, so a path that holds a newline and the
 /// text of another line cannot make a line of the log that is not the
 /// kernel's.
-pub(super) struct Sanitized<'a>(pub(super) &'a [u8]);
+pub(crate) struct Sanitized<'a>(pub(crate) &'a [u8]);
 
 impl fmt::Display for Sanitized<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -161,19 +158,25 @@ pub fn report_denials() {
     }
 }
 
-/// Print one denial line, within the limit, and return the error to answer.
-fn deny(line: fmt::Arguments<'_>) -> i64 {
+/// Count a refusal under the policy and print its line, within the limit, and
+/// return `EACCES`.
+pub fn deny(line: fmt::Arguments<'_>) -> i64 {
+    refuse(EACCES, line)
+}
+
+/// [`deny`] for a call that answers another error than `EACCES`.
+pub fn refuse(error: i64, line: fmt::Arguments<'_>) -> i64 {
     let seen = DENIALS.fetch_add(1, Ordering::Relaxed);
     if seen < MAX_DENIAL_LINES {
         crate::kprintln!("POLICY deny {line}");
     } else if seen == MAX_DENIAL_LINES {
         crate::kprintln!("POLICY deny log limit reached");
     }
-    EACCES
+    error
 }
 
-/// Ask whether the program may open `path`, for writing when `write`, and
-/// return the path to open.
+/// Ask whether the program may open `path` with `access`, and return the path to
+/// open.
 ///
 /// With a policy installed the result is the normalized path the policy
 /// accepted, written into `normalized`: the string that was checked is the
@@ -181,15 +184,40 @@ fn deny(line: fmt::Arguments<'_>) -> i64 {
 /// passes a path it has already copied into the kernel.
 pub fn check_open<'a>(
     path: &'a [u8],
-    write: bool,
+    access: Access,
     normalized: &'a mut [u8; PATH_BUFFER_LEN],
 ) -> Result<&'a [u8], i64> {
-    match with_installed(|policy| policy.check_open_normalized(path, write, normalized)) {
+    match with_installed(|policy| policy.check_access_normalized(path, access, normalized)) {
         None => Ok(path),
         Some(Ok(length)) => Ok(&normalized[..length]),
         Some(Err(reason)) => Err(deny(format_args!(
             "open reason={reason:?} path={}",
             Sanitized(path)
+        ))),
+    }
+}
+
+/// Ask whether the program may change the mode, the owner or the times of an
+/// open file through its descriptor.
+///
+/// The policy names paths and a descriptor keeps none, so the right to write is
+/// the one the open was checked for: a descriptor that only reads was asked
+/// about the read roots, and does not change what it reads.
+pub fn check_change(writable: bool) -> Result<(), i64> {
+    if !writable && is_installed() {
+        return Err(deny(format_args!("change reason=ReadOnlyDescriptor")));
+    }
+    Ok(())
+}
+
+/// Ask whether the program may move the file at `from` to `to`. The caller has
+/// already asked for the right to write both and passes the paths it got back.
+pub fn check_rename(from: &[u8], to: &[u8]) -> Result<(), i64> {
+    match with_installed(|policy| policy.check_rename(from, to)) {
+        None | Some(Verdict::Allow) => Ok(()),
+        Some(Verdict::Deny(reason)) => Err(deny(format_args!(
+            "rename reason={reason:?} path={}",
+            Sanitized(from)
         ))),
     }
 }

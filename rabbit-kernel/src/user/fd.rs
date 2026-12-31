@@ -585,6 +585,11 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
             return EEXIST;
         }
+        // With no source of entropy `/dev/random` gives nothing, like
+        // `getrandom`; `/dev/urandom` answers (see `random.rs`).
+        if key == b"dev/random" && !crate::random::seeded() {
+            return EIO;
+        }
         return install_descriptor(device.0, flags);
     }
 
@@ -2336,9 +2341,14 @@ pub fn change(path: &[u8], change: Change) -> i64 {
 
 /// `fchmod` or `fchown`.
 pub fn change_descriptor(descriptor: u64, change: Change) -> i64 {
-    match lock().table.kind(descriptor) {
+    // Taken out of the lock: a refusal of the policy prints a line.
+    let kind = lock().table.kind(descriptor);
+    match kind {
         None => EBADF,
         Some(Kind::Ram(handle)) => {
+            if let Err(error) = super::policy::check_change(handle.write) {
+                return error;
+            }
             apply(handle.slot, change);
             0
         }
@@ -2387,9 +2397,13 @@ pub fn set_descriptor_times(
     accessed: Option<ramfs::Time>,
     modified: Option<ramfs::Time>,
 ) -> i64 {
-    match lock().table.kind(descriptor) {
+    let kind = lock().table.kind(descriptor);
+    match kind {
         None => EBADF,
         Some(Kind::Ram(handle)) => {
+            if let Err(error) = super::policy::check_change(handle.write) {
+                return error;
+            }
             ramfs::set_times(handle.slot, accessed, modified);
             0
         }

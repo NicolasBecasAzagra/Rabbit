@@ -46,6 +46,8 @@ use crate::net;
 use crate::pit;
 use crate::{sched, thread};
 
+use rabbit_policy::Access;
+
 use super::errno::*;
 use super::{fd, futex, paging, policy, vm};
 
@@ -734,7 +736,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_CLOCK_GETTIME => sys_clock_gettime(argument1, argument2),
         SYS_GETTIMEOFDAY => sys_gettimeofday(argument1, argument2),
         SYS_TIME => sys_time(argument1),
-        SYS_GETRANDOM => sys_getrandom(argument1, argument2),
+        SYS_GETRANDOM => sys_getrandom(argument1, argument2, argument3),
         SYS_RABBIT_POLICY => policy::install(argument1, argument2),
         SYS_RABBIT_DEVICE => super::devices::call(
             argument1, argument2, argument3, argument4, argument5, argument6,
@@ -1119,7 +1121,7 @@ fn sys_openat(dirfd: u64, address: u64, flags: u64, permissions: u64) -> i64 {
     let path = match checked_path(
         dirfd,
         address,
-        flags & fd::O_ACCMODE != 0,
+        Access::from_open_flags(flags),
         // Creating a name that must be new does not go through a link.
         flags & fd::O_NOFOLLOW == 0 && (flags & (0o100 | fd::O_EXCL)) != (0o100 | fd::O_EXCL),
         &mut copy,
@@ -1166,7 +1168,7 @@ fn sys_newfstatat(dirfd: u64, path: u64, address: u64, flags: u64) -> i64 {
     let path = match checked_path(
         dirfd,
         path,
-        false,
+        Access::Read,
         flags & AT_SYMLINK_NOFOLLOW == 0,
         &mut copy,
         &mut normalized,
@@ -1686,6 +1688,9 @@ fn sys_socket(domain: u64, socket_type: u64, protocol: u64) -> i64 {
             _ => EPROTONOSUPPORT,
         };
     }
+    if domain == AF_UNIX {
+        return policy::refuse(EAFNOSUPPORT, format_args!("socket family=unix"));
+    }
     if domain != u64::from(AF_INET) {
         return EAFNOSUPPORT;
     }
@@ -1756,7 +1761,7 @@ fn bind_local(local: usize, address: u64, length: u64) -> i64 {
 /// it is a path.
 fn bind_name(address: u64, length: u64, bound: bool, give: impl FnOnce(fd::Name) -> i64) -> i64 {
     if policy::is_installed() {
-        return EACCES;
+        return policy::deny(format_args!("bind family=unix"));
     }
     let name = match local_address(address, length) {
         Ok(name) => name,
@@ -1786,7 +1791,7 @@ fn bind_name(address: u64, length: u64, bound: bool, give: impl FnOnce(fd::Name)
 /// a path.
 fn peer_name(address: u64, length: u64) -> Result<fd::Name, i64> {
     if policy::is_installed() {
-        return Err(EACCES);
+        return Err(policy::deny(format_args!("send family=unix")));
     }
     let name = local_address(address, length)?;
     if name.bytes[0] != 0 {
@@ -1805,7 +1810,7 @@ fn peer_name(address: u64, length: u64) -> Result<fd::Name, i64> {
 /// `connect` of a local socket.
 fn connect_local(descriptor: u64, address: u64, length: u64) -> i64 {
     if policy::is_installed() {
-        return EACCES;
+        return policy::deny(format_args!("connect family=unix"));
     }
     let name = match local_address(address, length) {
         Ok(name) => name,
@@ -2203,7 +2208,7 @@ fn sys_setpriority(which: u64, who: u64, nice: u64) -> i64 {
         return ESRCH;
     };
     if nice < current && policy::is_installed() {
-        return EACCES;
+        return policy::deny(format_args!("setpriority nice={nice}"));
     }
     super::process::set_nice(who, group, nice);
     0
@@ -2216,7 +2221,7 @@ fn sys_statfs_path(path: u64, address: u64) -> i64 {
     let found = checked_path(
         AT_FDCWD as u64,
         path,
-        false,
+        Access::Read,
         true,
         &mut copy,
         &mut normalized,
@@ -2830,7 +2835,7 @@ fn terminal_ioctl(request: u32, argument: u64) -> Option<i64> {
         FIONREAD => written(&(super::tty::pending() as u32).to_le_bytes()),
         KEYMAP_GET => written(&super::tty::layouts()),
         // It is the machine's: a program under a policy does not choose it.
-        KEYMAP_SET if policy::is_installed() => EPERM,
+        KEYMAP_SET if policy::is_installed() => policy::refuse(EPERM, format_args!("keymap")),
         KEYMAP_SET => match read_user::<[u8; 16]>(argument) {
             Some(name) => {
                 let length = name.iter().position(|&byte| byte == 0).unwrap_or(16);
@@ -2895,7 +2900,7 @@ fn sys_reboot(magic: u64, second: u64, command: u64) -> i64 {
     const CAD_OFF: u32 = 0;
     // Not for a program the policy keeps in.
     if policy::is_installed() {
-        return EPERM;
+        return policy::refuse(EPERM, format_args!("reboot"));
     }
     if magic as u32 != MAGIC || !SECOND.contains(&(second as u32)) {
         return EINVAL;
@@ -3117,16 +3122,29 @@ fn sleep_until_signal() -> i64 {
 fn sys_change_path(dirfd: u64, path: u64, follow: bool, change: impl FnOnce(&[u8]) -> i64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    match checked_path(dirfd, path, true, follow, &mut copy, &mut normalized) {
+    match checked_path(
+        dirfd,
+        path,
+        Access::Write,
+        follow,
+        &mut copy,
+        &mut normalized,
+    ) {
         Ok(path) => change(path),
         Err(error) => error,
     }
 }
 
-/// `rename`: both names need the right to write.
+/// `rename`: both names need the right to write, and under a policy a file that
+/// may not be read does not get a name that may.
 fn sys_rename(from_dirfd: u64, from: u64, to_dirfd: u64, to: u64) -> i64 {
     sys_change_path(from_dirfd, from, false, |from| {
-        sys_change_path(to_dirfd, to, false, |to| fd::rename(from, to))
+        sys_change_path(to_dirfd, to, false, |to| {
+            match policy::check_rename(from, to) {
+                Ok(()) => fd::rename(from, to),
+                Err(error) => error,
+            }
+        })
     })
 }
 
@@ -3306,7 +3324,7 @@ fn head_of_pid(before: u64, pid: usize) -> u64 {
 fn sys_access(dirfd: u64, path: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    match checked_path(dirfd, path, false, true, &mut copy, &mut normalized) {
+    match checked_path(dirfd, path, Access::Read, true, &mut copy, &mut normalized) {
         Ok(path) => match fd::stat_path(path, true) {
             Ok(_) => 0,
             Err(error) => error,
@@ -3335,7 +3353,7 @@ fn sys_symlink(target: u64, dirfd: u64, path: u64) -> i64 {
 fn sys_readlink(dirfd: u64, path: u64, address: u64, size: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    let path = match checked_path(dirfd, path, false, false, &mut copy, &mut normalized) {
+    let path = match checked_path(dirfd, path, Access::Read, false, &mut copy, &mut normalized) {
         Ok(path) => path,
         Err(error) => return error,
     };
@@ -3368,7 +3386,7 @@ fn sys_chdir(path: u64) -> i64 {
     let path = match checked_path(
         AT_FDCWD as u64,
         path,
-        false,
+        Access::Read,
         true,
         &mut copy,
         &mut normalized,
@@ -3485,7 +3503,19 @@ fn nanoseconds_on(wall: bool) -> u64 {
 }
 
 /// `getrandom`: fill the user buffer from the pseudo random generator.
-fn sys_getrandom(buffer: u64, length: u64) -> i64 {
+fn sys_getrandom(buffer: u64, length: u64, flags: u64) -> i64 {
+    const GRND_NONBLOCK: u64 = 0x1;
+    const GRND_INSECURE: u64 = 0x4;
+    // With no source of entropy only a caller that says weak numbers will do
+    // gets them (see `random.rs`). Linux would block: there is nothing to wait
+    // for here.
+    if flags & GRND_INSECURE == 0 && !crate::random::seeded() {
+        return if flags & GRND_NONBLOCK != 0 {
+            EAGAIN
+        } else {
+            EIO
+        };
+    }
     let Some(length) = user_range(buffer, length) else {
         return EFAULT;
     };
@@ -4139,6 +4169,11 @@ fn sys_kill(pid: u64, signal: u64) -> i64 {
     };
     match sent {
         Ok(()) => 0,
+        // Only a policy forbids a signal.
+        Err(error @ super::process::SignalError::NotAllowed) => policy::refuse(
+            signal_error(error),
+            format_args!("kill pid={} signal={signal}", pid as u32 as i32),
+        ),
         Err(error) => signal_error(error),
     }
 }
@@ -4404,7 +4439,7 @@ fn from_directory(dirfd: u64, copy: &mut [u8; PATH_COPY_LEN], length: usize) -> 
 fn checked_path<'a>(
     dirfd: u64,
     address: u64,
-    write: bool,
+    access: Access,
     follow: bool,
     copy: &'a mut [u8; PATH_COPY_LEN],
     normalized: &'a mut [u8; PATH_COPY_LEN],
@@ -4428,7 +4463,7 @@ fn checked_path<'a>(
                     length = path.len();
                 }
             }
-            policy::check_open(&copy[..length], write, normalized)
+            policy::check_open(&copy[..length], access, normalized)
         }
     }
 }

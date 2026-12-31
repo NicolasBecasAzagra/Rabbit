@@ -38,6 +38,8 @@
 //! not.
 //! It also makes more denied calls than the log has lines for, which the kernel
 //! has to count and report as `POLICY deny total=` when the program exits.
+//! `POLICY ACCESS OK` says that the access mode of an open, the changes through
+//! a descriptor and the calls refused under any policy answered as they should.
 //!
 //! Last it starts threads and prints the processors they ran on, as
 //! `SMP USER cpus={..}`, and runs the tests of [`smp`]: how work spreads over
@@ -551,6 +553,11 @@ fn ramfs_roundtrip() -> Result<(), &'static str> {
 /// the same twice and not zero, in a short and in a long request, and a wall
 /// clock that says a date of this decade.
 fn entropy_and_time() -> Result<&'static str, &'static str> {
+    if !std::arch::is_x86_feature_detected!("rdrand")
+        && !std::arch::is_x86_feature_detected!("rdseed")
+    {
+        return no_entropy();
+    }
     let mut first = [0u8; 64];
     let mut second = [0u8; 64];
     // SAFETY: the call writes at most 64 bytes into each array, which are valid.
@@ -591,6 +598,38 @@ fn entropy_and_time() -> Result<&'static str, &'static str> {
     } else {
         "no-wall-clock"
     })
+}
+
+/// With no `RDSEED` or `RDRAND`, `getrandom` hands out nothing unless the
+/// caller says that weak numbers will do (`GRND_INSECURE`).
+fn no_entropy() -> Result<&'static str, &'static str> {
+    const GRND_NONBLOCK: usize = 1;
+    const GRND_INSECURE: usize = 4;
+    let mut bytes = [0u8; 64];
+    let mut get = |flags: usize| {
+        // SAFETY: the call writes at most 64 bytes into `bytes`.
+        unsafe {
+            syscall(
+                SYS_GETRANDOM,
+                [bytes.as_mut_ptr() as usize, 64, flags, 0, 0, 0],
+            )
+        }
+    };
+    (get(0) == -5).then_some(()).ok_or("getrandom-blocking")?;
+    (get(GRND_NONBLOCK) == -11)
+        .then_some(())
+        .ok_or("getrandom-nonblock")?;
+    (get(GRND_INSECURE) == 64)
+        .then_some(())
+        .ok_or("getrandom-insecure")?;
+    // `/dev/random` is the same promise as `getrandom`, `/dev/urandom` is not.
+    (open("/dev/random", O_RDONLY) == -5)
+        .then_some(())
+        .ok_or("dev-random")?;
+    (open("/dev/urandom", O_RDONLY) >= 0)
+        .then_some(())
+        .ok_or("dev-urandom")?;
+    Ok("no-entropy-refused")
 }
 
 /// Install the policy encoded in `bytes`.
@@ -726,6 +765,145 @@ fn send_to(descriptor: i64, ip: [u8; 4], port: u16) -> i64 {
 /// other answer than success or these means the call was not what the policy
 /// allowed.
 const ROUTE_ERRORS: [i64; 2] = [-101, -113];
+
+/// The corners of the policy that are not a path or an address of the manifest:
+/// the access mode of an open, a change through a descriptor, and the calls that
+/// are refused to any program under a policy.
+mod access {
+    use super::*;
+
+    const SYS_WAIT4: i64 = 61;
+    const SYS_RENAME: i64 = 82;
+    const SYS_FCHMOD: i64 = 91;
+    const SYS_FCHOWN: i64 = 93;
+    const SYS_SETPRIORITY: i64 = 141;
+    const SYS_REBOOT: i64 = 169;
+    const SYS_UTIMENSAT: i64 = 280;
+    const O_RDWR: usize = 2;
+    const O_CREAT: usize = 0o100;
+    const AF_UNIX: usize = 1;
+    const SIGCHLD: usize = 17;
+
+    /// Before the install: a file under the read root to open later, the
+    /// directory of the write root and a local socket to use afterwards.
+    pub(super) fn prepare() -> (i64, bool) {
+        let _ = std::fs::create_dir("/data");
+        let _ = std::fs::create_dir("/drop");
+        let _ = std::fs::create_dir("/data/rw");
+        let prepared = std::fs::write("/data/kept", b"kept").is_ok()
+            && std::fs::write("/drop/.here", b"").is_ok();
+        // SAFETY: the call takes no pointer.
+        let local = unsafe { syscall(SYS_SOCKET, [AF_UNIX, SOCK_STREAM, 0, 0, 0, 0]) };
+        (local, prepared)
+    }
+
+    /// `number` with arguments that hold no pointer.
+    fn call(number: i64, arguments: [usize; 4]) -> i64 {
+        let [a, b, c, d] = arguments;
+        // SAFETY: the callers pass numbers and null pointers only.
+        unsafe { syscall(number, [a, b, c, d, 0, 0]) }
+    }
+
+    /// What a child gets for `kill` of its parent.
+    fn kill_of_the_parent() -> i64 {
+        let child = call(SYS_CLONE, [SIGCHLD, 0, 0, 0]);
+        if child == 0 {
+            let answer = call(SYS_KILL, [1, 0, 0, 0]);
+            call(SYS_EXIT, [(answer == EPERM) as usize, 0, 0, 0]);
+        }
+        let mut status = 0u32;
+        // SAFETY: the call writes four bytes into `status`.
+        let waited = unsafe {
+            syscall(
+                SYS_WAIT4,
+                [child as usize, &mut status as *mut u32 as usize, 0, 0, 0, 0],
+            )
+        };
+        if child > 0 && waited == child && status >> 8 == 1 {
+            EPERM
+        } else {
+            0
+        }
+    }
+
+    /// `connect` of a local socket to a name.
+    fn connect_local(descriptor: i64) -> i64 {
+        let mut address = [0u8; 8];
+        address[..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+        address[2..7].copy_from_slice(b"/drop");
+        // SAFETY: the call reads the eight bytes of `address`.
+        unsafe {
+            syscall(
+                SYS_CONNECT,
+                [descriptor as usize, address.as_ptr() as usize, 8, 0, 0, 0],
+            )
+        }
+    }
+
+    /// `rename` of one name to another.
+    fn rename(from: &std::ffi::CStr, to: &std::ffi::CStr) -> i64 {
+        // SAFETY: the call reads the two NUL terminated names, which are valid.
+        unsafe {
+            syscall(
+                SYS_RENAME,
+                [from.as_ptr() as usize, to.as_ptr() as usize, 0, 0, 0, 0],
+            )
+        }
+    }
+
+    pub(super) fn check(local: i64, prepared: bool) {
+        let created = open("/drop/file", O_WRONLY | O_CREAT);
+        let written = call(SYS_FCHMOD, [created as usize, 0o600, 0, 0]);
+        let both = open("/drop/file", O_RDWR);
+        // The access mode 3 gives a descriptor what `O_RDWR` gives.
+        let third = open("/drop/file", 3);
+        // What may only be written does not move to where it can be read; it
+        // moves within the write root, and what can be read moves either way.
+        let exposed = rename(c"/drop/file", c"/data/rw/file");
+        let within = rename(c"/drop/file", c"/drop/moved");
+        let _ = open("/data/rw/new", O_WRONLY | O_CREAT);
+        let readable = rename(c"/data/rw/new", c"/data/rw/renamed");
+        let only_read = open("/data/kept", O_RDONLY);
+        let kept = only_read as usize;
+        let chmod = call(SYS_FCHMOD, [kept, 0o777, 0, 0]);
+        let chown = call(SYS_FCHOWN, [kept, 1, 1, 0]);
+        let times = call(SYS_UTIMENSAT, [kept, 0, 0, 0]);
+        let unix = call(SYS_SOCKET, [AF_UNIX, SOCK_STREAM, 0, 0]);
+        let dial = connect_local(local);
+        let nicer = call(SYS_SETPRIORITY, [0, 0, -5isize as usize, 0]);
+        let reboot = call(SYS_REBOOT, [0, 0, 0, 0]);
+        let kill = kill_of_the_parent();
+        let results = [
+            ("prepared", prepared as i64, prepared),
+            ("wronly", created.min(0), created >= 0),
+            ("fchmod_written", written, written == 0),
+            ("rdwr", both, both == EACCES),
+            ("mode3", third, third == EACCES),
+            ("rename_exposing", exposed, exposed == EACCES),
+            ("rename_within", within, within == 0),
+            ("rename_readable", readable, readable == 0),
+            ("rdonly", only_read.min(0), only_read >= 0),
+            ("fchmod", chmod, chmod == EACCES),
+            ("fchown", chown, chown == EACCES),
+            ("futimens", times, times == EACCES),
+            ("unix", unix, unix == -97),
+            ("local_connect", dial, dial == EACCES),
+            ("nice", nicer, nicer == EACCES),
+            ("reboot", reboot, reboot == EPERM),
+            ("kill", kill, kill == EPERM),
+        ];
+        let values: Vec<String> = results
+            .iter()
+            .map(|(name, value, _)| format!("{name}={value}"))
+            .collect();
+        let verdict = if results.iter().all(|(_, _, held)| *held) {
+            "OK"
+        } else {
+            "FAIL"
+        };
+        println!("POLICY ACCESS {verdict} {}", values.join(" "));
+    }
+}
 
 /// What the kernel answers to requests outside and inside the policy.
 ///
@@ -2601,14 +2779,19 @@ fn main() {
 
     let garbage = install(&[0xff; 16]);
 
+    let (kept_local, prepared) = access::prepare();
+
     let mut granted = Capabilities::EMPTY;
     granted.insert(Capability::FsRead);
+    granted.insert(Capability::FsWrite);
     granted.insert(Capability::NetUdp);
     granted.insert(Capability::Exec);
     let mut policy = Policy::new(granted);
     let mut wire = [0; MAX_ENCODED_LEN];
     let length = policy
         .add_read_root(b"/data")
+        .and_then(|()| policy.add_write_root(b"/drop"))
+        .and_then(|()| policy.add_write_root(b"/data/rw"))
         .and_then(|()| policy.add_exec_path(b"/data/child"))
         .and_then(|()| {
             policy.add_endpoint(Endpoint {
@@ -2649,6 +2832,7 @@ fn main() {
     } else {
         println!("POLICY ENFORCE SKIP no-nic");
     }
+    access::check(kept_local, prepared);
 
     match thread_processors() {
         Some(set) => println!("SMP USER cpus={{{set}}}"),

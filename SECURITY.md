@@ -49,8 +49,9 @@ report is credited there unless you prefer otherwise.
 ## Out of scope
 
 - Missing mitigations that the documents already name as absent: page table
-  isolation, which Rabbit leaves out on purpose, SMAP and an address of the
-  kernel that moves.
+  isolation, which Rabbit leaves out on purpose, and an address of the
+  kernel that moves. SMEP and SMAP are on where the processor has them, so a way
+  past either one is in scope.
 - Anything that needs a hypervisor or a host you do not control to be hostile
   to itself.
 - The benchmark numbers. A flaw in the method is welcome as an issue.

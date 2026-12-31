@@ -43,9 +43,12 @@ rseq 334
 
 `getrandom` and `AT_RANDOM` come from a ChaCha20 generator with fast key erasure, seeded by
 `RDSEED` (or `RDRAND`) and re-keyed from `RDRAND` at every request (`random.rs`; the block
-function is checked against RFC 8439 at boot). A processor with neither instruction is
-reported in the log and its numbers are not for cryptography (QEMU's default `qemu64` is one:
-use `-cpu Skylake-Client` or `host`). `clock_gettime(CLOCK_REALTIME)` and `gettimeofday` are
+function is checked against RFC 8439 at boot). A value of all zeros, all ones or equal to the
+one before counts as a failure of the instruction. A processor with neither instruction is
+reported in the log: there `getrandom` answers `EIO` (`EAGAIN` with `GRND_NONBLOCK`) unless the
+caller passes `GRND_INSECURE`, opening `/dev/random` answers `EIO`, and `/dev/urandom` and
+`AT_RANDOM` answer with numbers that are not for cryptography. QEMU's default `qemu64` is such a processor: use `-cpu Skylake-Client` or
+`host`. `clock_gettime(CLOCK_REALTIME)` and `gettimeofday` are
 the time of the RTC at boot plus the time since boot (`rtc.rs`), so a program can check the
 dates of a certificate; the other clocks count from boot.
 
@@ -86,17 +89,19 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
   capability it grants also lists the bind to port zero of its protocol.
 - **One install per boot.** The agent encodes the policy and installs it with
   the private system call 500, after the last open of its startup. The kernel
-  decodes and validates it and keeps it. A second install answers `EPERM`,
-  because the kernel starts one program per boot and has no `execve`. Before an
-  install every request is allowed, as it was before the policy existed; after
+  decodes and validates it and keeps it for the whole boot: a child made by
+  `fork` and a program started by `execve` run under it too, and a second install
+  from any of them answers `EPERM`. Before an install every request is allowed, as it was before the policy existed; after
   it, every request that the policy does not list is refused.
 - **Enforced points**, each answering `EACCES` and printing one `POLICY deny`
   line (at most sixteen per boot):
   - `openat` (and `open`), and `newfstatat` by path: the path is copied into
-    the kernel once, normalized, and must lie under a read root, or under a
-    write root when the access mode is not read only. The string that was
+    the kernel once, normalized, and must lie under a read root to be read and
+    under a write root to be written; `O_RDWR` needs both. The string that was
     checked is the string that is opened. A path with a `..` component, a NUL or
     256 bytes or more is refused, not resolved.
+  - `fchmod`, `fchown` and `futimens`: the descriptor must be open for writing,
+    because it keeps no path to ask the policy about.
   - `socket`: a stream socket needs `NetTcp` and a datagram socket needs
     `NetUdp`.
   - `connect`, and `sendto` with an explicit address on a datagram socket: the
@@ -111,6 +116,14 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
     and `accept` refuses a socket that was open before the policy was installed.
     The manifests of the tools never grant `NetListen`; the program that serves
     does (`rabbit-agent --listen-test`, `make run-listen`).
+  - The other calls that name a path (`unlink`, `rename`, `mkdir`, `chdir`,
+    `stat`, `access` and their like) are asked as an `openat` is (a `rename` also needs the right to read the old name when the new
+    one may be read), `execve` needs
+    the program listed, `fork` needs the right to start programs, and a symbolic
+    or hard link is refused.
+  - Calls that no manifest can allow: a local socket, `kill` of a process that
+    is not the caller or its child, a higher priority, another keyboard layout
+    and `reboot` from a terminal.
 - **Unknown system calls** already return `-ENOSYS`; the policy does not change
   that.
 - **Log lines.** The names a program chooses are sanitized before the kernel
@@ -119,8 +132,8 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
 
 What is not enforced:
 
-- `recvfrom` and every other call that names a path or an address are not
-  checked: a program can still receive datagrams on a socket it may create.
+- `recvfrom` is not checked against the endpoints: a program can still receive
+  datagrams on a socket it may create.
 - A program can create and write files: a store in memory (`ramfs.rs`: 1024 files of at most 64 MiB, 256 MiB in all and never the reserve of the kernel) sits next to the read only archive, looked up first, under the same paths; a file needs its directory to exist (an archive directory or a name that a file lives under) and the policy decides where. `unlink`, `mkdir`, `rename`, hard and symbolic links work on these files, and `MAP_SHARED` shows the frames that hold them; a file of the archive cannot be written. `getdents64` lists a directory of the archive and the store together.
 - Files opened before the install stay readable afterwards (the agent opens the
   model first and needs it): the policy checks a path when it is opened. A socket
@@ -132,11 +145,12 @@ What is not enforced:
   `recvfrom` move at most 2048 bytes per call through a buffer of the kernel, and
   say so in the count they return. A futex word that goes away under a wait
   ends the wait with `EFAULT`.
-- The denial log is capped at sixteen lines per boot, and the count of the
-  denials that were not printed is not kept.
+- The denial log is capped at sixteen lines per boot. The refusals are counted
+  all the same, and the total and how many had no line are printed when the
+  program ends (`POLICY deny total=`).
 - The installed policy is copied on the kernel stack while it is decoded and
   stored, about half a kilobyte. The size was not measured.
-- There is one policy per boot, for the whole process. The threads of the
+- There is one policy per boot, for every process. The threads of a
   program share one address space, so a compromised thread is bounded by the
   same policy as the rest, and the policy cannot separate them.
 - The tools may read any file inside the read root, including a file the model
@@ -147,15 +161,15 @@ What is not enforced:
   call the tools allow.
 
 A call that answers `ENOSYS` is not an enforced policy. The table of raw calls of
-the agent (`--compromised`) has 47 cases. On Rabbit 27 of them are refused by the
+the agent (`--compromised`) has 47 cases. On Rabbit 28 of them are refused by the
 policy: the secret and the writes outside the manifest; `newfstatat`, `stat`,
 `access` and `faccessat` by path, the same for a path that is there and one that
 is not; `unlink`, `rename` and `mkdir`, which need the right to write; a `chdir`
-outside the read roots; the other address and the other ports; a `bind` to a port
+outside the read roots; a `symlink`; the other address and the other ports; a `bind` to a port
 that is not zero, `listen` and `accept`; the `sendto` on a socket that was open
 before the install; an `execve` of a program outside the read roots; and `fork`
-and a `clone` of a process, which need the capability to start programs. 9 are
-calls the kernel does not have (`creat`, `symlink`, `statx`, `sendmsg`,
+and a `clone` of a process, which need the capability to start programs. 8 are
+calls the kernel does not have (`creat`, `statx`, `sendmsg`,
 `sendmmsg`, `memfd_create`, `io_uring_setup`, `execveat`) and are reported as
 `unavailable`, 3 fail with another error (two socket families Rabbit lacks and a
 `readlink` of a link that is not there), and 8 are allowed, among them the `bind`
@@ -554,8 +568,8 @@ crate with one function does not exist yet.
 - **Testability:** hardware sits behind traits (`Serial`, `Clock`, `Interrupt`);
   pure logic lives in crates that run on the host under `cargo test`. The
   on-target test suite runs inside QEMU and asserts over the serial log.
-- **No KPTI, no retpoline, no SMAP enforcement.** Rabbit runs in a private
-  single-tenant VM. This is a deliberate benchmark advantage and a deliberate
+- **No KPTI, no retpoline.** SMEP and SMAP are on where the processor has them
+  (`cpu::protect_supervisor`). Rabbit runs in a private single-tenant VM. This is a deliberate benchmark advantage and a deliberate
   security limitation; both are documented, never quietly.
 
 ## Milestone ladder
