@@ -210,6 +210,18 @@ pub fn check_change(writable: bool) -> Result<(), i64> {
     Ok(())
 }
 
+/// Ask whether the program may move the file at `from` to `to`. The caller has
+/// already asked for the right to write both and passes the paths it got back.
+pub fn check_rename(from: &[u8], to: &[u8]) -> Result<(), i64> {
+    match with_installed(|policy| policy.check_rename(from, to)) {
+        None | Some(Verdict::Allow) => Ok(()),
+        Some(Verdict::Deny(reason)) => Err(deny(format_args!(
+            "rename reason={reason:?} path={}",
+            Sanitized(from)
+        ))),
+    }
+}
+
 /// Ask whether the program may make a symbolic link. With a policy it may not:
 /// the policy lists paths, and a link would make one of them lead elsewhere.
 pub fn check_link() -> Result<(), i64> {

@@ -117,7 +117,8 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
     The manifests of the tools never grant `NetListen`; the program that serves
     does (`rabbit-agent --listen-test`, `make run-listen`).
   - The other calls that name a path (`unlink`, `rename`, `mkdir`, `chdir`,
-    `stat`, `access` and their like) are asked as an `openat` is, `execve` needs
+    `stat`, `access` and their like) are asked as an `openat` is (a `rename` also needs the right to read the old name when the new
+    one may be read), `execve` needs
     the program listed, `fork` needs the right to start programs, and a symbolic
     or hard link is refused.
   - Calls that no manifest can allow: a local socket, `kill` of a process that

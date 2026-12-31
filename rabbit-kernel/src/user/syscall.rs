@@ -3136,10 +3136,16 @@ fn sys_change_path(dirfd: u64, path: u64, follow: bool, change: impl FnOnce(&[u8
     }
 }
 
-/// `rename`: both names need the right to write.
+/// `rename`: both names need the right to write, and under a policy a file that
+/// may not be read does not get a name that may.
 fn sys_rename(from_dirfd: u64, from: u64, to_dirfd: u64, to: u64) -> i64 {
     sys_change_path(from_dirfd, from, false, |from| {
-        sys_change_path(to_dirfd, to, false, |to| fd::rename(from, to))
+        sys_change_path(to_dirfd, to, false, |to| {
+            match policy::check_rename(from, to) {
+                Ok(()) => fd::rename(from, to),
+                Err(error) => error,
+            }
+        })
     })
 }
 

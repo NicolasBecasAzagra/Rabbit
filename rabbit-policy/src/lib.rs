@@ -596,6 +596,16 @@ impl Policy {
         }
     }
 
+    /// Decide whether a file may move from `from` to `to`, on top of the right
+    /// to write both: a name that can be read is only given to a file that can
+    /// be read already, else the move would hand out what a write root keeps.
+    pub fn check_rename(&self, from: &[u8], to: &[u8]) -> Verdict {
+        match (self.check_open(to, false), self.check_open(from, false)) {
+            (Verdict::Allow, denied @ Verdict::Deny(_)) => denied,
+            _ => Verdict::Allow,
+        }
+    }
+
     /// Decide whether the program may start the program at `path`, and return
     /// the normalized path to start, in `out[..length]`.
     ///
@@ -874,6 +884,23 @@ mod tests {
         }
         // The other bits of the flags word say nothing about the access.
         assert_eq!(ask("/in/a", 0o2000000), Ok(()));
+    }
+
+    #[test]
+    fn a_rename_does_not_make_a_file_readable() {
+        let policy = policy(&["/in", "/both"], &["/out", "/both"]);
+        let ask = |from: &str, to: &str| policy.check_rename(from.as_bytes(), to.as_bytes());
+        assert_eq!(
+            ask("/out/a", "/both/a"),
+            Verdict::Deny(Reason::OutsideRoots)
+        );
+        for (from, to) in [
+            ("/out/a", "/out/b"),
+            ("/both/a", "/both/b"),
+            ("/both/a", "/out/b"),
+        ] {
+            assert_eq!(ask(from, to), Verdict::Allow, "{from} to {to}");
+        }
     }
 
     fn open(policy: &Policy, path: &str, write: bool) -> Verdict {

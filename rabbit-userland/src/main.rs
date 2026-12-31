@@ -773,6 +773,7 @@ mod access {
     use super::*;
 
     const SYS_WAIT4: i64 = 61;
+    const SYS_RENAME: i64 = 82;
     const SYS_FCHMOD: i64 = 91;
     const SYS_FCHOWN: i64 = 93;
     const SYS_SETPRIORITY: i64 = 141;
@@ -788,6 +789,7 @@ mod access {
     pub(super) fn prepare() -> (i64, bool) {
         let _ = std::fs::create_dir("/data");
         let _ = std::fs::create_dir("/drop");
+        let _ = std::fs::create_dir("/data/rw");
         let prepared = std::fs::write("/data/kept", b"kept").is_ok()
             && std::fs::write("/drop/.here", b"").is_ok();
         // SAFETY: the call takes no pointer.
@@ -838,12 +840,29 @@ mod access {
         }
     }
 
+    /// `rename` of one name to another.
+    fn rename(from: &std::ffi::CStr, to: &std::ffi::CStr) -> i64 {
+        // SAFETY: the call reads the two NUL terminated names, which are valid.
+        unsafe {
+            syscall(
+                SYS_RENAME,
+                [from.as_ptr() as usize, to.as_ptr() as usize, 0, 0, 0, 0],
+            )
+        }
+    }
+
     pub(super) fn check(local: i64, prepared: bool) {
         let created = open("/drop/file", O_WRONLY | O_CREAT);
         let written = call(SYS_FCHMOD, [created as usize, 0o600, 0, 0]);
         let both = open("/drop/file", O_RDWR);
         // The access mode 3 gives a descriptor what `O_RDWR` gives.
         let third = open("/drop/file", 3);
+        // What may only be written does not move to where it can be read; it
+        // moves within the write root, and what can be read moves either way.
+        let exposed = rename(c"/drop/file", c"/data/rw/file");
+        let within = rename(c"/drop/file", c"/drop/moved");
+        let _ = open("/data/rw/new", O_WRONLY | O_CREAT);
+        let readable = rename(c"/data/rw/new", c"/data/rw/renamed");
         let only_read = open("/data/kept", O_RDONLY);
         let kept = only_read as usize;
         let chmod = call(SYS_FCHMOD, [kept, 0o777, 0, 0]);
@@ -860,6 +879,9 @@ mod access {
             ("fchmod_written", written, written == 0),
             ("rdwr", both, both == EACCES),
             ("mode3", third, third == EACCES),
+            ("rename_exposing", exposed, exposed == EACCES),
+            ("rename_within", within, within == 0),
+            ("rename_readable", readable, readable == 0),
             ("rdonly", only_read.min(0), only_read >= 0),
             ("fchmod", chmod, chmod == EACCES),
             ("fchown", chown, chown == EACCES),
@@ -2769,6 +2791,7 @@ fn main() {
     let length = policy
         .add_read_root(b"/data")
         .and_then(|()| policy.add_write_root(b"/drop"))
+        .and_then(|()| policy.add_write_root(b"/data/rw"))
         .and_then(|()| policy.add_exec_path(b"/data/child"))
         .and_then(|()| {
             policy.add_endpoint(Endpoint {
