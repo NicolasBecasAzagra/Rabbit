@@ -69,13 +69,14 @@ const MAX_LOGGED_PATH: usize = 48;
 /// Denials seen so far, printed or not.
 static DENIALS: AtomicU64 = AtomicU64::new(0);
 
-/// A path from user memory, as text that is safe to print.
+/// Bytes the kernel did not write (a path of the program, a payload of the
+/// network), as text that is safe to print.
 ///
 /// Only the first [`MAX_LOGGED_PATH`] bytes are shown and every byte that is
 /// not printable ASCII is shown as `?`, so a path that holds a newline and the
 /// text of another line cannot make a line of the log that is not the
 /// kernel's.
-pub(super) struct Sanitized<'a>(pub(super) &'a [u8]);
+pub(crate) struct Sanitized<'a>(pub(crate) &'a [u8]);
 
 impl fmt::Display for Sanitized<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

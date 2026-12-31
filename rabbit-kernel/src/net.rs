@@ -688,7 +688,7 @@ impl Interface {
                         Address(destination),
                         destination_port,
                         payload.len(),
-                        core::str::from_utf8(payload).unwrap_or("<binary>")
+                        crate::user::Sanitized(payload)
                     );
                     answered = true;
                 }
@@ -1957,7 +1957,7 @@ fn deliver(
             Address(destination_address),
             destination_port,
             length,
-            core::str::from_utf8(&payload[..length]).unwrap_or("<binary>")
+            crate::user::Sanitized(&payload[..length])
         );
         return;
     }
@@ -2164,7 +2164,7 @@ fn log_segment(
             sequence,
             acknowledgement,
             segment.payload.len(),
-            core::str::from_utf8(segment.payload).unwrap_or("<binary>")
+            crate::user::Sanitized(segment.payload)
         );
     }
 }
