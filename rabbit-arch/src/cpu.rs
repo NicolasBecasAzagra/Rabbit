@@ -248,6 +248,52 @@ mod imp {
         true
     }
 
+    /// Make entry 1 of the page attribute table of the calling processor write
+    /// combining, for framebuffers. A page selects it with `PWT` alone; out of
+    /// reset it is write through, which no mapping of the kernel asks for.
+    ///
+    /// Every processor needs the same table before it touches such a page.
+    /// Call with interrupts disabled. Does nothing when already set.
+    pub fn enable_write_combining() {
+        const PAT: u32 = 0x277;
+        const ENTRY_1: u64 = 0xff << 8;
+        const WRITE_COMBINING: u64 = 0x01 << 8;
+        const CR0_NOT_WRITE_THROUGH: u64 = 1 << 29;
+        const CR0_CACHE_DISABLE: u64 = 1 << 30;
+        // CPUID.01H:EDX[16]: the processor has the table.
+        if super::cpuid(1).edx & (1 << 16) == 0 {
+            return;
+        }
+        let old = super::read_msr(PAT);
+        if old & ENTRY_1 == WRITE_COMBINING {
+            return;
+        }
+        // The order of the Intel SDM (volume 3A, "Programming the PAT", which
+        // follows that of the MTRRs): caches off and flushed, translations
+        // dropped, the register written, and both flushed again.
+        // SAFETY: interrupts are off, CR0 gets back the value it had, the
+        // register exists, and only the type of entry 1 changes.
+        unsafe {
+            let cr0: u64;
+            asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+            let off = (cr0 | CR0_CACHE_DISABLE) & !CR0_NOT_WRITE_THROUGH;
+            asm!("mov cr0, {}", in(reg) off, options(nostack, preserves_flags));
+            asm!("wbinvd", options(nostack, preserves_flags));
+            flush_tlb();
+            super::write_msr(PAT, old & !ENTRY_1 | WRITE_COMBINING);
+            asm!("wbinvd", options(nostack, preserves_flags));
+            flush_tlb();
+            asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+        }
+    }
+
+    /// Drain the write combining buffers, so that what was drawn is on the
+    /// screen even if the processor stops right after.
+    pub fn store_fence() {
+        // SAFETY: `sfence` only orders stores; every x86_64 processor has it.
+        unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+    }
+
     /// Read CR3, the physical address of the top level page table.
     pub fn read_cr3() -> u64 {
         let value: u64;
@@ -429,6 +475,12 @@ mod imp {
         true
     }
 
+    /// Host stub: there is no attribute table.
+    pub fn enable_write_combining() {}
+
+    /// Host stub: nothing to drain.
+    pub fn store_fence() {}
+
     /// Host stub: nothing is on.
     pub fn enable_no_execute() -> bool {
         false
@@ -475,7 +527,7 @@ mod imp {
 
 pub use imp::{
     cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, enable_interrupts_and_hlt,
-    enable_machine_check, enable_no_execute, flush_tlb, halt_loop, hlt, invalidate_page,
-    protect_supervisor, read_cr2, read_cr3, read_msr, read_tsc, smap_on, user_access, write_cr3,
-    write_msr, write_protect_on, Cpuid,
+    enable_machine_check, enable_no_execute, enable_write_combining, flush_tlb, halt_loop, hlt,
+    invalidate_page, protect_supervisor, read_cr2, read_cr3, read_msr, read_tsc, smap_on,
+    store_fence, user_access, write_cr3, write_msr, write_protect_on, Cpuid,
 };

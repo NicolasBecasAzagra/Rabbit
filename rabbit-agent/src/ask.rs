@@ -5,8 +5,8 @@
 //! keeps the conversation, until the end of file or `/exit`. Once it is going,
 //! nothing that goes wrong ends it: it says what did and waits for the next line.
 //!
-//! The models are the folders of `/models`, in the image, and of `/disk/models`,
-//! on the disk, or the one at the root where there is neither. `models` lists them and `models use NAME` chooses one; the
+//! The models are the folders and the `.gguf` files of `/models`, in the image, and
+//! of `/disk/models`, on the disk, or the one at the root where there is neither. `models` lists them and `models use NAME` chooses one; the
 //! choice is kept in a file, which is in memory and lasts until the machine is
 //! turned off. `ask -m NAME` takes one for a single question. It installs no
 //! policy (a policy is of the whole machine, and would stay on the shell), runs
@@ -109,17 +109,28 @@ fn typed(line: &str) -> String {
     text.trim().to_string()
 }
 
-/// The models of a directory, each a folder with a `config.json`.
+/// The models of a directory: each a folder with a `config.json` or a
+/// `model.gguf`, or one `.gguf` file, named as the file.
 fn folders(directory: &str) -> impl Iterator<Item = (String, PathBuf)> {
     std::fs::read_dir(directory)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| File::open(entry.path().join("config.json")).is_ok())
-        .map(|entry| {
+        .filter_map(|entry| {
+            let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            (name, entry.path())
+            model_name(&name, &path).map(|name| (name, path))
         })
+}
+
+/// What the entry `name` of a directory of models is called, when it is one.
+fn model_name(name: &str, path: &Path) -> Option<String> {
+    if path.is_dir() {
+        let has = |file: &str| File::open(path.join(file)).is_ok();
+        (has("config.json") || has("model.gguf")).then(|| name.to_string())
+    } else {
+        name.strip_suffix(".gguf").map(str::to_string)
+    }
 }
 
 /// The models there are, by name. One of the image hides one of the disk that
@@ -192,6 +203,11 @@ fn list(
 
 /// The bytes of the weights of a model, in one file or in several.
 fn weights(folder: &Path) -> u64 {
+    if let Ok(file) = std::fs::metadata(folder) {
+        if file.is_file() {
+            return file.len();
+        }
+    }
     std::fs::read_dir(folder)
         .into_iter()
         .flatten()

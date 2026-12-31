@@ -279,7 +279,11 @@ pub fn init_bsp() {
 /// block; in ring 3 it is the program's, which may zero it by loading a
 /// selector, and `IA32_KERNEL_GS_BASE` holds the block. Every entry from and
 /// return to ring 3 therefore does `swapgs`.
+///
+/// Every processor calls this before anything else it runs, so what all of them
+/// must agree on is set here too: the memory type of the framebuffer.
 pub fn load_base(index: usize) {
+    cpu::enable_write_combining();
     let Some(base) = BASES.get(index).map(|slot| slot.load(Ordering::Acquire)) else {
         return;
     };

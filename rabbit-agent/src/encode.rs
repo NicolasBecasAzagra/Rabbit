@@ -34,6 +34,7 @@ use rabbit_infer::bpe::Bpe;
 use rabbit_infer::chat::{self, Part};
 use rabbit_infer::config::Architecture;
 use rabbit_infer::error::{Error, Result};
+use rabbit_infer::gguf_vocab::{self, GgufTokenizer};
 #[cfg(target_os = "linux")]
 use rabbit_infer::paths;
 use rabbit_infer::prompt::ByteTokens;
@@ -62,7 +63,31 @@ impl Encoder {
     /// token for every byte. The mode appears on one log line, so a run says
     /// which path it took.
     pub fn new(vocab: &Vocab, architecture: Architecture) -> Result<Self> {
-        Self::from_merges(vocab, architecture, read_merges().as_deref())
+        if let Some(bytes) = read_merges() {
+            return Self::from_merges(vocab, architecture, Some(&bytes));
+        }
+        match read_gguf_tokenizer()? {
+            Some(tokenizer) => Self::from_gguf(vocab, architecture, &tokenizer),
+            None => Self::from_merges(vocab, architecture, None),
+        }
+    }
+
+    /// The encoder of the tokenizer a GGUF file carries. A file whose chat
+    /// template or markers are not those of the prompts written here is refused:
+    /// the model would answer something else than what it was asked.
+    fn from_gguf(
+        vocab: &Vocab,
+        architecture: Architecture,
+        tokenizer: &GgufTokenizer,
+    ) -> Result<Self> {
+        if let Some(why) = gguf_vocab::refuse_template(tokenizer.chat_template.as_deref()) {
+            return Err(Error::new(why));
+        }
+        let mut encoder = Self::from_merges(vocab, architecture, Some(&tokenizer.merges))?;
+        if let Text::Merge(bpe) = encoder.text {
+            encoder.text = Text::Merge(bpe.with_pre_tokenizer(tokenizer.pre_tokenizer));
+        }
+        Ok(encoder)
     }
 
     /// The pure half of [`new`](Self::new), so both modes are tested without a
@@ -81,6 +106,15 @@ impl Encoder {
             );
         }
         if !missing.is_empty() {
+            // Only the synthetic development model, which has no merges, may
+            // write a marker as its bytes: a real checkpoint without them was
+            // not trained on this conversation.
+            if merges.is_some() && architecture == Architecture::Llama {
+                return Err(Error::new(format!(
+                    "encoder: not a ChatML chat model, the vocabulary has no token for {}",
+                    missing.join(", ")
+                )));
+            }
             if architecture == Architecture::Qwen3 {
                 return Err(Error::new(format!(
                     "encoder: the vocabulary has no token for {}",
@@ -170,6 +204,18 @@ fn read_merges() -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+/// The tokenizer of the GGUF file, when that is where the run takes it from.
+#[cfg(target_os = "linux")]
+fn read_gguf_tokenizer() -> Result<Option<GgufTokenizer>> {
+    gguf_vocab::for_run(&paths::resolve()?.0)
+}
+
+/// The host build has no guest to read a GGUF file from.
+#[cfg(not(target_os = "linux"))]
+fn read_gguf_tokenizer() -> Result<Option<GgufTokenizer>> {
+    Ok(None)
 }
 
 /// The host build has no guest to read the merges from.
@@ -353,6 +399,16 @@ mod tests {
         }
         let vocab = synthetic_vocab(true, true);
         assert!(Encoder::from_merges(&vocab, Architecture::Qwen3, Some(MERGES)).is_err());
+    }
+
+    #[test]
+    fn a_real_checkpoint_without_the_markers_is_refused() {
+        let vocab = synthetic_vocab(false, false);
+        let error = Encoder::from_merges(&vocab, Architecture::Llama, Some(MERGES))
+            .err()
+            .expect("not a chat model")
+            .to_string();
+        assert!(error.contains("not a ChatML chat model"), "{error}");
     }
 
     #[test]

@@ -843,19 +843,25 @@ run-uefi: uefi
 		echo "unexpected QEMU exit status $$status"; exit 1; \
 	fi
 
-# The console on the screen (issue 26): a UEFI boot whose picture is read back.
+# The console on the screen (issue 26): a UEFI boot whose picture is read back,
+# once for each size in SCREEN_SIZES, which the firmware takes from the display.
 SCREEN_DIR := $(TARGET_DIR)/screen
+SCREEN_SIZES ?= 800x600 1920x1080 2560x1440
 
 run-uefi-screen: uefi
 	@test -n "$(OVMF_CODE)" -a -n "$(OVMF_VARS)" || { \
 		echo "no OVMF firmware found: install the ovmf package or pass OVMF_CODE and OVMF_VARS"; exit 1; }
-	@rm -rf $(SCREEN_DIR) && mkdir -p $(SCREEN_DIR)/esp/EFI/BOOT
-	@cp $(UEFI_EFI) $(SCREEN_DIR)/esp/EFI/BOOT/BOOTX64.EFI
-	@cp $(OVMF_VARS) $(SCREEN_DIR)/vars.fd
-	@python3 bench/screen/gate.py $(SCREEN_DIR) rabbit-drivers/src/text.rs $(QEMU) -M q35 -m 512M \
-		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-		-drive if=pflash,format=raw,file=$(SCREEN_DIR)/vars.fd \
-		-drive format=raw,file=fat:rw:$(SCREEN_DIR)/esp
+	@set -e; for size in $(SCREEN_SIZES); do \
+		dir=$(SCREEN_DIR)/$$size; \
+		rm -rf $$dir && mkdir -p $$dir/esp/EFI/BOOT; \
+		cp $(UEFI_EFI) $$dir/esp/EFI/BOOT/BOOTX64.EFI; \
+		cp $(OVMF_VARS) $$dir/vars.fd; \
+		SCREEN_EXPECT=$$size python3 bench/screen/gate.py $$dir rabbit-drivers/src/text.rs $(QEMU) -M q35 -m 512M \
+			-vga none -device VGA,xres=$${size%x*},yres=$${size#*x},vgamem_mb=64 \
+			-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+			-drive if=pflash,format=raw,file=$$dir/vars.fd \
+			-drive format=raw,file=fat:rw:$$dir/esp; \
+	done
 
 # The user program from an initramfs and a command line, both read by the UEFI
 # loader from the ESP. The program prints the arguments it was given.

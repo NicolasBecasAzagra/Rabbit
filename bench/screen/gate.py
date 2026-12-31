@@ -4,6 +4,8 @@
 
 Usage: gate.py WORKDIR FONT_SOURCE QEMU [QEMU arguments]
 
+SCREEN_EXPECT, as WIDTHxHEIGHT, is the size the picture has to have.
+
 QEMU is started without the exit device, so the guest halts with its last lines
 on the screen instead of leaving. When the serial log says the boot is over, the
 monitor takes a picture, which is read back by matching each cell with the glyphs
@@ -65,15 +67,22 @@ with open(picture, "rb") as file:
     magic, size, depth, pixels = file.read().split(b"\n", 3)
 assert magic == b"P6" and depth == b"255"
 width, height = map(int, size.split())
+expected = os.environ.get("SCREEN_EXPECT")
+assert not expected or expected == f"{width}x{height}", f"the picture is {width}x{height}"
+# Pixels of a dot, by the rule of `TextScreen::scale_for`.
+scale = min(max((height + 270) // 540, 2), 16)
+while scale > 1 and (width // (6 * scale) < 80 or height // (10 * scale) < 25):
+    scale -= 1
+cell_width, cell_height = 6 * scale, 10 * scale
 lines = []
-for row in range(height // 20):
+for row in range(height // cell_height):
     line = ""
-    for column in range(width // 12):
+    for column in range(width // cell_width):
         rows = []
         for y in range(9):
             bits = 0
             for dot in range(5):
-                at = 3 * ((row * 20 + 2 * y) * width + column * 12 + 2 * dot)
+                at = 3 * ((row * cell_height + y * scale) * width + column * cell_width + dot * scale)
                 if pixels[at] > 127:
                     bits |= 0x10 >> dot
             rows.append(bits)
@@ -85,10 +94,10 @@ shown = "".join(lines)
 assert "\x01" not in shown, "a cell that is no glyph"
 # The last lines of the serial log, as the screen shows them: cut at its width.
 tail = [line.rstrip() for line in serial().replace("\r", "").split("\n") if line.strip()][-5:]
-columns = width // 12
+columns = width // cell_width
 for line in tail:
     for start in range(0, len(line), columns):
         piece = line[start : start + columns].rstrip()
         assert piece in lines, f"not on the screen: {piece!r}"
 assert any("Rabbit: boot OK" in line for line in lines)
-print(f"screen gate: passed ({width}x{height})")
+print(f"screen gate: passed ({width}x{height}, {columns} columns)")

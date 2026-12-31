@@ -3,7 +3,8 @@
 //!
 //! What is printed also goes to the screen, once [`show_on`] has been given the
 //! framebuffer of the firmware (issue 26). What was printed before that is on
-//! the serial line only.
+//! the serial line only. Shift with page up and page down look back at the lines
+//! that left the screen.
 
 use core::fmt::{self, Write};
 
@@ -12,6 +13,8 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rabbit_bootinfo::screen::Screen;
+use rabbit_drivers::ps2::{self, Scroll};
+use rabbit_drivers::scrollback::{Line, Scrollback};
 use rabbit_drivers::text::{Cell, TextScreen};
 use rabbit_drivers::uart::{Uart16550, COM1};
 use rabbit_mm::phys_to_virt;
@@ -32,29 +35,35 @@ unsafe impl Sync for Shown {}
 
 static SCREEN: Shown = Shown(UnsafeCell::new(None));
 
-/// Cells of the largest screen that uses all its lines: 3840 by 2160 pixels.
-const MAX_CELLS: usize = 320 * 108;
+/// Cells of a screen at most: the text grows with the screen, so 3840 by 2160
+/// pixels are 160 by 54 of them, and a wide 5120 by 1440 is 284 by 48. A screen
+/// with more uses the lines these hold.
+const MAX_CELLS: usize = 24 * 1024;
 
-/// What each cell shows, so that the text can move without reading video memory.
-/// Static, so the screen works before there is a heap.
-struct Cells<const N: usize>(UnsafeCell<MaybeUninit<[Cell; N]>>);
+/// Cells and lines kept of what left the screen: 384 KiB and 32 KiB, a few
+/// thousand lines of the usual lengths.
+const HISTORY_CELLS: usize = 128 * 1024;
+const HISTORY_LINES: usize = 4096;
 
-impl<const N: usize> Cells<N> {
+/// Memory for the screen, static so that it works before there is a heap.
+struct Store<T, const N: usize>(UnsafeCell<MaybeUninit<[T; N]>>);
+
+impl<T: Copy, const N: usize> Store<T, N> {
     const fn new() -> Self {
         Self(UnsafeCell::new(MaybeUninit::uninit()))
     }
 
-    /// Blank the cells and borrow them.
+    /// Fill the store with `value` and borrow it.
     ///
     /// # Safety
     ///
     /// Called at most once for each value.
     #[allow(clippy::mut_from_ref)]
-    unsafe fn take(&'static self) -> &'static mut [Cell] {
-        let first = self.0.get().cast::<Cell>();
+    unsafe fn take(&'static self, value: T) -> &'static mut [T] {
+        let first = self.0.get().cast::<T>();
         for index in 0..N {
             // SAFETY: inside the array, and nothing else refers to it.
-            unsafe { first.add(index).write(Cell::BLANK) };
+            unsafe { first.add(index).write(value) };
         }
         // SAFETY: just initialised, and the caller borrows it only here.
         unsafe { core::slice::from_raw_parts_mut(first, N) }
@@ -63,12 +72,15 @@ impl<const N: usize> Cells<N> {
 
 // SAFETY: each value is borrowed once: by `show_on` under `CONSOLE_LOCK`, or by
 // the one fatal report that takes the screen.
-unsafe impl<const N: usize> Sync for Cells<N> {}
+unsafe impl<T, const N: usize> Sync for Store<T, N> {}
 
-static CELLS: Cells<MAX_CELLS> = Cells::new();
+/// What each cell shows, so that the text can move without reading video memory.
+static CELLS: Store<Cell, MAX_CELLS> = Store::new();
 /// The cells of a screen of its own for a fatal report that cannot have the
 /// console: enough for the top of any picture.
-static LAST_CELLS: Cells<{ 16 * 1024 }> = Cells::new();
+static LAST_CELLS: Store<Cell, { 16 * 1024 }> = Store::new();
+static EARLIER_CELLS: Store<Cell, HISTORY_CELLS> = Store::new();
+static EARLIER_LINES: Store<Line, HISTORY_LINES> = Store::new();
 
 /// The picture the console is on, written once.
 struct Picture(UnsafeCell<Option<Screen>>);
@@ -96,16 +108,33 @@ pub unsafe fn show_on(screen: Screen) -> Option<(usize, usize)> {
         return None;
     }
     // SAFETY: the test above lets one call through.
-    let cells = unsafe { CELLS.take() };
+    let cells = unsafe { CELLS.take(Cell::BLANK) };
     // SAFETY: the caller answers for the range.
     let mut text = unsafe { over(screen, cells) }?;
     text.stop_on(&SEIZED);
+    // SAFETY: the same test lets one call through.
+    let (earlier, lines) = unsafe {
+        (
+            EARLIER_CELLS.take(Cell::BLANK),
+            EARLIER_LINES.take(Line::EMPTY),
+        )
+    };
+    text.keep(Scrollback::new(earlier, lines));
     // SAFETY: written only here, once.
     unsafe { *PICTURE.0.get() = Some(screen) };
     let size = text.size();
     // SAFETY: `CONSOLE_LOCK` is held.
     unsafe { *SCREEN.0.get() = Some(text) };
+    ps2::on_scroll(scroll);
     Some(size)
+}
+
+/// A key asked to look at earlier lines, or to go back.
+fn scroll(how: Scroll) {
+    let _guard = CONSOLE_LOCK.lock();
+    if let Some(screen) = live_screen() {
+        screen.scroll(how);
+    }
 }
 
 /// A console over the picture `screen` describes, which clears it.
@@ -200,7 +229,7 @@ fn draw_alone(args: fmt::Arguments<'_>) {
         core::hint::spin_loop();
     }
     // SAFETY: only the first fatal report comes here.
-    let cells = unsafe { LAST_CELLS.take() };
+    let cells = unsafe { LAST_CELLS.take(Cell::BLANK) };
     // SAFETY: the picture `show_on` accepted, which the console no longer draws.
     if let Some(mut screen) = unsafe { over(picture, cells) } {
         let _ = OnScreen(&mut screen).write_fmt(args);
