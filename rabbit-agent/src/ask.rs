@@ -287,6 +287,9 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     eprint!("Loading {}...\r\n", used.as_deref().unwrap_or("the model"));
     let (mut server, mut encoder) = open(used.as_ref().and_then(|name| models.get(name)))
         .map_err(|error| format!("could not load the model: {error} (models lists them)"))?;
+    // The models the conversation has left. They are kept: the runtime does not
+    // give back the memory of a model, so opening one again would take it twice.
+    let mut others = BTreeMap::new();
     let mut messages = vec![(Role::System, SYSTEM.to_string())];
     let mut input = std::io::stdin().lock();
     if chatting {
@@ -322,11 +325,22 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     writeln!(out, "Already talking to {name}.")?;
                 }
                 ["/model", name] if models.contains_key(*name) => {
-                    write!(out, "Loading {name}...\r\n")?;
-                    match open(models.get(*name)) {
-                        Ok(opened) => {
-                            (server, encoder) = opened;
-                            used = Some((*name).to_string());
+                    let next = match others.remove(*name) {
+                        Some(kept) => Ok(kept),
+                        None => {
+                            write!(out, "Loading {name}...\r\n")?;
+                            open(models.get(*name))
+                        }
+                    };
+                    match next {
+                        Ok((next_server, next_encoder)) => {
+                            let left = (
+                                std::mem::replace(&mut server, next_server),
+                                std::mem::replace(&mut encoder, next_encoder),
+                            );
+                            if let Some(previous) = used.replace((*name).to_string()) {
+                                others.insert(previous, left);
+                            }
                             messages.truncate(1);
                             writeln!(out, "Now talking to {name}, from the start.")?;
                         }
