@@ -986,7 +986,8 @@ fn accepted(
 
 /// Serve the model over HTTP on `http_port`: the chat endpoint of the API of OpenAI
 /// and the model context protocol, under the policy of the agent plus the one port.
-/// The model is opened before the policy goes in, as the loop does.
+/// The model is opened before the policy goes in, as the loop does; nothing is
+/// generated until it is in.
 #[cfg(target_os = "linux")]
 fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String> {
     use std::net::TcpListener;
@@ -998,6 +999,9 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
     let encoder = encode::Encoder::new(server.vocab(), server.architecture())
         .map_err(|error| format!("encoder: {error}"))?;
     let mut backend = ModelBackend { server, encoder };
+
+    let port = endpoint.http_port;
+    let kernel = enforce_serving(endpoint, port)?;
 
     // The same prompt through the runtime directly: the gate compares the tokens
     // of the requests it makes with these.
@@ -1013,9 +1017,6 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
         )
         .map_err(|failure| format!("direct generation: {failure:?}"))?;
     println!("CHAT direct text={}", sanitize(&direct.text));
-
-    let port = endpoint.http_port;
-    let kernel = enforce_serving(endpoint, port)?;
     let listener =
         TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
     println!("SERVE kernel={kernel} api port={port} ready");
