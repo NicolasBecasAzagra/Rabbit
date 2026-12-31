@@ -419,6 +419,8 @@ impl Controller {
         write64(endpoint + 8, control.base | u64::from(CYCLE));
         write32(endpoint + 16, 8);
         self.execute(input, ADDRESS_DEVICE << 10 | slot << 24)?;
+        // A device has 2 ms to take its address; some need more.
+        pause(10);
 
         // The device descriptor's first bytes say the size of a packet.
         self.transfer(slot, &mut control, [0x80, 6, 0, 1, 0, 0, 8, 0], buffer, 8)?;
