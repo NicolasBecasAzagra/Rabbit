@@ -8,6 +8,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -233,6 +235,59 @@ static void hole_with_many_mappings(void)
 	munmap((void *)area, 3 * PAGE);
 }
 
+// Room for `size` bytes that nothing else takes, to place mappings in with
+// `MAP_FIXED`.
+static char *vacant(long size)
+{
+	char *map = mmap(0, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	munmap(map, size);
+	return map;
+}
+
+static char *anonymous_at(char *address, long size)
+{
+	return mmap(address, size, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
+
+// Two neighbours can share one large page. Moving one of them while a page of
+// the other is locked must not lose the memory under both.
+static void moved_beside_locked(void)
+{
+	long huge = 2 * 1024 * 1024, half = huge / 2, lost, wrong = 0;
+	char *room = vacant(4 * huge);
+	char *low = (char *)(((uintptr_t)room + huge - 1) & ~(uintptr_t)(huge - 1));
+	char *high = low + half;
+	struct sysinfo before, after;
+	struct utsname system;
+
+	sysinfo(&before);
+	for (int round = 0; round < 20; round++) {
+		char *moved_to;
+
+		anonymous_at(low, half);
+		anonymous_at(high, half);
+		low[0] = 1;
+		high[0] = 2;
+		wrong += mlock(high, PAGE) != 0;
+		moved_to = mremap(low, half, huge, MREMAP_MAYMOVE);
+		if (moved_to == MAP_FAILED) {
+			wrong++;
+			break;
+		}
+		wrong += moved_to[0] != 1 || high[0] != 2;
+		munmap(moved_to, huge);
+		wrong += munlock(high, PAGE) != 0;
+		munmap(high, half);
+	}
+	sysinfo(&after);
+	lost = ((long)before.freeram - (long)after.freeram) * (long)before.mem_unit;
+	// The free memory of a shared Linux machine says nothing.
+	say("memory moved beside a locked page wrong=%ld kept=%d\n", wrong,
+	    uname(&system) || !strstr(system.release, "rabbit") || lost < 8 * huge / 2);
+}
+
 void memory(void)
 {
 	brk_shrinks();
@@ -244,4 +299,5 @@ void memory(void)
 	room_is_found_quickly();
 	reserved_span_grows();
 	hole_with_many_mappings();
+	moved_beside_locked();
 }

@@ -985,7 +985,9 @@ pub fn mremap(
     let mut chunk = address & !(LARGE_PAGE_SIZE - 1);
     while chunk < end {
         if paging::large_page_at(chunk).is_some() {
-            paging::split_large_page(chunk).ok_or(ENOMEM)?;
+            let block = paging::split_large_page(chunk).ok_or(ENOMEM)?;
+            // A locked neighbour can share the leaf: its pin follows the block.
+            pins::split_block(chunk, block);
             tlb::shootdown(chunk, chunk + PAGE_SIZE);
         }
         chunk += LARGE_PAGE_SIZE;
