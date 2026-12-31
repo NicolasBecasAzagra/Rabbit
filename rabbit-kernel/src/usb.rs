@@ -507,6 +507,11 @@ fn setup(at: Function) -> Option<Controller> {
         return None;
     }
     let registers = phys_to_virt(base);
+    // A controller that is powered down reads as all ones, which would be taken
+    // for 255 ports and registers far outside the region.
+    if read32(registers) == u32::MAX {
+        return None;
+    }
     let parameters = read32(registers + 4);
     let structural = read32(registers + 8);
     let capabilities = read32(registers + 0x10);
@@ -528,6 +533,9 @@ fn setup(at: Function) -> Option<Controller> {
         iommu::attach(identifier).ok()?;
     }
     write32(operational + USBCMD as u64, CMD_RESET);
+    // Intel controllers can hang the machine when a register is read in the
+    // millisecond after the reset bit is set.
+    pause(1);
     if !wait(1000, || {
         read32(operational + USBCMD as u64) & CMD_RESET == 0
             && read32(operational + USBSTS as u64) & STS_NOT_READY == 0
