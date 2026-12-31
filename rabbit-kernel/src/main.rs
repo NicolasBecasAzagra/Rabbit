@@ -476,7 +476,11 @@ unsafe extern "C" fn _start(
     pci::enumerate();
 
     // Find the IOMMU the firmware describes, if any. It only reads its registers for now.
-    let _iommu = iommu::init(start.rsdp_paddr);
+    if rabbit_bootinfo::iommu_off(&command_line) {
+        kprintln!("[iommu] left alone: rabbit.iommu=off");
+    } else {
+        let _iommu = iommu::init(start.rsdp_paddr);
+    }
 
     // The disk is polled like the network card, so it comes up before the
     // interrupt controller too. A machine without one boots as before.

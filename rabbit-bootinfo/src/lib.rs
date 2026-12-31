@@ -144,6 +144,16 @@ pub fn keyboard_layout(cmdline: &[u8]) -> Option<&[u8]> {
         .find_map(|word| word.strip_prefix(b"rabbit.kbd="))
 }
 
+/// Whether the command line has `rabbit.iommu=off` before the arguments of the
+/// program: the kernel then leaves the IOMMU as the firmware left it.
+pub fn iommu_off(cmdline: &[u8]) -> bool {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .take_while(|word| *word != b"--")
+        .any(|word| word == b"rabbit.iommu=off")
+}
+
 /// The word the UEFI loader gives the rate of the time stamp counter with.
 const TSC_KHZ: &[u8] = b"rabbit.tsc_khz=";
 /// Rates that are believed, in kHz: 50 MHz to 20 GHz.
@@ -281,6 +291,13 @@ mod tests {
         assert!(asks_for_terminal(b"console=ttyS0 rabbit.tty -- shell\0"));
         assert!(!asks_for_terminal(b"console=ttyS0 -- rabbit.tty\0"));
         assert!(!asks_for_terminal(b"rabbit.ttyx\0"));
+    }
+
+    #[test]
+    fn the_iommu_is_turned_off_by_a_word_of_the_kernel() {
+        assert!(iommu_off(b"rabbit.tty rabbit.iommu=off -- shell\0"));
+        assert!(!iommu_off(b"rabbit.iommu=offx"));
+        assert!(!iommu_off(b"-- rabbit.iommu=off"));
     }
 
     #[test]

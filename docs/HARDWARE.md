@@ -156,6 +156,7 @@ in later); a stop before the prompt is in the kernel. Note the make and model of
 |---|---|
 | the stick is not in the boot menu, or the firmware refuses it | Secure Boot is off, the boot mode is UEFI (not "legacy" or CSM), and the stick was written from the unpacked `.img` to the disk, not to a partition |
 | black screen or the logo of the PC, for minutes | the loader writes its errors to the serial port only, so the screen may show nothing; try another USB port, and report it |
+| on an AMD machine, the screen or a device stops after the `IOMMU` lines | add `rabbit.iommu=off` before `--` in `cmdline.txt` on the stick, and report it |
 | lines of the boot, then nothing, or `boot FAILED` | photograph the whole screen and report it |
 
 **Report every first boot, good or bad**, with the

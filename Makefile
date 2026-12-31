@@ -1278,6 +1278,8 @@ run-iommu: build
 		{ echo "no IOMMU line in the boot log"; exit 1; }; \
 	grep -q "^IOMMU translation on devices=65536 pass-through" $(TARGET_DIR)/iommu.log || \
 		{ echo "translation was not turned on"; exit 1; }; \
+	grep -q "^\[iommu\] display 00:01.0 stays pass-through" $(TARGET_DIR)/iommu.log || \
+		{ echo "the display was not left pass-through"; exit 1; }; \
 	echo "IOMMU OK: found through the IVRS table and turned on"
 
 test:
