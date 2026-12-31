@@ -5,7 +5,9 @@
 //! hangs under a line, in a cell of 6 by 10, doubled.
 //! The screen is never read back (reading video memory is very slow): what each
 //! cell shows is kept in memory, and after the last line a quarter of the screen
-//! is scrolled at once, drawing only the cells that changed.
+//! is scrolled at once. A write marks the cells it changes and then draws them a
+//! line of pixels at a time, composed in memory and copied in one run, which
+//! suits a write combining framebuffer.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,6 +31,11 @@ const CURSOR: u8 = 14;
 
 /// Lines of pixels of a cell under its glyph where the cursor is drawn.
 const CURSOR_ROWS: core::ops::Range<usize> = 17..19;
+
+/// Lines of text a screen has at most.
+const MAX_ROWS: usize = 160;
+/// Pixels of one line composed in memory before they are copied to the screen.
+const RUN: usize = 256;
 
 /// Glyphs from here are the 256 patterns of braille, drawn as dots.
 const BRAILLE: u16 = 0x100;
@@ -342,6 +349,9 @@ pub struct TextScreen {
     escape: Escape,
     /// The character being read from several bytes, and how many are to come.
     pending: (u32, u8),
+    /// For each line, the columns that changed since they were drawn: from the
+    /// first to before the second, none when they are equal.
+    dirty: [(u16, u16); MAX_ROWS],
 }
 
 /// Where in a control sequence the writer is.
@@ -389,7 +399,7 @@ impl TextScreen {
         if pixels.is_null() || columns == 0 || stride < width {
             return None;
         }
-        let rows = rows.min(cells.len() / columns);
+        let rows = rows.min(cells.len() / columns).min(MAX_ROWS);
         if rows == 0 {
             return None;
         }
@@ -409,15 +419,17 @@ impl TextScreen {
             bold: false,
             escape: Escape::No,
             pending: (0, 0),
+            dirty: [(0, 0); MAX_ROWS],
         };
         // The margins too, so that nothing of the firmware stays around.
-        let paper = screen.pixel_of(PAPER);
+        let run = [screen.pixel_of(PAPER); RUN];
         for y in 0..height {
-            for x in 0..width {
-                screen.pixel(x, y, paper);
+            for x in (0..width).step_by(RUN) {
+                screen.copy(x, y, &run[..RUN.min(width - x)]);
             }
         }
-        screen.cursor(true);
+        screen.mark_cursor();
+        screen.flush();
         Some(screen)
     }
 
@@ -440,7 +452,7 @@ impl TextScreen {
     /// Of the control sequences of a terminal, those that move the cursor, erase
     /// and choose colours do so; the others are not shown.
     pub fn write(&mut self, bytes: &[u8]) {
-        self.cursor(false);
+        self.mark_cursor();
         for &byte in bytes {
             match self.escape {
                 Escape::Started => {
@@ -497,7 +509,8 @@ impl TextScreen {
                 },
             }
         }
-        self.cursor(true);
+        self.mark_cursor();
+        self.flush();
     }
 
     /// One byte of a character past ASCII, in UTF-8. A character with no glyph,
@@ -641,48 +654,80 @@ impl TextScreen {
         self.column += 1;
     }
 
-    /// Make the cell `index` show `cell`, drawing it only if it does not yet.
+    /// Make the cell `index` show `cell`, to be drawn if it does not yet.
     fn set(&mut self, index: usize, cell: Cell) {
         if self.cells[index] != cell {
             self.cells[index] = cell;
-            self.draw(index);
+            self.mark(index / self.columns, index % self.columns);
         }
     }
 
-    fn draw(&mut self, index: usize) {
-        if self.stopped() {
-            return;
+    fn mark(&mut self, row: usize, column: usize) {
+        let (from, to) = self.dirty[row];
+        let (column, after) = (column as u16, column as u16 + 1);
+        self.dirty[row] = if from == to {
+            (column, after)
+        } else {
+            (from.min(column), to.max(after))
+        };
+    }
+
+    /// The column the cursor is drawn in.
+    fn cursor_column(&self) -> usize {
+        self.column.min(self.columns - 1)
+    }
+
+    fn mark_cursor(&mut self) {
+        self.mark(self.row, self.cursor_column());
+    }
+
+    /// Draw the cells marked.
+    fn flush(&mut self) {
+        for row in 0..self.rows {
+            let (from, to) = core::mem::take(&mut self.dirty[row]);
+            if from != to {
+                self.draw(row, usize::from(from), usize::from(to));
+            }
         }
-        let cell = self.cells[index];
+        rabbit_arch::cpu::store_fence();
+    }
+
+    /// Draw the columns `from` to before `to` of a line.
+    fn draw(&mut self, row: usize, from: usize, to: usize) {
+        let mut run = [0; RUN];
+        for first in (from..to).step_by(RUN / CELL_WIDTH) {
+            let count = (to - first).min(RUN / CELL_WIDTH);
+            for y in 0..CELL_HEIGHT {
+                if self.stopped() {
+                    return;
+                }
+                for (at, pixels) in run.chunks_mut(CELL_WIDTH).take(count).enumerate() {
+                    self.compose(row, first + at, y, pixels);
+                }
+                self.copy(
+                    first * CELL_WIDTH,
+                    row * CELL_HEIGHT + y,
+                    &run[..count * CELL_WIDTH],
+                );
+            }
+        }
+    }
+
+    /// The pixels of line `y` of a cell.
+    fn compose(&self, row: usize, column: usize, y: usize, pixels: &mut [u32]) {
+        let cell = self.cells[row * self.columns + column];
         let ink = self.pixel_of(cell.colours & 0x0f);
         let paper = self.pixel_of(cell.colours >> 4);
-        let left = index % self.columns * CELL_WIDTH;
-        let top = index / self.columns * CELL_HEIGHT;
-        for y in 0..CELL_HEIGHT {
-            for x in 0..CELL_WIDTH {
-                let lit = lit(cell.glyph, x, y);
-                self.pixel(left + x, top + y, if lit { ink } else { paper });
-            }
-        }
-    }
-
-    /// Draw or take away the line under the cell the next byte goes to.
-    fn cursor(&mut self, shown: bool) {
-        let column = self.column.min(self.columns - 1);
-        let index = self.row * self.columns + column;
-        if !shown {
-            self.draw(index);
-            return;
-        }
-        if self.stopped() {
-            return;
-        }
-        let colour = self.pixel_of(CURSOR);
-        let (left, top) = (column * CELL_WIDTH, self.row * CELL_HEIGHT);
-        for y in CURSOR_ROWS {
-            for x in 0..CELL_WIDTH - SCALE {
-                self.pixel(left + x, top + y, colour);
-            }
+        let cursor = row == self.row && column == self.cursor_column() && CURSOR_ROWS.contains(&y);
+        let under = self.pixel_of(CURSOR);
+        for (x, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = if cursor && x < CELL_WIDTH - SCALE {
+                under
+            } else if lit(cell.glyph, x, y) {
+                ink
+            } else {
+                paper
+            };
         }
     }
 
@@ -696,10 +741,18 @@ impl TextScreen {
         }
     }
 
-    fn pixel(&mut self, x: usize, y: usize, value: u32) {
-        // SAFETY: `x` is below the visible width and `y` below the height, so
-        // the word is inside what `new` was given.
-        unsafe { self.pixels.add(y * self.stride + x).write_volatile(value) }
+    /// Copy `run` to the picture, from `x`, `y` to the right.
+    fn copy(&mut self, x: usize, y: usize, run: &[u32]) {
+        // SAFETY: the callers keep `x + run.len()` within the visible width and
+        // `y` below the height, so the words are inside what `new` was given,
+        // and `run` is a buffer of its own.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                run.as_ptr(),
+                self.pixels.add(y * self.stride + x),
+                run.len(),
+            );
+        }
     }
 }
 

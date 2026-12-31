@@ -121,7 +121,7 @@ fn show_screen(screen: rabbit_bootinfo::screen::Screen, memmap: &[HvmMemmapEntry
     let window = 2 << 20;
     let mut at = screen.base & !(window - 1);
     while at < end {
-        if !memory::map_mmio_uncached(at) {
+        if !memory::map_mmio_write_combining(at) {
             kprintln!("[screen] cannot map 0x{at:x}");
             return;
         }

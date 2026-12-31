@@ -776,6 +776,13 @@ pub fn map_mmio_uncached(physical: u64) -> bool {
     )
 }
 
+/// Map one 2 MiB window of a framebuffer write combining: stores gather into
+/// bursts, which is many times faster than uncached ones. `PWT` alone selects
+/// entry 1 of the attribute table that every processor sets for this.
+pub fn map_mmio_write_combining(physical: u64) -> bool {
+    map_window(physical, 0x83 | (1 << 3) | crate::wx::data_bits())
+}
+
 /// Top level entries of the page table the direct map and its extension take: the entry of the
 /// direct map itself (273) and the ones after it, each of 512 GiB.
 const MMIO_SLOTS: usize = 16;
