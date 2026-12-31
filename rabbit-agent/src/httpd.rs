@@ -54,6 +54,8 @@ const DRAIN_BYTES: usize = 8 * 1024 * 1024;
 const FIRST_BYTE_TIME: Duration = Duration::from_secs(5);
 /// How long a client may take to send its whole request.
 const REQUEST_TIME: Duration = Duration::from_secs(30);
+/// How long a write may wait for a client that takes nothing.
+pub const WRITE_IDLE_TIME: Duration = Duration::from_secs(10);
 /// How long the rest of a refused request is read.
 const DRAIN_TIME: Duration = Duration::from_secs(5);
 
@@ -231,6 +233,20 @@ pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
         headers,
         body: request.body.map(<[u8]>::to_vec).unwrap_or_default(),
     })
+}
+
+/// Make a write to `stream` fail when the client takes nothing for `idle`. The
+/// time starts again with each byte taken, so a long answer or a slow stream of
+/// events is not cut.
+///
+/// Linux applies it. The Rabbit kernel accepts the option and does not need it:
+/// it ends a `send` that is not acknowledged by itself, and its `poll` reports a
+/// connected stream as writable even with no room, so waiting on it would not
+/// help.
+pub fn bound_writes(stream: &TcpStream, idle: Duration) {
+    if let Err(error) = stream.set_write_timeout(Some(idle)) {
+        println!("SERVE write timeout not set: {error}");
+    }
 }
 
 /// Before the close of a connection whose request was not read to its end: say
@@ -721,6 +737,20 @@ mod tests {
             .unwrap();
         let mut rest = b"POST /mcp HT".chain(Timed::new(&stream, short, short * 4));
         assert_eq!(read_request(&mut rest).unwrap().path(), "/mcp");
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_does_not_hold_a_write() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        bound_writes(&stream, Duration::from_millis(50));
+        let answer = Reply::json(200, "a".repeat(64 * BODY_BYTES));
+        let error = write_reply(&mut stream, &answer).unwrap_err();
+        assert!(
+            matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+            "{error}"
+        );
     }
 
     #[test]

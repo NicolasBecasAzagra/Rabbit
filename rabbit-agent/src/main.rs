@@ -1034,6 +1034,7 @@ fn accepted(
     match stream {
         Ok(stream) => {
             *failures = 0;
+            httpd::bound_writes(&stream, httpd::WRITE_IDLE_TIME);
             Some(stream)
         }
         Err(error) => {
