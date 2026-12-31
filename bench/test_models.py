@@ -272,11 +272,26 @@ class Staging(Case):
             self.assertIn("path", str(caught.exception))
         self.assertEqual(self.sources, [])
 
+    def test_a_new_converter_format_makes_the_weights_again(self):
+        source = folder(self.root, "mine")
+        self.stage(source)
+        self.patch("FORMAT", "other")
+        self.stage(source)
+        self.assertEqual(len(self.sources), 2)
+
     def test_generation_config_is_staged(self):
         source = folder(self.root, "mine", files={"generation_config.json": '{"eos_token_id": [3, 2]}'})
         staged = self.stage(source) / "mine"
         self.assertEqual((staged / "generation_config.json").read_text(), '{"eos_token_id": [3, 2]}')
         self.assertIs(json.loads((staged / "config.json").read_text())["int8"], True)
+
+
+class Converter(Case):
+    def test_the_width_is_given_to_make(self):
+        with mock.patch.object(models.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            models.quantize(self.root / "in", self.root / "out")
+        self.assertIn("QUANT_BITS=8", run.call_args.args[0])
 
 
 class Download(Case):

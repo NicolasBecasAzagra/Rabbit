@@ -41,6 +41,10 @@ UNSAFE = "$`\"\\\n"
 # The bytes a text can hold: new line, printable ASCII and what UTF-8 is made of
 # up to U+FFFF. SmolLM2 has no token for some of the rest.
 TEXT_BYTES = (10, *range(32, 127), *range(128, 192), *range(194, 240))
+# The width the runtime multiplies with `int8`, and the version of what the
+# converter writes: raise it when the weights of one source would come out other.
+BITS = 8
+FORMAT = f"q{BITS}b32-1"
 # Weights in one block of the quantized format.
 BLOCK = 32
 
@@ -369,7 +373,8 @@ def safe_path(path):
 def quantize(source, output):
     safe_path(source)
     safe_path(output)
-    status = subprocess.run(["make", "--no-print-directory", "quantize", f"QUANT_IN={source}", f"QUANT_OUT={output}"],
+    status = subprocess.run(["make", "--no-print-directory", "quantize", f"QUANT_BITS={BITS}",
+                             f"QUANT_IN={source}", f"QUANT_OUT={output}"],
                             cwd=HERE.parent).returncode
     if status:
         raise SystemExit(f"models: {source}: quantization failed")
@@ -381,7 +386,7 @@ def quantized(name, source):
     place = hashlib.sha256(os.fsencode(source)).hexdigest()[:12]
     output = CACHE / f"{name}-q8-{place}"
     stats = ((path.name, path.stat()) for path in sorted(source.iterdir()) if path.is_file())
-    state = json.dumps([[file, stat.st_size, stat.st_mtime_ns] for file, stat in stats])
+    state = json.dumps([FORMAT] + [[file, stat.st_size, stat.st_mtime_ns] for file, stat in stats])
     weights, stamp = output / "model.safetensors", output / "source.json"
     if not (weights.is_file() and stamp.is_file() and stamp.read_text() == state):
         stamp.unlink(missing_ok=True)
