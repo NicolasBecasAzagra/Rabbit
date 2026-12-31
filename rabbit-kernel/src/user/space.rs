@@ -274,21 +274,7 @@ pub(crate) unsafe fn release(space: &'static AddressSpace) {
     // The records go first: nothing faults here again, and with a full table
     // the unmapping of a span inside one of them would be refused.
     super::mappings::clear();
-    // Every span the page tables map, found first and unmapped after: the walk
-    // must not run while the tables change under it.
-    let mut spans: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-    super::paging::for_each_leaf(|address, size, _| match spans.last_mut() {
-        Some((start, length)) if *start + *length == address => *length += size,
-        _ => spans.push((address, size)),
-    });
-    for (start, length) in spans {
-        let mut done = 0;
-        while done < length {
-            let chunk = (length - done).min(super::vm::MMAP_LIMIT);
-            let _ = super::vm::munmap(start + done, chunk);
-            done += chunk;
-        }
-    }
+    unmap_all();
     if back == 0 {
         INITIAL.enter();
     } else {
@@ -298,6 +284,49 @@ pub(crate) unsafe fn release(space: &'static AddressSpace) {
     }
     // SAFETY: the caller promises nobody runs in it.
     unsafe { destroy(space) };
+}
+
+/// Spans [`unmap_all`] takes in one walk.
+const SPANS: usize = 64;
+
+/// Unmap all the page tables of the current space hold. The spans are found
+/// first and unmapped after, since the walk must not run while the tables
+/// change under it, and in batches: a space can have as many as it has pages,
+/// and a list of all of them could be more than there is memory for.
+fn unmap_all() {
+    let mut before = None;
+    loop {
+        let mut spans = [(0u64, 0u64); SPANS];
+        let mut count = 0;
+        // Once a span did not fit, no later leaf joins the last one.
+        let mut full = false;
+        super::paging::for_each_leaf(|address, size, _| {
+            if full {
+                return;
+            }
+            match spans[..count].last_mut() {
+                Some((start, length)) if *start + *length == address => *length += size,
+                _ if count < SPANS => {
+                    spans[count] = (address, size);
+                    count += 1;
+                }
+                _ => full = true,
+            }
+        });
+        // Nothing left, or an unmapping was refused and going on would not end.
+        if count == 0 || before == Some(spans[0]) {
+            return;
+        }
+        before = Some(spans[0]);
+        for &(start, length) in &spans[..count] {
+            let mut done = 0;
+            while done < length {
+                let chunk = (length - done).min(super::vm::MMAP_LIMIT);
+                let _ = super::vm::munmap(start + done, chunk);
+                done += chunk;
+            }
+        }
+    }
 }
 
 /// Give back a space made by [`AddressSpace::create`]: its page table pages and
