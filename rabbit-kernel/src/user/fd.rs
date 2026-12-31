@@ -1222,6 +1222,7 @@ pub fn truncate(path: &[u8], length: usize) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let disk = on_disk(path);
     let _names = ramfs::lock_names();
     if let Some(slot) = ramfs::find(&key) {
         return match ramfs::resize(slot, length) {
@@ -1232,7 +1233,7 @@ pub fn truncate(path: &[u8], length: usize) -> i64 {
     if ramfs::is_directory(&key) {
         return EISDIR;
     }
-    if stat_path(path, false).is_ok() {
+    if exists(path, &key, disk) {
         EROFS
     } else {
         ENOENT
@@ -2116,8 +2117,9 @@ pub fn make_directory(path: &[u8], permissions: u32) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let disk = on_disk(path);
     let _names = ramfs::lock_names();
-    if stat_path(path, false).is_ok() {
+    if exists(path, &key, disk) {
         return EEXIST;
     }
     if !ramfs::is_directory(ramfs::parent(&key)) {
@@ -2135,6 +2137,7 @@ pub fn remove(path: &[u8], directory: bool) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let disk = on_disk(path);
     let _names = ramfs::lock_names();
     match ramfs::kind(&key) {
         Some(true) if !directory => EISDIR,
@@ -2144,7 +2147,7 @@ pub fn remove(path: &[u8], directory: bool) -> i64 {
             ramfs::remove(&key);
             0
         }
-        None if stat_path(path, false).is_ok() => EROFS,
+        None if exists(path, &key, disk) => EROFS,
         None => ENOENT,
     }
 }
@@ -2154,6 +2157,7 @@ pub fn link(from: &[u8], to: &[u8]) -> i64 {
     let (Ok(source), Ok(target)) = (ramfs::key(from), ramfs::key(to)) else {
         return ENOENT;
     };
+    let (from_disk, to_disk) = (on_disk(from), on_disk(to));
     let _names = ramfs::lock_names();
     if ramfs::is_directory(&source) {
         return EPERM;
@@ -2162,10 +2166,10 @@ pub fn link(from: &[u8], to: &[u8]) -> i64 {
         Some(false) => {}
         Some(true) => return EPERM,
         // Another file system, as far as a name of the store goes.
-        None if stat_path(from, false).is_ok() => return EXDEV,
+        None if exists(from, &source, from_disk) => return EXDEV,
         None => return ENOENT,
     }
-    if ramfs::kind(&target).is_some() || stat_path(to, false).is_ok() {
+    if ramfs::kind(&target).is_some() || exists(to, &target, to_disk) {
         return EEXIST;
     }
     if !ramfs::is_directory(ramfs::parent(&target)) {
@@ -2182,12 +2186,13 @@ pub fn rename(from: &[u8], to: &[u8]) -> i64 {
     let (Ok(source), Ok(target)) = (ramfs::key(from), ramfs::key(to)) else {
         return ENOENT;
     };
+    let (from_disk, to_disk) = (on_disk(from), on_disk(to));
     let _names = ramfs::lock_names();
     match ramfs::kind(&source) {
         Some(false) => {}
         // A directory would take everything under it along.
         Some(true) => return EPERM,
-        None if stat_path(from, false).is_ok() => return EROFS,
+        None if exists(from, &source, from_disk) => return EROFS,
         None => return ENOENT,
     }
     if !ramfs::is_directory(ramfs::parent(&target)) {
@@ -2202,7 +2207,7 @@ pub fn rename(from: &[u8], to: &[u8]) -> i64 {
     match ramfs::kind(&target) {
         Some(false) => ramfs::remove(&target),
         Some(true) => return EISDIR,
-        None if stat_path(to, false).is_ok() => return EROFS,
+        None if exists(to, &target, to_disk) => return EROFS,
         None => {}
     }
     ramfs::rename(&source, &target);
@@ -2272,18 +2277,7 @@ pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
         }
     }
     if super::disk::is_mounted_path(path) {
-        if let Ok(key) = ramfs::key(path) {
-            let relative = key
-                .strip_prefix(b"disk")
-                .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest));
-            if relative.is_some_and(super::disk::is_directory) {
-                return Ok(stat_block(S_IFDIR | 0o755, 2, 0, directory_inode(&key)));
-            }
-        }
-        return match super::disk::lookup(path) {
-            Ok(file) => Ok(stat_block(file.mode, 1, file.size, DISK_INODE + file.start)),
-            Err(_) => Err(ENOENT),
-        };
+        return stat_disk(path);
     }
     if !follow {
         if let Some(target) = super::initramfs::link_target(path) {
@@ -2299,6 +2293,39 @@ pub fn stat_path(path: &[u8], follow: bool) -> Result<[u8; STAT_SIZE], i64> {
             archive_inode(&entry),
         )),
         Ok(None) | Err(_) => Err(ENOENT),
+    }
+}
+
+/// `stat_path` of a path of the disk that the store does not have.
+fn stat_disk(path: &[u8]) -> Result<[u8; STAT_SIZE], i64> {
+    if let Ok(key) = ramfs::key(path) {
+        let relative = key
+            .strip_prefix(b"disk")
+            .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest));
+        if relative.is_some_and(super::disk::is_directory) {
+            return Ok(stat_block(S_IFDIR | 0o755, 2, 0, directory_inode(&key)));
+        }
+    }
+    match super::disk::lookup(path) {
+        Ok(file) => Ok(stat_block(file.mode, 1, file.size, DISK_INODE + file.start)),
+        Err(_) => Err(ENOENT),
+    }
+}
+
+/// For a path of the disk, whether the disk has it; `None` for any other. Asked
+/// before the names are locked: it reads the disk, which takes long, and others
+/// wait for the lock with interrupts off. The disk is read only, so the answer
+/// holds.
+fn on_disk(path: &[u8]) -> Option<bool> {
+    super::disk::is_mounted_path(path).then(|| stat_disk(path).is_ok())
+}
+
+/// Whether `path`, whose key is `key`, is there, with the names locked.
+/// `on_disk` is what [`on_disk`] said of it.
+fn exists(path: &[u8], key: &[u8], on_disk: Option<bool>) -> bool {
+    match on_disk {
+        Some(found) => found || ramfs::kind(key).is_some() || ramfs::is_directory(key),
+        None => stat_path(path, false).is_ok(),
     }
 }
 
@@ -2409,12 +2436,13 @@ pub fn change(path: &[u8], change: Change) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let disk = on_disk(path);
     let _names = ramfs::lock_names();
     if let Some(slot) = ramfs::slot_of(&key) {
         apply(slot, change);
         return 0;
     }
-    if stat_path(path, false).is_ok() {
+    if exists(path, &key, disk) {
         EROFS
     } else {
         ENOENT
@@ -2444,8 +2472,9 @@ pub fn make_link(path: &[u8], target: &[u8]) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let disk = on_disk(path);
     let _names = ramfs::lock_names();
-    if key.is_empty() || ramfs::kind(&key).is_some() || stat_path(path, false).is_ok() {
+    if key.is_empty() || ramfs::kind(&key).is_some() || exists(path, &key, disk) {
         return EEXIST;
     }
     if !ramfs::is_directory(ramfs::parent(&key)) {
@@ -2463,12 +2492,13 @@ pub fn set_times(path: &[u8], accessed: Option<ramfs::Time>, modified: Option<ra
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let disk = on_disk(path);
     let _names = ramfs::lock_names();
     if let Some(slot) = ramfs::slot_of(&key) {
         ramfs::set_times(slot, accessed, modified);
         return 0;
     }
-    if stat_path(path, false).is_ok() {
+    if exists(path, &key, disk) {
         EROFS
     } else {
         ENOENT
