@@ -389,14 +389,21 @@ impl Controller {
         write64(entry, work.output);
         let device = self.describe(slot, port, speed, work);
         if matches!(device, Some(Device::Keyboard(_))) {
-            return device;
+            if self.keyboards.iter().any(Option::is_none) {
+                return device;
+            }
+            crate::kprintln!("[usb] port {port}: one keyboard too many, left alone");
         }
         // Frames of a slot that stays enabled are not used again.
         if !self.dead && self.execute(0, DISABLE_SLOT << 10 | slot << 24).is_some() {
             write64(entry, 0);
             self.spare = Some(work);
         }
-        device
+        // A keyboard there is no room for needs nothing more, as any other.
+        match device {
+            Some(Device::Keyboard(_)) => Some(Device::Other),
+            other => other,
+        }
     }
 
     /// Address the device of `slot` and set it up if it is a keyboard.
