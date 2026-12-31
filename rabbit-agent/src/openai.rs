@@ -26,6 +26,8 @@
 //! - **Tools and everything that depends on them.** `tools`, `tool_choice`,
 //!   `functions`, `function_call`, `response_format`, `logprobs` and `top_logprobs`
 //!   are refused with `400` and the name of the field, and so is an `n` other than 1.
+//!   What asks for nothing is accepted: `null`, `false`, an empty `tools` or
+//!   `functions`, an empty `tool_calls` and the `response_format` of type `text`.
 //! - **Message parts that are not text** (images, audio) and the `tool` role.
 //! - **Other endpoints:** completions, embeddings, files, audio, images, the
 //!   Responses API.
@@ -162,6 +164,37 @@ fn bad_json() -> Rejection {
     }
 }
 
+/// Skip the value the scanner is at and give it as it was written in `body`.
+fn raw_value<'a>(scanner: &mut Scanner<'_>, body: &'a str) -> Parsed<&'a str> {
+    let start = scanner.position();
+    scanner.skip_value().map_err(|_| bad_json())?;
+    Ok(body[start..scanner.position()].trim())
+}
+
+/// `true` for `[]`: a list of tools that offers none.
+fn is_empty_array(raw: &str) -> bool {
+    raw.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inside| inside.trim().is_empty())
+}
+
+/// `true` for `{"type":"text"}`, the format of an answer when none is asked for.
+fn is_text_format(raw: &str) -> bool {
+    let mut scanner = Scanner::new(raw.as_bytes());
+    let mut token = |byte: Option<u8>| {
+        scanner.skip_whitespace();
+        match byte {
+            Some(byte) => scanner.expect(byte).ok().map(|()| String::new()),
+            None => scanner.parse_string().ok(),
+        }
+    };
+    token(Some(b'{')).is_some()
+        && token(None).as_deref() == Some("type")
+        && token(Some(b':')).is_some()
+        && token(None).as_deref() == Some("text")
+        && token(Some(b'}')).is_some()
+}
+
 /// Parse the body of a request.
 pub fn parse_chat(body: &str) -> Parsed<ChatRequest> {
     let mut scanner = Scanner::new(body.as_bytes());
@@ -190,7 +223,7 @@ pub fn parse_chat(body: &str) -> Parsed<ChatRequest> {
                 _ => scanner.skip_value().map_err(|_| bad_json())?,
             },
             "messages" => {
-                request.messages = parse_messages(&mut scanner)?;
+                request.messages = parse_messages(&mut scanner, body)?;
                 have_messages = true;
             }
             "max_tokens" | "max_completion_tokens" => {
@@ -222,10 +255,13 @@ pub fn parse_chat(body: &str) -> Parsed<ChatRequest> {
                 }
             }
             other if UNSUPPORTED.contains(&other) => {
-                let start = scanner.position();
-                scanner.skip_value().map_err(|_| bad_json())?;
-                let raw = body[start..scanner.position()].trim();
-                if raw != "null" && raw != "false" {
+                let raw = raw_value(&mut scanner, body)?;
+                let asks_nothing = match other {
+                    "tools" | "functions" => is_empty_array(raw),
+                    "response_format" => is_text_format(raw),
+                    _ => false,
+                };
+                if raw != "null" && raw != "false" && !asks_nothing {
                     return Err(Rejection::unsupported(other));
                 }
             }
@@ -252,7 +288,7 @@ pub fn parse_chat(body: &str) -> Parsed<ChatRequest> {
 }
 
 /// Read the array `messages`.
-fn parse_messages(scanner: &mut Scanner<'_>) -> Parsed<Vec<(Role, String)>> {
+fn parse_messages(scanner: &mut Scanner<'_>, body: &str) -> Parsed<Vec<(Role, String)>> {
     scanner
         .expect(b'[')
         .map_err(|_| Rejection::invalid("messages", "messages must be an array"))?;
@@ -264,7 +300,7 @@ fn parse_messages(scanner: &mut Scanner<'_>) -> Parsed<Vec<(Role, String)>> {
     }
     loop {
         scanner.skip_whitespace();
-        messages.push(parse_message(scanner)?);
+        messages.push(parse_message(scanner, body)?);
         scanner.skip_whitespace();
         match scanner.bump().map_err(|_| bad_json())? {
             b',' => continue,
@@ -275,7 +311,7 @@ fn parse_messages(scanner: &mut Scanner<'_>) -> Parsed<Vec<(Role, String)>> {
 }
 
 /// Read one message: a role and a text.
-fn parse_message(scanner: &mut Scanner<'_>) -> Parsed<(Role, String)> {
+fn parse_message(scanner: &mut Scanner<'_>, body: &str) -> Parsed<(Role, String)> {
     scanner
         .expect(b'{')
         .map_err(|_| Rejection::invalid("messages", "a message must be an object"))?;
@@ -308,8 +344,10 @@ fn parse_message(scanner: &mut Scanner<'_>) -> Parsed<(Role, String)> {
             }
             "content" => content = Some(parse_content(scanner)?),
             "tool_calls" | "function_call" | "audio" => {
-                scanner.skip_value().map_err(|_| bad_json())?;
-                return Err(Rejection::unsupported(&format!("messages[].{key}")));
+                let raw = raw_value(scanner, body)?;
+                if raw != "null" && !(key == "tool_calls" && is_empty_array(raw)) {
+                    return Err(Rejection::unsupported(&format!("messages[].{key}")));
+                }
             }
             _ => scanner.skip_value().map_err(|_| bad_json())?,
         }
@@ -778,6 +816,35 @@ mod tests {
         );
         let tool = r#"{"messages":[{"role":"tool","content":"x"}]}"#;
         assert_eq!(parse_chat(tool).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn the_empty_values_that_clients_send_ask_for_nothing() {
+        let body = r#"{"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"y","tool_calls":null,"function_call":null,"audio":null},{"role":"assistant","content":"z","tool_calls":[ ]}],"tools":[ ],"functions":[],"response_format":{ "type" : "text" }}"#;
+        assert_eq!(parse_chat(body).unwrap().messages.len(), 3);
+        for message in [
+            r#"{"role":"assistant","tool_calls":[{"id":"1"}]}"#,
+            r#"{"role":"assistant","function_call":{"name":"f"}}"#,
+        ] {
+            let body = format!(r#"{{"messages":[{message}]}}"#);
+            assert_eq!(
+                parse_chat(&body).unwrap_err().code,
+                Some("unsupported_parameter")
+            );
+        }
+        for extra in [
+            r#""response_format":{"type":"json_schema"}"#,
+            r#""response_format":{"type":"text","x":1}"#,
+            r#""response_format":[]"#,
+            r#""tool_choice":[]"#,
+        ] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"x"}}],{extra}}}"#);
+            assert_eq!(
+                parse_chat(&body).unwrap_err().code,
+                Some("unsupported_parameter"),
+                "{extra}"
+            );
+        }
     }
 
     #[test]

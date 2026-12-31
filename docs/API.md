@@ -44,7 +44,7 @@ pretend:
 | not supported | what happens |
 |---|---|
 | sampling: `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` | read and ignored; the answer is greedy |
-| `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `n` other than 1 | `400`, `unsupported_parameter`, `param` names the field |
+| `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `n` other than 1 | `400`, `unsupported_parameter`, `param` names the field; `null`, `false`, an empty `tools`, `functions` or `tool_calls` and `response_format` of type `text` ask for nothing and are accepted |
 | a message part that is not text (images, audio), the `tool` role | `400`, `unsupported_parameter` |
 | a prompt of more than 4096 tokens | `400`, `context_length_exceeded` |
 | more than 512 new tokens | `max_tokens` is cut to 512 |
