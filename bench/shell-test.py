@@ -139,6 +139,15 @@ def main() -> int:
         expect(b"through cat\n")
         type_(b"\x04")
         expect(PROMPT)
+        # A key that writes nothing shows as what it sends, and is not obeyed:
+        # an arrow does not move over what is above. Taken back, it is two
+        # columns wide.
+        type_(b"cat\r")
+        time.sleep(1)
+        type_(b"a\x1b[Db\x01\x7f\r")
+        expect(b"a^[[Db^A\x08 \x08\x08 \x08")
+        type_(b"\x04")
+        expect(PROMPT)
         # A line longer than the terminal edits is cut, and can still be sent.
         type_(b"wc -c\r")
         time.sleep(1)
