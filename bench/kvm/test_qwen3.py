@@ -181,11 +181,11 @@ class Probe(unittest.TestCase):
             "<|im_start|>assistant\na<|im_end|>\n<|im_start|>user\nt<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
-    def test_a_smollm2_prompt_is_unchanged(self) -> None:
+    def test_a_smollm2_prompt_follows_its_template(self) -> None:
         self.assertEqual(
             agent_probe.tool_prompt("s", "t", ["done"], [], False),
-            "<|im_start|>system\ns\nAvailable tools: done\n<|im_end|>\n"
-            "<|im_start|>user\nt\n<|im_end|>\n<|im_start|>assistant\n")
+            "<|im_start|>system\ns\nAvailable tools: done<|im_end|>\n"
+            "<|im_start|>user\nt<|im_end|>\n<|im_start|>assistant\n")
 
 
 class Steps(unittest.TestCase):

@@ -12,8 +12,7 @@
 //!
 //! ```text
 //! <|im_start|>role
-//! text
-//! <|im_end|>
+//! text<|im_end|>
 //! ```
 //!
 //! [`tool_prompt`] writes the system block (with the available tool names when
@@ -22,9 +21,8 @@
 //! continues as the assistant. That is the shape the template produces for a
 //! generation request.
 //!
-//! A Qwen3 prompt differs in two places, both from the chat template of the
-//! checkpoint with `enable_thinking` false: the closing marker follows the text
-//! of a turn without a newline, and the assistant turn opens with an empty
+//! A Qwen3 prompt differs in one place, from the chat template of the checkpoint
+//! with `enable_thinking` false: the assistant turn opens with an empty
 //! reasoning block.
 //!
 //! [`missing_markers`] checks that the vocabulary carries the two marker
@@ -95,17 +93,13 @@ pub fn tool_prompt(
     tools: &[&str],
     history: &[(Role, String)],
 ) -> Vec<Part> {
-    let end_of_text = match architecture {
-        Architecture::Llama => "\n",
-        Architecture::Qwen3 => "",
-    };
     let mut prompt = Vec::new();
     let system = system_text(system, tools);
-    push_block(&mut prompt, Role::System, &system, end_of_text);
+    push_block(&mut prompt, Role::System, &system);
     for (role, text) in history {
-        push_block(&mut prompt, *role, text, end_of_text);
+        push_block(&mut prompt, *role, text);
     }
-    push_block(&mut prompt, Role::User, user, end_of_text);
+    push_block(&mut prompt, Role::User, user);
     prompt.push(Part::Marker(IM_START));
     push_text(&mut prompt, Role::Assistant.name());
     push_text(&mut prompt, "\n");
@@ -125,13 +119,9 @@ pub fn tool_prompt(
 /// is added when the conversation has none: the caller says what it wants the model
 /// to be told. A Qwen3 prompt gets its empty reasoning block, as in [`tool_prompt`].
 pub fn messages_prompt(architecture: Architecture, messages: &[(Role, String)]) -> Vec<Part> {
-    let end_of_text = match architecture {
-        Architecture::Llama => "\n",
-        Architecture::Qwen3 => "",
-    };
     let mut prompt = Vec::new();
     for (role, text) in messages {
-        push_block(&mut prompt, *role, text, end_of_text);
+        push_block(&mut prompt, *role, text);
     }
     prompt.push(Part::Marker(IM_START));
     push_text(&mut prompt, Role::Assistant.name());
@@ -158,12 +148,11 @@ pub fn missing_markers(vocab: &Vocab) -> Vec<&'static str> {
 }
 
 /// Append one `role` block, including its closing marker and newline.
-fn push_block(prompt: &mut Vec<Part>, role: Role, text: &str, end_of_text: &str) {
+fn push_block(prompt: &mut Vec<Part>, role: Role, text: &str) {
     prompt.push(Part::Marker(IM_START));
     push_text(prompt, role.name());
     push_text(prompt, "\n");
     push_text(prompt, text);
-    push_text(prompt, end_of_text);
     prompt.push(Part::Marker(IM_END));
     push_text(prompt, "\n");
 }
@@ -219,7 +208,7 @@ mod tests {
         assert_eq!(
             llama,
             format!(
-                "{IM_START}user\nhi\n{IM_END}\n{IM_START}assistant\nhello\n{IM_END}\n{IM_START}user\nagain\n{IM_END}\n{IM_START}assistant\n"
+                "{IM_START}user\nhi{IM_END}\n{IM_START}assistant\nhello{IM_END}\n{IM_START}user\nagain{IM_END}\n{IM_START}assistant\n"
             )
         );
         // No system block appears by itself.
@@ -244,10 +233,10 @@ mod tests {
         ));
 
         assert!(prompt.starts_with(&format!("{IM_START}system\n")));
-        assert!(prompt.contains("You are a tool user.\nAvailable tools: read, write\n"));
-        assert!(prompt.contains(&format!("{IM_START}user\nhello\n{IM_END}\n")));
-        assert!(prompt.contains(&format!("{IM_START}assistant\nhi\n{IM_END}\n")));
-        assert!(prompt.contains(&format!("{IM_START}user\nread the file\n{IM_END}\n")));
+        assert!(prompt.contains("You are a tool user.\nAvailable tools: read, write<|im_end|>"));
+        assert!(prompt.contains(&format!("{IM_START}user\nhello{IM_END}\n")));
+        assert!(prompt.contains(&format!("{IM_START}assistant\nhi{IM_END}\n")));
+        assert!(prompt.contains(&format!("{IM_START}user\nread the file{IM_END}\n")));
         assert!(prompt.ends_with(&format!("{IM_START}assistant\n")));
         assert_eq!(prompt.matches(IM_START).count(), 5);
         assert_eq!(prompt.matches(IM_END).count(), 4);
@@ -256,7 +245,23 @@ mod tests {
     #[test]
     fn an_empty_tool_list_leaves_the_system_text_alone() {
         let prompt = render(&tool_prompt(Architecture::Llama, "", "go", &[], &[]));
-        assert!(prompt.starts_with(&format!("{IM_START}system\n\n{IM_END}\n")));
+        assert!(prompt.starts_with(&format!("{IM_START}system\n{IM_END}\n")));
+    }
+
+    /// The expected string is the render of the `chat_template` of
+    /// HuggingFaceTB/SmolLM2 `tokenizer_config.json` for a conversation that
+    /// has its own system message, with `add_generation_prompt` true.
+    #[test]
+    fn the_llama_prompt_equals_the_render_of_the_smolm2_template() {
+        let messages = [
+            (Role::System, String::from("be brief")),
+            (Role::User, String::from("hi")),
+        ];
+        assert_eq!(
+            render(&messages_prompt(Architecture::Llama, &messages)),
+            "<|im_start|>system\nbe brief<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n\
+             <|im_start|>assistant\n"
+        );
     }
 
     /// The expected strings are the render of the `chat_template` of
@@ -300,7 +305,7 @@ mod tests {
             .filter(|part| matches!(part, Part::Marker(_)))
             .count();
         assert_eq!(markers, 5);
-        assert!(prompt.contains(&Part::Text(format!("user\n{message}\n"))));
+        assert!(prompt.contains(&Part::Text(format!("user\n{message}"))));
     }
 
     #[test]
