@@ -88,7 +88,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use rabbit_elf::USER_SPACE_END;
 use rabbit_mm::ahead::Stream;
-use rabbit_mm::mapping::{Mapping, PROT_EXEC, PROT_READ, PROT_WRITE};
+use rabbit_mm::mapping::{Mapping, MappingKind, PROT_EXEC, PROT_READ, PROT_WRITE};
 use rabbit_mm::paging::{LARGE_PAGE_SIZE, PAGE_SIZE};
 use rabbit_mm::pin::Pin;
 use rabbit_mm::{phys_to_virt, LARGE_PAGE_ORDER};
@@ -448,8 +448,6 @@ pub fn mmap(
             }
         }
     }
-    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
-
     // Bytes of the file in its last page, when the mapping covers a page that
     // the file only fills in part.
     let mut tail = None;
@@ -486,6 +484,44 @@ pub fn mmap(
 
     // The descriptor table was read above: it is never taken under this lock.
     let _guard = lock();
+    let mapping = match file {
+        Some((physical, offset)) => Mapping::file(0, length, protection, physical, offset),
+        None => Mapping::anonymous(0, length, protection),
+    };
+    // `MAP_SHARED_VALIDATE` has both bits and is shared too. Shared memory takes
+    // 4 KiB pages only: `fork` shares frames one by one.
+    let shared = anonymous && flags & MAP_SHARED != 0;
+    let base = reserve(
+        hint,
+        flags,
+        Mapping {
+            shared,
+            small: shared,
+            ..mapping
+        },
+    )?;
+    if let Some((source, filled)) = tail {
+        let page = base + length - PAGE_SIZE;
+        if let Err(error) = map_file_tail(page, protection, source, filled) {
+            let mut gather = Gather::new();
+            unmap_region(base, length, Backing::Records, &mut gather);
+            let removed = mappings::remove(base, length);
+            gather.flush();
+            removed.map_err(|_| ENOMEM)?;
+            return Err(error);
+        }
+    }
+    Ok(base)
+}
+
+/// Choose the addresses of a new mapping and record it there. The base of
+/// `mapping` is ignored: the answer is the one it got.
+///
+/// The record carries its attributes from the start, because it joins its
+/// neighbours at once. The caller holds the user memory lock.
+fn reserve(hint: u64, flags: u64, mapping: Mapping) -> Result<u64, i64> {
+    let length = mapping.length;
+    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
     let base = if fixed {
         if hint == 0 || !hint.is_multiple_of(PAGE_SIZE) {
             return Err(EINVAL);
@@ -499,14 +535,13 @@ pub fn mmap(
         }
         hint
     } else {
-        let offset = file.map(|(_, offset)| offset);
+        let offset = match mapping.kind {
+            MappingKind::File { offset, .. } => Some(offset),
+            MappingKind::Anonymous => None,
+        };
         allocate_address(length, offset.filter(|_| length >= LARGE_PAGE_SIZE))?
     };
-
-    let mapping = match file {
-        Some((physical, offset)) => Mapping::file(base, length, protection, physical, offset),
-        None => Mapping::anonymous(base, length, protection),
-    };
+    let mapping = Mapping { base, ..mapping };
 
     if fixed {
         // MAP_FIXED replaces whatever the program had mapped there. The page
@@ -516,26 +551,11 @@ pub fn mmap(
         split_partial_leaves(base, base + length)?;
         let mut gather = Gather::new();
         unmap_region(base, length, Backing::Records, &mut gather);
-        let replaced = mappings::replace(base, length, mapping);
+        let replaced = mappings::replace(mapping);
         gather.flush();
         replaced.map_err(|_| ENOMEM)?;
     } else {
         mappings::record(mapping).map_err(|_| ENOMEM)?;
-    }
-    // `MAP_SHARED_VALIDATE` has both bits and is shared too.
-    if anonymous && flags & MAP_SHARED != 0 {
-        mappings::mark_shared(base, length).map_err(|_| ENOMEM)?;
-    }
-    if let Some((source, filled)) = tail {
-        let page = base + length - PAGE_SIZE;
-        if let Err(error) = map_file_tail(page, protection, source, filled) {
-            let mut gather = Gather::new();
-            unmap_region(base, length, Backing::Records, &mut gather);
-            let removed = mappings::remove(base, length);
-            gather.flush();
-            removed.map_err(|_| ENOMEM)?;
-            return Err(error);
-        }
     }
     Ok(base)
 }
@@ -589,7 +609,7 @@ fn map_file_tail(address: u64, protection: u64, source: u64, filled: u64) -> Res
         copied: true,
         ..Mapping::anonymous(address, PAGE_SIZE, protection)
     };
-    mappings::replace(address, PAGE_SIZE, record).map_err(|_| ENOMEM)?;
+    mappings::replace(record).map_err(|_| ENOMEM)?;
     let frame = memory::with(|manager| manager.alloc_user_zeroed_frame())
         .flatten()
         .ok_or(ENOMEM)?;
@@ -611,6 +631,21 @@ fn map_file_tail(address: u64, protection: u64, source: u64, filled: u64) -> Res
     Ok(())
 }
 
+/// Writable anonymous memory that is to hold the copy of a file, which is why
+/// it cannot be thrown away.
+fn reserve_copy(hint: u64, length: u64, flags: u64) -> Result<u64, i64> {
+    let _guard = lock();
+    let mapping = Mapping::anonymous(0, length, PROT_READ | PROT_WRITE);
+    reserve(
+        hint,
+        flags,
+        Mapping {
+            copied: true,
+            ..mapping
+        },
+    )
+}
+
 /// A private file mapping made as anonymous memory with the bytes of the file,
 /// `filled` of them from `source`, and zeros after them.
 fn private_copy(
@@ -622,7 +657,7 @@ fn private_copy(
     filled: u64,
 ) -> Result<u64, i64> {
     let writable = PROT_READ | PROT_WRITE;
-    let base = mmap(hint, length, writable, flags | MAP_ANONYMOUS, -1, 0)?;
+    let base = reserve_copy(hint, length, flags)?;
     // SAFETY: the bytes are inside the file in the reserved initramfs, seen
     // through the direct map.
     let bytes =
@@ -630,10 +665,6 @@ fn private_copy(
     if !super::syscall::write_user_bytes(base, bytes) {
         let _ = munmap(base, length);
         return Err(ENOMEM);
-    }
-    {
-        let _guard = lock();
-        mappings::mark_copied(base, page_up(length)).map_err(|_| ENOMEM)?;
     }
     if protection != writable {
         mprotect(base, length, protection)?;
@@ -662,34 +693,33 @@ fn map_own_file(
             }
         }
     };
-    let private = (flags & !MAP_SHARED) | MAP_PRIVATE | MAP_ANONYMOUS;
-    let base = match mmap(hint, length, protection, private, -1, 0) {
-        Ok(base) => base,
-        Err(error) => {
-            drop_from(0);
-            return Err(error);
-        }
+    let mapping = Mapping {
+        shared: true,
+        small: true,
+        sealed: !writable,
+        ..Mapping::anonymous(0, page_up(length), protection)
     };
-    let failed = {
+    // The record and its frames go in under one lock: `fork` must not find the
+    // one without the others.
+    let (base, failed) = {
         let _guard = lock();
-        let mut failed = mappings::mark_shared(base, page_up(length))
-            .and_then(|()| match writable {
-                true => Ok(()),
-                false => mappings::seal(base, page_up(length)),
-            })
-            .is_err()
-            .then_some(0);
-        if failed.is_none() {
-            for (index, &frame) in frames.iter().enumerate() {
-                let page = base + index as u64 * PAGE_SIZE;
-                if paging::map_page(page, frame, protection).is_none() {
-                    failed = Some(index);
-                    break;
-                }
-                paging::set_shared(page);
+        let base = match reserve(hint, flags, mapping) {
+            Ok(base) => base,
+            Err(error) => {
+                drop_from(0);
+                return Err(error);
             }
+        };
+        let mut failed = None;
+        for (index, &frame) in frames.iter().enumerate() {
+            let page = base + index as u64 * PAGE_SIZE;
+            if paging::map_page(page, frame, protection).is_none() {
+                failed = Some(index);
+                break;
+            }
+            paging::set_shared(page);
         }
-        failed
+        (base, failed)
     };
     if let Some(mapped) = failed {
         // `munmap` gives back the ones that were mapped.
@@ -711,7 +741,7 @@ fn copy_of_own_file(
     offset: u64,
 ) -> Result<u64, i64> {
     let writable = PROT_READ | PROT_WRITE;
-    let base = mmap(hint, length, writable, flags | MAP_ANONYMOUS, -1, 0)?;
+    let base = reserve_copy(hint, length, flags)?;
     let mut bytes = [0u8; 1024];
     let mut done = 0;
     while done < length {
@@ -728,10 +758,6 @@ fn copy_of_own_file(
             return Err(ENOMEM);
         }
         done += count as u64;
-    }
-    {
-        let _guard = lock();
-        mappings::mark_copied(base, page_up(length)).map_err(|_| ENOMEM)?;
     }
     if protection != writable {
         mprotect(base, length, protection)?;

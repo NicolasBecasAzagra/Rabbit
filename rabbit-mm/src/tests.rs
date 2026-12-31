@@ -737,15 +737,12 @@ fn the_first_fit_is_the_lowest_room() {
             .insert(crate::mapping::Mapping::anonymous(base, length, 3))
             .expect("room");
     }
-    let mut scratch = [(0, 0); 4];
-    let mut fit = |from, length| table.first_fit(from, length, &mut scratch, |at| at);
+    let fit = |from, length| table.first_fit(from, length, |at| at);
     assert_eq!(fit(0xf_0000, 0x1000), 0xf_0000);
     assert_eq!(fit(0x10_0000, 0x1000), 0x10_3000);
     assert_eq!(fit(0x10_0000, 0x2000), 0x10_6000);
     assert_eq!(fit(0x10_0000, 0x3000), 0x10_9000);
     assert_eq!(fit(0x10_4800, 0x1000), 0x10_6000);
-    let aligned = table.first_fit(0x10_0000, 0x1000, &mut scratch, |at| {
-        at.next_multiple_of(0x8000)
-    });
+    let aligned = table.first_fit(0x10_0000, 0x1000, |at| at.next_multiple_of(0x8000));
     assert_eq!(aligned, 0x11_0000);
 }

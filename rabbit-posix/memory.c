@@ -185,6 +185,28 @@ static void room_is_found_quickly(void)
 	say("memory mappings held=%d found quickly=%d\n", kept, elapsed < 1000);
 }
 
+// An allocator reserves a span with no access and opens it one page at a time,
+// as glibc does for the arenas of its threads. The pages it has opened are one
+// mapping, not one each.
+static void reserved_span_grows(void)
+{
+	long pages = 4096, opened = 0, closed = 0, sum = 0;
+	char *span = mmap(0, pages * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	for (long n = 0; n < pages; n++) {
+		if (mprotect(span + n * PAGE, PAGE, PROT_READ | PROT_WRITE))
+			break;
+		span[n * PAGE] = 1;
+		opened++;
+	}
+	for (long n = 0; n < opened; n++)
+		sum += span[n * PAGE];
+	for (long n = pages - 1; n >= 0; n--)
+		closed += !mprotect(span + n * PAGE, PAGE, PROT_NONE);
+	say("memory span opened=%ld kept=%ld closed=%ld\n", opened, sum, closed);
+	munmap(span, pages * PAGE);
+}
+
 void memory(void)
 {
 	brk_shrinks();
@@ -194,4 +216,5 @@ void memory(void)
 	empty_mprotect();
 	addresses_come_back();
 	room_is_found_quickly();
+	reserved_span_grows();
 }
