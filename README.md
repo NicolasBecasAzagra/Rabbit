@@ -262,9 +262,17 @@ quantized to eight bits: Qwen3-0.6B and SmolLM2-135M-Instruct, both Apache 2.0.
 ```sh
 ask what is the capital of France      # one question
 ask                                    # a conversation: /help, /new, /model NAME, /exit
-models                                 # the models there are
+ask -m smollm2 what is a kernel        # one question to another model
+ask --help                             # how to use it, without loading a model
+models                                 # the models there are, their size and the one in use
 models use smollm2                     # the one `ask` takes from now on
 ```
+
+A question with `'`, `"`, `?`, `*`, `(`, `)`, `;`, `&` or `|` in it goes in quotes, since the
+shell reads them first. An answer stops at 200 tokens and a long conversation loses its oldest
+turns; `ask` says so when either happens. The list holds the models of `/models`, in the image,
+and of `/disk/models`, on the disk (tried in QEMU with an NVMe disk). In an image without a
+model, `ask` says how to build one with it.
 
 They are small models and are often wrong. `make menu` asks which ones go into an image
 (`bench/models.py list` says which there are), and `make image MODELS="qwen3 /path/to/yours"`

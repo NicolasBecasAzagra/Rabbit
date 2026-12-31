@@ -2,10 +2,11 @@
 //! `ask`: a question to the model from the shell.
 //!
 //! With words it answers them and leaves. Without, it reads a line at a time and
-//! keeps the conversation, until the end of file or `/exit`.
+//! keeps the conversation, until the end of file or `/exit`. Once it is going,
+//! nothing that goes wrong ends it: it says what did and waits for the next line.
 //!
-//! The models are the folders of `/models`, or the one at the root where there is
-//! no such directory. `models` lists them and `models use NAME` chooses one; the
+//! The models are the folders of `/models`, in the image, and of `/disk/models`,
+//! on the disk, or the one at the root where there is neither. `models` lists them and `models use NAME` chooses one; the
 //! choice is kept in a file, which is in memory and lasts until the machine is
 //! turned off. `ask -m NAME` takes one for a single question. It installs no
 //! policy (a policy is of the whole machine, and would stay on the shell), runs
@@ -15,11 +16,12 @@
 //! open the answer goes there, so a shell can ask with `3>&1 >/dev/null` and see
 //! the answer alone.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rabbit_infer::chat::{self, Role};
 use rabbit_infer::runtime::Server;
@@ -42,65 +44,184 @@ const SYSTEM: &str =
 
 /// Where the models are, the one the image starts with and the one chosen since.
 const MODELS: &str = "/models";
+const DISK_MODELS: &str = "/disk/models";
 const DEFAULT: &str = "/models/default";
 const CHOSEN: &str = "/.model";
 
+const NO_MODEL: &str =
+    "No model in this image. On your computer, make image builds one with models.";
+
 const HELP: &str = "  /new          forget the conversation\n  \
 /model NAME   talk to another model\n  /models       list them\n  \
-/exit         leave (so do an empty line and Ctrl+D)";
+/exit         leave (so does Ctrl+D)";
 
-/// The names of the models there are, in order.
-fn models() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(MODELS)
+const USAGE: &str = "usage: ask QUESTION         one question, one answer\n       \
+ask                  a conversation, /exit leaves it\n       \
+ask -m NAME ...      the same with another model\n       \
+models [use NAME]    list the models, or choose one\n\
+Put quotes around a question that has ' \" ? * ( ) ; & or | in it.";
+
+fn wants_usage(words: &[impl AsRef<str>]) -> bool {
+    matches!(words.first().map(AsRef::as_ref), Some("-h" | "--help"))
+}
+
+/// How many bytes after an escape are the rest of what a key sends. Only what a
+/// key is known to send is taken, so that what is typed after `Esc`, or after a
+/// sequence whose end was erased, is not eaten.
+fn sequence(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let Some(&lead @ (b'[' | b'O')) = bytes.first() else {
+        return 0;
+    };
+    let parameters = bytes[1..]
+        .iter()
+        .take_while(|&&byte| lead == b'[' && (byte.is_ascii_digit() || byte == b';'))
+        .count();
+    match bytes.get(1 + parameters) {
+        // The arrows, `Home` and `End`.
+        Some(b'A'..=b'D' | b'F' | b'H') => 2 + parameters,
+        // The first four function keys.
+        Some(b'P'..=b'S') if lead == b'O' || parameters > 0 => 2 + parameters,
+        // `Insert`, `Delete`, the page keys and the other function keys.
+        Some(b'~') if parameters > 0 => 2 + parameters,
+        // What is left of a sequence that `Backspace` took the end of.
+        _ if lead == b'[' => 1,
+        _ => 0,
+    }
+}
+
+/// What was typed without what the arrows and the other keys that write nothing
+/// send: the terminal hands their escape sequences over as part of the line. The
+/// new lines inside a question that was given whole are kept.
+fn typed(line: &str) -> String {
+    let mut text = String::new();
+    let mut rest = line;
+    while let Some(character) = rest.chars().next() {
+        rest = &rest[character.len_utf8()..];
+        match character {
+            '\u{1b}' => rest = &rest[sequence(rest)..],
+            '\n' => text.push('\n'),
+            '\t' => text.push(' '),
+            other if other.is_control() => {}
+            other => text.push(other),
+        }
+    }
+    text.trim().to_string()
+}
+
+/// The models of a directory, each a folder with a `config.json`.
+fn folders(directory: &str) -> impl Iterator<Item = (String, PathBuf)> {
+    std::fs::read_dir(directory)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.path().join("config.json").exists())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
+        .filter(|entry| File::open(entry.path().join("config.json")).is_ok())
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, entry.path())
+        })
+}
+
+/// The models there are, by name. One of the image hides one of the disk that
+/// is named the same.
+fn models() -> BTreeMap<String, PathBuf> {
+    folders(DISK_MODELS).chain(folders(MODELS)).collect()
 }
 
 /// The one to use: the first of what was asked for, chosen and set that there is.
-fn pick<'a>(names: &'a [String], wanted: [Option<&str>; 2]) -> Option<&'a str> {
+fn pick<'a>(names: &[&'a String], wanted: [Option<&str>; 2]) -> Option<&'a str> {
     wanted
         .into_iter()
         .flatten()
-        .find_map(|name| names.iter().find(|known| *known == name.trim()))
+        .find_map(|name| names.iter().find(|known| **known == name.trim()))
         .or_else(|| names.first())
-        .map(String::as_str)
+        .map(|name| name.as_str())
 }
 
-fn current(names: &[String]) -> Option<&str> {
+fn current(models: &BTreeMap<String, PathBuf>) -> Option<&str> {
     let read = |path| std::fs::read_to_string(path).ok();
     let (chosen, default) = (read(CHOSEN), read(DEFAULT));
-    pick(names, [chosen.as_deref(), default.as_deref()])
+    let names: Vec<&String> = models.keys().collect();
+    // With a model at the root and none in `/models`, the disk adds to the list
+    // but does not take the place of that one.
+    let at_root = folders(MODELS).next().is_none() && root_model();
+    pick(&names, [chosen.as_deref(), default.as_deref()])
+        .filter(|name| !at_root || chosen.as_deref().map(str::trim) == Some(name))
+}
+
+/// There is a model where the runtime looks when it is given no folder.
+fn root_model() -> bool {
+    ["/", "/disk/"].iter().any(|root| {
+        ["model.safetensors", "model.gguf"]
+            .iter()
+            .any(|file| File::open(format!("{root}{file}")).is_ok())
+    })
+}
+
+/// What to say where there is no list to give.
+fn no_list() -> &'static str {
+    if root_model() {
+        "One model, at the root of the image: there is nothing to choose."
+    } else {
+        NO_MODEL
+    }
 }
 
 /// The names, each with the size of its weights and a mark on the one in use.
-fn list(out: &mut dyn Write, names: &[String], used: Option<&str>) -> std::io::Result<()> {
-    for name in names {
-        let weights = Path::new(MODELS).join(name).join("model.safetensors");
-        let size = std::fs::metadata(weights).map_or(0, |file| file.len() / 1_000_000);
-        let mark = if used == Some(name) { '*' } else { ' ' };
-        writeln!(out, "{mark} {name:<20} {size:>5} MB")?;
+fn list(
+    out: &mut dyn Write,
+    models: &BTreeMap<String, PathBuf>,
+    used: Option<&str>,
+) -> std::io::Result<()> {
+    if models.is_empty() {
+        return writeln!(out, "{}", no_list());
     }
-    Ok(())
+    writeln!(out, "  {:<20} {:>8}", "NAME", "SIZE")?;
+    for (name, folder) in models {
+        let mark = if used == Some(name) { '*' } else { ' ' };
+        let size = weights(folder) / 1_000_000;
+        let place = if folder.starts_with("/disk") {
+            "  on disk"
+        } else {
+            ""
+        };
+        writeln!(out, "{mark} {name:<20} {size:>5} MB{place}")?;
+    }
+    writeln!(out, "* is the one in use")
+}
+
+/// The bytes of the weights of a model, in one file or in several.
+fn weights(folder: &Path) -> u64 {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|kind| kind == "safetensors" || kind == "gguf")
+        })
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .map(|file| file.len())
+        .sum()
 }
 
 /// The command `models`.
 pub fn manage(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout();
-    let names = models();
+    let models = models();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        _ if wants_usage(&words) => writeln!(out, "{USAGE}")?,
         [] | ["list"] => {
-            list(&mut out, &names, current(&names))?;
-            writeln!(out, "models use NAME chooses one")?;
+            list(&mut out, &models, current(&models))?;
+            if models.len() > 1 {
+                writeln!(out, "models use NAME chooses another")?;
+            }
         }
-        ["use", name] if names.iter().any(|known| known == name) => {
+        ["use", name] if models.contains_key(*name) => {
             std::fs::write(CHOSEN, name)?;
+            writeln!(out, "ask now uses {name}, until the machine is turned off.")?;
         }
         ["use", name] => return Err(format!("no model {name}, run models to see them").into()),
         _ => return Err("usage: models [list | use NAME]".into()),
@@ -109,9 +230,9 @@ pub fn manage(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Open the model of that name, or the one at the root.
-fn open(name: Option<&str>) -> Result<(Server, Encoder), Box<dyn std::error::Error>> {
-    if let Some(name) = name {
-        std::env::set_var("RABBIT_INFER_ROOT", Path::new(MODELS).join(name));
+fn open(folder: Option<&PathBuf>) -> Result<(Server, Encoder), Box<dyn std::error::Error>> {
+    if let Some(folder) = folder {
+        std::env::set_var("RABBIT_INFER_ROOT", folder);
     }
     let mut server = Server::open()?;
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
@@ -131,51 +252,107 @@ fn output() -> Box<dyn Write> {
 
 pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut out = output();
-    let names = models();
+    // Before any model is loaded: it takes long, and this is not a question.
+    if wants_usage(words) {
+        writeln!(out, "{USAGE}")?;
+        return Ok(());
+    }
+    let models = models();
     let (asked, words) = match words {
         [flag, name, rest @ ..] if flag == "-m" => {
-            if !names.iter().any(|known| known == name) {
+            if !models.contains_key(name) {
                 return Err(format!("no model {name}, run models to see them").into());
             }
             (Some(name.as_str()), rest)
         }
+        [flag] if flag == "-m" => return Err(USAGE.into()),
         _ => (None, words),
     };
-    let chatting = words.is_empty();
-    let mut used = asked.or_else(|| current(&names)).map(str::to_string);
-    write!(
-        out,
-        "Loading {}...\r\n",
-        used.as_deref().unwrap_or("the model")
-    )?;
-    let (mut server, mut encoder) = open(used.as_deref())?;
+    if wants_usage(words) {
+        writeln!(out, "{USAGE}")?;
+        return Ok(());
+    }
+    // No words is a conversation; words with nothing in them are a mistake, told
+    // before the wait for the model.
+    let question = (!words.is_empty()).then(|| typed(&words.join(" ")));
+    if question.as_deref() == Some("") {
+        writeln!(out, "{USAGE}")?;
+        return Ok(());
+    }
+    let chatting = question.is_none();
+    if models.is_empty() && !root_model() {
+        return Err(NO_MODEL.into());
+    }
+    let mut used = asked.or_else(|| current(&models)).map(str::to_string);
+    eprint!("Loading {}...\r\n", used.as_deref().unwrap_or("the model"));
+    let (mut server, mut encoder) = open(used.as_ref().and_then(|name| models.get(name)))
+        .map_err(|error| format!("could not load the model: {error} (models lists them)"))?;
+    // The models the conversation has left. They are kept: the runtime does not
+    // give back the memory of a model, so opening one again would take it twice.
+    let mut others = BTreeMap::new();
     let mut messages = vec![(Role::System, SYSTEM.to_string())];
-    let input = std::io::stdin();
-    let mut lines = input.lock().lines();
+    let mut input = std::io::stdin().lock();
     if chatting {
         writeln!(out, "Ask anything. /help lists what else there is.")?;
     }
     loop {
-        let question = if chatting {
+        let question = if let Some(question) = &question {
+            question.clone()
+        } else {
             write!(out, "\n> ")?;
             out.flush()?;
-            let Some(line) = lines.next().transpose()? else {
+            let mut bytes = Vec::new();
+            if input.read_until(b'\n', &mut bytes)? == 0 {
+                writeln!(out)?;
                 return Ok(());
+            }
+            let Ok(line) = String::from_utf8(bytes) else {
+                writeln!(out, "That was not UTF-8 text. Type it again.")?;
+                continue;
             };
+            let line = typed(&line);
             let words: Vec<&str> = line.split_whitespace().collect();
             match words.as_slice() {
-                [] | ["exit" | "/exit"] => return Ok(()),
+                [] => continue,
+                ["exit" | "/exit"] => return Ok(()),
                 ["/help"] => writeln!(out, "{HELP}")?,
-                ["/new"] => messages.truncate(1),
-                ["/models"] => list(&mut out, &names, used.as_deref())?,
-                ["/model", name] if names.iter().any(|known| known == name) => {
-                    write!(out, "Loading {name}...\r\n")?;
-                    (server, encoder) = open(Some(name))?;
-                    used = Some((*name).to_string());
+                ["/new"] => {
                     messages.truncate(1);
+                    writeln!(out, "The conversation starts over.")?;
                 }
+                ["/models" | "/model"] => list(&mut out, &models, used.as_deref())?,
+                ["/model", name] if used.as_deref() == Some(*name) => {
+                    writeln!(out, "Already talking to {name}.")?;
+                }
+                ["/model", name] if models.contains_key(*name) => {
+                    let next = match others.remove(*name) {
+                        Some(kept) => Ok(kept),
+                        None => {
+                            write!(out, "Loading {name}...\r\n")?;
+                            open(models.get(*name))
+                        }
+                    };
+                    match next {
+                        Ok((next_server, next_encoder)) => {
+                            let left = (
+                                std::mem::replace(&mut server, next_server),
+                                std::mem::replace(&mut encoder, next_encoder),
+                            );
+                            if let Some(previous) = used.replace((*name).to_string()) {
+                                others.insert(previous, left);
+                            }
+                            messages.truncate(1);
+                            writeln!(out, "Now talking to {name}, from the start.")?;
+                        }
+                        Err(error) => writeln!(
+                            out,
+                            "Could not load {name}: {error}\nThe conversation goes on as it was."
+                        )?,
+                    }
+                }
+                ["/model", name] => writeln!(out, "No model {name}. /models lists them.")?,
                 [word, ..] if word.starts_with('/') => {
-                    writeln!(out, "not a command or not a model: {line}\n{HELP}")?;
+                    writeln!(out, "Not a command: {word}\n{HELP}")?;
                 }
                 _ => {}
             }
@@ -183,47 +360,110 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             line
-        } else {
-            words.join(" ")
         };
-        messages.push((Role::User, question));
-        let prompt = loop {
-            let parts = chat::messages_prompt(server.architecture(), &messages);
-            let prompt = encoder.encode(server.vocab(), &parts)?;
-            if prompt.len() <= PROMPT {
-                break prompt;
+        // The history is only changed by a question that gets its answer.
+        let mut asked = messages.clone();
+        asked.push((Role::User, question));
+        let turns = asked.len();
+        let prompt = match fit(&server, &encoder, &mut asked) {
+            Ok(prompt) => prompt,
+            Err(error) if chatting => {
+                writeln!(out, "{error}")?;
+                continue;
             }
-            if messages.len() <= 2 {
-                return Err("the question is too long for the model".into());
-            }
-            messages.remove(1);
+            Err(error) => return Err(error),
         };
+        // The notes go to the standard error, so that they are not taken for
+        // the answer where it is read by a program.
+        if asked.len() < turns {
+            eprintln!("[The oldest turns are forgotten to make room. /new starts over.]");
+        }
         let mut answer = String::new();
         let mut joined = TextStream::default();
         let mut written = Ok(());
-        server.generate_stream(&prompt, ANSWER, None, &mut |_, bytes| {
+        let generated = server.generate_stream(&prompt, ANSWER, None, &mut |_, bytes| {
             let piece = joined.push(bytes);
             answer.push_str(&piece);
             written = out.write_all(piece.as_bytes()).and_then(|()| out.flush());
-        })?;
+        });
         written?;
         let tail = joined.finish();
         answer.push_str(&tail);
         writeln!(out, "{tail}")?;
+        match generated {
+            Ok(done) if !done.eos_reached && done.tokens.len() >= ANSWER => {
+                eprintln!("[The answer is cut at {ANSWER} tokens.]");
+            }
+            Ok(_) => {}
+            Err(error) if chatting => {
+                writeln!(
+                    out,
+                    "The answer failed: {error}\nAsk again, or /new to start over."
+                )?;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
         if !chatting {
             return Ok(());
         }
-        messages.push((Role::Assistant, answer));
+        asked.push((Role::Assistant, answer));
+        messages = asked;
+    }
+}
+
+/// The prompt of the conversation, without its oldest turns when it is too long.
+fn fit(
+    server: &Server,
+    encoder: &Encoder,
+    messages: &mut Vec<(Role, String)>,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    loop {
+        let parts = chat::messages_prompt(server.architecture(), messages);
+        let prompt = encoder.encode(server.vocab(), &parts)?;
+        if prompt.len() <= PROMPT {
+            return Ok(prompt);
+        }
+        if messages.len() <= 2 {
+            return Err("The question is too long for the model. Make it shorter.".into());
+        }
+        // A question and its answer go together.
+        messages.drain(1..3);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::pick;
+    use super::{pick, typed};
+
+    #[test]
+    fn what_the_arrows_send_is_no_part_of_a_question() {
+        assert_eq!(
+            typed("\u{1b}[Dwhat\u{1b}[1;5C is\u{1b}OA it?\u{1b}[3~\n"),
+            "what is it?"
+        );
+        assert_eq!(typed("a\tb \u{1b}\u{1b}[A[c]\u{1b}"), "a b [c]");
+        assert_eq!(typed("¿qué es? ñ"), "¿qué es? ñ");
+        assert_eq!(typed("\u{1b}[A\r\n"), "");
+    }
+
+    #[test]
+    fn what_is_typed_after_an_escape_is_kept() {
+        assert_eq!(typed("\u{1b}Open it"), "Open it");
+        assert_eq!(typed("a\u{1b}[what"), "awhat");
+        assert_eq!(typed("\u{1b}[42 is it"), "42 is it");
+        assert_eq!(typed("\u{1b}[ and \u{1b}O"), "and O");
+    }
+
+    #[test]
+    fn the_lines_of_a_question_stay_apart() {
+        assert_eq!(typed("one\r\ntwo\n\nthree\n"), "one\ntwo\n\nthree");
+    }
 
     #[test]
     fn the_model_asked_for_then_the_chosen_then_the_default() {
         let names = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let names: Vec<&String> = names.iter().collect();
         assert_eq!(pick(&names, [Some("c"), Some("b")]), Some("c"));
         assert_eq!(pick(&names, [Some("gone"), Some("b\n")]), Some("b"));
         assert_eq!(pick(&names, [None, None]), Some("a"));

@@ -109,6 +109,12 @@ def main() -> int:
         type_(b"help\r")
         expect(b"Ctrl+Z suspends")
         expect(PROMPT)
+        # An image without a model says how to get one; one with it has `ask`.
+        type_(b"[ -x /ask ] || models; echo hinted-$((2+3))\r")
+        expect(b"hinted-5")
+        if b"talk to the model" not in output and b"make image builds one" not in output:
+            raise SystemExit("no word on how to get a model")
+        expect(PROMPT)
         type_(b"echo answer $((6*7))\r")
         expect(b"answer 42")
         expect(PROMPT)
