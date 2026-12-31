@@ -496,7 +496,7 @@ use rabbit_infer::chat::{self, Role};
 #[cfg(target_os = "linux")]
 use rabbit_infer::grammar::Grammar;
 #[cfg(target_os = "linux")]
-use rabbit_infer::runtime::Server;
+use rabbit_infer::runtime::{Files, Server};
 use rabbit_policy::{Endpoint as PolicyEndpoint, Protocol};
 
 #[cfg(target_os = "linux")]
@@ -889,57 +889,20 @@ fn enforce_serving(endpoint: &Endpoint, port: u16) -> Result<&'static str, Strin
 #[cfg(target_os = "linux")]
 const MAX_DEFAULT_THREADS: usize = 8;
 
-/// Whether the config of a model says with how many threads to compute. The
-/// runtime reads the number itself; here it only has to be left alone.
-fn config_sets_threads(config: &[u8]) -> bool {
-    let mut scanner = rabbit_infer::json::Scanner::new(config);
-    scanner.skip_whitespace();
-    if scanner.expect(b'{').is_err() {
-        return false;
-    }
-    loop {
-        scanner.skip_whitespace();
-        let Ok(key) = scanner.parse_string() else {
-            return false;
-        };
-        scanner.skip_whitespace();
-        if scanner.expect(b':').is_err() {
-            return false;
-        }
-        scanner.skip_whitespace();
-        if key == "threads" {
-            return scanner.peek() != Some(b'n');
-        }
-        if scanner.skip_value().is_err() {
-            return false;
-        }
-        scanner.skip_whitespace();
-        if scanner.expect(b',').is_err() {
-            return false;
-        }
-    }
-}
-
-/// The threads to give the model: one per processor, up to
-/// [`MAX_DEFAULT_THREADS`], or `None` when its config chose. It reads the config,
-/// so it runs before the policy is installed; the threads themselves start at the
-/// first generation, under the policy.
+/// The threads to give a model whose config does not say: one per processor, up
+/// to [`MAX_DEFAULT_THREADS`]. Counting them reads files, so it runs before the
+/// policy is installed; the threads themselves start at the first generation,
+/// under the policy.
 #[cfg(target_os = "linux")]
-fn default_threads() -> Option<usize> {
-    use rabbit_infer::paths::{Paths, ROOT_ENV};
-
-    let paths = std::env::var(ROOT_ENV).map_or_else(|_| Paths::guest(), Paths::under);
-    if std::fs::read(paths.config).is_ok_and(|config| config_sets_threads(&config)) {
-        return None;
-    }
+fn default_threads() -> usize {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    Some(processors.min(MAX_DEFAULT_THREADS))
+    processors.min(MAX_DEFAULT_THREADS)
 }
 
-/// Give the model its threads and say how many.
+/// Give the model `threads`, unless its config chose, and say how many.
 #[cfg(target_os = "linux")]
-fn use_threads(server: &mut Server, threads: Option<usize>) {
-    if let Some(threads) = threads {
+fn use_threads(server: &mut Server, threads: usize) {
+    if server.config_threads().is_none() {
         server.set_threads(threads);
         println!("AGENT threads={threads}");
     }
@@ -1052,8 +1015,8 @@ fn accepted(
 
 /// Serve the model over HTTP on `http_port`: the chat endpoint of the API of OpenAI
 /// and the model context protocol, under the policy of the agent plus the one port.
-/// The model is opened before the policy goes in, as the loop does; nothing is
-/// generated until it is in.
+/// The files of the model are opened before the policy goes in and parsed under
+/// it, as the loop does.
 #[cfg(target_os = "linux")]
 fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String> {
     use std::net::TcpListener;
@@ -1061,14 +1024,15 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
 
     use openai::Backend as _;
 
-    let mut server = Server::open().map_err(|error| format!("model: {error}"))?;
-    use_threads(&mut server, default_threads());
-    let encoder = encode::Encoder::new(server.vocab(), server.architecture())
-        .map_err(|error| format!("encoder: {error}"))?;
-    let mut backend = ModelBackend { server, encoder };
-
+    let threads = default_threads();
+    let files = Files::open().map_err(|error| format!("model: {error}"))?;
     let port = endpoint.http_port;
     let kernel = enforce_serving(endpoint, port)?;
+    let mut server = Server::load(files).map_err(|error| format!("model: {error}"))?;
+    use_threads(&mut server, threads);
+    let encoder = encode::Encoder::new(server.vocab(), server.architecture(), server.splitter())
+        .map_err(|error| format!("encoder: {error}"))?;
+    let mut backend = ModelBackend { server, encoder };
 
     // The same prompt through the runtime directly: the gate compares the tokens
     // of the requests it makes with these.
@@ -1366,20 +1330,22 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     // servers of the task, and it is installed once the startup is over.
     let (policy, wire) = manifest_of(endpoint)?;
 
-    let mut server = Server::open()?;
-    let encoder = encode::Encoder::new(server.vocab(), server.architecture())?;
-    use_threads(&mut server, default_threads());
-    // The policy goes in here, the earliest safe point. The kernel refuses
-    // every open outside the read root `/agent` once it has the policy, and
-    // the startup opens files elsewhere: `/net.conf` was read before `run`,
-    // `Server::open` opened and mapped the model, and `Encoder::new` has just
-    // read `/merges.txt`. Nothing after this point opens a file of the
-    // startup: the selftest and the tools only open sockets, which the
-    // endpoints of the policy cover, and the files the tools open are the
-    // ones the scope allows. A kernel without the call is not Rabbit, and
-    // there the policy is applied with Landlock and seccomp instead. A kernel
-    // that refuses the policy, or has nothing to enforce it with, ends the run.
+    let threads = default_threads();
+    let files = Files::open()?;
+    // The policy goes in here, the earliest safe point: the files of the model
+    // are open and not yet parsed. The kernel refuses every open outside the
+    // read root `/agent` once it has the policy, and the startup opens files
+    // elsewhere: `/net.conf` was read before `run`, and `Files::open` opened,
+    // mapped or read every file of the model. Nothing after this point opens a
+    // file of the startup: the selftest and the tools only open sockets, which
+    // the endpoints of the policy cover, and the files the tools open are the
+    // ones the scope allows. A kernel without the call is not Rabbit, and there
+    // the policy is applied with Landlock and seccomp instead. A kernel that
+    // refuses the policy, or has nothing to enforce it with, ends the run.
     install_policy(&policy, &wire)?;
+    let mut server = Server::load(files)?;
+    let encoder = encode::Encoder::new(server.vocab(), server.architecture(), server.splitter())?;
+    use_threads(&mut server, threads);
     // The default bound on the argument strings: a path, a command or the
     // answer of `done` fits, and an unterminated string stops the call. The
     // grammar carries the keys of each tool too, with the type of value each
@@ -1625,22 +1591,6 @@ mod tests {
         Ending, Endpoint, DEFAULT_ADDRESS, DEFAULT_HTTP_PORT, DEFAULT_PORT, DEFAULT_TASK,
     };
     use crate::tools::{RoundTrip, Samples};
-
-    #[test]
-    fn a_config_that_says_its_threads_is_left_alone() {
-        use super::config_sets_threads as sets;
-        assert!(sets(br#"{"threads":2}"#));
-        assert!(sets(br#" { "a": {"b": [1, "}"]}, "threads" : 1 }"#));
-        for without in [
-            &br#"{}"#[..],
-            br#"{"threads":null}"#,
-            br#"{"a":{"threads":2}}"#,
-            br#"{"a":"threads"}"#,
-            b"",
-        ] {
-            assert!(!sets(without), "{without:?}");
-        }
-    }
 
     #[test]
     fn a_step_says_its_cost_and_a_run_how_it_ended() {

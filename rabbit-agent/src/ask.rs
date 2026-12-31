@@ -264,7 +264,7 @@ fn open(folder: Option<&PathBuf>) -> Result<(Server, Encoder), Box<dyn std::erro
     if let Some(threads) = threads_for(server.config_threads(), processors) {
         server.set_threads(threads);
     }
-    let encoder = Encoder::new(server.vocab(), server.architecture())?;
+    let encoder = Encoder::new(server.vocab(), server.architecture(), server.splitter())?;
     Ok((server, encoder))
 }
 

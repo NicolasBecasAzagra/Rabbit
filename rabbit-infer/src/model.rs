@@ -160,7 +160,7 @@ impl ModelFile {
         self.gguf_config.as_ref()
     }
 
-    fn gguf_from_mapping(mapping: Mapping) -> Result<Self> {
+    pub(crate) fn gguf_from_mapping(mapping: Mapping) -> Result<Self> {
         let file_len = mapping.file_len();
         let read = |head: &[u8]| -> core::result::Result<GgufModel, GgufModelError> {
             let gguf = Gguf::parse_head(head, file_len)?;
@@ -210,7 +210,7 @@ impl ModelFile {
         })
     }
 
-    fn from_mapping(mapping: Mapping) -> Result<Self> {
+    pub(crate) fn from_mapping(mapping: Mapping) -> Result<Self> {
         let file_len = mapping.file_len();
         if file_len < 8 {
             return Err(Error::new("model: file is shorter than the header length"));

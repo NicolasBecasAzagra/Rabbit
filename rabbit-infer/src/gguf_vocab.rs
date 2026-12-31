@@ -25,8 +25,7 @@
 use crate::bpe::PreTokenizer;
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, GgufError, Value, ValueType};
-use crate::mapping::open_readonly_optional;
-use crate::paths::Paths;
+use crate::mapping::Mapping;
 use crate::vocab::Vocab;
 
 /// The `token_type` values a text is split on.
@@ -177,46 +176,35 @@ pub fn refuse_template(template: Option<&str>) -> Option<&'static str> {
         .then_some("gguf: the chat template is not ChatML, the only one that is written")
 }
 
-/// The tokenizer of a run that takes it from its GGUF file: there is no
-/// `safetensors` model, and no `vocab.json` or `merges.txt`, which come first.
-pub fn for_run(paths: &Paths) -> Result<Option<GgufTokenizer>> {
-    for path in [&paths.model, &paths.vocab, &paths.merges] {
-        if open_readonly_optional(path)?.is_some() {
-            return Ok(None);
-        }
-    }
-    read(&paths.gguf)
+/// What a prompt encoder needs besides the vocabulary.
+pub struct Splitter {
+    /// `merges.txt`, or the merges of the tokenizer of a GGUF file.
+    pub merges: Vec<u8>,
+    /// The pre-tokenizer and the chat template of the tokenizer of a GGUF file,
+    /// when the merges are its.
+    pub gguf: Option<(PreTokenizer, Option<String>)>,
 }
 
-/// Read the tokenizer of the file at `path`, `None` without the file. Only as
-/// much of the file is read as its header takes.
-fn read(path: &str) -> Result<Option<GgufTokenizer>> {
-    use std::io::Read;
-    let Some(mut file) = open_readonly_optional(path)? else {
-        return Ok(None);
+/// The tokenizer of a run that takes it from its GGUF file. `gguf` is that file
+/// when it is the model, and `side_file` says that there is a `vocab.json` or a
+/// `merges.txt`, which come first.
+pub fn for_run(gguf: Option<&Mapping>, side_file: bool) -> Result<Option<GgufTokenizer>> {
+    gguf.filter(|_| !side_file).map(of_file).transpose()
+}
+
+/// Read the tokenizer of a mapped file. The header is read where it is, and the
+/// file is copied only when the header ends in its final partial page.
+fn of_file(mapping: &Mapping) -> Result<GgufTokenizer> {
+    let file_len = mapping.file_len();
+    let copy;
+    let parsed = match Gguf::parse_head(mapping.prefix(), file_len) {
+        Err(GgufError::Truncated) if mapping.mapped_len() < file_len && file_len <= MAX_HEADER => {
+            copy = mapping.read_bytes(0, file_len)?;
+            Gguf::parse_head(&copy, file_len)
+        }
+        other => other,
     };
-    let file_len = usize::try_from(file.metadata()?.len())
-        .map_err(|_| Error::new("gguf: the file is too large for this target"))?;
-    let mut head = Vec::new();
-    // A stack buffer, as the runtime reads its other files.
-    let mut buffer = [0u8; 4096];
-    let mut wanted = 1usize << 20;
-    loop {
-        while head.len() < wanted.min(file_len) {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            head.extend_from_slice(&buffer[..count]);
-        }
-        match Gguf::parse_head(&head, file_len) {
-            Ok(gguf) => return tokenizer(&gguf).map(Some),
-            Err(GgufError::Truncated) if head.len() >= wanted && wanted < MAX_HEADER => {
-                wanted *= 2;
-            }
-            Err(error) => return Err(Error::new(format!("gguf: {error}"))),
-        }
-    }
+    tokenizer(&parsed.map_err(|error| Error::new(format!("gguf: {error}")))?)
 }
 
 #[cfg(test)]
@@ -336,21 +324,13 @@ mod tests {
 
     #[test]
     fn side_files_come_before_the_file_and_a_long_header_is_read() {
-        let directory = std::env::temp_dir().join(format!("rabbit-vocab-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let paths = Paths::under(directory.to_str().unwrap().to_string());
-        assert!(for_run(&paths).unwrap().is_none());
-        // Past the first read, so the header is asked for again.
+        assert!(for_run(None, false).unwrap().is_none());
+        // A header far longer than the first pages.
         let filler = ("general.description", 8, text(&"x".repeat(3 << 20)));
-        std::fs::write(&paths.gguf, file(&[filler])).unwrap();
-        let read = for_run(&paths).unwrap().unwrap();
-        assert_eq!(read.vocab.token_count(), 260);
-        for side in [&paths.merges, &paths.vocab, &paths.model] {
-            std::fs::write(side, b"").unwrap();
-            assert!(for_run(&paths).unwrap().is_none(), "{side}");
-            std::fs::remove_file(side).unwrap();
-        }
-        std::fs::remove_dir_all(&directory).unwrap();
+        let gguf = Mapping::from_bytes(file(&[filler]));
+        let found = for_run(Some(&gguf), false).unwrap().unwrap();
+        assert_eq!(found.vocab.token_count(), 260);
+        assert!(for_run(Some(&gguf), true).unwrap().is_none());
     }
 
     /// The tokenizer of a real converted file gives the ids of the `vocab.json`
@@ -367,7 +347,7 @@ mod tests {
             cache
                 .join("llama-on-linux/smollm2/model.gguf")
                 .to_str()
-                .and_then(|path| read(path).ok().flatten()),
+                .and_then(|path| of_file(&Mapping::open(path).ok()?).ok()),
         ) else {
             eprintln!("SKIP: no SmolLM2 GGUF and files");
             return;

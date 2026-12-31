@@ -30,13 +30,11 @@
 //! Neither fallback applies to a Qwen3 model: a missing marker or a missing
 //! `merges.txt` is an error.
 
-use rabbit_infer::bpe::Bpe;
+use rabbit_infer::bpe::{Bpe, PreTokenizer};
 use rabbit_infer::chat::{self, Part};
 use rabbit_infer::config::Architecture;
 use rabbit_infer::error::{Error, Result};
-use rabbit_infer::gguf_vocab::{self, GgufTokenizer};
-#[cfg(target_os = "linux")]
-use rabbit_infer::paths;
+use rabbit_infer::gguf_vocab::{self, Splitter};
 use rabbit_infer::prompt::ByteTokens;
 use rabbit_infer::vocab::Vocab;
 
@@ -56,19 +54,32 @@ enum Text {
 }
 
 impl Encoder {
-    /// Build the encoder from the model root.
+    /// Build the encoder of a model from what the runtime read of its tokenizer.
     ///
-    /// A readable `merges.txt` selects the merge encoder. Without the file the
-    /// encoder is the byte per byte one, which refuses a vocabulary that has no
-    /// token for every byte. The mode appears on one log line, so a run says
-    /// which path it took.
-    pub fn new(vocab: &Vocab, architecture: Architecture) -> Result<Self> {
-        if let Some(bytes) = read_merges() {
-            return Self::from_merges(vocab, architecture, Some(&bytes));
-        }
-        match read_gguf_tokenizer()? {
-            Some(tokenizer) => Self::from_gguf(vocab, architecture, &tokenizer),
-            None => Self::from_merges(vocab, architecture, None),
+    /// Merges select the merge encoder. Without them the encoder is the byte per
+    /// byte one, which refuses a vocabulary that has no token for every byte. The
+    /// mode appears on one log line, so a run says which path it took.
+    pub fn new(
+        vocab: &Vocab,
+        architecture: Architecture,
+        splitter: Option<&Splitter>,
+    ) -> Result<Self> {
+        match splitter {
+            Some(Splitter {
+                merges,
+                gguf: Some((pre_tokenizer, chat_template)),
+            }) => Self::from_gguf(
+                vocab,
+                architecture,
+                merges,
+                *pre_tokenizer,
+                chat_template.as_deref(),
+            ),
+            other => Self::from_merges(
+                vocab,
+                architecture,
+                other.map(|splitter| splitter.merges.as_slice()),
+            ),
         }
     }
 
@@ -78,20 +89,21 @@ impl Encoder {
     fn from_gguf(
         vocab: &Vocab,
         architecture: Architecture,
-        tokenizer: &GgufTokenizer,
+        merges: &[u8],
+        pre_tokenizer: PreTokenizer,
+        chat_template: Option<&str>,
     ) -> Result<Self> {
-        if let Some(why) = gguf_vocab::refuse_template(tokenizer.chat_template.as_deref()) {
+        if let Some(why) = gguf_vocab::refuse_template(chat_template) {
             return Err(Error::new(why));
         }
-        let mut encoder = Self::from_merges(vocab, architecture, Some(&tokenizer.merges))?;
+        let mut encoder = Self::from_merges(vocab, architecture, Some(merges))?;
         if let Text::Merge(bpe) = encoder.text {
-            encoder.text = Text::Merge(bpe.with_pre_tokenizer(tokenizer.pre_tokenizer));
+            encoder.text = Text::Merge(bpe.with_pre_tokenizer(pre_tokenizer));
         }
         Ok(encoder)
     }
 
-    /// The pure half of [`new`](Self::new), so both modes are tested without a
-    /// file system.
+    /// The two modes that the merges of the model select.
     fn from_merges(
         vocab: &Vocab,
         architecture: Architecture,
@@ -170,63 +182,9 @@ impl Encoder {
     }
 }
 
-/// Read the merges of the checkpoint, when the model root has them.
-///
-/// The file is opened with the call of the runtime, not with the one of the
-/// standard library: the standard library opens files with a syscall of its
-/// own on this target, and a kernel that does not have it yet refuses the
-/// call. The runtime already knows how to open a file of the initramfs,
-/// because it opens the model with it.
-#[cfg(target_os = "linux")]
-fn read_merges() -> Option<Vec<u8>> {
-    let (root, _) = match paths::resolve() {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            println!("AGENT encoder merges error={error}");
-            return None;
-        }
-    };
-    let mut file = match rabbit_infer::mapping::open_readonly_optional(&root.merges) {
-        Ok(Some(file)) => file,
-        Ok(None) => return None,
-        Err(error) => {
-            // The reason is in the log: a missing file and a refused read are
-            // different problems, and the run has to say which one it was.
-            println!("AGENT encoder merges={} error={error}", root.merges);
-            return None;
-        }
-    };
-    let mut bytes = Vec::new();
-    match std::io::Read::read_to_end(&mut file, &mut bytes) {
-        Ok(_) => Some(bytes),
-        Err(error) => {
-            println!("AGENT encoder merges={} error={error}", root.merges);
-            None
-        }
-    }
-}
-
-/// The tokenizer of the GGUF file, when that is where the run takes it from.
-#[cfg(target_os = "linux")]
-fn read_gguf_tokenizer() -> Result<Option<GgufTokenizer>> {
-    gguf_vocab::for_run(&paths::resolve()?.0)
-}
-
-/// The host build has no guest to read a GGUF file from.
-#[cfg(not(target_os = "linux"))]
-fn read_gguf_tokenizer() -> Result<Option<GgufTokenizer>> {
-    Ok(None)
-}
-
-/// The host build has no guest to read the merges from.
-#[cfg(not(target_os = "linux"))]
-fn read_merges() -> Option<Vec<u8>> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
-    use super::Encoder;
+    use super::{Encoder, Splitter};
     use rabbit_infer::chat::{self, Part, Role, IM_END, IM_START};
     use rabbit_infer::config::Architecture;
     use rabbit_infer::grammar::Grammar;
@@ -302,6 +260,18 @@ mod tests {
     const MERGES: &[u8] = b"#version: 0.2\na b\n\xc4\xa0 c\n";
 
     #[test]
+    fn the_constructor_takes_what_the_runtime_read() {
+        let vocab = synthetic_vocab(true, true);
+        assert!(Encoder::new(&vocab, Architecture::Llama, None).is_ok());
+        // A GGUF tokenizer without a ChatML template is refused.
+        let splitter = Splitter {
+            merges: MERGES.to_vec(),
+            gguf: Some((Architecture::Llama.into(), None)),
+        };
+        assert!(Encoder::new(&vocab, Architecture::Llama, Some(&splitter)).is_err());
+    }
+
+    #[test]
     fn without_merges_the_encoder_is_one_token_per_byte() {
         let vocab = synthetic_vocab(true, true);
         let encoder =
@@ -313,15 +283,6 @@ mod tests {
             ids,
             vec![byte_id(b'a'), byte_id(b'b'), byte_id(b' '), byte_id(b'c')]
         );
-    }
-
-    #[test]
-    fn the_constructor_reads_the_model_root() {
-        let vocab = synthetic_vocab(true, true);
-        // The guest root of a host run has no merges file, so the constructor
-        // falls back; when RABBIT_INFER_ROOT names a checkpoint it selects the
-        // merge encoder instead. Both are a valid encoder for this vocabulary.
-        assert!(Encoder::new(&vocab, Architecture::Llama).is_ok());
     }
 
     #[test]

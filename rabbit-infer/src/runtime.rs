@@ -60,9 +60,9 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Architecture, Config};
 use crate::error::{Error, Result};
-use crate::gguf_vocab::{self, GgufTokenizer};
+use crate::gguf_vocab::{self, GgufTokenizer, Splitter};
 use crate::grammar::{Grammar, State};
-use crate::mapping::{open_readonly, open_readonly_optional};
+use crate::mapping::{open_readonly_optional, Mapping};
 use crate::matvec;
 use crate::model::{Dims, Model, ModelFile};
 use crate::paths::{choose_model, parse_path_request, resolve, ModelChoice, Paths};
@@ -145,9 +145,11 @@ fn read_stream(mut file: std::fs::File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Read a small file from the initramfs into memory.
-fn read_file(path: &str) -> Result<Vec<u8>> {
-    read_stream(open_readonly(path)?)
+/// The bytes of a file a model cannot do without.
+fn present<'a>(bytes: &'a Option<Vec<u8>>, path: &str) -> Result<&'a [u8]> {
+    bytes
+        .as_deref()
+        .ok_or_else(|| Error::new(format!("open {path} failed: the file is not there")))
 }
 
 /// Read an optional file, reporting an absent one as `None`.
@@ -181,9 +183,8 @@ fn limit_line(limit: Option<matvec::Path>) -> String {
 /// further on says what will run, which is lower when the processor lacks the
 /// path. An unknown word stops the run: the numbers of a request that was
 /// ignored would carry the wrong label.
-fn apply_path_request(paths: &Paths) -> Result<()> {
-    let bytes = read_optional(&paths.infer_path)?;
-    match path_request(bytes.as_deref()) {
+fn apply_path_request(bytes: Option<&[u8]>) -> Result<()> {
+    match path_request(bytes) {
         Ok(limit) => {
             matvec::set_path_limit(limit);
             println!("{}", limit_line(limit));
@@ -224,11 +225,11 @@ fn kernel_lines(
 }
 
 /// Load the config and say where every value came from.
-fn load_config(path: &str) -> Result<Config> {
-    match read_optional(path)? {
+fn load_config(path: &str, bytes: Option<&[u8]>) -> Result<Config> {
+    match bytes {
         Some(bytes) => {
             println!("INFER config={path}");
-            Config::parse(&bytes)
+            Config::parse(bytes)
         }
         None => {
             println!("INFER config={path} missing, using defaults");
@@ -238,61 +239,139 @@ fn load_config(path: &str) -> Result<Config> {
 }
 
 /// Load the config of a GGUF run and say where every value came from.
-fn load_gguf_config(file: &ModelFile, path: &str) -> Result<Config> {
+fn load_gguf_config(file: &ModelFile, path: &str, bytes: Option<&[u8]>) -> Result<Config> {
     let metadata = file
         .gguf_config()
         .ok_or_else(|| Error::new("runtime: the GGUF file has no config"))?;
-    let bytes = read_optional(path)?;
     if bytes.is_some() {
         println!("INFER config={path} gguf model, only prompt_ids, expected_tokens, new_tokens, threads, int8 and batch are read");
     } else {
         println!("INFER config={path} missing, using the gguf metadata");
     }
-    metadata.with_run_fields(bytes.as_deref())
+    metadata.with_run_fields(bytes)
 }
 
-/// Pick the model file, open it and load the config that describes it.
+/// What the files of the tokenizer hold, not parsed.
+struct Words {
+    vocab: Option<Vec<u8>>,
+    tokenizer_config: Option<Vec<u8>>,
+    merges: Option<Vec<u8>>,
+}
+
+/// Every file of a model, read or mapped and not yet parsed, so that a program
+/// can give up its right to open files before it reads what they say. The one
+/// exception is the `huge_pages` setting of the config, which the mapping needs.
 ///
-/// The files are only opened to see whether they exist, and any error other
-/// than a missing file stops the run. The GGUF file is not looked at when the
-/// `safetensors` file exists.
-fn open_model(paths: &Paths) -> Result<(ModelFile, Config, Option<GgufTokenizer>)> {
-    // The advice for large pages is given when the weights are mapped, and a GGUF
-    // file is mapped before its config is read, so the setting is looked at first.
-    if let Some(bytes) = read_optional(&paths.config)? {
-        if crate::config::Config::huge_pages_setting(&bytes) == Some(false) {
+/// [`Server::load`] parses them.
+pub struct Files {
+    paths: Paths,
+    root_source: &'static str,
+    format: ModelChoice,
+    weights: Mapping,
+    path_request: Option<Vec<u8>>,
+    config: Option<Vec<u8>>,
+    generation_config: Option<Vec<u8>>,
+    words: Words,
+}
+
+impl Files {
+    /// Open the files of the model root.
+    pub fn open() -> Result<Self> {
+        let (paths, root_source) = resolve()?;
+        Self::at(paths, root_source)
+    }
+
+    /// Pick the model file and open everything that goes with it.
+    ///
+    /// Any error other than a missing file stops the run. The GGUF file is not
+    /// looked at when the `safetensors` file exists.
+    fn at(paths: Paths, root_source: &'static str) -> Result<Self> {
+        let path_request = read_optional(&paths.infer_path)?;
+        let config = read_optional(&paths.config)?;
+        // The advice for large pages is given when the weights are mapped, so
+        // the setting is looked at first.
+        if config.as_deref().and_then(Config::huge_pages_setting) == Some(false) {
             crate::mapping::set_huge_pages(false);
             println!("INFER huge pages off, by the config");
         }
+        let safetensors = open_readonly_optional(&paths.model)?.is_some();
+        let gguf = !safetensors && open_readonly_optional(&paths.gguf)?.is_some();
+        let format = choose_model(safetensors, gguf).map_err(Error::new)?;
+        let weights = Mapping::open(match format {
+            ModelChoice::Safetensors => &paths.model,
+            ModelChoice::Gguf => &paths.gguf,
+        })?;
+        let words = Words {
+            vocab: read_optional(&paths.vocab)?,
+            tokenizer_config: read_optional(&paths.tokenizer_config)?,
+            merges: read_optional(&paths.merges)?,
+        };
+        let generation_config = read_optional(&paths.generation_config)?;
+        Ok(Self {
+            paths,
+            root_source,
+            format,
+            weights,
+            path_request,
+            config,
+            generation_config,
+            words,
+        })
     }
-    let safetensors = open_readonly_optional(&paths.model)?.is_some();
-    let gguf = !safetensors && open_readonly_optional(&paths.gguf)?.is_some();
-    let (file, mut config) = match choose_model(safetensors, gguf).map_err(Error::new)? {
-        ModelChoice::Safetensors => {
-            let config = load_config(&paths.config)?;
-            (ModelFile::open(&paths.model)?, config)
-        }
-        ModelChoice::Gguf => {
-            let file = ModelFile::open_gguf(&paths.gguf)?;
-            let config = load_gguf_config(&file, &paths.config)?;
-            (file, config)
-        }
-    };
-    let tokenizer = gguf_vocab::for_run(paths)?;
-    if let Some(bytes) = read_optional(&paths.generation_config)? {
-        config.read_generation_config(&bytes)?;
+
+    /// Parse the model and its config.
+    fn parse(self) -> Result<Parsed> {
+        apply_path_request(self.path_request.as_deref())?;
         println!(
-            "INFER generation_config={} eos={}",
-            paths.generation_config,
-            ids(config.generation_eos())
+            "INFER root source={} path={}",
+            self.root_source, self.paths.root
         );
+        let tokenizer = gguf_vocab::for_run(
+            matches!(self.format, ModelChoice::Gguf).then_some(&self.weights),
+            self.words.vocab.is_some() || self.words.merges.is_some(),
+        )?;
+        let config_bytes = self.config.as_deref();
+        let (file, mut config) = match self.format {
+            ModelChoice::Safetensors => {
+                let config = load_config(&self.paths.config, config_bytes)?;
+                (ModelFile::from_mapping(self.weights)?, config)
+            }
+            ModelChoice::Gguf => {
+                let file = ModelFile::gguf_from_mapping(self.weights)?;
+                let config = load_gguf_config(&file, &self.paths.config, config_bytes)?;
+                (file, config)
+            }
+        };
+        if let Some(bytes) = self.generation_config.as_deref() {
+            config.read_generation_config(bytes)?;
+            println!(
+                "INFER generation_config={} eos={}",
+                self.paths.generation_config,
+                ids(config.generation_eos())
+            );
+        }
+        // After `generation_config.json`, which replaces the ids it names.
+        if let Some(tokenizer) = &tokenizer {
+            println!("INFER tokenizer=gguf path={}", self.paths.gguf);
+            config.add_stop_ids(&tokenizer.stop);
+        }
+        Ok(Parsed {
+            paths: self.paths,
+            file,
+            config,
+            tokenizer,
+            words: self.words,
+        })
     }
-    // After `generation_config.json`, which replaces the ids it names.
-    if let Some(tokenizer) = &tokenizer {
-        println!("INFER tokenizer=gguf path={}", paths.gguf);
-        config.add_stop_ids(&tokenizer.stop);
-    }
-    Ok((file, config, tokenizer))
+}
+
+/// A model and its config, ready for [`load_model`].
+struct Parsed {
+    paths: Paths,
+    file: ModelFile,
+    config: Config,
+    tokenizer: Option<GgufTokenizer>,
+    words: Words,
 }
 
 /// Tokens of the prompt that go through a layer together when the config turns the
@@ -310,6 +389,7 @@ fn load_model<'a>(
     config: &Config,
     paths: &Paths,
     tokenizer: Option<GgufTokenizer>,
+    words: &Words,
 ) -> Result<(Vocab, Model<'a>, f64, f64)> {
     let model_start = Instant::now();
     let mut model = Model::new(file, config)?;
@@ -345,10 +425,10 @@ fn load_model<'a>(
     let vocab = match tokenizer {
         Some(tokenizer) => tokenizer.vocab,
         None => {
-            let bytes = read_file(&paths.vocab)?;
-            let mut vocab = Vocab::parse(&bytes)?;
+            let mut vocab = Vocab::parse(present(&words.vocab, &paths.vocab)?)?;
             if config.architecture == Architecture::Qwen3 {
-                vocab.add_tokens(&read_file(&paths.tokenizer_config)?, dims.vocab)?;
+                let added = present(&words.tokenizer_config, &paths.tokenizer_config)?;
+                vocab.add_tokens(added, dims.vocab)?;
             }
             vocab
         }
@@ -451,11 +531,14 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
     if requested == Some(0) {
         return Err(Error::new("runtime: nothing to generate"));
     }
-    let (paths, root_source) = resolve()?;
-    apply_path_request(&paths)?;
-    println!("INFER root source={} path={}", root_source, paths.root);
     let open_start = Instant::now();
-    let (file, config, tokenizer) = open_model(&paths)?;
+    let Parsed {
+        paths,
+        file,
+        config,
+        tokenizer,
+        words,
+    } = Files::open()?.parse()?;
     let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
     // As in [`Server`], the weights stay mapped until the process leaves, so the
     // memory the kernel reports at exit holds them.
@@ -474,7 +557,7 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
         file,
         &paths,
         grammar,
-        (entered, open_ms, tokenizer),
+        (entered, open_ms, tokenizer, words),
     )
 }
 
@@ -499,7 +582,7 @@ pub fn generate_from(
     if count == 0 {
         return Err(Error::new("runtime: nothing to generate"));
     }
-    let mut server = Server::open_inner(false)?;
+    let mut server = Server::open_inner(Files::open()?, false)?;
     server.generate_inner(prompt, count, grammar, true)
 }
 
@@ -518,6 +601,7 @@ pub struct Server {
     config: Config,
     vocab: Vocab,
     model: Model<'static>,
+    splitter: Option<Splitter>,
     pinned: core::result::Result<usize, i64>,
     pin_seconds: f64,
     pin_reported: bool,
@@ -530,7 +614,18 @@ impl Server {
     /// first request and belongs to the open, not to a step. The log reports
     /// the pinned bytes and the pin time here and nowhere else.
     pub fn open() -> Result<Self> {
-        Self::open_inner(true)
+        Self::load(Files::open()?)
+    }
+
+    /// The second half of [`Server::open`]: parse the files, then map and pin
+    /// as it does. Nothing is opened here.
+    pub fn load(files: Files) -> Result<Self> {
+        Self::open_inner(files, true)
+    }
+
+    /// The merges of the model, and what else its encoder needs, when it has them.
+    pub fn splitter(&self) -> Option<&Splitter> {
+        self.splitter.as_ref()
     }
 
     /// Generate from a prompt the caller built, with an optional grammar.
@@ -589,13 +684,24 @@ impl Server {
     /// The shared open path. `report_pin` is false only for the one-shot
     /// wrapper in [`generate_from`], which keeps the historical order of the
     /// prompt and pin lines.
-    fn open_inner(report_pin: bool) -> Result<Self> {
-        let (paths, root_source) = resolve()?;
-        apply_path_request(&paths)?;
-        println!("INFER root source={} path={}", root_source, paths.root);
-        let (file, config, tokenizer) = open_model(&paths)?;
+    fn open_inner(files: Files, report_pin: bool) -> Result<Self> {
+        let Parsed {
+            paths,
+            file,
+            config,
+            tokenizer,
+            mut words,
+        } = files.parse()?;
         let file = Box::leak(Box::new(file));
-        let (vocab, model, _, _) = load_model(file, &config, &paths, tokenizer)?;
+        let splitter = match (words.merges.take(), &tokenizer) {
+            (Some(merges), _) => Some(Splitter { merges, gguf: None }),
+            (None, Some(tokenizer)) => Some(Splitter {
+                merges: tokenizer.merges.clone(),
+                gguf: Some((tokenizer.pre_tokenizer, tokenizer.chat_template.clone())),
+            }),
+            (None, None) => None,
+        };
+        let (vocab, model, _, _) = load_model(file, &config, &paths, tokenizer, &words)?;
 
         let start = Instant::now();
         let pinned = file.pin();
@@ -605,6 +711,7 @@ impl Server {
             config,
             vocab,
             model,
+            splitter,
             pinned,
             pin_seconds,
             pin_reported: false,
@@ -683,13 +790,13 @@ fn generate_with_prompt(
     file: &ModelFile,
     paths: &Paths,
     grammar: Option<&Grammar>,
-    (entered, open_ms, tokenizer): (Instant, f64, Option<GgufTokenizer>),
+    (entered, open_ms, tokenizer, words): (Instant, f64, Option<GgufTokenizer>, Words),
 ) -> Result<Generation> {
     if prompt.is_empty() {
         return Err(Error::new("runtime: the prompt is empty"));
     }
 
-    let (vocab, model, model_ms, vocab_ms) = load_model(file, config, paths, tokenizer)?;
+    let (vocab, model, model_ms, vocab_ms) = load_model(file, config, paths, tokenizer, &words)?;
     println!(
         "INFER prompt={} tokens source={}",
         prompt.len(),
