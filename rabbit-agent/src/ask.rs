@@ -165,11 +165,7 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let chatting = words.is_empty();
     let mut used = asked.or_else(|| current(&names)).map(str::to_string);
-    write!(
-        out,
-        "Loading {}...\r\n",
-        used.as_deref().unwrap_or("the model")
-    )?;
+    eprint!("Loading {}...\r\n", used.as_deref().unwrap_or("the model"));
     let (mut server, mut encoder) = open(used.as_deref())
         .map_err(|error| format!("could not load the model: {error} (models lists them)"))?;
     let mut messages = vec![(Role::System, SYSTEM.to_string())];
@@ -235,6 +231,7 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         // The history is only changed by a question that gets its answer.
         let mut asked = messages.clone();
         asked.push((Role::User, question));
+        let turns = asked.len();
         let prompt = match fit(&server, &encoder, &mut asked) {
             Ok(prompt) => prompt,
             Err(error) if chatting => {
@@ -243,6 +240,11 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(error) => return Err(error),
         };
+        // The notes go to the standard error, so that they are not taken for
+        // the answer where it is read by a program.
+        if asked.len() < turns {
+            eprintln!("[The oldest turns are forgotten to make room. /new starts over.]");
+        }
         let mut answer = String::new();
         let mut joined = TextStream::default();
         let mut written = Ok(());
@@ -256,6 +258,9 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         answer.push_str(&tail);
         writeln!(out, "{tail}")?;
         match generated {
+            Ok(done) if !done.eos_reached && done.tokens.len() >= ANSWER => {
+                eprintln!("[The answer is cut at {ANSWER} tokens.]");
+            }
             Ok(_) => {}
             Err(error) if chatting => {
                 writeln!(
