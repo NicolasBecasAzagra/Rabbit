@@ -57,6 +57,8 @@ const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
 const CONFIGURE_ENDPOINT: u32 = 12;
 const EVALUATE_CONTEXT: u32 = 13;
+const RESET_ENDPOINT: u32 = 14;
+const SET_DEQUEUE: u32 = 16;
 const TRANSFER_EVENT: u32 = 32;
 const COMMAND_EVENT: u32 = 33;
 
@@ -79,6 +81,8 @@ const KEYBOARDS: usize = 4;
 /// How long a keyboard is looked for when none answers at once.
 const SEARCH: u64 = 2_000_000_000;
 
+/// Errors in a row after which a keyboard is given up.
+const RETRIES: u8 = 3;
 /// Blocks of a ring, the last of which leads back to the first.
 const RING: usize = 64;
 /// Ticks before a held key repeats, and between repeats, in nanoseconds.
@@ -142,7 +146,27 @@ fn write_block(ring: u64, index: usize, parameter: u64, status: u32, control: u3
     }
 }
 
+/// Where a keyboard is: typing, or on its way back from an error, waiting for
+/// the event of the block at this address.
+#[derive(Clone, Copy)]
+enum Step {
+    Typing,
+    /// The controller resets the endpoint.
+    Resetting(u64),
+    /// The device is told that its endpoint is not halted.
+    Clearing(u64),
+    /// The controller is told where to go on in the ring.
+    Moving(u64),
+}
+
 struct Keyboard {
+    port: u32,
+    step: Step,
+    /// Errors since the last report.
+    errors: u8,
+    /// The ring of the first endpoint, and the address of the interrupt one.
+    control: Ring,
+    address: u8,
     slot: u32,
     /// The device context index of the interrupt endpoint.
     endpoint: u32,
@@ -326,12 +350,18 @@ impl Controller {
         None
     }
 
-    /// A command, and the slot its completion names.
-    fn execute(&mut self, parameter: u64, control: u32) -> Option<u32> {
-        // The completion names the command by its address.
+    /// Put a command on the ring: the address its completion will name.
+    fn post(&mut self, parameter: u64, control: u32) -> u64 {
         let at = self.command.address();
         self.command.push(parameter, 0, control);
         self.doorbell(0, 0);
+        at
+    }
+
+    /// A command, and the slot its completion names.
+    fn execute(&mut self, parameter: u64, control: u32) -> Option<u32> {
+        // The completion names the command by its address.
+        let at = self.post(parameter, control);
         let done = self.completion(|command, _, control| {
             control >> 10 & 0x3f == COMMAND_EVENT && command == at
         });
@@ -474,13 +504,21 @@ impl Controller {
             0,
         )?;
         // A keyboard may refuse to be told of the rate, which changes nothing.
-        let _ = self.transfer(
+        // The refusal halts the control endpoint, which is needed again after an
+        // error: it is brought back.
+        let told = self.transfer(
             slot,
             &mut control,
             [0x21, 0x0a, 0, 0, found.interface, 0, 0, 0],
             0,
             0,
         );
+        if told.is_none() && !self.dead {
+            let first = slot << 24 | 1 << 16;
+            let _ = self.execute(0, RESET_ENDPOINT << 10 | first);
+            let next = control.address() | u64::from(control.cycle);
+            let _ = self.execute(next, SET_DEQUEUE << 10 | first);
+        }
 
         let dci = u32::from(found.address & 0x0f) * 2 + 1;
         let ring = Ring::new(work.interrupt);
@@ -510,6 +548,11 @@ impl Controller {
         // Its first report is asked for when every device is set up: until then,
         // what is waited for would take the answer.
         Some(Device::Keyboard(Keyboard {
+            port,
+            step: Step::Typing,
+            errors: 0,
+            control,
+            address: found.address,
             slot,
             endpoint: dci,
             ring,
@@ -596,44 +639,15 @@ impl Controller {
 
     /// Give what the keyboards of this controller typed to `take`.
     fn read(&mut self, now: u64, take: &mut impl FnMut(u8)) {
-        while let Some((_, status, control)) = self.event() {
-            if control >> 10 & 0x3f != TRANSFER_EVENT {
-                continue;
+        while let Some((block, status, control)) = self.event() {
+            for index in 0..KEYBOARDS {
+                let Some(mut keyboard) = self.keyboards[index].take() else {
+                    continue;
+                };
+                if self.advance(&mut keyboard, (block, status, control), now, take) {
+                    self.keyboards[index] = Some(keyboard);
+                }
             }
-            let Some(index) = self.keyboards.iter().position(|keyboard| {
-                keyboard.as_ref().is_some_and(|keyboard| {
-                    keyboard.slot == control >> 24 && keyboard.endpoint == control >> 16 & 0x1f
-                })
-            }) else {
-                continue;
-            };
-            let Some(mut keyboard) = self.keyboards[index].take() else {
-                continue;
-            };
-            if !matches!(status >> 24, SUCCESS | SHORT_PACKET) {
-                // Unplugged, or an error nothing here recovers from. No key of
-                // it stays down.
-                hid::changes(&keyboard.last, &[0; 8], &mut *take);
-                continue;
-            }
-            let report = read_bytes::<8>(keyboard.report);
-            hid::changes(&keyboard.last, &report, &mut *take);
-            let pressed = report[2..]
-                .iter()
-                .copied()
-                .find(|usage| *usage > 1 && !keyboard.last[2..].contains(usage));
-            if let Some(usage) = pressed {
-                keyboard.held = Some((usage, now + REPEAT_AFTER));
-            }
-            if keyboard
-                .held
-                .is_some_and(|(usage, _)| !report[2..].contains(&usage))
-            {
-                keyboard.held = None;
-            }
-            keyboard.last = report;
-            self.ask(&mut keyboard);
-            self.keyboards[index] = Some(keyboard);
         }
         for keyboard in self.keyboards.iter_mut().flatten() {
             let Some((usage, at)) = keyboard.held else {
@@ -650,6 +664,105 @@ impl Controller {
             }
             keyboard.held = Some((usage, now + REPEAT_EVERY));
         }
+    }
+
+    /// Take one event to `keyboard`: its report, or the next step back from an
+    /// error. Nothing is waited for, as this runs in the tick. `false` when the
+    /// keyboard is given up.
+    fn advance(
+        &mut self,
+        keyboard: &mut Keyboard,
+        (block, status, control): (u64, u32, u32),
+        now: u64,
+        take: &mut impl FnMut(u8),
+    ) -> bool {
+        let kind = control >> 10 & 0x3f;
+        let code = status >> 24;
+        let ours = control >> 24 == keyboard.slot;
+        let endpoint = control >> 16 & 0x1f;
+        match keyboard.step {
+            Step::Typing if kind == TRANSFER_EVENT && ours && endpoint == keyboard.endpoint => {
+                if matches!(code, SUCCESS | SHORT_PACKET) {
+                    keyboard.errors = 0;
+                    self.report(keyboard, now, take);
+                    return true;
+                }
+                // No key stays down.
+                hid::changes(&keyboard.last, &[0; 8], &mut *take);
+                keyboard.last = [0; 8];
+                keyboard.held = None;
+                keyboard.errors += 1;
+                let port = keyboard.port;
+                if read32(self.port(port)) & PORT_CONNECTED == 0 {
+                    crate::kprintln!("[usb] keyboard on port {port} unplugged");
+                    return false;
+                }
+                crate::kprintln!("[usb] keyboard on port {port}: transfer error {code}");
+                if keyboard.errors > RETRIES {
+                    crate::kprintln!("[usb] keyboard on port {port} given up");
+                    return false;
+                }
+                let target = keyboard.slot << 24 | keyboard.endpoint << 16;
+                keyboard.step = Step::Resetting(self.post(0, RESET_ENDPOINT << 10 | target));
+            }
+            // An endpoint that did not halt refuses the reset, and goes on all
+            // the same.
+            Step::Resetting(at) if kind == COMMAND_EVENT && block == at => {
+                // CLEAR_FEATURE of ENDPOINT_HALT.
+                let setup = [2, 1, 0, 0, keyboard.address, 0, 0, 0];
+                keyboard
+                    .control
+                    .push(u64::from_le_bytes(setup), 8, SETUP << 10 | IMMEDIATE);
+                let last = keyboard.control.address();
+                keyboard
+                    .control
+                    .push(0, 0, STATUS << 10 | INTERRUPT | DIRECTION_IN);
+                self.doorbell(keyboard.slot, 1);
+                keyboard.step = Step::Clearing(last);
+            }
+            Step::Clearing(at) if kind == TRANSFER_EVENT && ours && endpoint == 1 => {
+                if code != SUCCESS {
+                    crate::kprintln!("[usb] keyboard on port {} given up", keyboard.port);
+                    return false;
+                }
+                if block == at {
+                    let next = keyboard.ring.address() | u64::from(keyboard.ring.cycle);
+                    let target = keyboard.slot << 24 | keyboard.endpoint << 16;
+                    keyboard.step = Step::Moving(self.post(next, SET_DEQUEUE << 10 | target));
+                }
+            }
+            Step::Moving(at) if kind == COMMAND_EVENT && block == at => {
+                if code != SUCCESS {
+                    crate::kprintln!("[usb] keyboard on port {} given up", keyboard.port);
+                    return false;
+                }
+                keyboard.step = Step::Typing;
+                self.ask(keyboard);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Give what changed in the report to `take`, and ask for the next.
+    fn report(&self, keyboard: &mut Keyboard, now: u64, take: &mut impl FnMut(u8)) {
+        let report = read_bytes::<8>(keyboard.report);
+        hid::changes(&keyboard.last, &report, &mut *take);
+        let pressed = report[2..]
+            .iter()
+            .copied()
+            .find(|usage| *usage > 1 && !keyboard.last[2..].contains(usage));
+        if let Some(usage) = pressed {
+            keyboard.held = Some((usage, now + REPEAT_AFTER));
+        }
+        if keyboard
+            .held
+            .is_some_and(|(usage, _)| !report[2..].contains(&usage))
+        {
+            keyboard.held = None;
+        }
+        keyboard.last = report;
+        self.ask(keyboard);
     }
 
     /// Ask for the next report.
