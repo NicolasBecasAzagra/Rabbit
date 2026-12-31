@@ -31,10 +31,10 @@
 //! refused, never followed. The architecture comes from `model_type` and from
 //! the first entry of `architectures`; the two have to agree when both are
 //! present, an unknown name is refused, and a config that names neither is a
-//! Llama. A Qwen3 config also has to leave out what the runtime does not
-//! implement: `attention_bias`, a `rope_scaling` object, a sliding window and
-//! interleaved RoPE are refused instead of skipped, because skipping them would
-//! run a different model than the one the file describes.
+//! Llama. A config also has to leave out what the runtime does not implement:
+//! `attention_bias` and a `rope_scaling` object, and for a Qwen3 a sliding
+//! window and interleaved RoPE, are refused instead of skipped, because
+//! skipping them would run a different model than the one the file describes.
 
 use crate::error::{Error, Result};
 use crate::json::Scanner;
@@ -486,13 +486,18 @@ impl Config {
                 self.head_dim = Some(head_dim);
             }
         }
+        let name = self.architecture.name();
+        if declared.attention_bias == Some(true) {
+            return Err(Error::new(format!(
+                "config: {name} attention_bias is not supported"
+            )));
+        }
+        if declared.rope_scaling || declared.rope_parameters_scaled {
+            return Err(Error::new(format!(
+                "config: {name} rope_scaling is not supported"
+            )));
+        }
         if self.architecture == Architecture::Qwen3 {
-            if declared.attention_bias == Some(true) {
-                return Err(Error::new("config: qwen3 attention_bias is not supported"));
-            }
-            if declared.rope_scaling || declared.rope_parameters_scaled {
-                return Err(Error::new("config: qwen3 rope_scaling is not supported"));
-            }
             if declared.other_layer_types {
                 return Err(Error::new(
                     "config: qwen3 layer_types other than full_attention are not supported",
@@ -917,6 +922,38 @@ mod tests {
     }
 
     #[test]
+    fn a_llama_that_asks_for_what_is_not_implemented_is_refused() {
+        for (field, text) in [
+            (
+                "rope_scaling",
+                r#"{"model_type":"llama","rope_scaling":{"rope_type":"llama3","factor":8.0}}"#,
+            ),
+            (
+                "rope_scaling",
+                r#"{"rope_parameters":{"rope_type":"yarn","rope_theta":10000}}"#,
+            ),
+            (
+                "attention_bias",
+                r#"{"model_type":"llama","attention_bias":true}"#,
+            ),
+        ] {
+            let error = Config::parse(text.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains(field), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_llama_that_says_it_has_neither_loads() {
+        // The two fields as the published SmolLM2 configs spell them.
+        let text = br#"{"architectures":["LlamaForCausalLM"],"model_type":"llama",
+            "attention_bias":false,"rope_scaling":null,"rope_theta":100000}"#;
+        assert_eq!(
+            Config::parse(text).unwrap().architecture,
+            Architecture::Llama
+        );
+    }
+
+    #[test]
     fn reads_every_field_and_skips_unknown_ones() {
         let config = Config::parse(
             br#"{"hidden_size":576,"num_hidden_layers":30,
@@ -1203,12 +1240,6 @@ mod tests {
             let config = Config::parse(&qwen3_with(extra)).unwrap();
             assert_eq!(config.architecture, Architecture::Qwen3, "{extra}");
         }
-        let config = Config::parse(
-            br#"{"model_type":"llama",
-                 "rope_parameters":{"rope_type":"yarn","factor":4.0}}"#,
-        )
-        .unwrap();
-        assert_eq!(config.architecture, Architecture::Llama);
     }
 
     #[test]
@@ -1266,9 +1297,7 @@ mod tests {
     #[test]
     fn a_llama_keeps_the_fields_a_qwen3_may_not_have() {
         let config = Config::parse(
-            br#"{"model_type":"llama","attention_bias":true,"use_sliding_window":true,
-                 "rope_scaling":{"rope_type":"linear","factor":2.0},
-                 "rope_interleaved":true}"#,
+            br#"{"model_type":"llama","use_sliding_window":true,"rope_interleaved":true}"#,
         )
         .unwrap();
         assert_eq!(config.architecture, Architecture::Llama);
