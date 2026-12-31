@@ -497,8 +497,10 @@ def stage(output, wanted):
         if item in CATALOGUE:
             name, source = item, None
         elif item.lower().endswith(".gguf") and pathlib.Path(item).expanduser().is_file():
+            # The name is taken before the link is followed: the cache of the
+            # hub links a file to a blob named by its digest.
             source = pathlib.Path(item).expanduser().resolve()
-            name = source.stem.lower()
+            name = pathlib.Path(item).stem.lower()
         elif (pathlib.Path(item).expanduser() / "config.json").is_file():
             source = pathlib.Path(item).expanduser().resolve()
             name = source.name.lower()

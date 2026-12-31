@@ -336,6 +336,14 @@ class Gguf(Case):
         self.assertEqual(json.loads((staged / "config.json").read_text()), {"int8": True})
         self.assertEqual((output / "models" / "default").read_text(), "tiny-q8_0\n")
 
+    def test_a_link_keeps_its_own_name(self):
+        blob = self.file(gguf(), "0" * 64)
+        link = pathlib.Path(self.root) / "Linked.gguf"
+        link.symlink_to(blob)
+        output = pathlib.Path(self.root) / "out"
+        models.stage(output, [str(link)])
+        self.assertTrue((output / "models" / "linked" / "model.gguf").is_file())
+
     def test_what_cannot_run_is_refused_in_one_line(self):
         for data, why in (
             (b"not a model", "not a GGUF file"),
