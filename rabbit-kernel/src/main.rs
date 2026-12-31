@@ -67,7 +67,6 @@ mod virtio;
 mod virtio_modern;
 mod wx;
 
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
@@ -688,8 +687,7 @@ fn demo_thread(name: &'static str) {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    let mut uart = console();
-    let _ = write!(uart, "\r\nRabbit: PANIC: {}\r\n", info);
-    uart.flush();
+    cpu::disable_interrupts();
+    console::fatal(format_args!("\r\nRabbit: PANIC: {}\r\n", info));
     cpu::halt_loop()
 }

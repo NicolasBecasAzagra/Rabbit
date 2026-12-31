@@ -25,14 +25,13 @@
 //! loaded. A program that runs on one processor therefore sends nothing when
 //! its memory changes: another processor flushes when it loads the table.
 
-use core::fmt::Write as _;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_mm::paging::PAGE_SIZE;
 
 use crate::clock;
-use crate::console::console;
+use crate::console;
 use crate::lapic;
 use crate::percpu::{self, MAX_CPUS};
 use crate::vectors::IPI_TLB_VECTOR;
@@ -191,14 +190,12 @@ pub fn retire_root(root: u64, replacement: u64) {
 
 /// Report a processor that did not answer in time and leave QEMU.
 ///
-/// The console lock is not taken: the silent processor could hold it.
+/// The report does not wait for the console lock: the silent processor could
+/// hold it.
 #[cold]
 fn unanswered(index: usize) -> ! {
-    let mut uart = console();
-    let _ = write!(
-        uart,
+    console::fatal(format_args!(
         "\r\nRabbit: TLB shootdown FAILED: cpu {index} did not acknowledge\r\n"
-    );
-    uart.flush();
+    ));
     crate::debug_exit::exit(crate::debug_exit::EXIT_SCHEDULER_FAILED)
 }

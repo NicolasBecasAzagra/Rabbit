@@ -9,6 +9,7 @@ use core::fmt::{self, Write};
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rabbit_bootinfo::screen::Screen;
 use rabbit_drivers::text::{Cell, TextScreen};
@@ -91,11 +92,63 @@ fn screen() -> Option<&'static mut TextScreen> {
     unsafe { (*SCREEN.0.get()).as_mut() }
 }
 
+/// Set by the first fatal error. From then on only its report is drawn, so that
+/// the other processors cannot scroll it away.
+static FATAL: AtomicBool = AtomicBool::new(false);
+/// Reports of a fatal error in progress: one that fails while it is written
+/// must not repeat for ever.
+static FATAL_REPORTS: AtomicUsize = AtomicUsize::new(0);
+/// Attempts to take the console lock for a fatal report: long enough for a
+/// line that is being drawn to finish.
+const FATAL_LOCK_SPINS: u32 = 10_000_000;
+
+struct OnScreen(&'static mut TextScreen);
+
+impl Write for OnScreen {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.write(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// Report a fatal error on the serial line and on the screen. It never blocks:
+/// if the console lock does not come free, because this processor or a silent
+/// one holds it, the screen is written without it.
+#[cold]
+pub fn fatal(args: fmt::Arguments<'_>) {
+    if FATAL_REPORTS.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let first = !FATAL.swap(true, Ordering::SeqCst);
+    // The serial line first: should drawing fault, the report is already out.
+    let mut uart = console();
+    let _ = uart.write_fmt(args);
+    uart.flush();
+    if first {
+        let _guard = CONSOLE_LOCK.try_lock(FATAL_LOCK_SPINS);
+        // Without the guard two writers can meet here: these are the last words
+        // of a kernel that stops, and a garbled cell costs less than silence.
+        if let Some(screen) = screen() {
+            // The colours a program chose could hide the text.
+            let _ = OnScreen(screen).write_fmt(format_args!("\x1b[0m{args}"));
+        }
+    }
+}
+
+/// The screen for anything but a fatal report.
+fn live_screen() -> Option<&'static mut TextScreen> {
+    if FATAL.load(Ordering::Relaxed) {
+        None
+    } else {
+        screen()
+    }
+}
+
 struct Both(Uart16550);
 
 impl Write for Both {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        if let Some(screen) = screen() {
+        if let Some(screen) = live_screen() {
             screen.write(text.as_bytes());
         }
         Write::write_str(&mut self.0, text)
@@ -106,7 +159,7 @@ impl Write for Both {
 pub fn write_bytes(bytes: &[u8]) {
     console().write_bytes(bytes);
     let _guard = CONSOLE_LOCK.lock();
-    if let Some(screen) = screen() {
+    if let Some(screen) = live_screen() {
         screen.write(bytes);
     }
 }

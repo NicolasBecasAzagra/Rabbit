@@ -13,12 +13,11 @@
 //! nested take from a plain acquire.
 
 use core::arch::asm;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
 
-use crate::console::console;
+use crate::console;
 use crate::sched;
 use crate::tlb;
 
@@ -54,14 +53,11 @@ pub(crate) fn interrupt_restore(flags: u64) {
 /// Report a recursive acquire and stop the CPU.
 #[cold]
 fn recursive_violation(name: &str) -> ! {
-    let mut uart = console();
-    let _ = write!(
-        uart,
+    console::fatal(format_args!(
         "\r\nRabbit: LOCK VIOLATION: {} re-acquired by thread token {}\r\n",
         name,
         sched::current_token()
-    );
-    uart.flush();
+    ));
     cpu::halt_loop()
 }
 
@@ -110,6 +106,33 @@ impl IrqSpinLock {
         self.owner.store(token, Ordering::Relaxed);
         self.depth.store(1, Ordering::Relaxed);
         IrqLockGuard { lock: self, flags }
+    }
+}
+
+impl IrqSpinLock {
+    /// Take the lock only if it comes free within `spins` attempts. For the
+    /// report of a fatal error, which must not block: it gives up at once on a
+    /// lock the caller already holds.
+    pub fn try_lock(&self, spins: u32) -> Option<IrqLockGuard<'_>> {
+        let flags = interrupt_save_disable();
+        let token = sched::current_token();
+        if self.owner.load(Ordering::Relaxed) != token {
+            for _ in 0..spins {
+                if self
+                    .locked
+                    .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    self.owner.store(token, Ordering::Relaxed);
+                    self.depth.store(1, Ordering::Relaxed);
+                    return Some(IrqLockGuard { lock: self, flags });
+                }
+                tlb::service_pending();
+                core::hint::spin_loop();
+            }
+        }
+        interrupt_restore(flags);
+        None
     }
 }
 
