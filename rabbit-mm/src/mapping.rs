@@ -15,7 +15,7 @@
 ///
 /// It matches `USER_SPACE_END` in `rabbit-elf`, repeated here so this module
 /// stays independent of the ELF loader and the address-space constant.
-pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
+pub const USER_HALF_END: u64 = 0x0000_7fff_ffff_f000;
 
 /// `PROT_READ`: the mapping can be read.
 pub const PROT_READ: u64 = 1 << 0;

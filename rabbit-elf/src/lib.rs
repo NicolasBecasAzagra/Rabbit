@@ -44,7 +44,7 @@ pub const EM_X86_64: u16 = 62;
 /// The lower canonical half ends at `0x0000_7fff_ffff_ffff`, so the page that
 /// starts at [`USER_SPACE_END`] is already outside the address space a ring 3
 /// program may reach.
-pub const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
+pub const USER_SPACE_END: u64 = 0x0000_7fff_ffff_f000;
 
 /// Largest program header table the loader accepts.
 ///
