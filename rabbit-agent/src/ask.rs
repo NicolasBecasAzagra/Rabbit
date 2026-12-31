@@ -2,7 +2,8 @@
 //! `ask`: a question to the model from the shell.
 //!
 //! With words it answers them and leaves. Without, it reads a line at a time and
-//! keeps the conversation, until the end of file or `/exit`.
+//! keeps the conversation, until the end of file or `/exit`. Once it is going,
+//! nothing that goes wrong ends it: it says what did and waits for the next line.
 //!
 //! The models are the folders of `/models`, or the one at the root where there is
 //! no such directory. `models` lists them and `models use NAME` chooses one; the
@@ -47,7 +48,7 @@ const CHOSEN: &str = "/.model";
 
 const HELP: &str = "  /new          forget the conversation\n  \
 /model NAME   talk to another model\n  /models       list them\n  \
-/exit         leave (so do an empty line and Ctrl+D)";
+/exit         leave (so does Ctrl+D)";
 
 /// The names of the models there are, in order.
 fn models() -> Vec<String> {
@@ -148,10 +149,10 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "Loading {}...\r\n",
         used.as_deref().unwrap_or("the model")
     )?;
-    let (mut server, mut encoder) = open(used.as_deref())?;
+    let (mut server, mut encoder) = open(used.as_deref())
+        .map_err(|error| format!("could not load the model: {error} (models lists them)"))?;
     let mut messages = vec![(Role::System, SYSTEM.to_string())];
-    let input = std::io::stdin();
-    let mut lines = input.lock().lines();
+    let mut input = std::io::stdin().lock();
     if chatting {
         writeln!(out, "Ask anything. /help lists what else there is.")?;
     }
@@ -159,23 +160,47 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let question = if chatting {
             write!(out, "\n> ")?;
             out.flush()?;
-            let Some(line) = lines.next().transpose()? else {
+            let mut bytes = Vec::new();
+            if input.read_until(b'\n', &mut bytes)? == 0 {
+                writeln!(out)?;
                 return Ok(());
+            }
+            let Ok(line) = String::from_utf8(bytes) else {
+                writeln!(out, "That was not UTF-8 text. Type it again.")?;
+                continue;
             };
+            let line = line.trim().to_string();
             let words: Vec<&str> = line.split_whitespace().collect();
             match words.as_slice() {
-                [] | ["exit" | "/exit"] => return Ok(()),
+                [] => continue,
+                ["exit" | "/exit"] => return Ok(()),
                 ["/help"] => writeln!(out, "{HELP}")?,
-                ["/new"] => messages.truncate(1),
-                ["/models"] => list(&mut out, &names, used.as_deref())?,
+                ["/new"] => {
+                    messages.truncate(1);
+                    writeln!(out, "The conversation starts over.")?;
+                }
+                ["/models" | "/model"] => list(&mut out, &names, used.as_deref())?,
+                ["/model", name] if used.as_deref() == Some(*name) => {
+                    writeln!(out, "Already talking to {name}.")?;
+                }
                 ["/model", name] if names.iter().any(|known| known == name) => {
                     write!(out, "Loading {name}...\r\n")?;
-                    (server, encoder) = open(Some(name))?;
-                    used = Some((*name).to_string());
-                    messages.truncate(1);
+                    match open(Some(name)) {
+                        Ok(opened) => {
+                            (server, encoder) = opened;
+                            used = Some((*name).to_string());
+                            messages.truncate(1);
+                            writeln!(out, "Now talking to {name}, from the start.")?;
+                        }
+                        Err(error) => writeln!(
+                            out,
+                            "Could not load {name}: {error}\nThe conversation goes on as it was."
+                        )?,
+                    }
                 }
+                ["/model", name] => writeln!(out, "No model {name}. /models lists them.")?,
                 [word, ..] if word.starts_with('/') => {
-                    writeln!(out, "not a command or not a model: {line}\n{HELP}")?;
+                    writeln!(out, "Not a command: {word}\n{HELP}")?;
                 }
                 _ => {}
             }
@@ -186,34 +211,65 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             words.join(" ")
         };
-        messages.push((Role::User, question));
-        let prompt = loop {
-            let parts = chat::messages_prompt(server.architecture(), &messages);
-            let prompt = encoder.encode(server.vocab(), &parts)?;
-            if prompt.len() <= PROMPT {
-                break prompt;
+        // The history is only changed by a question that gets its answer.
+        let mut asked = messages.clone();
+        asked.push((Role::User, question));
+        let prompt = match fit(&server, &encoder, &mut asked) {
+            Ok(prompt) => prompt,
+            Err(error) if chatting => {
+                writeln!(out, "{error}")?;
+                continue;
             }
-            if messages.len() <= 2 {
-                return Err("the question is too long for the model".into());
-            }
-            messages.remove(1);
+            Err(error) => return Err(error),
         };
         let mut answer = String::new();
         let mut joined = TextStream::default();
         let mut written = Ok(());
-        server.generate_stream(&prompt, ANSWER, None, &mut |_, bytes| {
+        let generated = server.generate_stream(&prompt, ANSWER, None, &mut |_, bytes| {
             let piece = joined.push(bytes);
             answer.push_str(&piece);
             written = out.write_all(piece.as_bytes()).and_then(|()| out.flush());
-        })?;
+        });
         written?;
         let tail = joined.finish();
         answer.push_str(&tail);
         writeln!(out, "{tail}")?;
+        match generated {
+            Ok(_) => {}
+            Err(error) if chatting => {
+                writeln!(
+                    out,
+                    "The answer failed: {error}\nAsk again, or /new to start over."
+                )?;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
         if !chatting {
             return Ok(());
         }
-        messages.push((Role::Assistant, answer));
+        asked.push((Role::Assistant, answer));
+        messages = asked;
+    }
+}
+
+/// The prompt of the conversation, without its oldest turns when it is too long.
+fn fit(
+    server: &Server,
+    encoder: &Encoder,
+    messages: &mut Vec<(Role, String)>,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    loop {
+        let parts = chat::messages_prompt(server.architecture(), messages);
+        let prompt = encoder.encode(server.vocab(), &parts)?;
+        if prompt.len() <= PROMPT {
+            return Ok(prompt);
+        }
+        if messages.len() <= 2 {
+            return Err("The question is too long for the model. Make it shorter.".into());
+        }
+        // A question and its answer go together.
+        messages.drain(1..3);
     }
 }
 
