@@ -24,18 +24,21 @@ fn tables() -> Option<acpi::Power> {
     acpi::power(RSDP.load(Ordering::Acquire)).ok().flatten()
 }
 
-/// Give the machine a while to do what it was asked.
+/// Give the machine a while to do what it was asked, answering the other
+/// processors meanwhile: interrupts are off.
 fn settle() {
     // Without the counter the clock counts ticks, which stand still while
     // interrupts are off.
     if crate::clock::tsc_hz() == 0 {
         for _ in 0..50_000_000 {
+            crate::tlb::service_pending();
             core::hint::spin_loop();
         }
         return;
     }
     let end = crate::clock::uptime_nanoseconds() + 500_000_000;
     while crate::clock::uptime_nanoseconds() < end {
+        crate::tlb::service_pending();
         core::hint::spin_loop();
     }
 }

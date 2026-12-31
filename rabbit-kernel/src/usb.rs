@@ -1132,6 +1132,8 @@ pub fn stop() {
         // A controller halts within 16 ms (xHCI 5.4.1); one that does not is
         // left to the reset of the machine.
         let _ = wait(100, || {
+            // Interrupts are off here, and another processor may be waiting.
+            crate::tlb::service_pending();
             read32(controller.operational + USBSTS as u64) & STS_HALTED != 0
         });
     }

@@ -144,6 +144,10 @@ const BUFFER_ORDER: u8 = 4;
 
 /// Reads of a register before the driver gives up on a step of the setup.
 const SETUP_SPINS: u32 = 20_000_000;
+/// How long the controller has to finish a shutdown, and how many reads of its
+/// status stand for that where there is no calibrated clock.
+const SHUTDOWN_NANOSECONDS: u64 = 2_000_000_000;
+const SHUTDOWN_SPINS: u32 = 2_000_000;
 /// Reads of a completion entry before the driver gives up on a command.
 const COMMAND_SPINS: u32 = 100_000_000;
 
@@ -248,10 +252,28 @@ pub fn stop() {
     };
     let configuration = read32(disk.registers, REG_CC) & !CC_SHUTDOWN_MASK;
     write32(disk.registers, REG_CC, configuration | CC_SHUTDOWN_NORMAL);
-    for _ in 0..SETUP_SPINS {
-        if read32(disk.registers, REG_CSTS) & CSTS_SHUTDOWN_MASK == CSTS_SHUTDOWN_COMPLETE {
+    // A controller that never says it is done does not hold the machine: the
+    // wait is bounded by the clock, or by reads where the clock stands still.
+    let timed = crate::clock::tsc_hz() != 0;
+    let until = crate::clock::uptime_nanoseconds() + SHUTDOWN_NANOSECONDS;
+    let mut reads = 0;
+    loop {
+        let status = read32(disk.registers, REG_CSTS);
+        // All ones: the controller is gone.
+        if status == u32::MAX || status & CSTS_SHUTDOWN_MASK == CSTS_SHUTDOWN_COMPLETE {
             break;
         }
+        reads += 1;
+        let late = if timed {
+            crate::clock::uptime_nanoseconds() >= until
+        } else {
+            reads >= SHUTDOWN_SPINS
+        };
+        if late {
+            break;
+        }
+        // Interrupts are off here, and another processor may be waiting.
+        crate::tlb::service_pending();
         core::hint::spin_loop();
     }
 }
