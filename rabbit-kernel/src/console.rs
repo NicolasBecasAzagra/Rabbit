@@ -8,6 +8,8 @@
 use core::fmt::{self, Write};
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rabbit_bootinfo::screen::Screen;
 use rabbit_drivers::text::{Cell, TextScreen};
@@ -30,6 +32,57 @@ unsafe impl Sync for Shown {}
 
 static SCREEN: Shown = Shown(UnsafeCell::new(None));
 
+/// Cells of the largest screen that uses all its lines: 3840 by 2160 pixels.
+const MAX_CELLS: usize = 320 * 108;
+
+/// What each cell shows, so that the text can move without reading video memory.
+/// Static, so the screen works before there is a heap.
+struct Cells<const N: usize>(UnsafeCell<MaybeUninit<[Cell; N]>>);
+
+impl<const N: usize> Cells<N> {
+    const fn new() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::uninit()))
+    }
+
+    /// Blank the cells and borrow them.
+    ///
+    /// # Safety
+    ///
+    /// Called at most once for each value.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn take(&'static self) -> &'static mut [Cell] {
+        let first = self.0.get().cast::<Cell>();
+        for index in 0..N {
+            // SAFETY: inside the array, and nothing else refers to it.
+            unsafe { first.add(index).write(Cell::BLANK) };
+        }
+        // SAFETY: just initialised, and the caller borrows it only here.
+        unsafe { core::slice::from_raw_parts_mut(first, N) }
+    }
+}
+
+// SAFETY: each value is borrowed once: by `show_on` under `CONSOLE_LOCK`, or by
+// the one fatal report that takes the screen.
+unsafe impl<const N: usize> Sync for Cells<N> {}
+
+static CELLS: Cells<MAX_CELLS> = Cells::new();
+/// The cells of a screen of its own for a fatal report that cannot have the
+/// console: enough for the top of any picture.
+static LAST_CELLS: Cells<{ 16 * 1024 }> = Cells::new();
+
+/// The picture the console is on, written once.
+struct Picture(UnsafeCell<Option<Screen>>);
+
+// SAFETY: written once by `show_on`, on the only processor that runs then.
+unsafe impl Sync for Picture {}
+
+static PICTURE: Picture = Picture(UnsafeCell::new(None));
+/// Set when a fatal report draws without the console lock: the writer that
+/// holds it stops drawing.
+static SEIZED: AtomicBool = AtomicBool::new(false);
+/// Pauses for a cell that was being drawn at that moment to be finished.
+const SEIZE_SPINS: u32 = 100_000;
+
 /// Write the console on `screen` too, and answer the columns and lines it has.
 ///
 /// # Safety
@@ -37,27 +90,41 @@ static SCREEN: Shown = Shown(UnsafeCell::new(None));
 /// `screen` must describe a framebuffer that the direct map reaches, that is not
 /// memory the allocator owns, and that nothing else writes.
 pub unsafe fn show_on(screen: Screen) -> Option<(usize, usize)> {
-    // What each cell shows, so that the text can move without reading video memory.
-    let (columns, rows) = TextScreen::fits(screen.width as usize, screen.height as usize);
-    let mut cells = alloc::vec::Vec::new();
-    cells.try_reserve_exact(columns * rows).ok()?;
-    cells.resize(columns * rows, Cell::BLANK);
+    let _guard = CONSOLE_LOCK.lock();
+    // A second call would borrow the cells twice.
+    if self::screen().is_some() {
+        return None;
+    }
+    // SAFETY: the test above lets one call through.
+    let cells = unsafe { CELLS.take() };
     // SAFETY: the caller answers for the range.
-    let text = unsafe {
+    let mut text = unsafe { over(screen, cells) }?;
+    text.stop_on(&SEIZED);
+    // SAFETY: written only here, once.
+    unsafe { *PICTURE.0.get() = Some(screen) };
+    let size = text.size();
+    // SAFETY: `CONSOLE_LOCK` is held.
+    unsafe { *SCREEN.0.get() = Some(text) };
+    Some(size)
+}
+
+/// A console over the picture `screen` describes, which clears it.
+///
+/// # Safety
+///
+/// As [`show_on`].
+unsafe fn over(screen: Screen, cells: &'static mut [Cell]) -> Option<TextScreen> {
+    // SAFETY: the caller answers for the range.
+    unsafe {
         TextScreen::new(
             phys_to_virt(screen.base) as *mut u32,
             screen.width as usize,
             screen.height as usize,
             screen.stride as usize,
             screen.red_first,
-            cells.leak(),
+            cells,
         )
-    }?;
-    let size = text.size();
-    let _guard = CONSOLE_LOCK.lock();
-    // SAFETY: `CONSOLE_LOCK` is held.
-    unsafe { *SCREEN.0.get() = Some(text) };
-    Some(size)
+    }
 }
 
 /// The columns and lines of the screen, if there is one.
@@ -72,11 +139,88 @@ fn screen() -> Option<&'static mut TextScreen> {
     unsafe { (*SCREEN.0.get()).as_mut() }
 }
 
+/// Set by the first fatal error. From then on only its report is drawn, so that
+/// the other processors cannot scroll it away.
+static FATAL: AtomicBool = AtomicBool::new(false);
+/// Reports of a fatal error in progress: one that fails while it is written
+/// must not repeat for ever.
+static FATAL_REPORTS: AtomicUsize = AtomicUsize::new(0);
+/// Attempts to take the console lock for a fatal report: long enough for a
+/// line that is being drawn to finish.
+const FATAL_LOCK_SPINS: u32 = 10_000_000;
+
+struct OnScreen<'a>(&'a mut TextScreen);
+
+impl Write for OnScreen<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.write(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// Report a fatal error on the serial line and on the screen. It never blocks:
+/// if the console lock does not come free, because this processor or a silent
+/// one holds it, the screen is written without it.
+#[cold]
+pub fn fatal(args: fmt::Arguments<'_>) {
+    if FATAL_REPORTS.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let first = !FATAL.swap(true, Ordering::SeqCst);
+    // The serial line first: should drawing fault, the report is already out.
+    let mut uart = console();
+    let _ = uart.write_fmt(args);
+    uart.flush();
+    if first {
+        match CONSOLE_LOCK.try_lock(FATAL_LOCK_SPINS) {
+            Some(_guard) => {
+                if let Some(screen) = screen() {
+                    // A program may have left a sequence half sent, or colours
+                    // that hide the text. What is past the cursor goes, so that
+                    // nothing is left beside the report.
+                    screen.reset();
+                    let _ = OnScreen(screen).write_fmt(format_args!("\x1b[J{args}"));
+                }
+            }
+            None => draw_alone(args),
+        }
+    }
+}
+
+/// Draw a fatal report without the console lock. The console of the lock holder,
+/// which may be in the middle of a line or of a scroll, is told to stop, and the
+/// report gets a cleared screen and a state of its own. Called once.
+fn draw_alone(args: fmt::Arguments<'_>) {
+    // SAFETY: written at boot, before anything else ran.
+    let Some(picture) = (unsafe { *PICTURE.0.get() }) else {
+        return;
+    };
+    SEIZED.store(true, Ordering::SeqCst);
+    for _ in 0..SEIZE_SPINS {
+        core::hint::spin_loop();
+    }
+    // SAFETY: only the first fatal report comes here.
+    let cells = unsafe { LAST_CELLS.take() };
+    // SAFETY: the picture `show_on` accepted, which the console no longer draws.
+    if let Some(mut screen) = unsafe { over(picture, cells) } {
+        let _ = OnScreen(&mut screen).write_fmt(args);
+    }
+}
+
+/// The screen for anything but a fatal report.
+fn live_screen() -> Option<&'static mut TextScreen> {
+    if FATAL.load(Ordering::Relaxed) {
+        None
+    } else {
+        screen()
+    }
+}
+
 struct Both(Uart16550);
 
 impl Write for Both {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        if let Some(screen) = screen() {
+        if let Some(screen) = live_screen() {
             screen.write(text.as_bytes());
         }
         Write::write_str(&mut self.0, text)
@@ -87,7 +231,7 @@ impl Write for Both {
 pub fn write_bytes(bytes: &[u8]) {
     console().write_bytes(bytes);
     let _guard = CONSOLE_LOCK.lock();
-    if let Some(screen) = screen() {
+    if let Some(screen) = live_screen() {
         screen.write(bytes);
     }
 }

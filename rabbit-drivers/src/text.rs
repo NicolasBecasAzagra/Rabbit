@@ -7,6 +7,8 @@
 //! cell shows is kept in memory, and after the last line a quarter of the screen
 //! is scrolled at once, drawing only the cells that changed.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 /// Dots of a glyph, and pixels of a dot.
 const GLYPH_ROWS: usize = 9;
 const SCALE: usize = 2;
@@ -323,6 +325,8 @@ fn lit(glyph: u16, x: usize, y: usize) -> bool {
 
 /// A text console over a framebuffer of 32 bit pixels.
 pub struct TextScreen {
+    /// Once set, nothing more is drawn: another writer has taken the picture.
+    stop: Option<&'static AtomicBool>,
     pixels: *mut u32,
     stride: usize,
     columns: usize,
@@ -391,6 +395,7 @@ impl TextScreen {
         }
         cells.fill(Cell::BLANK);
         let mut screen = Self {
+            stop: None,
             pixels,
             stride,
             columns,
@@ -414,6 +419,15 @@ impl TextScreen {
         }
         screen.cursor(true);
         Some(screen)
+    }
+
+    /// Stop drawing, in the middle of a write too, once `flag` is set.
+    pub fn stop_on(&mut self, flag: &'static AtomicBool) {
+        self.stop = Some(flag);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// Characters that fit in a line, and lines.
@@ -508,6 +522,17 @@ impl TextScreen {
                 (0, 0)
             }
         };
+    }
+
+    /// Forget a half read sequence or character and go back to the colours of
+    /// plain text, so that what is written next can be seen whatever was
+    /// written before it.
+    pub fn reset(&mut self) {
+        self.escape = Escape::No;
+        self.pending = (0, 0);
+        self.foreground = INK;
+        self.background = PAPER;
+        self.bold = false;
     }
 
     /// Carry out the sequence that ends with `last`.
@@ -625,6 +650,9 @@ impl TextScreen {
     }
 
     fn draw(&mut self, index: usize) {
+        if self.stopped() {
+            return;
+        }
         let cell = self.cells[index];
         let ink = self.pixel_of(cell.colours & 0x0f);
         let paper = self.pixel_of(cell.colours >> 4);
@@ -644,6 +672,9 @@ impl TextScreen {
         let index = self.row * self.columns + column;
         if !shown {
             self.draw(index);
+            return;
+        }
+        if self.stopped() {
             return;
         }
         let colour = self.pixel_of(CURSOR);
@@ -711,6 +742,27 @@ mod tests {
         let screen =
             unsafe { TextScreen::new(pixels.as_mut_ptr(), width, height, stride, false, cells) };
         (pixels, screen.expect("fits"), stride)
+    }
+
+    #[test]
+    fn a_reset_shows_the_text_after_a_cut_sequence_and_hidden_colours() {
+        let (pixels, mut screen, stride) = screen(4, 2);
+        // Black on black, then a sequence that never ends.
+        screen.write(b"\x1b[30;40m\x1b[3");
+        screen.reset();
+        screen.write(b"ok");
+        assert_eq!(line(&pixels, stride, 4, 0).trim_end(), "ok");
+    }
+
+    #[test]
+    fn nothing_is_drawn_once_the_picture_is_taken() {
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        let (pixels, mut screen, _) = screen(4, 2);
+        screen.stop_on(&TAKEN);
+        TAKEN.store(true, Ordering::Relaxed);
+        let before = pixels.clone();
+        screen.write(b"abcdefghijklmn\n\n\n");
+        assert_eq!(pixels, before);
     }
 
     #[test]

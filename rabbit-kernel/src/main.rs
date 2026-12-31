@@ -67,7 +67,6 @@ mod virtio;
 mod virtio_modern;
 mod wx;
 
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
@@ -110,11 +109,11 @@ const COMMAND_LINE_LIMIT: usize = 1024;
 
 /// Map the framebuffer and write the console on it too. A range that touches
 /// RAM, or cannot be mapped, is refused: it did not come from the firmware.
-fn show_screen(screen: rabbit_bootinfo::screen::Screen, boot_info: &BootInfo) {
+fn show_screen(screen: rabbit_bootinfo::screen::Screen, memmap: &[HvmMemmapEntry]) {
     let end = screen.base + screen.bytes();
-    let over_ram = boot_info
-        .ram_regions()
-        .any(|region| region.addr < end && screen.base < region.end());
+    let over_ram = memmap
+        .iter()
+        .any(|region| region.is_ram() && region.addr < end && screen.base < region.end());
     if over_ram || end > memory::MMIO_SPAN {
         kprintln!("[screen] refused: 0x{:x} to 0x{end:x}", screen.base);
         return;
@@ -180,6 +179,15 @@ unsafe extern "C" fn _start(
     percpu::init_bsp();
 
     kprintln!("Rabbit: x86_64 kernel, M4b (SMP)");
+
+    // Before anything that can fault: without these an exception during the
+    // memory setup or the device probing is a triple fault, which resets the
+    // machine with no message. Both use static storage only, and interrupts
+    // stay off until the controllers are programmed below.
+    gdt::init();
+    kprintln!("[arch] GDT and TSS loaded");
+    idt::init();
+    kprintln!("[arch] IDT loaded");
     kprintln!(
         "[mm] kernel virtual: 0x{:016x}",
         memory::kernel_virtual_base()
@@ -248,6 +256,20 @@ unsafe extern "C" fn _start(
         }
     };
 
+    // Copied before the allocator owns the memory the loader left it in.
+    let mut command_line = [0u8; COMMAND_LINE_LIMIT];
+    let command_line_fits = copy_command_line(start.cmdline_paddr, &mut command_line);
+
+    // The picture of the firmware, when the loader found one: a machine with no
+    // serial port shows the boot on it (issue 26). It comes up here, before the
+    // memory manager, so its failures can be read. A picture above the direct
+    // map needs page tables from the manager and waits for it.
+    let screen = rabbit_bootinfo::screen::Screen::from_command_line(&command_line);
+    let early = screen.filter(|screen| screen.base + screen.bytes() <= DIRECT_MAP_SPAN);
+    if let Some(screen) = early {
+        show_screen(screen, memmap);
+    }
+
     // A copy of the list, because moving the initramfs changes its record and
     // the loader's list may sit in memory that ignores a write. A list too long
     // for it is refused by the memory manager.
@@ -298,9 +320,7 @@ unsafe extern "C" fn _start(
         boot_info.total_ram() / (1024 * 1024)
     );
 
-    // Copied before the allocator owns the memory the loader left it in.
-    let mut command_line = [0u8; COMMAND_LINE_LIMIT];
-    if !copy_command_line(start.cmdline_paddr, &mut command_line) {
+    if !command_line_fits {
         kprintln!("Rabbit: boot FAILED: the kernel command line is too long");
         uart.flush();
         debug_exit::exit(debug_exit::EXIT_BOOT_INFO_INVALID);
@@ -342,10 +362,8 @@ unsafe extern "C" fn _start(
         kprintln!("[mm] device windows: no memory for the tables, nothing above 512 GiB");
     }
 
-    // The picture of the firmware, when the loader found one: a machine with no
-    // serial port shows the rest of the boot on it (issue 26).
-    if let Some(screen) = rabbit_bootinfo::screen::Screen::from_command_line(&command_line) {
-        show_screen(screen, &boot_info);
+    if let (Some(screen), None) = (screen, early) {
+        show_screen(screen, memmap);
     }
 
     // Parse the program and build its address space and stack now, so a bad
@@ -486,10 +504,6 @@ unsafe extern "C" fn _start(
         Err(error) => kprintln!("[virtio] net: {:?}", error),
     }
 
-    gdt::init();
-    kprintln!("[arch] GDT and TSS loaded");
-    idt::init();
-    kprintln!("[arch] IDT loaded");
     user::init_cpu();
     pic::init();
     kprintln!("[irq] PIC remapped, IRQ0 unmasked");
@@ -673,8 +687,7 @@ fn demo_thread(name: &'static str) {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    let mut uart = console();
-    let _ = write!(uart, "\r\nRabbit: PANIC: {}\r\n", info);
-    uart.flush();
+    cpu::disable_interrupts();
+    console::fatal(format_args!("\r\nRabbit: PANIC: {}\r\n", info));
     cpu::halt_loop()
 }

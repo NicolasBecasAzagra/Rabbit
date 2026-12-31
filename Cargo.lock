@@ -66,4 +66,5 @@ name = "rabbit-uefi"
 version = "0.1.0"
 dependencies = [
  "rabbit-bootinfo",
+ "rabbit-drivers",
 ]

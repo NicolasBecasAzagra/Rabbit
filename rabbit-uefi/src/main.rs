@@ -12,23 +12,29 @@
 //!
 //! The firmware structures are declared by hand with the layout of the UEFI
 //! specification, and every offset this program relies on is asserted at
-//! compile time. The loader prints on COM1 only, with direct port access. It
-//! asks the firmware where its picture is (the graphics output protocol) and
-//! tells the kernel in the command line, so a machine with no serial port shows
-//! the boot on its screen.
+//! compile time. Each line goes to COM1, with direct port access, and to the
+//! console of the firmware while boot services run. The loader asks the
+//! firmware where its picture is (the graphics output protocol), so it can
+//! still draw an error once the firmware console is gone, and tells the kernel
+//! in the command line: a machine with no serial port shows the boot on its
+//! screen.
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::fmt::{self, Write};
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use rabbit_bootinfo::screen::Screen;
 use rabbit_bootinfo::uefi::{memmap_kind_from_uefi, merge_adjacent, Range, StartInfoWriter};
 use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo, MemmapKind};
+use rabbit_drivers::text::{Cell, TextScreen};
 use rabbit_uefi::elf;
 
 /// The kernel ELF, embedded at build time. `RABBIT_KERNEL_ELF` is the absolute
@@ -207,6 +213,13 @@ struct TableHeader {
     reserved: u32,
 }
 
+/// `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL`, up to `OutputString`.
+#[repr(C)]
+struct SimpleTextOutput {
+    reset: usize,
+    output_string: unsafe extern "efiapi" fn(*mut SimpleTextOutput, *const u16) -> Status,
+}
+
 /// `EFI_SYSTEM_TABLE`, up to the configuration table.
 #[repr(C)]
 struct SystemTable {
@@ -216,7 +229,7 @@ struct SystemTable {
     console_in_handle: Handle,
     con_in: *mut c_void,
     console_out_handle: Handle,
-    con_out: *mut c_void,
+    con_out: *mut SimpleTextOutput,
     standard_error_handle: Handle,
     std_err: *mut c_void,
     runtime_services: *mut c_void,
@@ -255,8 +268,11 @@ struct BootServices {
     /// Entries between `HandleProtocol` and `ExitBootServices`, unused here.
     unused_after: [usize; 9],
     exit_boot_services: ExitBootServices,
-    /// Entries between `ExitBootServices` and `LocateProtocol`, unused here.
-    unused_last: [usize; 10],
+    /// `GetNextMonotonicCount` and `Stall`, unused here.
+    unused_count: [usize; 2],
+    set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
+    /// Entries between `SetWatchdogTimer` and `LocateProtocol`, unused here.
+    unused_last: [usize; 7],
     locate_protocol: LocateProtocol,
 }
 
@@ -413,7 +429,9 @@ const _: () = {
     assert!(offset_of!(BootServices, free_pool) == 72);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
+    assert!(offset_of!(BootServices, set_watchdog_timer) == 256);
     assert!(offset_of!(BootServices, locate_protocol) == 320);
+    assert!(offset_of!(SimpleTextOutput, output_string) == 8);
     assert!(offset_of!(LoadedImage, device_handle) == 24);
     assert!(offset_of!(SimpleFileSystem, open_volume) == 8);
     assert!(offset_of!(FileProtocol, open) == 8);
@@ -463,8 +481,8 @@ fn halt() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    halt()
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    stop(format_args!("rabbit-uefi: {info}"))
 }
 
 /// Find the RSDP in the configuration table: ACPI 2.0 first, then 1.0.
@@ -677,77 +695,176 @@ fn serial_init() {
     outb(COM1 + REG_MCR, MCR_DTR_RTS);
 }
 
-/// Send one byte, polling the line status register while the FIFO is full.
-fn serial_byte(byte: u8) {
-    while inb(COM1 + REG_LSR) & LSR_THRE == 0 {
-        core::hint::spin_loop();
-    }
-    outb(COM1 + REG_DATA, byte);
-}
+/// Polls of the line status register before a wait gives up.
+const SERIAL_SPINS: u32 = 1_000_000;
 
-/// Polls of the line status register `serial_flush` makes before it gives up.
-const FLUSH_SPINS: u32 = 1_000_000;
+/// Set when the transmitter did not answer in time: one poll per byte then, so
+/// a stuck UART cannot stall the loader.
+static SERIAL_STUCK: AtomicBool = AtomicBool::new(false);
 
-/// Wait until the transmitter has sent every byte, so the kernel resetting the
-/// UART right after the handover cannot drop the last line. The wait is
-/// bounded: a missing or stuck UART must not hang the loader.
-fn serial_flush() {
-    for _ in 0..FLUSH_SPINS {
-        if inb(COM1 + REG_LSR) & LSR_TEMT != 0 {
-            return;
+/// Poll until `bit` of the line status register is set, a bounded number of
+/// times. Answers whether it was.
+fn serial_wait(bit: u8) -> bool {
+    let spins = if SERIAL_STUCK.load(Ordering::Relaxed) {
+        1
+    } else {
+        SERIAL_SPINS
+    };
+    for _ in 0..spins {
+        if inb(COM1 + REG_LSR) & bit != 0 {
+            return true;
         }
         core::hint::spin_loop();
     }
+    false
+}
+
+/// Send one byte. It is dropped if the transmitter does not take it in time.
+fn serial_byte(byte: u8) {
+    let ready = serial_wait(LSR_THRE);
+    SERIAL_STUCK.store(!ready, Ordering::Relaxed);
+    if ready {
+        outb(COM1 + REG_DATA, byte);
+    }
+}
+
+/// Wait until the transmitter has sent every byte, so the kernel resetting the
+/// UART right after the handover cannot drop the last line.
+fn serial_flush() {
+    serial_wait(LSR_TEMT);
 }
 
 fn serial_str(text: &str) {
     text.bytes().for_each(serial_byte);
 }
 
-/// Send `value` in hexadecimal without leading zeros.
-fn serial_hex(value: u64) {
-    let digits = (64 - value.leading_zeros()).div_ceil(4).max(1);
-    for index in (0..digits).rev() {
-        let nibble = ((value >> (index * 4)) & 0xF) as u8;
-        serial_byte(b"0123456789abcdef"[nibble as usize]);
+/// Characters of a line that are reported: longer ones are cut.
+const LINE_BYTES: usize = 160;
+/// Cells of the screen the loader draws an error on once the firmware console
+/// is gone. A screen of more cells uses its top lines only.
+const SCREEN_CELLS: usize = 16 * 1024;
+
+/// One line, built whole before it is sent: the firmware console may itself
+/// write on COM1, and pieces sent to both would mix there.
+struct Line {
+    bytes: [u8; LINE_BYTES],
+    length: usize,
+}
+
+impl Write for Line {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for &byte in text.as_bytes() {
+            if let Some(slot) = self.bytes.get_mut(self.length) {
+                *slot = byte;
+                self.length += 1;
+            }
+        }
+        Ok(())
     }
 }
 
-/// Send `value` in decimal.
-fn serial_dec(value: u64) {
-    let mut digits = [0u8; 20];
-    let mut count = 0;
-    let mut rest = value;
-    loop {
-        digits[count] = b'0' + (rest % 10) as u8;
-        count += 1;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
+/// The console of the firmware, until boot services are asked to exit.
+static CONSOLE: AtomicPtr<SimpleTextOutput> = AtomicPtr::new(ptr::null_mut());
+
+/// The picture of the firmware and the cells to draw on it, for after that.
+struct Fallback {
+    screen: UnsafeCell<Option<Screen>>,
+    cells: UnsafeCell<[Cell; SCREEN_CELLS]>,
+    used: AtomicBool,
+}
+
+// SAFETY: the loader runs on one processor with no handler of its own.
+unsafe impl Sync for Fallback {}
+
+static FALLBACK: Fallback = Fallback {
+    screen: UnsafeCell::new(None),
+    cells: UnsafeCell::new([Cell::BLANK; SCREEN_CELLS]),
+    used: AtomicBool::new(false),
+};
+
+/// Write `text` with the firmware console, if it is still there.
+fn console_write(text: &[u8]) -> bool {
+    let console = CONSOLE.load(Ordering::Relaxed);
+    if console.is_null() {
+        return false;
     }
-    digits[..count]
-        .iter()
-        .rev()
-        .for_each(|&digit| serial_byte(digit));
+    // The line, a carriage return, a line feed and the NUL, in UCS-2.
+    let mut wide = [0u16; LINE_BYTES + 3];
+    for (slot, &byte) in wide.iter_mut().zip(text.iter().chain(b"\r\n")) {
+        *slot = u16::from(byte);
+    }
+    // SAFETY: the pointer is the console of the system table, which is valid
+    // while boot services run, and the string is NUL terminated.
+    unsafe { ((*console).output_string)(console, wide.as_ptr()) };
+    true
+}
+
+/// Send a line to COM1 and to the firmware console.
+fn say(args: fmt::Arguments<'_>) {
+    let mut line = Line {
+        bytes: [0; LINE_BYTES],
+        length: 0,
+    };
+    let _ = line.write_fmt(args);
+    let text = &line.bytes[..line.length];
+    text.iter().copied().for_each(serial_byte);
+    serial_str("\n");
+    console_write(text);
+}
+
+/// Draw a line on the framebuffer itself, when the firmware console is gone.
+fn draw(args: fmt::Arguments<'_>) {
+    // SAFETY: written once, before anything can fail.
+    let Some(screen) = (unsafe { *FALLBACK.screen.get() }) else {
+        return;
+    };
+    // The cells are borrowed once, and the loader stops after one report.
+    if FALLBACK.used.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the flag above makes this the only borrow of the cells, and the
+    // picture is the one the firmware reported, identity mapped by its page
+    // tables, that nothing else draws on any more.
+    let text = unsafe {
+        TextScreen::new(
+            screen.base as *mut u32,
+            screen.width as usize,
+            screen.height as usize,
+            screen.stride as usize,
+            screen.red_first,
+            &mut *FALLBACK.cells.get(),
+        )
+    };
+    let mut line = Line {
+        bytes: [0; LINE_BYTES],
+        length: 0,
+    };
+    let _ = line.write_fmt(args);
+    if let Some(mut text) = text {
+        text.write(&line.bytes[..line.length]);
+    }
+}
+
+/// Stop with `args` left where it can be read, on COM1 and on the screen.
+fn stop(args: fmt::Arguments<'_>) -> ! {
+    let on_console = !CONSOLE.load(Ordering::Relaxed).is_null();
+    say(args);
+    if !on_console {
+        draw(args);
+    }
+    halt()
 }
 
 /// Report why the loader stops and halt.
 fn fail(reason: &str) -> ! {
-    serial_str("rabbit-uefi: error: ");
-    serial_str(reason);
-    serial_str("\n");
-    halt()
+    stop(format_args!("rabbit-uefi: error: {reason}"))
 }
 
 /// Like [`fail`], for a firmware call that returned `status`.
 fn fail_status(reason: &str, status: Status) -> ! {
-    serial_str("rabbit-uefi: error: ");
-    serial_str(reason);
-    serial_str(" (status 0x");
-    serial_hex(status as u64);
-    serial_str(")\n");
-    halt()
+    stop(format_args!(
+        "rabbit-uefi: error: {reason} (status 0x{status:x})"
+    ))
 }
 
 /// Ask the firmware for `pages` pages of `memory_type`. `address` is the exact
@@ -1094,7 +1211,9 @@ fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
         cmdline_length: 0,
     };
     let Some(root) = open_volume(bs, image) else {
-        serial_str("rabbit-uefi: no file system on the boot volume\n");
+        say(format_args!(
+            "rabbit-uefi: no file system on the boot volume"
+        ));
         return files;
     };
     if let Some((file, length)) = open_file(root, &INITRAMFS_PATH) {
@@ -1104,11 +1223,9 @@ fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
         match allocate_pages(bs, alloc_type::MAX_ADDRESS, LOADER_DATA, 0xffff_ffff, pages) {
             Ok(address) => {
                 if read_file(file, address as *mut u8, length) {
-                    serial_str("rabbit-uefi: initramfs ");
-                    serial_dec(length as u64);
-                    serial_str(" bytes at 0x");
-                    serial_hex(address);
-                    serial_str("\n");
+                    say(format_args!(
+                        "rabbit-uefi: initramfs {length} bytes at 0x{address:x}"
+                    ));
                     files.initramfs = Some((address, length as u64));
                 } else {
                     fail("cannot read \\initramfs.cpio");
@@ -1131,9 +1248,7 @@ fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
             files.cmdline[end] = 0;
         }
         files.cmdline_length = end;
-        serial_str("rabbit-uefi: cmdline ");
-        serial_dec(end as u64);
-        serial_str(" bytes\n");
+        say(format_args!("rabbit-uefi: cmdline {end} bytes"));
     }
     // SAFETY: `root` is an open directory.
     unsafe { ((*root).close)(root) };
@@ -1219,6 +1334,15 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     let st = unsafe { &*st };
     // SAFETY: a valid system table points to a valid boot services table.
     let bs = unsafe { &*st.boot_services };
+    CONSOLE.store(st.con_out, Ordering::Relaxed);
+    let screen = find_screen(bs);
+    // SAFETY: nothing reads it before this store.
+    unsafe { *FALLBACK.screen.get() = screen };
+    // The firmware arms a watchdog that resets the machine after five minutes,
+    // which would take an error away from the screen. Zero turns it off.
+    // SAFETY: a timeout of zero takes no data.
+    unsafe { (bs.set_watchdog_timer)(0, 0, 0, ptr::null()) };
+    say(format_args!("rabbit-uefi: loading the kernel"));
 
     let rsdp = find_rsdp(st);
     let kernel = elf::parse(KERNEL_ELF).unwrap_or_else(|reason| fail(reason));
@@ -1245,33 +1369,33 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     // The files of the volume are read before the buffers of the map, because
     // each allocation changes the map that `ExitBootServices` is given.
     let files = load_boot_files(bs, image);
-    let screen = find_screen(bs);
+    // The last line of the firmware console: printing can change the memory
+    // map, and after a first call to `ExitBootServices` no console is safe.
+    say(format_args!("rabbit-uefi: leaving boot services"));
     let buffers = allocate_buffers(bs);
     let (area, handover) = (buffers.area, buffers.handover);
     let mut map = first_memory_map(bs).unwrap_or_else(|reason| fail(reason));
+    CONSOLE.store(ptr::null_mut(), Ordering::Relaxed);
     exit_boot_services(image, bs, &mut map).unwrap_or_else(|reason| fail(reason));
 
-    serial_str("rabbit-uefi: boot services exited, rsdp=0x");
-    serial_hex(rsdp);
-    serial_str("\n");
+    say(format_args!(
+        "rabbit-uefi: boot services exited, rsdp=0x{rsdp:x}"
+    ));
 
     let info =
         build_start_info(&map, rsdp, buffers, &files, screen).unwrap_or_else(|reason| fail(reason));
-    serial_str("rabbit-uefi: start info ok, memmap=");
-    serial_dec(info.memmap().len() as u64);
-    serial_str(" entries, ram=");
-    serial_dec(info.total_ram() >> 20);
-    serial_str(" MiB, rsdp=0x");
-    serial_hex(info.start_info().rsdp_paddr);
-    serial_str(", kernel=0x");
-    serial_hex(elf::LOAD_MIN);
-    serial_str("..0x");
-    serial_hex(kernel.physical_end);
-    serial_str("\n");
-
-    serial_str("rabbit-uefi: entering PVH entry at 0x");
-    serial_hex(kernel.entry);
-    serial_str("\n");
+    say(format_args!(
+        "rabbit-uefi: start info ok, memmap={} entries, ram={} MiB, rsdp=0x{:x}, kernel=0x{:x}..0x{:x}",
+        info.memmap().len(),
+        info.total_ram() >> 20,
+        info.start_info().rsdp_paddr,
+        elf::LOAD_MIN,
+        kernel.physical_end
+    ));
+    say(format_args!(
+        "rabbit-uefi: entering PVH entry at 0x{:x}",
+        kernel.entry
+    ));
     serial_flush();
     // SAFETY: the thunk was installed by `allocate_buffers`, the start info at
     // `area` passed `BootInfo::parse`, `kernel.entry` was validated against

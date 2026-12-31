@@ -1011,12 +1011,10 @@ static GLOBAL_HEAP: GlobalHeap = GlobalHeap;
 /// Called by the `alloc` crate when the heap cannot satisfy a request.
 #[alloc_error_handler]
 fn allocation_error(layout: Layout) -> ! {
-    crate::kprintln!(
-        "Rabbit: allocation FAILED: {} bytes, align {}",
+    crate::console::fatal(format_args!(
+        "\r\nRabbit: allocation FAILED: {} bytes, align {}\r\n",
         layout.size(),
         layout.align()
-    );
-    let uart = crate::console::console();
-    uart.flush();
+    ));
     crate::debug_exit::exit(crate::debug_exit::EXIT_MEMORY_FAILED)
 }
