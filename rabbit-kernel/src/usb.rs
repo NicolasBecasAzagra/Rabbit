@@ -369,7 +369,9 @@ impl Controller {
             3 << 1 | 7 << 3 | u32::from(found.packet) << 16,
         );
         write64(endpoint + 8, ring.base | u64::from(CYCLE));
-        write32(endpoint + 16, 8 | 8 << 16);
+        // The average transfer is a report; the most in one interval is a whole
+        // packet, which a keyboard may make longer than its boot report.
+        write32(endpoint + 16, 8 | u32::from(found.packet) << 16);
         self.execute(input, CONFIGURE_ENDPOINT << 10 | slot << 24)?;
 
         let mut keyboard = Keyboard {
