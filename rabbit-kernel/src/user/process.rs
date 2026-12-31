@@ -45,6 +45,9 @@ struct Slot {
     /// own: nothing made it.
     group: AtomicUsize,
     session: AtomicUsize,
+    /// How many processes the slot has held, so that one that waits for a
+    /// child does not take the next one in the slot for it.
+    generation: AtomicU64,
     /// Set when the process started another program: a parent that waits for a
     /// `CLONE_VFORK` child goes on from here.
     released: AtomicBool,
@@ -71,6 +74,7 @@ impl Slot {
             parent: AtomicUsize::new(0),
             group: AtomicUsize::new(0),
             session: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
             released: AtomicBool::new(false),
             // The first process has its boot thread; the others start with the
             // one `create` counts.
@@ -376,6 +380,7 @@ pub fn create() -> Option<usize> {
             slot.news.store(0, Ordering::Release);
             slot.threads.store(1, Ordering::Release);
             slot.released.store(false, Ordering::Release);
+            slot.generation.fetch_add(1, Ordering::AcqRel);
             super::signal::inherit(current_slot(), index);
             super::fd::inherit(current_slot(), index);
             super::cwd::inherit(current_slot(), index);
@@ -476,11 +481,20 @@ fn orphan_children(parent: usize) {
     }
 }
 
-/// `true` while the process in `slot` has neither ended nor started another
-/// program: what a parent made with `CLONE_VFORK` waits for.
-pub fn holds_parent(slot: usize) -> bool {
+/// Which of the processes the slot has held is the one in it now.
+pub fn generation(slot: usize) -> u64 {
+    TABLE
+        .get(slot)
+        .map_or(0, |slot| slot.generation.load(Ordering::Acquire))
+}
+
+/// `true` while the process [`generation`] named in `slot` has neither ended nor
+/// started another program: what a parent made with `CLONE_VFORK` waits for.
+pub fn holds_parent(slot: usize, generation: u64) -> bool {
     TABLE.get(slot).is_some_and(|slot| {
-        slot.state.load(Ordering::Acquire) == RUNNING && !slot.released.load(Ordering::Acquire)
+        slot.generation.load(Ordering::Acquire) == generation
+            && slot.state.load(Ordering::Acquire) == RUNNING
+            && !slot.released.load(Ordering::Acquire)
     })
 }
 

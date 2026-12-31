@@ -3811,6 +3811,8 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             parent_space.enter();
         }
     }
+    // Read before the child can run: once it ended, another can have its slot.
+    let generation = child_slot.map_or(0, super::process::generation);
     let altstack = crate::thread::altstack(current);
     let publish = |id: usize| {
         // The handed on registers, for a thread as for a process.
@@ -3844,8 +3846,9 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
                 if flags & CLONE_VFORK != 0 && !copy_memory {
                     // Only what ends the parent ends the wait: the child may
                     // be on the parent's stack, and a handler runs after it.
-                    while super::process::holds_parent(slot) && !exit_requested() {
-                        crate::sched::wait_turn(|| super::process::holds_parent(slot));
+                    let held = || super::process::holds_parent(slot, generation);
+                    while held() && !exit_requested() {
+                        crate::sched::wait_turn(held);
                     }
                 }
                 (slot + 1) as i64
