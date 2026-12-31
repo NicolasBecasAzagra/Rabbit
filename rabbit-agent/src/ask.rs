@@ -46,6 +46,9 @@ const MODELS: &str = "/models";
 const DEFAULT: &str = "/models/default";
 const CHOSEN: &str = "/.model";
 
+const NO_MODEL: &str =
+    "No model in this image. On your computer, make image builds one with models.";
+
 const HELP: &str = "  /new          forget the conversation\n  \
 /model NAME   talk to another model\n  /models       list them\n  \
 /exit         leave (so does Ctrl+D)";
@@ -117,15 +120,52 @@ fn current(names: &[String]) -> Option<&str> {
     pick(names, [chosen.as_deref(), default.as_deref()])
 }
 
+/// There is a model where the runtime looks when it is given no folder.
+fn root_model() -> bool {
+    ["/", "/disk/"].iter().any(|root| {
+        ["model.safetensors", "model.gguf"]
+            .iter()
+            .any(|file| File::open(format!("{root}{file}")).is_ok())
+    })
+}
+
+/// What to say where there is no list to give.
+fn no_list() -> &'static str {
+    if root_model() {
+        "One model, at the root of the image: there is nothing to choose."
+    } else {
+        NO_MODEL
+    }
+}
+
 /// The names, each with the size of its weights and a mark on the one in use.
 fn list(out: &mut dyn Write, names: &[String], used: Option<&str>) -> std::io::Result<()> {
+    if names.is_empty() {
+        return writeln!(out, "{}", no_list());
+    }
+    writeln!(out, "  {:<20} {:>8}", "NAME", "SIZE")?;
     for name in names {
-        let weights = Path::new(MODELS).join(name).join("model.safetensors");
-        let size = std::fs::metadata(weights).map_or(0, |file| file.len() / 1_000_000);
         let mark = if used == Some(name) { '*' } else { ' ' };
+        let size = weights(&Path::new(MODELS).join(name)) / 1_000_000;
         writeln!(out, "{mark} {name:<20} {size:>5} MB")?;
     }
-    Ok(())
+    writeln!(out, "* is the one in use")
+}
+
+/// The bytes of the weights of a model, in one file or in several.
+fn weights(folder: &Path) -> u64 {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|kind| kind == "safetensors" || kind == "gguf")
+        })
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .map(|file| file.len())
+        .sum()
 }
 
 /// The command `models`.
@@ -137,10 +177,13 @@ pub fn manage(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         _ if wants_usage(&words) => writeln!(out, "{USAGE}")?,
         [] | ["list"] => {
             list(&mut out, &names, current(&names))?;
-            writeln!(out, "models use NAME chooses one")?;
+            if names.len() > 1 {
+                writeln!(out, "models use NAME chooses another")?;
+            }
         }
         ["use", name] if names.iter().any(|known| known == name) => {
             std::fs::write(CHOSEN, name)?;
+            writeln!(out, "ask now uses {name}, until the machine is turned off.")?;
         }
         ["use", name] => return Err(format!("no model {name}, run models to see them").into()),
         _ => return Err("usage: models [list | use NAME]".into()),
@@ -192,6 +235,9 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let chatting = words.is_empty();
+    if names.is_empty() && !root_model() {
+        return Err(NO_MODEL.into());
+    }
     let mut used = asked.or_else(|| current(&names)).map(str::to_string);
     eprint!("Loading {}...\r\n", used.as_deref().unwrap_or("the model"));
     let (mut server, mut encoder) = open(used.as_deref())
