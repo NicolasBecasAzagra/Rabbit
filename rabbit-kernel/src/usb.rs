@@ -148,6 +148,9 @@ struct Keyboard {
     endpoint: u32,
     ring: Ring,
     report: u64,
+    /// The bytes asked for each time: a whole packet, at least a boot report. A
+    /// device that sends more than was asked for halts the endpoint.
+    length: u32,
     last: [u8; 8],
     /// The key that repeats while held, and when it next does.
     held: Option<(u8, u64)>,
@@ -511,6 +514,7 @@ impl Controller {
             endpoint: dci,
             ring,
             report: buffer,
+            length: u32::from(found.packet).max(8),
             last: [0; 8],
             held: None,
         }))
@@ -643,9 +647,11 @@ impl Controller {
 
     /// Ask for the next report.
     fn ask(&self, keyboard: &mut Keyboard) {
-        keyboard
-            .ring
-            .push(keyboard.report, 8, NORMAL << 10 | INTERRUPT | SHORT_IS_FINE);
+        keyboard.ring.push(
+            keyboard.report,
+            keyboard.length,
+            NORMAL << 10 | INTERRUPT | SHORT_IS_FINE,
+        );
         self.doorbell(keyboard.slot, keyboard.endpoint);
     }
 }
