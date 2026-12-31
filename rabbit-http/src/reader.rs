@@ -47,6 +47,7 @@ pub struct MessageReader<'buf> {
     head_len: Option<usize>,
     framing: Framing,
     body_len: Option<usize>,
+    scan: chunked::Scan,
     complete: bool,
 }
 
@@ -70,6 +71,7 @@ impl<'buf> MessageReader<'buf> {
             head_len: None,
             framing: Framing::None,
             body_len: None,
+            scan: chunked::Scan::default(),
             complete: false,
         }
     }
@@ -150,7 +152,9 @@ impl<'buf> MessageReader<'buf> {
             }
             Framing::Chunked => {
                 let encoded = &self.input[head_len..self.filled];
-                let Some((consumed, produced)) = chunked::decode(encoded, self.body)? else {
+                let Some((consumed, produced)) =
+                    chunked::decode_from(&mut self.scan, encoded, self.body)?
+                else {
                     return Ok(Progress::NeedMore);
                 };
                 if consumed != encoded.len() {
@@ -351,6 +355,39 @@ mod tests {
         assert_eq!(reader.feed(b"ki\r\n0\r\n\r\n"), Ok(Progress::Complete));
         let response = reader.response().expect("the message is complete");
         assert_eq!(response.body, Some(b"Wiki".as_slice()));
+    }
+
+    #[test]
+    fn many_small_chunks_in_many_pieces_are_decoded_once() {
+        // Decoding from the start on every piece would take minutes here.
+        let chunks = 200_000;
+        let mut message = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..chunks {
+            message.extend_from_slice(b"1\r\nx\r\n");
+        }
+        message.extend_from_slice(b"0\r\nA: b\r\nC: d\r\n\r\n");
+        let input = Box::leak(vec![0u8; message.len()].into_boxed_slice());
+        let body = Box::leak(vec![0u8; chunks].into_boxed_slice());
+        let mut reader = MessageReader::for_request(input, body);
+        let mut last = Progress::NeedMore;
+        for piece in message.chunks(7) {
+            assert_eq!(last, Progress::NeedMore);
+            last = reader.feed(piece).expect("the encoding is valid");
+        }
+        assert_eq!(last, Progress::Complete);
+        let request = reader.request().expect("the message is complete");
+        assert_eq!(request.body, Some(vec![b'x'; chunks].as_slice()));
+    }
+
+    #[test]
+    fn a_chunk_over_the_body_buffer_is_refused_with_its_size_line() {
+        let input = Box::leak(vec![0u8; 256].into_boxed_slice());
+        let body = Box::leak(vec![0u8; 16].into_boxed_slice());
+        let mut reader = MessageReader::for_request(input, body);
+        assert_eq!(
+            reader.feed(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n"),
+            Err(Error::BufferFull { capacity: 16 })
+        );
     }
 
     #[test]
