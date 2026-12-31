@@ -128,11 +128,10 @@ impl State {
 
     /// Take the last character off the line, and off the screen with `echo`.
     fn rub_out(&mut self, echo: bool) {
-        let end = self.length;
         self.erase();
         if echo {
             let columns = 1 + usize::from(self.shows_as_caret(self.line[self.length]));
-            for _ in 0..columns.min(end) {
+            for _ in 0..columns {
                 crate::console::write_bytes(b"\x08 \x08");
             }
         }

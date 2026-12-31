@@ -146,6 +146,9 @@ def main() -> int:
         time.sleep(1)
         type_(b"a\x1b[Db\x01\x7f\r")
         expect(b"a^[[Db^A\x08 \x08\x08 \x08")
+        # The same where it is the only thing on the line.
+        type_(b"\r\x01\x7fz\r")
+        expect(b"^A\x08 \x08\x08 \x08z")
         type_(b"\x04")
         expect(PROMPT)
         # A line longer than the terminal edits is cut, and can still be sent.
