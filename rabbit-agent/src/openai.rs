@@ -579,6 +579,21 @@ pub fn handle<W: Write>(
         crate::httpd::write_reply(stream, &reply)?;
         Ok(Some(status))
     };
+    // A page of another site gets neither the list nor an answer.
+    if matches!(request.path(), "/v1/models" | "/v1/chat/completions") {
+        if let Some(origin) = request.header("origin") {
+            if !origin_is_local(origin, request.header("host")) {
+                return reply(
+                    stream,
+                    Rejection {
+                        status: 403,
+                        ..Rejection::invalid("origin", "the origin is not allowed")
+                    }
+                    .reply(),
+                );
+            }
+        }
+    }
     match request.path() {
         "/v1/models" => {
             if request.method != "GET" {
@@ -606,18 +621,6 @@ pub fn handle<W: Write>(
                     .reply()
                     .with("Allow", "POST"),
                 );
-            }
-            if let Some(origin) = request.header("origin") {
-                if !origin_is_local(origin, request.header("host")) {
-                    return reply(
-                        stream,
-                        Rejection {
-                            status: 403,
-                            ..Rejection::invalid("origin", "the origin is not allowed")
-                        }
-                        .reply(),
-                    );
-                }
             }
             if !request
                 .header("content-type")
@@ -990,6 +993,13 @@ mod tests {
             .headers
             .insert("origin".to_string(), "https://evil.example".to_string());
         assert_eq!(run(&foreign, &mut backend).0, Some(403));
+        let mut list = request("GET", "/v1/models", "");
+        list.headers
+            .insert("origin".to_string(), "https://evil.example".to_string());
+        assert_eq!(run(&list, &mut backend).0, Some(403));
+        list.headers
+            .insert("origin".to_string(), "http://localhost:3000".to_string());
+        assert_eq!(run(&list, &mut backend).0, Some(200));
         let mut text = request("POST", "/v1/chat/completions", BASIC);
         text.headers
             .insert("content-type".to_string(), "text/plain".to_string());
