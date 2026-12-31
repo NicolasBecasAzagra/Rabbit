@@ -865,9 +865,29 @@ struct ModelBackend {
 }
 
 #[cfg(target_os = "linux")]
+impl ModelBackend {
+    /// The tokens of the prompt of `request`, when the server takes that many.
+    fn prompt(&self, request: &openai::ChatRequest) -> Result<Vec<u32>, openai::Failure> {
+        let parts = chat::messages_prompt(self.server.architecture(), &request.messages);
+        let prompt = self
+            .encoder
+            .encode(self.server.vocab(), &parts)
+            .map_err(|error| openai::Failure::Model(error.to_string()))?;
+        if prompt.len() > openai::MAX_PROMPT_TOKENS {
+            return Err(openai::Failure::TooLong(prompt.len()));
+        }
+        Ok(prompt)
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl openai::Backend for ModelBackend {
     fn model_name(&self) -> &str {
         "rabbit-local"
+    }
+
+    fn check(&mut self, request: &openai::ChatRequest) -> Result<(), openai::Failure> {
+        self.prompt(request).map(|_| ())
     }
 
     fn complete(
@@ -876,14 +896,7 @@ impl openai::Backend for ModelBackend {
         on_text: &mut dyn FnMut(&str),
     ) -> Result<openai::Completion, openai::Failure> {
         let model = |error: &dyn std::fmt::Display| openai::Failure::Model(error.to_string());
-        let parts = chat::messages_prompt(self.server.architecture(), &request.messages);
-        let prompt = self
-            .encoder
-            .encode(self.server.vocab(), &parts)
-            .map_err(|error| model(&error))?;
-        if prompt.len() > openai::MAX_PROMPT_TOKENS {
-            return Err(openai::Failure::TooLong(prompt.len()));
-        }
+        let prompt = self.prompt(request)?;
         let count = request
             .max_tokens
             .unwrap_or(openai::DEFAULT_NEW_TOKENS)

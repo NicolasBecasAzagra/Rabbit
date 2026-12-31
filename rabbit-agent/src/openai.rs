@@ -445,6 +445,9 @@ pub enum Failure {
 pub trait Backend {
     /// The name the endpoint gives the model.
     fn model_name(&self) -> &str;
+    /// Say why `request` cannot be answered, before anything is written: a
+    /// stream has sent its status by the time [`Backend::complete`] can fail.
+    fn check(&mut self, request: &ChatRequest) -> Result<(), Failure>;
     /// Answer `request`, telling `on_text` each piece of text as soon as it is whole.
     fn complete(
         &mut self,
@@ -641,6 +644,9 @@ pub fn handle<W: Write>(
                 };
             }
 
+            if let Err(failure) = backend.check(&chat) {
+                return reply(stream, failure_reply(&failure));
+            }
             // A stream: the head goes first, then the role, then the text as it is
             // whole, then the reason it ended, then the end.
             let mut head = String::from("HTTP/1.1 200 OK\r\n");
@@ -722,6 +728,10 @@ mod tests {
     impl Backend for Fake {
         fn model_name(&self) -> &str {
             "rabbit-test"
+        }
+
+        fn check(&mut self, _: &ChatRequest) -> Result<(), Failure> {
+            self.fail.clone().map_or(Ok(()), Err)
         }
 
         fn complete(
@@ -970,14 +980,15 @@ mod tests {
 
     #[test]
     fn a_prompt_that_is_too_long_is_refused_with_the_code_of_the_api() {
-        let mut backend = fake(&[]);
-        backend.fail = Some(Failure::TooLong(5000));
-        let (status, text) = run(
-            &request("POST", "/v1/chat/completions", BASIC),
-            &mut backend,
-        );
-        assert_eq!(status, Some(400));
-        assert!(text.contains("context_length_exceeded"));
+        let streamed = BASIC.replace("\"stream\":false", "\"stream\":true");
+        for body in [BASIC, &streamed] {
+            let mut backend = fake(&[]);
+            backend.fail = Some(Failure::TooLong(5000));
+            let (status, text) = run(&request("POST", "/v1/chat/completions", body), &mut backend);
+            assert_eq!(status, Some(400));
+            assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+            assert!(text.contains("context_length_exceeded"));
+        }
     }
 
     #[test]
