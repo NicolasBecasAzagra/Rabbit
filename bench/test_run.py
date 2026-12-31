@@ -80,6 +80,16 @@ class GuestCpu(unittest.TestCase):
         self.assertIn("--cpu host is refused", message)
 
 
+class AgentAppend(unittest.TestCase):
+    def test_only_a_mainline_agent_is_asked_to_go_on_without_enforcement(self) -> None:
+        self.assertEqual(run.agent_append("rabbit", ""), "")
+        self.assertEqual(run.agent_append("mainline", ""), "-- --allow-unenforced")
+        self.assertEqual(
+            run.agent_append("mainline-nomitig", "mitigations=off"),
+            "mitigations=off -- --allow-unenforced",
+        )
+
+
 class NoBuild(unittest.TestCase):
     """The refusals of --no-build happen before anything is built or booted."""
 

@@ -47,6 +47,7 @@ pub struct MessageReader<'buf> {
     head_len: Option<usize>,
     framing: Framing,
     body_len: Option<usize>,
+    scan: chunked::Scan,
     complete: bool,
 }
 
@@ -70,6 +71,7 @@ impl<'buf> MessageReader<'buf> {
             head_len: None,
             framing: Framing::None,
             body_len: None,
+            scan: chunked::Scan::default(),
             complete: false,
         }
     }
@@ -110,6 +112,15 @@ impl<'buf> MessageReader<'buf> {
             };
             self.head_len = Some(head_end);
             self.framing = framing;
+            // A length that cannot fit is refused now, not after the reader
+            // collected what it could of it.
+            if let Framing::Length(length) = framing {
+                if length > self.body.len() {
+                    return Err(Error::BufferFull {
+                        capacity: self.body.len(),
+                    });
+                }
+            }
             if framing == Framing::None {
                 self.body_len = None;
                 self.complete = true;
@@ -141,7 +152,9 @@ impl<'buf> MessageReader<'buf> {
             }
             Framing::Chunked => {
                 let encoded = &self.input[head_len..self.filled];
-                let Some((consumed, produced)) = chunked::decode(encoded, self.body)? else {
+                let Some((consumed, produced)) =
+                    chunked::decode_from(&mut self.scan, encoded, self.body)?
+                else {
                     return Ok(Progress::NeedMore);
                 };
                 if consumed != encoded.len() {
@@ -208,6 +221,16 @@ impl<'buf> MessageReader<'buf> {
         let head = ResponseHead::parse(&mut input[..head_len])?;
         let body = body_len.map(|length| &body[..length]);
         Ok(Response { head, body })
+    }
+
+    /// Bytes of the head, the empty line included, once it arrived whole.
+    pub fn head_len(&self) -> Option<usize> {
+        self.head_len
+    }
+
+    /// How the body ends, once the head arrived whole.
+    pub fn framing(&self) -> Option<Framing> {
+        self.head_len.map(|_| self.framing)
     }
 
     /// Number of bytes of the message that arrived so far.
@@ -278,6 +301,18 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_length_over_the_body_buffer_is_refused_with_the_head() {
+        let input = Box::leak(vec![0u8; 256].into_boxed_slice());
+        let body = Box::leak(vec![0u8; 16].into_boxed_slice());
+        let mut reader = MessageReader::for_request(input, body);
+        assert_eq!(reader.head_len(), None);
+        let head = b"POST / HTTP/1.1\r\nContent-Length: 17\r\n\r\n";
+        assert_eq!(reader.feed(head), Err(Error::BufferFull { capacity: 16 }));
+        assert_eq!(reader.head_len(), Some(head.len()));
+        assert_eq!(reader.framing(), Some(Framing::Length(17)));
+    }
+
+    #[test]
     fn bytes_after_the_message_are_refused_and_named() {
         let input = Box::leak(vec![0u8; 256].into_boxed_slice());
         let body = Box::leak(vec![0u8; 256].into_boxed_slice());
@@ -320,6 +355,39 @@ mod tests {
         assert_eq!(reader.feed(b"ki\r\n0\r\n\r\n"), Ok(Progress::Complete));
         let response = reader.response().expect("the message is complete");
         assert_eq!(response.body, Some(b"Wiki".as_slice()));
+    }
+
+    #[test]
+    fn many_small_chunks_in_many_pieces_are_decoded_once() {
+        // Decoding from the start on every piece would take minutes here.
+        let chunks = 200_000;
+        let mut message = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..chunks {
+            message.extend_from_slice(b"1\r\nx\r\n");
+        }
+        message.extend_from_slice(b"0\r\nA: b\r\nC: d\r\n\r\n");
+        let input = Box::leak(vec![0u8; message.len()].into_boxed_slice());
+        let body = Box::leak(vec![0u8; chunks].into_boxed_slice());
+        let mut reader = MessageReader::for_request(input, body);
+        let mut last = Progress::NeedMore;
+        for piece in message.chunks(7) {
+            assert_eq!(last, Progress::NeedMore);
+            last = reader.feed(piece).expect("the encoding is valid");
+        }
+        assert_eq!(last, Progress::Complete);
+        let request = reader.request().expect("the message is complete");
+        assert_eq!(request.body, Some(vec![b'x'; chunks].as_slice()));
+    }
+
+    #[test]
+    fn a_chunk_over_the_body_buffer_is_refused_with_its_size_line() {
+        let input = Box::leak(vec![0u8; 256].into_boxed_slice());
+        let body = Box::leak(vec![0u8; 16].into_boxed_slice());
+        let mut reader = MessageReader::for_request(input, body);
+        assert_eq!(
+            reader.feed(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n"),
+            Err(Error::BufferFull { capacity: 16 })
+        );
     }
 
     #[test]

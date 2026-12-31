@@ -96,7 +96,10 @@
 //! carries the size of the encoded policy, `kernel=without private syscall` says that
 //! the kernel has no such call, and on x86-64 Linux it goes on to say which of
 //! Landlock and seccomp are active, and that the address of an endpoint is not
-//! enforced there; `ERR errno=<n>` says that the kernel refused. The serial
+//! enforced there; `ERR errno=<n>` says that the kernel refused. The run ends
+//! there, and it ends too where Landlock cannot restrict the files, unless
+//! `--allow-unenforced` was passed to the loop, `--task`, `--tools` or `--models`,
+//! which then print an `AGENT WARNING` line. The serial
 //! console mixes stderr into the guest log, so the line appears there; the
 //! greps of the gates are anchored on the other lines and ignore it.
 
@@ -351,9 +354,19 @@ fn parse_flag(value: &str) -> Result<bool, String> {
     }
 }
 
+/// The argument that lets the loop, `--task`, `--tools` and `--models` go on where
+/// nothing enforces their policy. It exists to measure the agent on a reference
+/// Linux without Landlock: the tools then run with no limit on the files.
+const ALLOW_UNENFORCED: &str = "--allow-unenforced";
+
 /// The task from the command line, or the default when there is none.
 pub fn default_task(arguments: &[String], endpoint: &str) -> String {
-    let task = arguments.join(" ");
+    let words: Vec<&str> = arguments
+        .iter()
+        .map(String::as_str)
+        .filter(|argument| *argument != ALLOW_UNENFORCED)
+        .collect();
+    let task = words.join(" ");
     let task = task.trim();
     if task.is_empty() {
         DEFAULT_TASK.replace("{endpoint}", endpoint)
@@ -486,6 +499,47 @@ use rabbit_policy::{Endpoint as PolicyEndpoint, Protocol};
 
 #[cfg(target_os = "linux")]
 use crate::tools::Outcome;
+
+/// Whether a run may go on: `answer` is what the kernel answered to the install
+/// of its policy, `enforced` whether something holds the program to it, and
+/// `allowed` whether the run was asked to go on without that. `true` is such a
+/// run, which has to say so.
+///
+/// A kernel that took the policy goes on, and so does one without the call where
+/// Landlock took its place. With anything else the tools would run with no limit,
+/// or with the limit of another run. A refusal is never gone past: only a kernel
+/// that cannot enforce is.
+fn may_run(answer: i64, enforced: bool, allowed: bool) -> Result<bool, String> {
+    if capability::kernel(answer) == "unknown" {
+        return Err(format!(
+            "the kernel refused the policy: errno={}",
+            answer.saturating_neg()
+        ));
+    }
+    if !enforced && !allowed {
+        return Err("the policy is not enforced by this kernel".to_string());
+    }
+    Ok(!enforced)
+}
+
+/// Install the policy of a run, log what became of it, and return the answer of
+/// the kernel. A policy that nothing enforces is an error, so that no tool runs,
+/// unless [`ALLOW_UNENFORCED`] was passed.
+#[cfg(target_os = "linux")]
+fn install_policy(policy: &rabbit_policy::Policy, wire: &[u8]) -> Result<i64, String> {
+    let answer = capability::install(wire);
+    let settled = capability::settle(policy, answer, wire.len());
+    // The line goes to stderr. The serial console mixes stderr into the guest
+    // log, and the greps of the gates are anchored on the other lines.
+    eprintln!("{}", settled.line);
+    let allowed = std::env::args_os().any(|argument| argument == ALLOW_UNENFORCED);
+    if may_run(answer, settled.enforced, allowed)? {
+        eprintln!(
+            "AGENT WARNING {ALLOW_UNENFORCED}: the policy is not enforced, the tools run without its limits"
+        );
+    }
+    Ok(answer)
+}
 
 /// Call the network tools once, outside the model.
 ///
@@ -655,9 +709,7 @@ fn run_task(endpoint: &Endpoint) -> Result<(), String> {
     let bytes = policy
         .encode(&mut wire)
         .map_err(|reason| format!("policy: {reason:?}"))?;
-    let answer = capability::install(&wire[..bytes]);
-    let settled = capability::settle(&policy, answer, bytes);
-    eprintln!("{}", settled.line);
+    let answer = install_policy(&policy, &wire[..bytes])?;
     println!(
         "TASK kernel={} url={} root={root}",
         capability::kernel(answer),
@@ -838,9 +890,29 @@ struct ModelBackend {
 }
 
 #[cfg(target_os = "linux")]
+impl ModelBackend {
+    /// The tokens of the prompt of `request`, when the server takes that many.
+    fn prompt(&self, request: &openai::ChatRequest) -> Result<Vec<u32>, openai::Failure> {
+        let parts = chat::messages_prompt(self.server.architecture(), &request.messages);
+        let prompt = self
+            .encoder
+            .encode(self.server.vocab(), &parts)
+            .map_err(|error| openai::Failure::Model(error.to_string()))?;
+        if prompt.len() > openai::MAX_PROMPT_TOKENS {
+            return Err(openai::Failure::TooLong(prompt.len()));
+        }
+        Ok(prompt)
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl openai::Backend for ModelBackend {
     fn model_name(&self) -> &str {
         "rabbit-local"
+    }
+
+    fn check(&mut self, request: &openai::ChatRequest) -> Result<(), openai::Failure> {
+        self.prompt(request).map(|_| ())
     }
 
     fn complete(
@@ -849,14 +921,7 @@ impl openai::Backend for ModelBackend {
         on_text: &mut dyn FnMut(&str),
     ) -> Result<openai::Completion, openai::Failure> {
         let model = |error: &dyn std::fmt::Display| openai::Failure::Model(error.to_string());
-        let parts = chat::messages_prompt(self.server.architecture(), &request.messages);
-        let prompt = self
-            .encoder
-            .encode(self.server.vocab(), &parts)
-            .map_err(|error| model(&error))?;
-        if prompt.len() > openai::MAX_PROMPT_TOKENS {
-            return Err(openai::Failure::TooLong(prompt.len()));
-        }
+        let prompt = self.prompt(request)?;
         let count = request
             .max_tokens
             .unwrap_or(openai::DEFAULT_NEW_TOKENS)
@@ -898,6 +963,27 @@ impl openai::Backend for ModelBackend {
     }
 }
 
+/// The connection of an `accept`, or `None` when it failed: one failure, a
+/// client that left early or a full table, does not end the server.
+#[cfg(target_os = "linux")]
+fn accepted(
+    stream: std::io::Result<std::net::TcpStream>,
+    failures: &mut u32,
+) -> Option<std::net::TcpStream> {
+    match stream {
+        Ok(stream) => {
+            *failures = 0;
+            Some(stream)
+        }
+        Err(error) => {
+            *failures = failures.saturating_add(1);
+            println!("SERVE accept failed: {error}");
+            std::thread::sleep(httpd::accept_backoff(*failures));
+            None
+        }
+    }
+}
+
 /// Serve the model over HTTP on `http_port`: the chat endpoint of the API of OpenAI
 /// and the model context protocol, under the policy of the agent plus the one port.
 /// The model is opened before the policy goes in, as the loop does.
@@ -934,8 +1020,11 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
         TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
     println!("SERVE kernel={kernel} api port={port} ready");
     let mut served = 0usize;
+    let mut failures = 0u32;
     for stream in listener.incoming() {
-        let mut stream = stream.map_err(|error| format!("accept: {error}"))?;
+        let Some(mut stream) = accepted(stream, &mut failures) else {
+            continue;
+        };
         match httpd::read_request(&mut stream) {
             Ok(request) => {
                 let created = SystemTime::now()
@@ -971,6 +1060,7 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
             Err(error) => {
                 if let Some(reply) = httpd::read_failure(error) {
                     let _ = httpd::write_reply(&mut stream, &reply);
+                    httpd::linger(&mut stream);
                 }
                 continue;
             }
@@ -997,8 +1087,12 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
         TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
     println!("SERVE kernel={kernel} mcp port={port} ready");
     let mut served = 0usize;
+    let mut failures = 0u32;
     for stream in listener.incoming() {
-        let mut stream = stream.map_err(|error| format!("accept: {error}"))?;
+        let Some(mut stream) = accepted(stream, &mut failures) else {
+            continue;
+        };
+        let mut unread = false;
         let reply = match httpd::read_request(&mut stream) {
             Ok(request) => {
                 let reply = httpd::route_mcp(&request);
@@ -1013,6 +1107,7 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
             Err(error) => match httpd::read_failure(error) {
                 Some(reply) => {
                     println!("SERVE request unreadable status={}", reply.status);
+                    unread = true;
                     reply
                 }
                 None => continue,
@@ -1020,6 +1115,9 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
         };
         if let Err(error) = httpd::write_reply(&mut stream, &reply) {
             println!("SERVE write failed: {error}");
+        }
+        if unread {
+            httpd::linger(&mut stream);
         }
         served += 1;
         if requests.is_some_and(|limit| served >= limit) {
@@ -1046,9 +1144,7 @@ fn run_models(endpoint: &Endpoint) -> Result<(), String> {
     let bytes = policy
         .encode(&mut wire)
         .map_err(|reason| format!("policy: {reason:?}"))?;
-    let answer = capability::install(&wire[..bytes]);
-    let settled = capability::settle(&policy, answer, bytes);
-    eprintln!("{}", settled.line);
+    let answer = install_policy(&policy, &wire[..bytes])?;
     let store = format!("{root}/models");
     println!("STORE root={store} kernel={}", capability::kernel(answer));
     let reports = store::scan(std::path::Path::new(&store))
@@ -1137,9 +1233,7 @@ fn run_tools(endpoint: &Endpoint) -> Result<(), String> {
     let bytes = policy
         .encode(&mut wire)
         .map_err(|reason| format!("policy: {reason:?}"))?;
-    let answer = capability::install(&wire[..bytes]);
-    let settled = capability::settle(&policy, answer, bytes);
-    eprintln!("{}", settled.line);
+    let answer = install_policy(&policy, &wire[..bytes])?;
     println!("TOOLS kernel={} root={root}", capability::kernel(answer));
 
     let call = |tool: &str, pairs: &[(&str, &str)]| {
@@ -1206,15 +1300,9 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     // startup: the selftest and the tools only open sockets, which the
     // endpoints of the policy cover, and the files the tools open are the
     // ones the scope allows. A kernel without the call is not Rabbit, and
-    // there the policy is applied with Landlock and seccomp instead. The line
-    // goes to stderr. Any answer but a refusal of the call is not fatal, and a
-    // kernel without the call is a kernel the agent has to run on too. The serial console mixes stderr into
-    // the guest log, so the line shows there; the greps of the gates are
-    // anchored on the other lines and ignore it.
-    eprintln!(
-        "{}",
-        capability::settle(&policy, capability::install(&wire), wire.len()).line
-    );
+    // there the policy is applied with Landlock and seccomp instead. A kernel
+    // that refuses the policy, or has nothing to enforce it with, ends the run.
+    install_policy(&policy, &wire)?;
     // The default bound on the argument strings: a path, a command or the
     // answer of `done` fits, and an unterminated string stops the call. The
     // grammar carries the keys of each tool too, with the type of value each
@@ -1485,6 +1573,38 @@ mod tests {
             endings.map(outcome_line),
             ["done", "repeated", "unparsed", "max_steps"]
                 .map(|name| format!("AGENT outcome={name}"))
+        );
+    }
+
+    #[test]
+    fn a_run_goes_on_only_when_something_enforces_its_policy() {
+        let unenforced = || Err("the policy is not enforced by this kernel".to_string());
+        for allowed in [false, true] {
+            assert_eq!(super::may_run(0, true, allowed), Ok(false));
+            // ENOSYS: a kernel without the call, where Landlock took the policy.
+            assert_eq!(super::may_run(-38, true, allowed), Ok(false));
+            // A kernel that refuses the policy stops the run, whatever was asked.
+            for errno in [1, 12, 14, 22] {
+                assert_eq!(
+                    super::may_run(-errno, false, allowed),
+                    Err(format!("the kernel refused the policy: errno={errno}"))
+                );
+            }
+        }
+        assert_eq!(super::may_run(-38, false, false), unenforced());
+        assert_eq!(super::may_run(-38, false, true), Ok(true));
+    }
+
+    #[test]
+    fn the_flag_that_allows_no_enforcement_is_not_part_of_the_task() {
+        let flag = super::ALLOW_UNENFORCED.to_string();
+        assert_eq!(
+            default_task(std::slice::from_ref(&flag), "x"),
+            default_task(&[], "x")
+        );
+        assert_eq!(
+            default_task(&["read".to_string(), flag, "/a".to_string()], "x"),
+            "read /a"
         );
     }
 

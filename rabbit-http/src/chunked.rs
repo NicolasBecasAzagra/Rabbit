@@ -21,6 +21,20 @@ use crate::{is_token_byte, is_value_byte, split_line, Error};
 
 /// Largest size line this decoder accepts, extensions included.
 const MAX_SIZE_LINE: usize = 64;
+/// Largest trailer line this decoder accepts.
+const MAX_TRAILER_LINE: usize = 8 * 1024;
+
+/// How far the check of an encoding came, so that a call with more bytes goes on
+/// from there instead of from the start.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Scan {
+    /// Offset of the first chunk or trailer line that is not checked yet.
+    position: usize,
+    /// Bytes of data of the chunks before it.
+    produced: usize,
+    /// Whether the last chunk was passed, so what follows are trailers.
+    last_chunk: bool,
+}
 
 /// Decode a chunked body.
 ///
@@ -34,25 +48,36 @@ const MAX_SIZE_LINE: usize = 64;
 /// written before the whole encoding is in hand, so a failed call leaves the
 /// output as it was.
 pub fn decode(input: &[u8], output: &mut [u8]) -> Result<Option<(usize, usize)>, Error> {
-    let mut position = 0;
-    let mut produced = 0usize;
-    loop {
-        let Some((size, next)) = size_line(input, position)? else {
+    decode_from(&mut Scan::default(), input, output)
+}
+
+/// [`decode`] for bytes that arrive in pieces: `input` holds everything so far
+/// and `scan` what the earlier calls checked.
+pub(crate) fn decode_from(
+    scan: &mut Scan,
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<Option<(usize, usize)>, Error> {
+    while !scan.last_chunk {
+        let Some((size, next)) = size_line(input, scan.position)? else {
             return Ok(None);
         };
-        position = next;
         if size == 0 {
-            let Some(end) = trailers(input, position)? else {
-                return Ok(None);
-            };
-            position = end;
+            scan.position = next;
+            scan.last_chunk = true;
             break;
         }
-        let Some(data_end) = position.checked_add(size) else {
-            return Err(Error::ChunkSizeInvalid { offset: position });
+        // A chunk that cannot fit is refused now, not once it arrived.
+        if size > output.len() - scan.produced {
+            return Err(Error::BufferFull {
+                capacity: output.len(),
+            });
+        }
+        let Some(data_end) = next.checked_add(size) else {
+            return Err(Error::ChunkSizeInvalid { offset: next });
         };
         let Some(delimiter) = data_end.checked_add(2) else {
-            return Err(Error::ChunkSizeInvalid { offset: position });
+            return Err(Error::ChunkSizeInvalid { offset: next });
         };
         if delimiter > input.len() {
             return Ok(None);
@@ -60,15 +85,11 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<Option<(usize, usize)>,
         if &input[data_end..delimiter] != b"\r\n" {
             return Err(Error::ChunkDelimiter { offset: data_end });
         }
-        position = delimiter;
-        produced = produced
-            .checked_add(size)
-            .ok_or(Error::ChunkSizeInvalid { offset: position })?;
+        scan.position = delimiter;
+        scan.produced += size;
     }
-    if produced > output.len() {
-        return Err(Error::BufferFull {
-            capacity: output.len(),
-        });
+    if !trailers(input, &mut scan.position)? {
+        return Ok(None);
     }
     // A second pass copies the data, now that the size of the body is known
     // and the output buffer is proven to hold it.
@@ -84,7 +105,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<Option<(usize, usize)>,
         written += size;
         read += size + 2;
     }
-    Ok(Some((position, produced)))
+    Ok(Some((scan.position, scan.produced)))
 }
 
 /// Read the size line of one chunk: its value and the offset after its CRLF.
@@ -124,31 +145,39 @@ fn size_line(input: &[u8], start: usize) -> Result<Option<(usize, usize)>, Error
     Ok(Some((size, next)))
 }
 
-/// Read the trailer fields, and return the offset after their empty line.
+/// Read the trailer fields from `position`, and say whether their empty line is
+/// in hand. `position` moves past every line that was checked.
 ///
 /// The fields are not kept: a client of an API reads the body, and a trailer
 /// that mattered would be announced in the headers. They are still validated,
 /// so a broken body is refused with the line that is wrong.
-fn trailers(input: &[u8], start: usize) -> Result<Option<usize>, Error> {
-    let mut position = start;
+fn trailers(input: &[u8], position: &mut usize) -> Result<bool, Error> {
     loop {
-        let Some((end, next)) = split_line(input, position) else {
-            return Ok(None);
+        let start = *position;
+        let Some((end, next)) = split_line(input, start) else {
+            if input.len() - start > MAX_TRAILER_LINE {
+                return Err(Error::TrailerInvalid { offset: start });
+            }
+            return Ok(false);
         };
-        if end == position {
-            return Ok(Some(next));
+        if end == start {
+            *position = next;
+            return Ok(true);
         }
-        let line = &input[position..end];
+        if end - start > MAX_TRAILER_LINE {
+            return Err(Error::TrailerInvalid { offset: start });
+        }
+        let line = &input[start..end];
         let Some(colon) = line.iter().position(|&byte| byte == b':') else {
-            return Err(Error::TrailerInvalid { offset: position });
+            return Err(Error::TrailerInvalid { offset: start });
         };
         if colon == 0 || !line[..colon].iter().all(|&byte| is_token_byte(byte)) {
-            return Err(Error::TrailerInvalid { offset: position });
+            return Err(Error::TrailerInvalid { offset: start });
         }
         if !line[colon + 1..].iter().all(|&byte| is_value_byte(byte)) {
-            return Err(Error::TrailerInvalid { offset: position });
+            return Err(Error::TrailerInvalid { offset: start });
         }
-        position = next;
+        *position = next;
     }
 }
 
@@ -253,5 +282,15 @@ mod tests {
     fn a_zero_length_body_is_complete_with_no_data() {
         let mut output = [0u8; 0];
         assert_eq!(decode(b"0\r\n\r\n", &mut output), Ok(Some((5, 0))));
+    }
+
+    #[test]
+    fn a_trailer_line_without_an_end_is_refused_at_a_limit() {
+        let mut input = b"0\r\nA: ".to_vec();
+        input.resize(input.len() + MAX_TRAILER_LINE, b'a');
+        assert!(matches!(
+            decode(&input, &mut []),
+            Err(Error::TrailerInvalid { offset: 3 })
+        ));
     }
 }

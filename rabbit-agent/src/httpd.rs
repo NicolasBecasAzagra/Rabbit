@@ -20,7 +20,7 @@
 //! |---|---|
 //! | one endpoint, `/mcp` | another path is `404` |
 //! | only `POST` | `GET`, `DELETE` and the rest are `405` with `Allow: POST` |
-//! | an `Origin` that is present has to be this host or a loopback name | `403` |
+//! | an `Origin` that is present has to be a loopback name, or `Host` when that is an IP address | `403` |
 //! | `Accept` lists `application/json` and `text/event-stream` | `406` when it does not |
 //! | the body is JSON | `415` when the type is not, `400` when it does not parse |
 //! | a notification | `202`, no body |
@@ -34,8 +34,10 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::net::{IpAddr, Shutdown, TcpStream};
+use std::time::Duration;
 
-use rabbit_http::{MessageReader, Method, Progress};
+use rabbit_http::{Error, MessageReader, Method, Progress};
 
 use crate::mcp;
 
@@ -43,6 +45,8 @@ use crate::mcp;
 const HEAD_BYTES: usize = 16 * 1024;
 /// Bytes of the body of a request the reader accepts.
 const BODY_BYTES: usize = 1024 * 1024;
+/// Bytes of a refused request that are read and dropped after the answer.
+const DRAIN_BYTES: usize = 8 * 1024 * 1024;
 
 /// One request, with the names of its headers in lower case.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,29 +78,39 @@ impl Req {
 pub enum ReadError {
     /// The client closed before it sent a whole request.
     Closed,
-    /// The bytes are not an HTTP request, or a length is over the limit.
+    /// The bytes are not an HTTP request.
     Malformed,
+    /// The head or the body is over its limit.
+    TooLarge,
     /// The socket failed.
     Io,
 }
 
 /// Read one request from `stream`.
 pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
-    let mut head = vec![0u8; HEAD_BYTES];
+    // The reader keeps the head and the body as they arrived in one buffer, and
+    // the decoded body in the other.
+    let mut input = vec![0u8; HEAD_BYTES + BODY_BYTES];
     let mut body = vec![0u8; BODY_BYTES];
-    let mut reader = MessageReader::for_request(&mut head, &mut body);
+    let mut reader = MessageReader::for_request(&mut input, &mut body);
     let mut chunk = [0u8; 4096];
+    let mut received = 0usize;
     loop {
         let count = stream.read(&mut chunk).map_err(|_| ReadError::Io)?;
         if count == 0 {
             return Err(ReadError::Closed);
         }
-        match reader
-            .feed(&chunk[..count])
-            .map_err(|_| ReadError::Malformed)?
-        {
-            Progress::Complete => break,
-            Progress::NeedMore => {}
+        received += count;
+        let progress = reader.feed(&chunk[..count]);
+        let head = reader.head_len();
+        if head.unwrap_or(received) > HEAD_BYTES {
+            return Err(ReadError::TooLarge);
+        }
+        match progress {
+            Ok(Progress::Complete) => break,
+            Ok(Progress::NeedMore) => {}
+            Err(Error::BufferFull { .. }) => return Err(ReadError::TooLarge),
+            Err(_) => return Err(ReadError::Malformed),
         }
     }
     let request = reader.request().map_err(|_| ReadError::Malformed)?;
@@ -117,6 +131,16 @@ pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
         headers,
         body: request.body.map(<[u8]>::to_vec).unwrap_or_default(),
     })
+}
+
+/// Before the close of a connection whose request was not read to its end: say
+/// that the answer is over, then read and drop what the client still sends. A
+/// close with bytes still to read resets the connection, and the client loses the
+/// answer.
+pub fn linger(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut rest = stream.take(DRAIN_BYTES as u64);
+    let _ = std::io::copy(&mut rest, &mut std::io::sink());
 }
 
 /// An answer.
@@ -208,28 +232,43 @@ pub fn write_reply<W: Write>(stream: &mut W, reply: &Reply) -> std::io::Result<(
 pub fn read_failure(error: ReadError) -> Option<Reply> {
     match error {
         ReadError::Malformed => Some(Reply::rpc_error(400, -32700, "Bad request")),
+        ReadError::TooLarge => Some(Reply::rpc_error(413, -32600, "The request is too large")),
         ReadError::Closed | ReadError::Io => None,
     }
 }
 
-/// `true` when `origin` names this host or a loopback name.
+/// How long to wait after the `failures`th `accept` in a row that failed. A
+/// failure that lasts must not turn the server into a busy loop.
+pub fn accept_backoff(failures: u32) -> Duration {
+    Duration::from_millis((10 << failures.clamp(1, 8).saturating_sub(1)).min(1000))
+}
+
+/// The host of an authority, without its port and its brackets.
+fn host_name(authority: &str) -> &str {
+    match authority.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    }
+}
+
+/// `true` when `origin` is a loopback name, or is this host by an IP address.
 ///
 /// A browser sends `Origin` on a request that a page made; a tool does not. A page
 /// of another site that makes the request is the attack the rule is for (DNS
-/// rebinding), so an origin that is neither this host nor loopback is refused.
+/// rebinding): the name of the page then resolves to this machine, so `Origin`
+/// and `Host` agree. Matching them says something only when `Host` is an address,
+/// which no resolver can point somewhere else.
 pub(crate) fn origin_is_local(origin: &str, host: Option<&str>) -> bool {
     let Some((_, rest)) = origin.split_once("://") else {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or("");
-    if host.is_some_and(|host| host.eq_ignore_ascii_case(authority)) {
+    if matches!(host_name(authority), "localhost" | "127.0.0.1" | "::1") {
         return true;
     }
-    let name = match authority.strip_prefix('[') {
-        Some(inner) => inner.split(']').next().unwrap_or(""),
-        None => authority.split(':').next().unwrap_or(""),
-    };
-    matches!(name, "localhost" | "127.0.0.1" | "::1")
+    host.is_some_and(|host| {
+        host.eq_ignore_ascii_case(authority) && host_name(host).parse::<IpAddr>().is_ok()
+    })
 }
 
 /// Route one request of the MCP endpoint.
@@ -306,6 +345,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     fn post(body: &str, extra: &[(&str, &str)]) -> Req {
         let mut headers = BTreeMap::new();
@@ -328,6 +368,14 @@ mod tests {
 
     const LEGACY_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
     const STATELESS_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+
+    #[test]
+    fn a_failing_accept_waits_longer_each_time_and_never_long() {
+        assert_eq!(accept_backoff(1), Duration::from_millis(10));
+        assert_eq!(accept_backoff(2), Duration::from_millis(20));
+        assert_eq!(accept_backoff(8), Duration::from_secs(1));
+        assert_eq!(accept_backoff(u32::MAX), Duration::from_secs(1));
+    }
 
     #[test]
     fn only_post_to_the_endpoint_is_served() {
@@ -369,6 +417,29 @@ mod tests {
         assert_eq!(
             route_mcp(&post(LEGACY_LIST, &[("origin", "null")])).status,
             403
+        );
+    }
+
+    #[test]
+    fn a_name_that_was_rebound_to_this_host_is_refused() {
+        let with = |host: &str, origin: &str| {
+            route_mcp(&post(LEGACY_LIST, &[("host", host), ("origin", origin)])).status
+        };
+        // DNS rebinding: the page and the request carry the same foreign name.
+        assert_eq!(with("evil.example:8080", "http://evil.example:8080"), 403);
+        assert_eq!(
+            with("127.0.0.1.evil.example", "http://127.0.0.1.evil.example"),
+            403
+        );
+        assert_eq!(with("192.168.1.20:8080", "http://192.168.1.20:8080"), 200);
+        assert_eq!(with("[fd00::2]:8080", "http://[fd00::2]:8080"), 200);
+        assert_eq!(with("192.168.1.20:8080", "http://192.168.1.99:8080"), 403);
+        // A page of this machine may reach the server by a name.
+        assert_eq!(with("rabbit.lan:8080", "http://localhost:3000"), 200);
+        // A tool sends no Origin, so the name it used is not checked.
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("host", "rabbit.lan:8080")])).status,
+            200
         );
     }
 
@@ -451,6 +522,84 @@ mod tests {
         let reply = route_mcp(&post(&old, &headers));
         assert_eq!(reply.status, 400);
         assert!(String::from_utf8_lossy(&reply.body).contains("-32022"));
+    }
+
+    fn raw_post(headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut raw = format!("POST /mcp HTTP/1.1\r\nHost: x\r\n{headers}\r\n").into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    #[test]
+    fn a_body_over_the_limit_of_the_head_is_read() {
+        let body = vec![b'a'; BODY_BYTES];
+        let raw = raw_post(&format!("Content-Length: {BODY_BYTES}\r\n"), &body);
+        let request = read_request(&mut raw.as_slice()).unwrap();
+        assert_eq!(request.body, body);
+
+        let mut chunked = format!("{:x}\r\n", 64 * 1024).into_bytes();
+        chunked.extend_from_slice(&[b'b'; 64 * 1024]);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let raw = raw_post("Transfer-Encoding: chunked\r\n", &chunked);
+        let request = read_request(&mut raw.as_slice()).unwrap();
+        assert_eq!(request.body.len(), 64 * 1024);
+    }
+
+    #[test]
+    fn a_request_over_a_limit_is_413() {
+        let body = vec![b'a'; BODY_BYTES + 1];
+        let raw = raw_post(&format!("Content-Length: {}\r\n", body.len()), &body);
+        assert_eq!(read_request(&mut raw.as_slice()), Err(ReadError::TooLarge));
+
+        let filler = "a".repeat(HEAD_BYTES);
+        let whole = raw_post(&format!("X-Filler: {filler}\r\n"), b"");
+        assert_eq!(
+            read_request(&mut whole.as_slice()),
+            Err(ReadError::TooLarge)
+        );
+        let endless = format!("POST /mcp HTTP/1.1\r\nX-Filler: {filler}");
+        assert_eq!(
+            read_request(&mut endless.as_bytes()),
+            Err(ReadError::TooLarge)
+        );
+
+        let mut chunked = format!("{:x}\r\n", BODY_BYTES + 1).into_bytes();
+        chunked.extend_from_slice(&body);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let raw = raw_post("Transfer-Encoding: chunked\r\n", &chunked);
+        assert_eq!(read_request(&mut raw.as_slice()), Err(ReadError::TooLarge));
+
+        assert_eq!(read_failure(ReadError::TooLarge).unwrap().status, 413);
+    }
+
+    #[test]
+    fn a_refused_client_still_reads_the_413() {
+        let filler = vec![b'a'; 4 * BODY_BYTES];
+        let cases = [
+            format!("Content-Length: {}\r\n\r\n", filler.len()),
+            "Transfer-Encoding: chunked\r\n\r\n400000\r\n".to_string(),
+            "X-Filler: ".to_string(),
+        ];
+        for headers in cases {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let error = read_request(&mut stream).unwrap_err();
+                write_reply(&mut stream, &read_failure(error).unwrap()).unwrap();
+                linger(&mut stream);
+            });
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .write_all(format!("POST /mcp HTTP/1.1\r\n{headers}").as_bytes())
+                .unwrap();
+            client.write_all(&filler).unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 413 "), "{headers} {answer}");
+            drop(client);
+            server.join().unwrap();
+        }
     }
 
     #[test]

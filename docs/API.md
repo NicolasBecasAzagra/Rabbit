@@ -13,6 +13,12 @@ things, on the same port:
 (8080 by default in the guest), and `--serve-requests=N` makes the server leave after N
 requests, which is what the gates use.
 
+No tool runs where nothing enforces the policy: neither the kernel of Rabbit nor Landlock
+on Linux. `--allow-unenforced` lets the agent loop, `--task`, `--tools` and `--models` go on
+there with no limit on what the tools reach, and they say so on an `AGENT WARNING` line; it
+is for measurements on a reference Linux, and `--serve` and `--serve-mcp` do not take it. A
+kernel that refuses the policy stops the run with or without it.
+
 ## The chat endpoint
 
 ```sh
@@ -44,18 +50,25 @@ pretend:
 | not supported | what happens |
 |---|---|
 | sampling: `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` | read and ignored; the answer is greedy |
-| `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `n` other than 1 | `400`, `unsupported_parameter`, `param` names the field |
+| `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `n` other than 1 | `400`, `unsupported_parameter`, `param` names the field; `null`, `false`, an empty `tools`, `functions` or `tool_calls` and `response_format` of type `text` ask for nothing and are accepted |
 | a message part that is not text (images, audio), the `tool` role | `400`, `unsupported_parameter` |
 | a prompt of more than 4096 tokens | `400`, `context_length_exceeded` |
+| content of more than 512 KiB in all | `400`, `context_length_exceeded`, before the prompt is encoded |
 | more than 512 new tokens | `max_tokens` is cut to 512 |
 | `usage` inside a stream | the chunks carry none |
 | other endpoints (completions, embeddings, files, audio, images, the Responses API) | `404` (`/mcp` is the only other path) |
 | authentication | the `Authorization` header is not read |
 
-The `Origin` header, when a browser sends it, has to be this host or a loopback name,
-else `403` (the rule of the transport of the protocol against DNS rebinding).
+The `Origin` header, when a browser sends it, has to be a loopback name, or the same as
+`Host` when `Host` is an IP address, else `403` (the rule of the transport of the protocol
+against DNS rebinding: a name can be pointed at this machine, an address cannot). So a
+page served by this host under a name is refused; open it by its address. A tool sends no
+`Origin` and may use any name.
 
 ### Limits of this server
+
+A request is at most 16 KiB of head and 1 MiB of body (a chunked body counts with its
+encoding on the way in), else `413`.
 
 One connection at a time, one request on it, no timeout: a client that stops in the
 middle of a request holds the server until it closes. It is for a trusted client on a

@@ -26,6 +26,8 @@
 //! - **Tools and everything that depends on them.** `tools`, `tool_choice`,
 //!   `functions`, `function_call`, `response_format`, `logprobs` and `top_logprobs`
 //!   are refused with `400` and the name of the field, and so is an `n` other than 1.
+//!   What asks for nothing is accepted: `null`, `false`, an empty `tools` or
+//!   `functions`, an empty `tool_calls` and the `response_format` of type `text`.
 //! - **Message parts that are not text** (images, audio) and the `tool` role.
 //! - **Other endpoints:** completions, embeddings, files, audio, images, the
 //!   Responses API.
@@ -35,7 +37,8 @@
 //!   does.
 //!
 //! The limits of the request are the ones of the model: a prompt of more than
-//! [`MAX_PROMPT_TOKENS`] tokens is refused with `context_length_exceeded`, and the
+//! [`MAX_PROMPT_TOKENS`] tokens is refused with `context_length_exceeded`, as is a
+//! content over [`MAX_CONTENT_BYTES`], before it is encoded, and the
 //! answer is at most [`MAX_NEW_TOKENS`] tokens.
 
 use std::io::{self, Write};
@@ -47,6 +50,10 @@ use crate::httpd::{origin_is_local, Reply, Req};
 
 /// Tokens of a prompt the server accepts.
 pub const MAX_PROMPT_TOKENS: usize = 4096;
+/// Bytes of the content of all messages the server encodes. A token of the
+/// vocabularies the runtime serves is at most 128 bytes, so no content of
+/// [`MAX_PROMPT_TOKENS`] tokens is longer; more is refused without encoding it.
+pub const MAX_CONTENT_BYTES: usize = 128 * MAX_PROMPT_TOKENS;
 /// Tokens of an answer the server writes at most.
 pub const MAX_NEW_TOKENS: usize = 512;
 /// Tokens of an answer when the request does not say.
@@ -162,6 +169,37 @@ fn bad_json() -> Rejection {
     }
 }
 
+/// Skip the value the scanner is at and give it as it was written in `body`.
+fn raw_value<'a>(scanner: &mut Scanner<'_>, body: &'a str) -> Parsed<&'a str> {
+    let start = scanner.position();
+    scanner.skip_value().map_err(|_| bad_json())?;
+    Ok(body[start..scanner.position()].trim())
+}
+
+/// `true` for `[]`: a list of tools that offers none.
+fn is_empty_array(raw: &str) -> bool {
+    raw.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inside| inside.trim().is_empty())
+}
+
+/// `true` for `{"type":"text"}`, the format of an answer when none is asked for.
+fn is_text_format(raw: &str) -> bool {
+    let mut scanner = Scanner::new(raw.as_bytes());
+    let mut token = |byte: Option<u8>| {
+        scanner.skip_whitespace();
+        match byte {
+            Some(byte) => scanner.expect(byte).ok().map(|()| String::new()),
+            None => scanner.parse_string().ok(),
+        }
+    };
+    token(Some(b'{')).is_some()
+        && token(None).as_deref() == Some("type")
+        && token(Some(b':')).is_some()
+        && token(None).as_deref() == Some("text")
+        && token(Some(b'}')).is_some()
+}
+
 /// Parse the body of a request.
 pub fn parse_chat(body: &str) -> Parsed<ChatRequest> {
     let mut scanner = Scanner::new(body.as_bytes());
@@ -190,7 +228,7 @@ pub fn parse_chat(body: &str) -> Parsed<ChatRequest> {
                 _ => scanner.skip_value().map_err(|_| bad_json())?,
             },
             "messages" => {
-                request.messages = parse_messages(&mut scanner)?;
+                request.messages = parse_messages(&mut scanner, body)?;
                 have_messages = true;
             }
             "max_tokens" | "max_completion_tokens" => {
@@ -222,10 +260,13 @@ pub fn parse_chat(body: &str) -> Parsed<ChatRequest> {
                 }
             }
             other if UNSUPPORTED.contains(&other) => {
-                let start = scanner.position();
-                scanner.skip_value().map_err(|_| bad_json())?;
-                let raw = body[start..scanner.position()].trim();
-                if raw != "null" && raw != "false" {
+                let raw = raw_value(&mut scanner, body)?;
+                let asks_nothing = match other {
+                    "tools" | "functions" => is_empty_array(raw),
+                    "response_format" => is_text_format(raw),
+                    _ => false,
+                };
+                if raw != "null" && raw != "false" && !asks_nothing {
                     return Err(Rejection::unsupported(other));
                 }
             }
@@ -252,7 +293,7 @@ pub fn parse_chat(body: &str) -> Parsed<ChatRequest> {
 }
 
 /// Read the array `messages`.
-fn parse_messages(scanner: &mut Scanner<'_>) -> Parsed<Vec<(Role, String)>> {
+fn parse_messages(scanner: &mut Scanner<'_>, body: &str) -> Parsed<Vec<(Role, String)>> {
     scanner
         .expect(b'[')
         .map_err(|_| Rejection::invalid("messages", "messages must be an array"))?;
@@ -264,7 +305,7 @@ fn parse_messages(scanner: &mut Scanner<'_>) -> Parsed<Vec<(Role, String)>> {
     }
     loop {
         scanner.skip_whitespace();
-        messages.push(parse_message(scanner)?);
+        messages.push(parse_message(scanner, body)?);
         scanner.skip_whitespace();
         match scanner.bump().map_err(|_| bad_json())? {
             b',' => continue,
@@ -275,7 +316,7 @@ fn parse_messages(scanner: &mut Scanner<'_>) -> Parsed<Vec<(Role, String)>> {
 }
 
 /// Read one message: a role and a text.
-fn parse_message(scanner: &mut Scanner<'_>) -> Parsed<(Role, String)> {
+fn parse_message(scanner: &mut Scanner<'_>, body: &str) -> Parsed<(Role, String)> {
     scanner
         .expect(b'{')
         .map_err(|_| Rejection::invalid("messages", "a message must be an object"))?;
@@ -308,8 +349,10 @@ fn parse_message(scanner: &mut Scanner<'_>) -> Parsed<(Role, String)> {
             }
             "content" => content = Some(parse_content(scanner)?),
             "tool_calls" | "function_call" | "audio" => {
-                scanner.skip_value().map_err(|_| bad_json())?;
-                return Err(Rejection::unsupported(&format!("messages[].{key}")));
+                let raw = raw_value(scanner, body)?;
+                if raw != "null" && !(key == "tool_calls" && is_empty_array(raw)) {
+                    return Err(Rejection::unsupported(&format!("messages[].{key}")));
+                }
             }
             _ => scanner.skip_value().map_err(|_| bad_json())?,
         }
@@ -381,6 +424,13 @@ fn parse_content(scanner: &mut Scanner<'_>) -> Parsed<String> {
     }
 }
 
+/// Why the content of `messages` is too big to encode, if it is.
+fn too_big(messages: &[(Role, String)]) -> Option<String> {
+    let total: usize = messages.iter().map(|(_, text)| text.len()).sum();
+    (total > MAX_CONTENT_BYTES)
+        .then(|| format!("the content has {total} bytes and this server takes {MAX_CONTENT_BYTES}"))
+}
+
 /// What the model produced for a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
@@ -407,6 +457,9 @@ pub enum Failure {
 pub trait Backend {
     /// The name the endpoint gives the model.
     fn model_name(&self) -> &str;
+    /// Say why `request` cannot be answered, before anything is written: a
+    /// stream has sent its status by the time [`Backend::complete`] can fail.
+    fn check(&mut self, request: &ChatRequest) -> Result<(), Failure>;
     /// Answer `request`, telling `on_text` each piece of text as soon as it is whole.
     fn complete(
         &mut self,
@@ -587,6 +640,16 @@ pub fn handle<W: Write>(
                 Ok(chat) => chat,
                 Err(rejection) => return reply(stream, rejection.reply()),
             };
+            if let Some(message) = too_big(&chat.messages) {
+                return reply(
+                    stream,
+                    Rejection {
+                        code: Some("context_length_exceeded"),
+                        ..Rejection::invalid("messages", &message)
+                    }
+                    .reply(),
+                );
+            }
             let id = format!("chatcmpl-rabbit-{counter}");
             let model = if chat.model.is_empty() {
                 backend.model_name().to_string()
@@ -603,6 +666,9 @@ pub fn handle<W: Write>(
                 };
             }
 
+            if let Err(failure) = backend.check(&chat) {
+                return reply(stream, failure_reply(&failure));
+            }
             // A stream: the head goes first, then the role, then the text as it is
             // whole, then the reason it ended, then the end.
             let mut head = String::from("HTTP/1.1 200 OK\r\n");
@@ -684,6 +750,10 @@ mod tests {
     impl Backend for Fake {
         fn model_name(&self) -> &str {
             "rabbit-test"
+        }
+
+        fn check(&mut self, _: &ChatRequest) -> Result<(), Failure> {
+            self.fail.clone().map_or(Ok(()), Err)
         }
 
         fn complete(
@@ -778,6 +848,35 @@ mod tests {
         );
         let tool = r#"{"messages":[{"role":"tool","content":"x"}]}"#;
         assert_eq!(parse_chat(tool).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn the_empty_values_that_clients_send_ask_for_nothing() {
+        let body = r#"{"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"y","tool_calls":null,"function_call":null,"audio":null},{"role":"assistant","content":"z","tool_calls":[ ]}],"tools":[ ],"functions":[],"response_format":{ "type" : "text" }}"#;
+        assert_eq!(parse_chat(body).unwrap().messages.len(), 3);
+        for message in [
+            r#"{"role":"assistant","tool_calls":[{"id":"1"}]}"#,
+            r#"{"role":"assistant","function_call":{"name":"f"}}"#,
+        ] {
+            let body = format!(r#"{{"messages":[{message}]}}"#);
+            assert_eq!(
+                parse_chat(&body).unwrap_err().code,
+                Some("unsupported_parameter")
+            );
+        }
+        for extra in [
+            r#""response_format":{"type":"json_schema"}"#,
+            r#""response_format":{"type":"text","x":1}"#,
+            r#""response_format":[]"#,
+            r#""tool_choice":[]"#,
+        ] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"x"}}],{extra}}}"#);
+            assert_eq!(
+                parse_chat(&body).unwrap_err().code,
+                Some("unsupported_parameter"),
+                "{extra}"
+            );
+        }
     }
 
     #[test]
@@ -902,15 +1001,45 @@ mod tests {
     }
 
     #[test]
+    fn a_content_too_big_to_encode_is_refused_before_the_model() {
+        let ask = |contents: &[String], stream: bool| {
+            let messages: Vec<String> = contents
+                .iter()
+                .map(|text| format!(r#"{{"role":"user","content":{}}}"#, quote(text)))
+                .collect();
+            let body = format!(
+                r#"{{"messages":[{}],"stream":{stream}}}"#,
+                messages.join(",")
+            );
+            let mut backend = fake(&[]);
+            let (status, text) = run(
+                &request("POST", "/v1/chat/completions", &body),
+                &mut backend,
+            );
+            if status == Some(400) {
+                assert!(text.contains("context_length_exceeded"), "{text}");
+                assert!(backend.seen.is_none());
+            }
+            status.unwrap()
+        };
+        for stream in [false, true] {
+            let most = "-".repeat(MAX_CONTENT_BYTES);
+            assert_eq!(ask(std::slice::from_ref(&most), stream), 200);
+            assert_eq!(ask(&[most, "x".into()], stream), 400);
+        }
+    }
+
+    #[test]
     fn a_prompt_that_is_too_long_is_refused_with_the_code_of_the_api() {
-        let mut backend = fake(&[]);
-        backend.fail = Some(Failure::TooLong(5000));
-        let (status, text) = run(
-            &request("POST", "/v1/chat/completions", BASIC),
-            &mut backend,
-        );
-        assert_eq!(status, Some(400));
-        assert!(text.contains("context_length_exceeded"));
+        let streamed = BASIC.replace("\"stream\":false", "\"stream\":true");
+        for body in [BASIC, &streamed] {
+            let mut backend = fake(&[]);
+            backend.fail = Some(Failure::TooLong(5000));
+            let (status, text) = run(&request("POST", "/v1/chat/completions", body), &mut backend);
+            assert_eq!(status, Some(400));
+            assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+            assert!(text.contains("context_length_exceeded"));
+        }
     }
 
     #[test]
