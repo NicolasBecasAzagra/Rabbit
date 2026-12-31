@@ -96,7 +96,8 @@
 //! carries the size of the encoded policy, `kernel=without private syscall` says that
 //! the kernel has no such call, and on x86-64 Linux it goes on to say which of
 //! Landlock and seccomp are active, and that the address of an endpoint is not
-//! enforced there; `ERR errno=<n>` says that the kernel refused. The serial
+//! enforced there; `ERR errno=<n>` says that the kernel refused, and the run
+//! ends there. The serial
 //! console mixes stderr into the guest log, so the line appears there; the
 //! greps of the gates are anchored on the other lines and ignore it.
 
@@ -487,6 +488,34 @@ use rabbit_policy::{Endpoint as PolicyEndpoint, Protocol};
 #[cfg(target_os = "linux")]
 use crate::tools::Outcome;
 
+/// Whether a run may go on after `answer`, what the kernel answered to the
+/// install of its policy.
+///
+/// A kernel that took it goes on, and so does one without the call. Any other
+/// answer is a kernel that has policies and did not take this one: the tools
+/// would run with no limit, or with the limit of another run.
+fn refused(answer: i64) -> Result<(), String> {
+    match capability::kernel(answer) {
+        "unknown" => Err(format!(
+            "the kernel refused the policy: errno={}",
+            answer.saturating_neg()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Install the policy of a run, log what became of it, and return the answer of
+/// the kernel. A refusal is an error: no tool may run after it.
+#[cfg(target_os = "linux")]
+fn install_policy(policy: &rabbit_policy::Policy, wire: &[u8]) -> Result<i64, String> {
+    let answer = capability::install(wire);
+    // The line goes to stderr. The serial console mixes stderr into the guest
+    // log, and the greps of the gates are anchored on the other lines.
+    eprintln!("{}", capability::settle(policy, answer, wire.len()).line);
+    refused(answer)?;
+    Ok(answer)
+}
+
 /// Call the network tools once, outside the model.
 ///
 /// This is the deterministic proof the gate uses: the same [`tools::run`] the
@@ -655,9 +684,7 @@ fn run_task(endpoint: &Endpoint) -> Result<(), String> {
     let bytes = policy
         .encode(&mut wire)
         .map_err(|reason| format!("policy: {reason:?}"))?;
-    let answer = capability::install(&wire[..bytes]);
-    let settled = capability::settle(&policy, answer, bytes);
-    eprintln!("{}", settled.line);
+    let answer = install_policy(&policy, &wire[..bytes])?;
     println!(
         "TASK kernel={} url={} root={root}",
         capability::kernel(answer),
@@ -1046,9 +1073,7 @@ fn run_models(endpoint: &Endpoint) -> Result<(), String> {
     let bytes = policy
         .encode(&mut wire)
         .map_err(|reason| format!("policy: {reason:?}"))?;
-    let answer = capability::install(&wire[..bytes]);
-    let settled = capability::settle(&policy, answer, bytes);
-    eprintln!("{}", settled.line);
+    let answer = install_policy(&policy, &wire[..bytes])?;
     let store = format!("{root}/models");
     println!("STORE root={store} kernel={}", capability::kernel(answer));
     let reports = store::scan(std::path::Path::new(&store))
@@ -1137,9 +1162,7 @@ fn run_tools(endpoint: &Endpoint) -> Result<(), String> {
     let bytes = policy
         .encode(&mut wire)
         .map_err(|reason| format!("policy: {reason:?}"))?;
-    let answer = capability::install(&wire[..bytes]);
-    let settled = capability::settle(&policy, answer, bytes);
-    eprintln!("{}", settled.line);
+    let answer = install_policy(&policy, &wire[..bytes])?;
     println!("TOOLS kernel={} root={root}", capability::kernel(answer));
 
     let call = |tool: &str, pairs: &[(&str, &str)]| {
@@ -1206,15 +1229,9 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     // startup: the selftest and the tools only open sockets, which the
     // endpoints of the policy cover, and the files the tools open are the
     // ones the scope allows. A kernel without the call is not Rabbit, and
-    // there the policy is applied with Landlock and seccomp instead. The line
-    // goes to stderr. Any answer but a refusal of the call is not fatal, and a
-    // kernel without the call is a kernel the agent has to run on too. The serial console mixes stderr into
-    // the guest log, so the line shows there; the greps of the gates are
-    // anchored on the other lines and ignore it.
-    eprintln!(
-        "{}",
-        capability::settle(&policy, capability::install(&wire), wire.len()).line
-    );
+    // there the policy is applied with Landlock and seccomp instead. A kernel
+    // that refuses the policy ends the run.
+    install_policy(&policy, &wire)?;
     // The default bound on the argument strings: a path, a command or the
     // answer of `done` fits, and an unterminated string stops the call. The
     // grammar carries the keys of each tool too, with the type of value each
@@ -1486,6 +1503,19 @@ mod tests {
             ["done", "repeated", "unparsed", "max_steps"]
                 .map(|name| format!("AGENT outcome={name}"))
         );
+    }
+
+    #[test]
+    fn a_kernel_that_refuses_the_policy_stops_the_run() {
+        assert_eq!(super::refused(0), Ok(()));
+        // ENOSYS: a kernel without the call.
+        assert_eq!(super::refused(-38), Ok(()));
+        for errno in [1, 12, 14, 22] {
+            assert_eq!(
+                super::refused(-errno),
+                Err(format!("the kernel refused the policy: errno={errno}"))
+            );
+        }
     }
 
     #[test]
