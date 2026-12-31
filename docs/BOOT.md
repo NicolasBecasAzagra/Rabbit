@@ -260,8 +260,9 @@ picture (the graphics output protocol) and puts a word before the command line o
 file, `rabbit.screen=BASE,WIDTH,HEIGHT,STRIDE`; a user program never sees it, because
 it comes before `--`. From the point where it has the memory manager, the kernel writes
 its console and the console of the programs on that framebuffer as well as on the
-serial line. The font is drawn for the project (5 by 7 dots, doubled), and the screen
-wraps instead of scrolling, so video memory is never read.
+serial line. The font is drawn for the project (5 by 7 dots, doubled). After the last
+line the text moves up a quarter of the screen; what each cell shows is kept in
+memory, so video memory is never read.
 
 `make run-uefi-screen` boots through OVMF, takes a picture of the emulated screen and
 reads the last lines of the boot back from its pixels (`bench/screen/gate.py`).
@@ -320,8 +321,10 @@ under OVMF with the store on an NVMe disk, then writes a second image with anoth
 line, boots it, and checks that the store is the same file byte for byte and the model
 still verifies: the update does not erase the models.
 
-What is not done: the kernel has no driver for USB, so the stick is read by the firmware
-and the models must be on a disk the kernel does read (NVMe); a store is built by a tool
+What is not done: the kernel has no driver for USB storage (its USB driver is for a
+keyboard), so the stick is read by the firmware and a store of models must be on a disk
+the kernel does read (NVMe), while the image of `make image` carries its models in the
+initramfs; a store is built by a tool
 on another computer, and nothing on Rabbit copies a model onto the disk; and no physical
 stick has been booted.
 
@@ -348,8 +351,12 @@ gdb target/x86_64-rabbit/release/rabbit-kernel -ex 'target remote :1234'
 `-device isa-debug-exit,iobase=0xf4,iosize=0x04` terminates QEMU with status
 `(value << 1) | 1`, so writing `0x10` yields status 33.
 
-## Later
+## A physical machine
 
-The Linux `bzImage` boot protocol is not implemented. It is only needed to
-boot on real hardware or through a boot manager; under QEMU the PVH handover
-covers both Rabbit and mainline Linux with identical flags.
+It boots through the [UEFI path](#uefi-path), from a stick made as above; the steps are
+in [the first boot on a PC](HARDWARE.md#the-first-boot-on-a-pc). No physical machine has
+booted Rabbit yet.
+
+The Linux `bzImage` boot protocol is not implemented. The UEFI path does not need it, and
+under QEMU the PVH handover covers both Rabbit and mainline Linux with identical flags. A
+machine or boot manager without UEFI cannot start Rabbit.
