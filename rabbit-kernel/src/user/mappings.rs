@@ -57,6 +57,16 @@ pub fn replace(mapping: Mapping) -> Result<(), MappingError> {
     with(|table| table.replace(mapping))
 }
 
+/// `false` when [`replace`] would find the table full.
+pub fn can_replace(mapping: Mapping) -> bool {
+    with(|table| table.can_replace(mapping))
+}
+
+/// `false` when [`remove`] would find the table full.
+pub fn can_remove(base: u64, length: u64) -> bool {
+    with(|table| table.can_remove(base, base.saturating_add(length)))
+}
+
 /// Remove every record of `[base, base + length)`.
 pub fn remove(base: u64, length: u64) -> Result<(), MappingError> {
     with(|table| table.remove_range(base, base.saturating_add(length)))
@@ -90,6 +100,11 @@ pub fn find(address: u64) -> Option<Mapping> {
 /// `true` when any record overlaps `[base, base + length)`.
 pub fn overlaps(base: u64, length: u64) -> bool {
     with(|table| table.overlaps(base, length))
+}
+
+/// Drop every record.
+pub fn clear() {
+    with(MappingTable::clear);
 }
 
 /// Number of slots in use and in the table.

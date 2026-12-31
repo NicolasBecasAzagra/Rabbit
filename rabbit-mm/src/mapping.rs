@@ -402,6 +402,27 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
         })
     }
 
+    /// `false` when [`Self::remove_range`] would refuse for lack of a slot. A
+    /// caller that gives pages back asks before it touches them.
+    pub fn can_remove(&self, base: u64, end: u64) -> bool {
+        self.length < CAPACITY
+            || !self
+                .within(base, end)
+                .iter()
+                .any(|mapping| mapping.base < base && end < mapping.end())
+    }
+
+    /// `false` when [`Self::replace`] would refuse for lack of a slot.
+    pub fn can_replace(&self, mapping: Mapping) -> bool {
+        let edit = Edit {
+            base: mapping.base,
+            end: mapping.end(),
+            change: Change::Remove,
+            add: Some(mapping),
+        };
+        self.length_after(edit) <= CAPACITY
+    }
+
     /// Set the protection of every record of `[base, end)`.
     ///
     /// Records that straddle a boundary are split there, so the requested range
@@ -803,14 +824,17 @@ mod tests {
             .insert(Mapping::anonymous(0x1000, 3 * PAGE, 0x3))
             .unwrap();
         table.insert(Mapping::anonymous(0x8000, PAGE, 0x1)).unwrap();
+        assert!(!table.can_remove(0x2000, 0x3000));
         assert_eq!(table.remove_range(0x2000, 0x3000), Err(MappingError::Full));
         assert_eq!(table.protect(0x2000, 0x3000, 0x1), Err(MappingError::Full));
+        assert!(!table.can_replace(Mapping::anonymous(0x2000, PAGE, 0x1)));
         assert_eq!(table.count(), 2);
         assert_eq!(
             table.find(0x2000).map(|mapping| mapping.length),
             Some(3 * PAGE)
         );
         // These need no slot.
+        assert!(table.can_remove(0x1000, 0x2000));
         table.insert(Mapping::anonymous(0x4000, PAGE, 0x3)).unwrap();
         assert_eq!(
             table.insert(Mapping::anonymous(0x6000, PAGE, 0x3)),
@@ -883,6 +907,11 @@ mod tests {
                     && protection & PROT_WRITE != 0
                     && model[first..last].iter().flatten().any(Mapping::is_file);
                 let fits = expected(&next) <= table.capacity();
+                if operation == 0 {
+                    assert_eq!(table.can_remove(base, end), fits);
+                } else if operation == 1 {
+                    assert_eq!(table.can_replace(record), fits);
+                }
                 let result = match operation {
                     0 => table.remove_range(base, end),
                     1 => table.replace(record),

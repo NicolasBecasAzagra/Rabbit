@@ -349,6 +349,9 @@ pub fn sys_brk(requested: u64) -> u64 {
             return floor;
         }
     } else if new_end < old_end {
+        if !mappings::can_remove(new_end, old_end - new_end) {
+            return floor;
+        }
         // The break has no record of its own. A `MAP_FIXED` mapping inside
         // what is given back goes with it, as on Linux.
         let mut gather = Gather::new();
@@ -548,6 +551,9 @@ fn reserve(hint: u64, flags: u64, mapping: Mapping) -> Result<u64, i64> {
         // table walk runs first, while the records still name the old kind of
         // each page, because a file page is unmapped without freeing the
         // archive memory behind it.
+        if !mappings::can_replace(mapping) {
+            return Err(ENOMEM);
+        }
         split_partial_leaves(base, base + length)?;
         let mut gather = Gather::new();
         unmap_region(base, length, Backing::Records, &mut gather);
@@ -845,6 +851,11 @@ pub fn munmap(address: u64, length: u64) -> Result<(), i64> {
         return Err(EINVAL);
     }
     let _guard = lock();
+    // A hole in the middle of a mapping takes a slot of the table. Without one
+    // the call fails here, before any page is gone.
+    if !mappings::can_remove(address, length) {
+        return Err(ENOMEM);
+    }
     // The walk runs before the table forgets the range: it has to know whether
     // a present page belongs to a file mapping, whose frames stay with the
     // archive instead of going back to the allocator.
@@ -952,6 +963,9 @@ pub fn mremap(
         return Ok(address);
     }
     if new < old {
+        if !mappings::can_remove(address + new, old - new) {
+            return Err(ENOMEM);
+        }
         split_partial_leaves(address + new, end)?;
         let mut gather = Gather::new();
         unmap_region(address + new, old - new, Backing::Records, &mut gather);
@@ -983,7 +997,7 @@ pub fn mremap(
         ..mapping
     })
     .map_err(|_| ENOMEM)?;
-    if !move_pages(address, base, old) {
+    if !mappings::can_remove(address, old) || !move_pages(address, base, old) {
         let _ = mappings::remove(base, new);
         return Err(ENOMEM);
     }

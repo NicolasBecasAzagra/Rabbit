@@ -247,6 +247,9 @@ pub(crate) unsafe fn release(space: &'static AddressSpace) {
     space.enter();
     // What `mlock` still holds goes first, or its frames would stay taken.
     let _ = super::vm::munlock(FRAME_SIZE as u64, super::vm::MMAP_LIMIT);
+    // The records go first: nothing faults here again, and with a full table
+    // the unmapping of a span inside one of them would be refused.
+    super::mappings::clear();
     // Every span the page tables map, found first and unmapped after: the walk
     // must not run while the tables change under it.
     let mut spans: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();

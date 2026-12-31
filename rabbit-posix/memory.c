@@ -207,6 +207,32 @@ static void reserved_span_grows(void)
 	munmap(span, pages * PAGE);
 }
 
+// A hole that cannot be made leaves the mapping as it was. Linux has room for
+// far more mappings than these, Rabbit may not: the call then fails whole.
+static void hole_with_many_mappings(void)
+{
+	static void *held[1200];
+	volatile char *area = mmap(0, 3 * PAGE, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int result, whole = 1;
+
+	area[0] = 1;
+	area[PAGE] = 2;
+	area[2 * PAGE] = 3;
+	for (int n = 0; n < 1200; n++)
+		held[n] = mmap(0, PAGE, n % 2 ? PROT_READ : PROT_NONE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	result = munmap((void *)(area + PAGE), PAGE);
+	if (result)
+		whole = errno == ENOMEM && area[PAGE] == 2;
+	say("memory hole among many mappings sound=%d\n",
+	    whole && area[0] == 1 && area[2 * PAGE] == 3);
+	for (int n = 0; n < 1200; n++)
+		if (held[n] != MAP_FAILED)
+			munmap(held[n], PAGE);
+	munmap((void *)area, 3 * PAGE);
+}
+
 void memory(void)
 {
 	brk_shrinks();
@@ -217,4 +243,5 @@ void memory(void)
 	addresses_come_back();
 	room_is_found_quickly();
 	reserved_span_grows();
+	hole_with_many_mappings();
 }
