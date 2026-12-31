@@ -748,8 +748,34 @@ fn take_over(registers: u64, capabilities: u32) {
     }
 }
 
-/// Reset a controller and start it, with no device set up yet.
+/// Take a controller for the kernel, then reset and start it. One that cannot
+/// be started is not left able to write to memory.
 fn setup(at: Function) -> Result<Controller, &'static str> {
+    let Function {
+        bus,
+        device,
+        function,
+    } = at;
+    pci::claim(identifier(at));
+    start(at).inspect_err(|_| {
+        if let Ok(command) = read_register(bus, device, function, COMMAND_REGISTER) {
+            write_register(
+                bus,
+                device,
+                function,
+                COMMAND_REGISTER,
+                command & 0xffff & !COMMAND_BUS_MASTER,
+            );
+        }
+    })
+}
+
+fn identifier(at: Function) -> u16 {
+    u16::from(at.bus) << 8 | u16::from(at.device) << 3 | u16::from(at.function)
+}
+
+/// Reset a controller and start it, with no device set up yet.
+fn start(at: Function) -> Result<Controller, &'static str> {
     let Function {
         bus,
         device,
@@ -801,8 +827,7 @@ fn setup(at: Function) -> Result<Controller, &'static str> {
     }) {
         return Err("it did not halt");
     }
-    let identifier = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
-    pci::claim(identifier);
+    let identifier = identifier(at);
     let limited = iommu::enabled();
     if limited {
         iommu::attach(identifier).map_err(|_| "the IOMMU would not take it")?;
