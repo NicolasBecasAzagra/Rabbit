@@ -22,7 +22,7 @@ use crate::memory;
 use super::share;
 use core::cell::UnsafeCell;
 
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqLockGuard, IrqSpinLock};
 
 use super::errno::{EFBIG, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC};
 
@@ -261,6 +261,16 @@ unsafe impl Sync for Storage {}
 
 static STORE: Storage = Storage(UnsafeCell::new(Store { files: Vec::new() }));
 static LOCK: IrqSpinLock = IrqSpinLock::new("user ramfs");
+
+/// Held by whoever looks a name up and then acts on the answer: the names do
+/// not change in between, and no slot goes to another file. It is taken before
+/// the descriptor table and the store, never while either is held.
+static NAMES: IrqSpinLock = IrqSpinLock::new("user names");
+
+/// Keep the names as they are until the guard is dropped.
+pub fn lock_names() -> IrqLockGuard<'static> {
+    NAMES.lock()
+}
 
 /// Run `body` on the store with the lock held.
 fn with_store<R>(body: impl FnOnce(&mut Store) -> R) -> R {

@@ -576,6 +576,9 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    // Until the descriptor names the file: `O_EXCL` has one winner, and the
+    // slot found is not given to another file before it is held.
+    let _names = ramfs::lock_names();
 
     // The devices are the kernel's: they are there whatever the archive holds.
     if let Some(device) = device(&key) {
@@ -1152,6 +1155,7 @@ pub fn truncate(path: &[u8], length: usize) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let _names = ramfs::lock_names();
     if let Some(slot) = ramfs::find(&key) {
         return match ramfs::resize(slot, length) {
             Ok(()) => 0,
@@ -2039,6 +2043,7 @@ pub fn make_directory(path: &[u8], permissions: u32) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let _names = ramfs::lock_names();
     if stat_path(path, false).is_ok() {
         return EEXIST;
     }
@@ -2057,6 +2062,7 @@ pub fn remove(path: &[u8], directory: bool) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let _names = ramfs::lock_names();
     match ramfs::kind(&key) {
         Some(true) if !directory => EISDIR,
         Some(false) if directory => ENOTDIR,
@@ -2075,6 +2081,7 @@ pub fn link(from: &[u8], to: &[u8]) -> i64 {
     let (Ok(source), Ok(target)) = (ramfs::key(from), ramfs::key(to)) else {
         return ENOENT;
     };
+    let _names = ramfs::lock_names();
     if ramfs::is_directory(&source) {
         return EPERM;
     }
@@ -2102,6 +2109,7 @@ pub fn rename(from: &[u8], to: &[u8]) -> i64 {
     let (Ok(source), Ok(target)) = (ramfs::key(from), ramfs::key(to)) else {
         return ENOENT;
     };
+    let _names = ramfs::lock_names();
     match ramfs::kind(&source) {
         Some(false) => {}
         // A directory would take everything under it along.
@@ -2328,6 +2336,7 @@ pub fn change(path: &[u8], change: Change) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let _names = ramfs::lock_names();
     if let Some(slot) = ramfs::slot_of(&key) {
         apply(slot, change);
         return 0;
@@ -2362,6 +2371,7 @@ pub fn make_link(path: &[u8], target: &[u8]) -> i64 {
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let _names = ramfs::lock_names();
     if key.is_empty() || ramfs::kind(&key).is_some() || stat_path(path, false).is_ok() {
         return EEXIST;
     }
@@ -2380,6 +2390,7 @@ pub fn set_times(path: &[u8], accessed: Option<ramfs::Time>, modified: Option<ra
     let Ok(key) = ramfs::key(path) else {
         return ENOENT;
     };
+    let _names = ramfs::lock_names();
     if let Some(slot) = ramfs::slot_of(&key) {
         ramfs::set_times(slot, accessed, modified);
         return 0;

@@ -1747,6 +1747,103 @@ static void process_groups(void)
 	close(go[1]);
 }
 
+#define RACERS 4
+#define ROUNDS 300
+
+// Several processes ask for the same new name at once: one of them gets it.
+static void one_winner(void)
+{
+	static const char *const what[] = { "open", "mkdir", "symlink", "link" };
+	volatile int *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (shared == MAP_FAILED)
+		return;
+	close(open("race.from", O_WRONLY | O_CREAT, 0600));
+	for (int kind = 0; kind < 4; kind++) {
+		volatile int *round = &shared[0], *arrived = &shared[1];
+		volatile int *won = &shared[2], *odd = &shared[3];
+		pid_t racers[RACERS];
+		int lost = 0;
+		*round = *arrived = *won = *odd = 0;
+		fflush(stdout);
+		for (int i = 0; i < RACERS; i++) {
+			racers[i] = fork();
+			if (racers[i])
+				continue;
+			for (int turn = 1; turn <= ROUNDS; turn++) {
+				while (__atomic_load_n(round, __ATOMIC_SEQ_CST) < turn)
+					sched_yield();
+				int made;
+				if (kind == 0)
+					made = open("race.new", O_WRONLY | O_CREAT | O_EXCL, 0600);
+				else if (kind == 1)
+					made = mkdir("race.new", 0700);
+				else if (kind == 2)
+					made = symlink("race.from", "race.new");
+				else
+					made = link("race.from", "race.new");
+				if (made >= 0)
+					__atomic_add_fetch(won, 1, __ATOMIC_SEQ_CST);
+				else if (errno != EEXIST)
+					__atomic_add_fetch(odd, 1, __ATOMIC_SEQ_CST);
+				if (kind == 0 && made >= 0)
+					close(made);
+				__atomic_add_fetch(arrived, 1, __ATOMIC_SEQ_CST);
+			}
+			_exit(0);
+		}
+		for (int turn = 1; turn <= ROUNDS; turn++) {
+			*arrived = *won = 0;
+			__atomic_store_n(round, turn, __ATOMIC_SEQ_CST);
+			while (__atomic_load_n(arrived, __ATOMIC_SEQ_CST) < RACERS)
+				sched_yield();
+			lost += *won != 1;
+			if (kind == 1)
+				rmdir("race.new");
+			else
+				unlink("race.new");
+		}
+		for (int i = 0; i < RACERS; i++)
+			waitpid(racers[i], NULL, 0);
+		say("files race %s rounds without one winner=%d other errors=%d\n",
+		    what[kind], lost, *odd);
+	}
+	unlink("race.from");
+	munmap((void *)shared, 4096);
+}
+
+// A name is opened while its file goes and another is made: the descriptor is
+// of the file that had the name, or of none.
+static void right_file(void)
+{
+	int wrong = 0;
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		for (;;) {
+			write_file("race.a", "a");
+			unlink("race.a");
+			write_file("race.b", "b");
+			unlink("race.b");
+		}
+	}
+	for (int i = 0; i < 20000; i++) {
+		char seen = 0;
+		int file = open("race.a", O_RDONLY);
+		if (file < 0)
+			continue;
+		sched_yield();
+		if (read(file, &seen, 1) == 1)
+			wrong += seen != 'a';
+		close(file);
+	}
+	kill(child, SIGKILL);
+	waitpid(child, NULL, 0);
+	unlink("race.a");
+	unlink("race.b");
+	say("files race reads of another file=%d\n", wrong);
+}
+
 void files(void)
 {
 	seconds();
@@ -1784,5 +1881,7 @@ void files(void)
 	job_control();
 	priorities();
 	datagrams();
+	one_winner();
+	right_file();
 	works_while_others_wait();
 }
