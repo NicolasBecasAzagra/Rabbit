@@ -838,6 +838,65 @@ static void futex_value(void)
 	say("processes futex of all ones errno=%d\n", result < 0 ? errno : 0);
 }
 
+static int on_rabbit(void)
+{
+	struct utsname system;
+
+	return !uname(&system) && strstr(system.release, "rabbit");
+}
+
+static long free_bytes(void)
+{
+	struct sysinfo memory;
+
+	sysinfo(&memory);
+	return (long)memory.freeram * memory.mem_unit;
+}
+
+// Locked pages far up, and many pages apart from each other, all come back when
+// the process ends. Only Rabbit is asked about its memory.
+static void given_back(void)
+{
+	long before = free_bytes();
+	int good = 0;
+
+	for (int round = 0; round < 64; round++) {
+		pid_t child = fork();
+
+		if (child == 0) {
+			char *far = mmap((void *)0x500000000000ull, 1 << 20,
+					 PROT_READ | PROT_WRITE,
+					 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+
+			_exit(far == MAP_FAILED || mlock(far, 1 << 20) ? 1 : 0);
+		}
+		good += status_of(child) == 0;
+	}
+	say("processes locked far up=%d given back=%d\n", good,
+	    !on_rabbit() || before - free_bytes() < 16 << 20);
+
+	before = free_bytes();
+	good = 0;
+	for (int round = 0; round < 8; round++) {
+		pid_t child = fork();
+
+		if (child == 0) {
+			char *wide = mmap(0, 300 * 8192, PROT_NONE,
+					  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+			for (int i = 0; i < 300; i++) {
+				if (mprotect(wide + i * 8192, 4096, PROT_READ | PROT_WRITE))
+					_exit(1);
+				wide[i * 8192] = 1;
+			}
+			_exit(0);
+		}
+		good += status_of(child) == 0;
+	}
+	say("processes pages apart=%d given back=%d\n", good,
+	    !on_rabbit() || before - free_bytes() < 8 << 20);
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
@@ -861,4 +920,5 @@ void processes(void)
 	vfork_and_a_signal();
 	collected_once();
 	futex_value();
+	given_back();
 }

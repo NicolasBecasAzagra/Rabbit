@@ -268,7 +268,9 @@ pub(crate) unsafe fn release(space: &'static AddressSpace) {
     let back = current_address();
     space.enter();
     // What `mlock` still holds goes first, or its frames would stay taken.
-    let _ = super::vm::munlock(FRAME_SIZE as u64, super::vm::MMAP_LIMIT);
+    // `MAP_FIXED` reaches the whole user half, so all of it.
+    let page = FRAME_SIZE as u64;
+    let _ = super::vm::munlock(page, rabbit_elf::USER_SPACE_END - page);
     // The records go first: nothing faults here again, and with a full table
     // the unmapping of a span inside one of them would be refused.
     super::mappings::clear();
