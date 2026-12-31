@@ -860,6 +860,13 @@ fn setup(at: Function) -> Result<Controller, &'static str> {
 
 /// Find the keyboards of every xHCI controller, and say why when there is none.
 pub fn init() {
+    // Without the counter, time is told by ticks, which stand still while
+    // interrupts are off: every wait below would last for ever. The firmware
+    // keeps the controllers.
+    if crate::clock::tsc_hz() == 0 {
+        crate::kprintln!("[usb] no keyboard: no time stamp counter to wait with");
+        return;
+    }
     let (found, count) = find();
     if count == 0 {
         crate::kprintln!("[usb] no keyboard: no xHCI controller");
