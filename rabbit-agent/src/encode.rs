@@ -72,12 +72,17 @@ impl Encoder {
         }
     }
 
-    /// The encoder of the tokenizer a GGUF file carries.
+    /// The encoder of the tokenizer a GGUF file carries. A file whose chat
+    /// template or markers are not those of the prompts written here is refused:
+    /// the model would answer something else than what it was asked.
     fn from_gguf(
         vocab: &Vocab,
         architecture: Architecture,
         tokenizer: &GgufTokenizer,
     ) -> Result<Self> {
+        if let Some(why) = gguf_vocab::refuse_template(tokenizer.chat_template.as_deref()) {
+            return Err(Error::new(why));
+        }
         let mut encoder = Self::from_merges(vocab, architecture, Some(&tokenizer.merges))?;
         if let Text::Merge(bpe) = encoder.text {
             encoder.text = Text::Merge(bpe.with_pre_tokenizer(tokenizer.pre_tokenizer));
@@ -101,6 +106,15 @@ impl Encoder {
             );
         }
         if !missing.is_empty() {
+            // Only the synthetic development model, which has no merges, may
+            // write a marker as its bytes: a real checkpoint without them was
+            // not trained on this conversation.
+            if merges.is_some() && architecture == Architecture::Llama {
+                return Err(Error::new(format!(
+                    "encoder: not a ChatML chat model, the vocabulary has no token for {}",
+                    missing.join(", ")
+                )));
+            }
             if architecture == Architecture::Qwen3 {
                 return Err(Error::new(format!(
                     "encoder: the vocabulary has no token for {}",
@@ -385,6 +399,16 @@ mod tests {
         }
         let vocab = synthetic_vocab(true, true);
         assert!(Encoder::from_merges(&vocab, Architecture::Qwen3, Some(MERGES)).is_err());
+    }
+
+    #[test]
+    fn a_real_checkpoint_without_the_markers_is_refused() {
+        let vocab = synthetic_vocab(false, false);
+        let error = Encoder::from_merges(&vocab, Architecture::Llama, Some(MERGES))
+            .err()
+            .expect("not a chat model")
+            .to_string();
+        assert!(error.contains("not a ChatML chat model"), "{error}");
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //!   is the GPT-2 pattern alone;
 //! * the end of turn tokens, which the same function finds by their text
 //!   because files do not always name them: a chat model may give another id as
-//!   `eos_token_id` than the `<|im_end|>` that ends its turns.
+//!   `eos_token_id` than the `<|im_end|>` that ends its turns;
 //! * the ChatML templates, `llm_chat_detect_template` of `src/llama-chat.cpp`.
 //!
 //! Another pre-tokenizer is refused and not approximated: the model would read
@@ -163,6 +163,20 @@ pub fn tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
     })
 }
 
+/// Why the prompts of [`crate::chat`], which are ChatML, are not those of a
+/// chat template; `None` when they are. A file without a template is refused: a
+/// base model has the ChatML markers in its vocabulary and was never trained on
+/// them.
+pub fn refuse_template(template: Option<&str>) -> Option<&'static str> {
+    let Some(template) = template else {
+        return Some("gguf: no chat template, a base model cannot be asked questions");
+    };
+    let has = |marker: &str| template.contains(marker);
+    let chatml = has("<|im_start|>") && has("<|im_end|>");
+    (!chatml || has("<|im_sep|>") || has("<end_of_utterance>"))
+        .then_some("gguf: the chat template is not ChatML, the only one that is written")
+}
+
 /// The tokenizer of a run that takes it from its GGUF file: there is no
 /// `safetensors` model, and no `vocab.json` or `merges.txt`, which come first.
 pub fn for_run(paths: &Paths) -> Result<Option<GgufTokenizer>> {
@@ -304,6 +318,19 @@ mod tests {
         ] {
             let error = parse(&file(&[change])).err().unwrap().to_string();
             assert!(error.contains(named), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_chatml_templates_are_written() {
+        assert!(refuse_template(Some("{{'<|im_start|>' + role + '<|im_end|>'}}")).is_none());
+        assert!(refuse_template(None).is_some());
+        for other in [
+            "[INST] {{ content }} [/INST]",
+            "<|im_start|><|im_sep|><|im_end|>",
+            "<|im_start|><|im_end|><end_of_utterance>",
+        ] {
+            assert!(refuse_template(Some(other)).is_some(), "{other}");
         }
     }
 
