@@ -510,6 +510,17 @@ impl TextScreen {
         };
     }
 
+    /// Forget a half read sequence or character and go back to the colours of
+    /// plain text, so that what is written next can be seen whatever was
+    /// written before it.
+    pub fn reset(&mut self) {
+        self.escape = Escape::No;
+        self.pending = (0, 0);
+        self.foreground = INK;
+        self.background = PAPER;
+        self.bold = false;
+    }
+
     /// Carry out the sequence that ends with `last`.
     fn control(&mut self, last: u8, numbers: &[u16]) {
         let first = usize::from(numbers.first().copied().unwrap_or(0));
@@ -711,6 +722,16 @@ mod tests {
         let screen =
             unsafe { TextScreen::new(pixels.as_mut_ptr(), width, height, stride, false, cells) };
         (pixels, screen.expect("fits"), stride)
+    }
+
+    #[test]
+    fn a_reset_shows_the_text_after_a_cut_sequence_and_hidden_colours() {
+        let (pixels, mut screen, stride) = screen(4, 2);
+        // Black on black, then a sequence that never ends.
+        screen.write(b"\x1b[30;40m\x1b[3");
+        screen.reset();
+        screen.write(b"ok");
+        assert_eq!(line(&pixels, stride, 4, 0).trim_end(), "ok");
     }
 
     #[test]

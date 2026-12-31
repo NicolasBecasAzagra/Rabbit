@@ -129,8 +129,11 @@ pub fn fatal(args: fmt::Arguments<'_>) {
         // Without the guard two writers can meet here: these are the last words
         // of a kernel that stops, and a garbled cell costs less than silence.
         if let Some(screen) = screen() {
-            // The colours a program chose could hide the text.
-            let _ = OnScreen(screen).write_fmt(format_args!("\x1b[0m{args}"));
+            // A program may have left a sequence half sent, or colours that
+            // hide the text. What is past the cursor goes, so that nothing is
+            // left beside the report.
+            screen.reset();
+            let _ = OnScreen(screen).write_fmt(format_args!("\x1b[J{args}"));
         }
     }
 }
