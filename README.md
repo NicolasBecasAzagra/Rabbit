@@ -266,7 +266,8 @@ families supported, that holds:
 - `generation_config.json`, if the model has one.
 
 The folder is checked first, and one that cannot run is refused with the reason, before any
-weight is converted. The name of the folder is the name of the model in the shell. The check
+weight is converted. The name of the folder is the name of the model in the shell. The path
+must have no space, since `MODELS` is split on spaces, and no `$`, backtick, `"` or `\`. The check
 does not measure memory: whether a large model fits in the machine is not tested.
 
 The [v0.2.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.2.0) has that

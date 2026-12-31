@@ -406,7 +406,8 @@ def stage(output, wanted):
             source = pathlib.Path(item).expanduser().resolve()
             name = source.name.lower()
         else:
-            raise SystemExit(f"models: {item!r} is neither a model of the list nor a folder with a config.json")
+            raise SystemExit(f"models: {item!r} is neither a model of the list nor a folder with a config.json"
+                             " (a path with a space cannot go through MODELS)")
         if len(name) > 40 or not all(c.isascii() and (c.isalnum() or c in "-_.") for c in name) or name == "default":
             raise SystemExit(f"models: {name!r} is not a name a model can have here, rename the folder")
         if name in chosen:
