@@ -143,6 +143,26 @@ static void facts(char lines[FACTS][96])
 		 room - left, room);
 }
 
+// What to type first, under the logo: the model, the layout of the keyboard,
+// which is wrong for many, and how to turn the machine off.
+static void hints(void)
+{
+	char list[128] = { 0 };
+	const char *layout = ioctl(0, 0x5260, list) == 0 ? list : "us";
+	int model = !access("ask", X_OK);
+
+	printf("\n  " KEY "R A B B I T" OFF "    Type " KEY "help" OFF
+	       " to see what there is.\n");
+	printf("                 " KEY "ask" OFF "        %s\n",
+	       model ? "talk to the model (" KEY "models" OFF " lists them)"
+		     : "no model in this image (run it to see how)");
+	printf("                 " KEY "keymap" OFF
+	       "     keyboard layout: %s (" KEY "keymap NAME" OFF
+	       " changes it)\n",
+	       layout);
+	printf("                 " KEY "poweroff" OFF "   turn the machine off\n\n");
+}
+
 static void welcome(void)
 {
 	char lines[FACTS][96];
@@ -162,8 +182,7 @@ static void welcome(void)
 		}
 		printf("\n");
 	}
-	printf("\n  " KEY "R A B B I T" OFF "    Type " KEY "help" OFF
-	       " to see what there is, " KEY "exit" OFF " to leave.\n\n");
+	hints();
 	fflush(stdout);
 }
 
@@ -177,13 +196,19 @@ static void write_profile(void)
 		"  printf '\\033[1;37m  Keys\\033[0m       Ctrl+C stops   Ctrl+Z suspends (then fg or bg)\\n'\n"
 		"  printf '             Ctrl+D ends input        arrows recall\\n'\n"
 		"  printf '\\033[1;37m  Machine\\033[0m    keymap es (keymap lists)   poweroff   reboot\\n'\n"
-		"  [ -x /ask ] && printf '\\033[1;37m  Model\\033[0m      ask what is a kernel   (ask alone to chat)   models\\n'\n"
+		"  printf '\\033[1;37m  Model\\033[0m      ask what is a kernel   (ask alone to chat)   models\\n'\n"
 		"  echo\n"
 		"}\n"
 		"alias ll='ls -l'\n"
 		// In an image with a model: the notes of its runtime go nowhere,
 		// and the answer by the third descriptor.
-		"[ -x /ask ] && ask() { /ask \"$@\" 3>&1 >/dev/null; }\n"
+		// In one without, `ask` says how to get one.
+		"if [ -x /ask ]; then\n"
+		"  ask() { /ask \"$@\" 3>&1 >/dev/null; }\n"
+		"else\n"
+		"  ask() { echo 'No model in this image. On your computer, make image builds one with models.'; return 1; }\n"
+		"  models() { ask; }\n"
+		"fi\n"
 		// Without `-f` busybox asks an init that is not there.
 		"alias poweroff='poweroff -f'\n"
 		"alias reboot='reboot -f'\n"

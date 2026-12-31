@@ -48,6 +48,7 @@ def main() -> int:
         guest.stdin.flush()
 
     try:
+        expect(b"talk to the model")
         expect(SHELL)
         type_(b"models\r")
         expect(b"NAME")
