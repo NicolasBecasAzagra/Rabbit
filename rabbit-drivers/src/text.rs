@@ -2,7 +2,8 @@
 //! Text on a linear framebuffer, for a machine with no serial port (issue 26).
 //!
 //! The font is drawn for this project: 5 by 7 dots, and two more rows for what
-//! hangs under a line, in a cell of 6 by 10, doubled.
+//! hangs under a line, in a cell of 6 by 10. A dot is as many pixels as the size
+//! of the screen asks for, see [`TextScreen::scale_for`].
 //! The screen is never read back (reading video memory is very slow): what each
 //! cell shows is kept in memory, and after the last line a quarter of the screen
 //! is scrolled at once. A write marks the cells it changes and then draws them a
@@ -11,12 +12,17 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// Dots of a glyph, and pixels of a dot.
+/// Dots of a glyph.
 const GLYPH_ROWS: usize = 9;
-const SCALE: usize = 2;
-/// Pixels of a character cell.
-pub const CELL_WIDTH: usize = 6 * SCALE;
-pub const CELL_HEIGHT: usize = 10 * SCALE;
+/// Squares of the grid a cell is described on, two for each dot: fine enough for
+/// the signs that are not made of dots.
+const DOT: usize = 2;
+const GRID_WIDTH: usize = 6 * DOT;
+/// Pixels of a dot at most.
+const MAX_SCALE: usize = 16;
+/// Columns and lines a screen keeps before its text grows.
+const LEAST_COLUMNS: usize = 80;
+const LEAST_LINES: usize = 25;
 
 /// The sixteen colours, as red, green and blue: the eight of a terminal, then
 /// their bright ones. The first is the background.
@@ -29,7 +35,7 @@ const INK: u8 = 7;
 const PAPER: u8 = 0;
 const CURSOR: u8 = 14;
 
-/// Lines of pixels of a cell under its glyph where the cursor is drawn.
+/// Lines of the grid of a cell where the cursor is drawn, under the glyph.
 const CURSOR_ROWS: core::ops::Range<usize> = 17..19;
 
 /// Lines of text a screen has at most.
@@ -285,7 +291,7 @@ fn glyph_of(value: u32) -> u16 {
         .map_or(u16::from(b'?'), |at| SIGN + at as u16)
 }
 
-/// Whether the pixel at `x`, `y` of the cell of `glyph` is ink.
+/// Whether the square at `x`, `y` of the grid of `glyph` is ink.
 fn lit(glyph: u16, x: usize, y: usize) -> bool {
     if (SIGN..LATIN).contains(&glyph) {
         // The middle of the cell, where the lines of neighbours meet.
@@ -325,8 +331,8 @@ fn lit(glyph: u16, x: usize, y: usize) -> bool {
             .and_then(|at| FONT.get(usize::from(at))),
     };
     let rows = drawn.unwrap_or(&FONT[usize::from(b'?' - FIRST)]);
-    let dot = x / SCALE;
-    let bits = rows.get(y / SCALE).copied().unwrap_or(0);
+    let dot = x / DOT;
+    let bits = rows.get(y / DOT).copied().unwrap_or(0);
     dot < 5 && bits & (0x10 >> dot) != 0
 }
 
@@ -338,6 +344,8 @@ pub struct TextScreen {
     stride: usize,
     columns: usize,
     rows: usize,
+    /// Pixels of a dot.
+    scale: usize,
     column: usize,
     row: usize,
     cells: &'static mut [Cell],
@@ -374,9 +382,24 @@ enum Escape {
 unsafe impl Send for TextScreen {}
 
 impl TextScreen {
-    /// The columns and lines a picture of `width` by `height` holds.
-    pub const fn fits(width: usize, height: usize) -> (usize, usize) {
-        (width / CELL_WIDTH, height / CELL_HEIGHT)
+    /// Pixels of a dot on a picture of `width` by `height`: two up to 1080
+    /// lines or so, then more in proportion to the height, so that text on a
+    /// large panel stays readable, and fewer on a picture too small to keep 80
+    /// columns and 25 lines that way.
+    pub const fn scale_for(width: usize, height: usize) -> usize {
+        let mut scale = (height.saturating_add(270)) / 540;
+        if scale < 2 {
+            scale = 2;
+        }
+        if scale > MAX_SCALE {
+            scale = MAX_SCALE;
+        }
+        while scale > 1
+            && (width / (6 * scale) < LEAST_COLUMNS || height / (10 * scale) < LEAST_LINES)
+        {
+            scale -= 1;
+        }
+        scale
     }
 
     /// A console over `height` lines of `width` visible pixels, `stride` pixels
@@ -395,7 +418,26 @@ impl TextScreen {
         red_first: bool,
         cells: &'static mut [Cell],
     ) -> Option<Self> {
-        let (columns, rows) = Self::fits(width, height);
+        let scale = Self::scale_for(width, height);
+        // SAFETY: the caller's promise is the one `with_scale` asks for.
+        unsafe { Self::with_scale(pixels, width, height, stride, red_first, cells, scale) }
+    }
+
+    /// [`Self::new`] with the pixels of a dot chosen.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::new`].
+    unsafe fn with_scale(
+        pixels: *mut u32,
+        width: usize,
+        height: usize,
+        stride: usize,
+        red_first: bool,
+        cells: &'static mut [Cell],
+        scale: usize,
+    ) -> Option<Self> {
+        let (columns, rows) = (width / (6 * scale), height / (10 * scale));
         if pixels.is_null() || columns == 0 || stride < width {
             return None;
         }
@@ -410,6 +452,7 @@ impl TextScreen {
             stride,
             columns,
             rows,
+            scale,
             column: 0,
             row: 0,
             cells,
@@ -692,38 +735,48 @@ impl TextScreen {
         rabbit_arch::cpu::store_fence();
     }
 
+    /// Pixels of a character cell, across and down.
+    fn cell_size(&self) -> (usize, usize) {
+        (6 * self.scale, 10 * self.scale)
+    }
+
     /// Draw the columns `from` to before `to` of a line.
     fn draw(&mut self, row: usize, from: usize, to: usize) {
+        let (width, height) = self.cell_size();
         let mut run = [0; RUN];
-        for first in (from..to).step_by(RUN / CELL_WIDTH) {
-            let count = (to - first).min(RUN / CELL_WIDTH);
-            for y in 0..CELL_HEIGHT {
+        for first in (from..to).step_by(RUN / width) {
+            let count = (to - first).min(RUN / width);
+            // The line of the grid the run holds: a large dot repeats it.
+            let mut composed = usize::MAX;
+            for y in 0..height {
                 if self.stopped() {
                     return;
                 }
-                for (at, pixels) in run.chunks_mut(CELL_WIDTH).take(count).enumerate() {
-                    self.compose(row, first + at, y, pixels);
+                let line = y * DOT / self.scale;
+                if line != composed {
+                    composed = line;
+                    for (at, pixels) in run.chunks_mut(width).take(count).enumerate() {
+                        self.compose(row, first + at, line, pixels);
+                    }
                 }
-                self.copy(
-                    first * CELL_WIDTH,
-                    row * CELL_HEIGHT + y,
-                    &run[..count * CELL_WIDTH],
-                );
+                self.copy(first * width, row * height + y, &run[..count * width]);
             }
         }
     }
 
-    /// The pixels of line `y` of a cell.
-    fn compose(&self, row: usize, column: usize, y: usize, pixels: &mut [u32]) {
+    /// The pixels of a cell that line `line` of its grid gives.
+    fn compose(&self, row: usize, column: usize, line: usize, pixels: &mut [u32]) {
         let cell = self.cells[row * self.columns + column];
         let ink = self.pixel_of(cell.colours & 0x0f);
         let paper = self.pixel_of(cell.colours >> 4);
-        let cursor = row == self.row && column == self.cursor_column() && CURSOR_ROWS.contains(&y);
+        let cursor =
+            row == self.row && column == self.cursor_column() && CURSOR_ROWS.contains(&line);
         let under = self.pixel_of(CURSOR);
         for (x, pixel) in pixels.iter_mut().enumerate() {
-            *pixel = if cursor && x < CELL_WIDTH - SCALE {
+            let x = x * DOT / self.scale;
+            *pixel = if cursor && x < GRID_WIDTH - DOT {
                 under
-            } else if lit(cell.glyph, x, y) {
+            } else if lit(cell.glyph, x, line) {
                 ink
             } else {
                 paper
@@ -773,7 +826,7 @@ mod tests {
                 let mut glyph = [0u8; GLYPH_ROWS];
                 for (y, bits) in glyph.iter_mut().enumerate() {
                     for dot in 0..5 {
-                        let at = (row * CELL_HEIGHT + y * SCALE) * stride + left + dot * SCALE;
+                        let at = (row * CELL_HEIGHT + y * DOT) * stride + left + dot * DOT;
                         if pixels[at] != paper {
                             *bits |= 0x10 >> dot;
                         }
@@ -785,6 +838,10 @@ mod tests {
             .collect()
     }
 
+    /// The cell of a screen of the tests, which draws two pixels to a dot.
+    const CELL_WIDTH: usize = GRID_WIDTH;
+    const CELL_HEIGHT: usize = 10 * DOT;
+
     fn screen(columns: usize, rows: usize) -> (Vec<u32>, TextScreen, usize) {
         let (width, height) = (columns * CELL_WIDTH, rows * CELL_HEIGHT);
         // A stride wider than the picture, and dirt in the memory.
@@ -792,9 +849,74 @@ mod tests {
         let mut pixels = vec![0x1234u32; stride * height];
         let cells = vec![Cell::BLANK; columns * rows].leak();
         // SAFETY: the buffer holds `stride * height` words and outlives the screen.
-        let screen =
-            unsafe { TextScreen::new(pixels.as_mut_ptr(), width, height, stride, false, cells) };
+        let screen = unsafe {
+            TextScreen::with_scale(
+                pixels.as_mut_ptr(),
+                width,
+                height,
+                stride,
+                false,
+                cells,
+                DOT,
+            )
+        };
         (pixels, screen.expect("fits"), stride)
+    }
+
+    #[test]
+    fn the_text_grows_with_the_screen_and_keeps_80_by_25() {
+        for (width, height, scale) in [
+            (640, 480, 1),
+            (800, 600, 1),
+            (1024, 768, 2),
+            (1280, 800, 2),
+            (1920, 1080, 2),
+            (2560, 1440, 3),
+            (3840, 2160, 4),
+            (5120, 1440, 3),
+            (1080, 1920, 2),
+        ] {
+            assert_eq!(
+                TextScreen::scale_for(width, height),
+                scale,
+                "{width}x{height}"
+            );
+            assert!(width / (6 * scale) >= 80 && height / (10 * scale) >= 25);
+        }
+    }
+
+    #[test]
+    fn a_dot_is_as_many_pixels_as_the_scale() {
+        for scale in 1..=4 {
+            let (width, height) = (3 * 6 * scale, 10 * scale);
+            let mut pixels = vec![0u32; width * height];
+            let cells = vec![Cell::BLANK; 3].leak();
+            // SAFETY: the buffer holds `width * height` words and outlives the screen.
+            let mut screen = unsafe {
+                TextScreen::with_scale(
+                    pixels.as_mut_ptr(),
+                    width,
+                    height,
+                    width,
+                    false,
+                    cells,
+                    scale,
+                )
+            }
+            .expect("fits");
+            screen.write(b"T!");
+            let rows = &FONT[usize::from(b'T' - FIRST)];
+            for y in 0..GLYPH_ROWS * scale {
+                for x in 0..6 * scale {
+                    let ink = x / scale < 5 && rows[y / scale] & (0x10 >> (x / scale)) != 0;
+                    assert_eq!(
+                        pixels[y * width + x] == PALETTE[7],
+                        ink,
+                        "{scale}: {x}, {y}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -948,10 +1070,10 @@ mod tests {
     fn a_letter_with_an_accent_is_drawn_as_the_font_has_it() {
         for &(character, rows) in &EXTRA {
             let glyph = glyph_of(character.into());
-            for y in 0..GLYPH_ROWS * SCALE {
+            for y in 0..GLYPH_ROWS * DOT {
                 for x in 0..CELL_WIDTH {
-                    let dot = x / SCALE;
-                    let ink = dot < 5 && rows[y / SCALE] & (0x10 >> dot) != 0;
+                    let dot = x / DOT;
+                    let ink = dot < 5 && rows[y / DOT] & (0x10 >> dot) != 0;
                     assert_eq!(lit(glyph, x, y), ink, "{character} at {x}, {y}");
                 }
             }

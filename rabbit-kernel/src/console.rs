@@ -32,8 +32,10 @@ unsafe impl Sync for Shown {}
 
 static SCREEN: Shown = Shown(UnsafeCell::new(None));
 
-/// Cells of the largest screen that uses all its lines: 3840 by 2160 pixels.
-const MAX_CELLS: usize = 320 * 108;
+/// Cells of a screen at most: the text grows with the screen, so 3840 by 2160
+/// pixels are 160 by 54 of them, and a wide 5120 by 1440 is 284 by 48. A screen
+/// with more uses the lines these hold.
+const MAX_CELLS: usize = 24 * 1024;
 
 /// What each cell shows, so that the text can move without reading video memory.
 /// Static, so the screen works before there is a heap.
