@@ -100,6 +100,26 @@ impl Vocab {
         })
     }
 
+    /// Build the map of a list of token strings, each at its own index, the form
+    /// the metadata of a GGUF file has. The `added` ids are those the encoder
+    /// splits a text on before the merges run.
+    pub fn from_tokens<'a>(
+        strings: impl Iterator<Item = &'a str>,
+        added: Vec<u32>,
+    ) -> Result<Self> {
+        let mut vocab = Self::default();
+        for token in strings {
+            if vocab.tokens.len() >= MAX_TOKEN_IDS {
+                return Err(Error::new("vocab: too many tokens"));
+            }
+            let start = vocab.text.len();
+            vocab.text.push_str(token);
+            vocab.tokens.push(Some((start, vocab.text.len())));
+        }
+        vocab.added = added;
+        Ok(vocab)
+    }
+
     /// Add the tokens of the `added_tokens_decoder` of a
     /// `tokenizer_config.json`.
     ///

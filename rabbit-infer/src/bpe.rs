@@ -70,6 +70,8 @@ pub enum PreTokenizer {
     Gpt2,
     /// The pattern of a Qwen2 or Qwen3 `tokenizer.json`.
     Qwen2,
+    /// Every digit alone, then the GPT-2 pattern, as SmolLM is split.
+    Smollm,
 }
 
 impl From<Architecture> for PreTokenizer {
@@ -345,6 +347,7 @@ fn record<'a>(records: &'a [u8], starts: &[u32], rank: u32) -> &'a [u8] {
 /// The byte ranges of the pieces of `text`.
 fn pieces(text: &str, pre_tokenizer: PreTokenizer) -> Vec<(usize, usize)> {
     let next = match pre_tokenizer {
+        PreTokenizer::Smollm => return smollm_pieces(text),
         PreTokenizer::Gpt2 => next_piece,
         PreTokenizer::Qwen2 => next_qwen2_piece,
     };
@@ -356,6 +359,27 @@ fn pieces(text: &str, pre_tokenizer: PreTokenizer) -> Vec<(usize, usize)> {
         at = end;
     }
     pieces
+}
+
+/// Every digit is a piece, and the GPT-2 pattern splits what is between two of
+/// them on its own, so that its look-ahead does not see past a digit.
+fn smollm_pieces(text: &str) -> Vec<(usize, usize)> {
+    let mut split = Vec::new();
+    let mut from = 0;
+    let plain = |from: usize, to: usize, split: &mut Vec<(usize, usize)>| {
+        split.extend(
+            pieces(&text[from..to], PreTokenizer::Gpt2)
+                .into_iter()
+                .map(|(start, end)| (from + start, from + end)),
+        );
+    };
+    for (at, digit) in text.char_indices().filter(|(_, c)| c.is_numeric()) {
+        plain(from, at, &mut split);
+        from = at + digit.len_utf8();
+        split.push((at, from));
+    }
+    plain(from, text.len(), &mut split);
+    split
 }
 
 /// The end of the GPT-2 piece that starts at `at`.

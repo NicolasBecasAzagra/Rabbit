@@ -586,6 +586,11 @@ impl Config {
         &self.generation_eos
     }
 
+    /// Also end a generation on `ids`, the end of turn tokens a tokenizer names.
+    pub fn add_stop_ids(&mut self, ids: &[u32]) {
+        self.generation_eos.extend_from_slice(ids);
+    }
+
     /// `true` when `token` ends a generation.
     pub fn is_eos(&self, token: u32) -> bool {
         token == self.eos_token_id

@@ -32,15 +32,16 @@ def byte_tokens():
     return [chr(byte) if byte in printable else chr(256 + other.index(byte)) for byte in range(256)]
 
 
-def vocabulary(tokens=None):
-    return json.dumps({token: at for at, token in enumerate(tokens or byte_tokens())})
+def vocabulary(tokens=None, markers=("<|im_start|>", "<|im_end|>")):
+    every = [*(tokens or byte_tokens()), *markers]
+    return json.dumps({token: at for at, token in enumerate(every)})
 
 
 def config(**changes):
     value = {
         "architectures": ["LlamaForCausalLM"], "model_type": "llama",
         "hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2,
-        "num_key_value_heads": 1, "intermediate_size": 64, "vocab_size": 256,
+        "num_key_value_heads": 1, "intermediate_size": 64, "vocab_size": 258,
         "rms_norm_eps": 1e-05, "rope_theta": 10000, "rope_scaling": None,
         "attention_bias": False, "tie_word_embeddings": True, "eos_token_id": 3,
     }
@@ -53,7 +54,7 @@ def qwen3_config(**changes):
                      "vocab_size": 260, **changes})
 
 
-def shapes(qwen3=False, vocab=256):
+def shapes(qwen3=False, vocab=258):
     found = {"model.embed_tokens.weight": [vocab, 64], "model.norm.weight": [64]}
     layer = {"self_attn.q_proj": [64, 64], "self_attn.k_proj": [32, 64], "self_attn.v_proj": [32, 64],
              "self_attn.o_proj": [64, 64], "mlp.gate_proj": [64, 64], "mlp.up_proj": [64, 64],
@@ -81,9 +82,9 @@ def folder(root, name, qwen3=False, settings=None, files=None):
     path.mkdir(parents=True)
     content = {
         "config.json": json.dumps(settings or (qwen3_config() if qwen3 else config())),
-        "vocab.json": vocabulary(),
+        "vocab.json": vocabulary(markers=()) if qwen3 else vocabulary(),
         "merges.txt": "#version: 0.2\na b\n",
-        "model.safetensors": safetensors(shapes(qwen3, 260 if qwen3 else 256)),
+        "model.safetensors": safetensors(shapes(qwen3, 260 if qwen3 else 258)),
     }
     if qwen3:
         markers = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
@@ -94,6 +95,36 @@ def folder(root, name, qwen3=False, settings=None, files=None):
         if data is not None:
             (path / file).write_bytes(data if isinstance(data, bytes) else data.encode())
     return path
+
+
+def gguf(tensors=(("token_embd.weight", 8),), **changes):
+    """A GGUF file of metadata and a tensor directory. A key changed to None is left out."""
+    def string(value):
+        return struct.pack("<Q", len(value.encode())) + value.encode()
+
+    def value(item):
+        if isinstance(item, bool):
+            return struct.pack("<I?", 7, item)
+        if isinstance(item, int):
+            return struct.pack("<II", 4, item)
+        if isinstance(item, str):
+            return struct.pack("<I", 8) + string(item)
+        if isinstance(item, bytes):
+            return struct.pack("<IIQ", 9, 5, len(item) // 4) + item
+        return struct.pack("<IIQ", 9, 8, len(item)) + b"".join(map(string, item))
+
+    found = {"general.architecture": "llama", "tokenizer.ggml.model": "gpt2",
+             "tokenizer.ggml.pre": "smollm",
+             "tokenizer.ggml.tokens": ["a", "<|im_start|>", "<|im_end|>"],
+             "tokenizer.ggml.token_type": bytes(12), "tokenizer.ggml.merges": ["a a"],
+             "tokenizer.chat_template": "<|im_start|><|im_end|>"}
+    found.update({key.replace("__", "."): item for key, item in changes.items()})
+    found = {key: item for key, item in found.items() if item is not None}
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(found))
+    out += b"".join(string(key) + value(item) for key, item in found.items())
+    for name, kind in tensors:
+        out += string(name) + struct.pack("<IQIQ", 1, 32, kind, 0)
+    return out
 
 
 class Case(unittest.TestCase):
@@ -157,7 +188,7 @@ class Preflight(Case):
             ("rope_theta", {"rope_theta": "absent"}),
             ("num_key_value_heads", {"num_key_value_heads": "absent"}),
             ("eos_token_id", {"eos_token_id": "absent"}),
-            ("eos_token_id", {"eos_token_id": [1, 256]}),
+            ("eos_token_id", {"eos_token_id": [1, 258]}),
         ):
             self.refused(why, settings=config(**changes))
         self.refused("use_sliding_window", qwen3=True, settings=qwen3_config(use_sliding_window=True))
@@ -181,6 +212,9 @@ class Preflight(Case):
         # A SentencePiece vocabulary writes the space its own way.
         tokens[tokens.index("\u0120")] = "\u2581"
         self.refused("byte-level", files={"vocab.json": vocabulary(tokens)})
+
+    def test_a_llama_without_the_chat_markers_is_refused(self):
+        self.refused("<|im_start|>", files={"vocab.json": vocabulary(markers=("a0", "a1"))})
 
     def test_bytes_that_no_text_holds_may_be_missing(self):
         # SmolLM2 has no token for some control bytes, nor for 0xc0 or 0xff.
@@ -289,6 +323,51 @@ class Staging(Case):
         staged = self.stage(source) / "mine"
         self.assertEqual((staged / "generation_config.json").read_text(), '{"eos_token_id": [3, 2]}')
         self.assertIs(json.loads((staged / "config.json").read_text())["int8"], True)
+
+
+class Gguf(Case):
+    def file(self, data, name="Tiny-Q8_0.gguf"):
+        path = pathlib.Path(self.root) / name
+        path.write_bytes(data)
+        return path
+
+    def test_a_file_is_a_model_named_after_it(self):
+        path = self.file(gguf(general__architecture="llama"))
+        output = pathlib.Path(self.root) / "out"
+        models.stage(output, [str(path)])
+        staged = output / "models" / "tiny-q8_0"
+        self.assertEqual((staged / "model.gguf").read_bytes(), path.read_bytes())
+        self.assertEqual(json.loads((staged / "config.json").read_text()), {"int8": True})
+        self.assertEqual((output / "models" / "default").read_text(), "tiny-q8_0\n")
+
+    def test_a_link_keeps_its_own_name(self):
+        blob = self.file(gguf(), "0" * 64)
+        link = pathlib.Path(self.root) / "Linked.gguf"
+        link.symlink_to(blob)
+        output = pathlib.Path(self.root) / "out"
+        models.stage(output, [str(link)])
+        self.assertTrue((output / "models" / "linked" / "model.gguf").is_file())
+
+    def test_what_cannot_run_is_refused_in_one_line(self):
+        for data, why in (
+            (b"not a model", "not a GGUF file"),
+            (gguf()[:60], "truncated"),
+            (gguf(general__architecture="mamba"), "architecture 'mamba'"),
+            (gguf(split__count=2), "2 shards"),
+            (gguf(tensors=(("blk.0.attn_q.weight", 2),)), "ggml type 2"),
+            (gguf(tokenizer__ggml__model="llama"), "tokenizer 'llama'"),
+            (gguf(tokenizer__ggml__pre="llama-bpe"), "pre-tokenizer 'llama-bpe'"),
+            (gguf(tokenizer__ggml__add_bos_token=True), "add_bos_token"),
+            (gguf(tokenizer__ggml__merges=None), "merges"),
+            (gguf(tokenizer__ggml__tokens=["a"]), "not a ChatML chat model"),
+            (gguf(tokenizer__chat_template="[INST]"), "not ChatML"),
+            (gguf(tokenizer__chat_template=None), "no chat template"),
+            (gguf(general__architecture="qwen3"), "<think>"),
+        ):
+            with self.assertRaises(SystemExit) as stopped:
+                models.preflight_gguf(self.file(data))
+            self.assertIn(why, str(stopped.exception))
+            self.assertNotIn("\n", str(stopped.exception))
 
 
 class Converter(Case):
