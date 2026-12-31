@@ -701,6 +701,9 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
             append: flags & O_APPEND != 0,
         })
     } else if !write && ramfs::is_directory(&key) {
+        if flags & O_CREAT != 0 {
+            return EISDIR;
+        }
         // A directory: of the archive, or a name that a file lives under. The
         // lookup does not log, which the lookup of a file does on every call.
         if key.len() > MAX_DIR_PATH {
@@ -711,7 +714,7 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
         match super::initramfs::resolve(path) {
             Ok(Some(entry)) => {
                 if entry.is_directory() {
-                    if write {
+                    if write || flags & O_CREAT != 0 {
                         return EISDIR;
                     }
                     return open_directory(&key, flags);
@@ -737,9 +740,12 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
             Ok(None) | Err(_) => {
                 if !write && ramfs::is_directory(&key) {
                     // A directory that only exists because a file lives under it.
+                    if flags & O_CREAT != 0 {
+                        return EISDIR;
+                    }
                     return open_directory(&key, flags);
                 }
-                if !(write && flags & O_CREAT != 0) {
+                if flags & O_CREAT == 0 {
                     return ENOENT;
                 }
                 if flags & O_DIRECTORY != 0 {
@@ -757,7 +763,7 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
                     slot,
                     offset: 0,
                     read: mode != O_WRONLY,
-                    write: true,
+                    write,
                     append: flags & O_APPEND != 0,
                 })
             }
@@ -793,6 +799,7 @@ fn open_disk(path: &[u8], write: bool, flags: u64) -> i64 {
             install_descriptor(Kind::Disk(DiskHandle { file, offset: 0 }), flags)
         }
         Err(Lookup::Io) => EIO,
+        Err(_) if flags & O_CREAT != 0 => EROFS,
         Err(_) => ENOENT,
     }
 }
