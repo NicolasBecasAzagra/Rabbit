@@ -334,6 +334,24 @@ static void copies_among_many_mappings(void)
 	unlink("copied");
 }
 
+// A break that moves down through a large page keeps what is below it.
+static void break_cuts_a_large_page(void)
+{
+	long huge = 2 * 1024 * 1024;
+	long start = syscall(SYS_brk, 0);
+	char *chunk = (char *)((start + huge - 1) & ~(huge - 1));
+	long grown = syscall(SYS_brk, chunk + huge);
+	volatile char *area = anonymous_at(chunk, huge);
+	long shrunk;
+
+	area[0] = 1;
+	area[PAGE] = 2;
+	shrunk = syscall(SYS_brk, chunk + huge / 2);
+	say("brk through a large page=%d kept=%d %d\n",
+	    grown == (long)(chunk + huge) && shrunk == (long)(chunk + huge / 2), area[0], area[PAGE]);
+	syscall(SYS_brk, start);
+}
+
 void memory(void)
 {
 	brk_shrinks();
@@ -347,4 +365,5 @@ void memory(void)
 	hole_with_many_mappings();
 	moved_beside_locked();
 	copies_among_many_mappings();
+	break_cuts_a_large_page();
 }

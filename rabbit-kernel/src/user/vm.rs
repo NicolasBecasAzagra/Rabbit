@@ -349,7 +349,11 @@ pub fn sys_brk(requested: u64) -> u64 {
             return floor;
         }
     } else if new_end < old_end {
-        if !mappings::can_remove(new_end, old_end - new_end) {
+        // A large page that a `MAP_FIXED` mapping brought can straddle the
+        // new break: it is cut, so that what stays below keeps its pages.
+        if !mappings::can_remove(new_end, old_end - new_end)
+            || split_partial_leaves(new_end, old_end).is_err()
+        {
             return floor;
         }
         // The break has no record of its own. A `MAP_FIXED` mapping inside
