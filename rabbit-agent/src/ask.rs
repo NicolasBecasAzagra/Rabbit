@@ -65,26 +65,42 @@ fn wants_usage(words: &[impl AsRef<str>]) -> bool {
     matches!(words.first().map(AsRef::as_ref), Some("-h" | "--help"))
 }
 
+/// How many bytes after an escape are the rest of what a key sends. Only what a
+/// key is known to send is taken, so that what is typed after `Esc`, or after a
+/// sequence whose end was erased, is not eaten.
+fn sequence(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let Some(&lead @ (b'[' | b'O')) = bytes.first() else {
+        return 0;
+    };
+    let parameters = bytes[1..]
+        .iter()
+        .take_while(|&&byte| lead == b'[' && (byte.is_ascii_digit() || byte == b';'))
+        .count();
+    match bytes.get(1 + parameters) {
+        // The arrows, `Home` and `End`.
+        Some(b'A'..=b'D' | b'F' | b'H') => 2 + parameters,
+        // The first four function keys.
+        Some(b'P'..=b'S') if lead == b'O' || parameters > 0 => 2 + parameters,
+        // `Insert`, `Delete`, the page keys and the other function keys.
+        Some(b'~') if parameters > 0 => 2 + parameters,
+        // What is left of a sequence that `Backspace` took the end of.
+        _ if lead == b'[' => 1,
+        _ => 0,
+    }
+}
+
 /// What was typed without what the arrows and the other keys that write nothing
-/// send: the terminal hands their escape sequences over as part of the line.
+/// send: the terminal hands their escape sequences over as part of the line. The
+/// new lines inside a question that was given whole are kept.
 fn typed(line: &str) -> String {
     let mut text = String::new();
-    let mut characters = line.chars().peekable();
-    while let Some(character) = characters.next() {
+    let mut rest = line;
+    while let Some(character) = rest.chars().next() {
+        rest = &rest[character.len_utf8()..];
         match character {
-            // `ESC [` or `ESC O`, its parameters, and the byte that ends it.
-            '\u{1b}' => {
-                if characters
-                    .next_if(|&next| next == '[' || next == 'O')
-                    .is_some()
-                {
-                    while characters
-                        .next_if(|next| matches!(next, ' '..='?'))
-                        .is_some()
-                    {}
-                    characters.next_if(|next| matches!(next, '@'..='~'));
-                }
-            }
+            '\u{1b}' => rest = &rest[sequence(rest)..],
+            '\n' => text.push('\n'),
             '\t' => text.push(' '),
             other if other.is_control() => {}
             other => text.push(other),
@@ -408,6 +424,19 @@ mod tests {
         assert_eq!(typed("a\tb \u{1b}\u{1b}[A[c]\u{1b}"), "a b [c]");
         assert_eq!(typed("¿qué es? ñ"), "¿qué es? ñ");
         assert_eq!(typed("\u{1b}[A\r\n"), "");
+    }
+
+    #[test]
+    fn what_is_typed_after_an_escape_is_kept() {
+        assert_eq!(typed("\u{1b}Open it"), "Open it");
+        assert_eq!(typed("a\u{1b}[what"), "awhat");
+        assert_eq!(typed("\u{1b}[42 is it"), "42 is it");
+        assert_eq!(typed("\u{1b}[ and \u{1b}O"), "and O");
+    }
+
+    #[test]
+    fn the_lines_of_a_question_stay_apart() {
+        assert_eq!(typed("one\r\ntwo\n\nthree\n"), "one\ntwo\n\nthree");
     }
 
     #[test]
