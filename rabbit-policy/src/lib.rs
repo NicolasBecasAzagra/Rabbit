@@ -209,6 +209,27 @@ pub fn normalize(path: &[u8], out: &mut [u8; PATH_BUFFER_LEN]) -> Result<usize, 
     Ok(len)
 }
 
+/// The rights an open asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl Access {
+    /// The access of an `open` flags word: its two lowest bits, where zero is
+    /// reading and one is writing. `O_RDWR` and the mode 3 are both, as the
+    /// kernel opens them.
+    pub const fn from_open_flags(flags: u64) -> Self {
+        match flags & 0o3 {
+            0 => Self::Read,
+            1 => Self::Write,
+            _ => Self::ReadWrite,
+        }
+    }
+}
+
 /// An absolute path that a request may be under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PathRule {
@@ -556,6 +577,25 @@ impl Policy {
         }
     }
 
+    /// [`Policy::check_open_normalized`] for an open that may both read and
+    /// write: each right the descriptor gives is asked for on its own, so a
+    /// root that only allows writing does not give reading.
+    pub fn check_access_normalized(
+        &self,
+        path: &[u8],
+        access: Access,
+        out: &mut [u8; PATH_BUFFER_LEN],
+    ) -> Result<usize, Reason> {
+        match access {
+            Access::Read => self.check_open_normalized(path, false, out),
+            Access::Write => self.check_open_normalized(path, true, out),
+            Access::ReadWrite => {
+                self.check_open_normalized(path, false, out)?;
+                self.check_open_normalized(path, true, out)
+            }
+        }
+    }
+
     /// Decide whether the program may start the program at `path`, and return
     /// the normalized path to start, in `out[..length]`.
     ///
@@ -813,6 +853,27 @@ mod tests {
             policy.add_write_root(root.as_bytes()).unwrap();
         }
         policy
+    }
+
+    #[test]
+    fn an_access_mode_needs_the_root_of_each_right_it_gives() {
+        let policy = policy(&["/in", "/both"], &["/out", "/both"]);
+        let mut out = [0; PATH_BUFFER_LEN];
+        let mut ask = |path: &str, mode: u64| {
+            policy
+                .check_access_normalized(path.as_bytes(), Access::from_open_flags(mode), &mut out)
+                .map(|_| ())
+        };
+        assert_eq!(ask("/in/a", 0), Ok(()));
+        assert_eq!(ask("/out/a", 1), Ok(()));
+        // `O_RDWR`, and the mode 3 that the kernel opens the same way.
+        for mode in [2, 3] {
+            assert_eq!(ask("/out/a", mode), Err(Reason::OutsideRoots));
+            assert_eq!(ask("/in/a", mode), Err(Reason::OutsideRoots));
+            assert_eq!(ask("/both/a", mode), Ok(()));
+        }
+        // The other bits of the flags word say nothing about the access.
+        assert_eq!(ask("/in/a", 0o2000000), Ok(()));
     }
 
     fn open(policy: &Policy, path: &str, write: bool) -> Verdict {

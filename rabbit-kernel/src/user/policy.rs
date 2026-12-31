@@ -31,7 +31,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use rabbit_policy::{Policy, Protocol, Reason, Verdict, MAX_ENCODED_LEN, PATH_BUFFER_LEN};
+use rabbit_policy::{Access, Policy, Protocol, Reason, Verdict, MAX_ENCODED_LEN, PATH_BUFFER_LEN};
 
 use crate::net::SocketType;
 use crate::sync::IrqSpinLock;
@@ -172,8 +172,8 @@ fn deny(line: fmt::Arguments<'_>) -> i64 {
     EACCES
 }
 
-/// Ask whether the program may open `path`, for writing when `write`, and
-/// return the path to open.
+/// Ask whether the program may open `path` with `access`, and return the path to
+/// open.
 ///
 /// With a policy installed the result is the normalized path the policy
 /// accepted, written into `normalized`: the string that was checked is the
@@ -181,10 +181,10 @@ fn deny(line: fmt::Arguments<'_>) -> i64 {
 /// passes a path it has already copied into the kernel.
 pub fn check_open<'a>(
     path: &'a [u8],
-    write: bool,
+    access: Access,
     normalized: &'a mut [u8; PATH_BUFFER_LEN],
 ) -> Result<&'a [u8], i64> {
-    match with_installed(|policy| policy.check_open_normalized(path, write, normalized)) {
+    match with_installed(|policy| policy.check_access_normalized(path, access, normalized)) {
         None => Ok(path),
         Some(Ok(length)) => Ok(&normalized[..length]),
         Some(Err(reason)) => Err(deny(format_args!(

@@ -46,6 +46,8 @@ use crate::net;
 use crate::pit;
 use crate::{sched, thread};
 
+use rabbit_policy::Access;
+
 use super::errno::*;
 use super::{fd, futex, paging, policy, vm};
 
@@ -1119,7 +1121,7 @@ fn sys_openat(dirfd: u64, address: u64, flags: u64, permissions: u64) -> i64 {
     let path = match checked_path(
         dirfd,
         address,
-        flags & fd::O_ACCMODE != 0,
+        Access::from_open_flags(flags),
         // Creating a name that must be new does not go through a link.
         flags & fd::O_NOFOLLOW == 0 && (flags & (0o100 | fd::O_EXCL)) != (0o100 | fd::O_EXCL),
         &mut copy,
@@ -1166,7 +1168,7 @@ fn sys_newfstatat(dirfd: u64, path: u64, address: u64, flags: u64) -> i64 {
     let path = match checked_path(
         dirfd,
         path,
-        false,
+        Access::Read,
         flags & AT_SYMLINK_NOFOLLOW == 0,
         &mut copy,
         &mut normalized,
@@ -2216,7 +2218,7 @@ fn sys_statfs_path(path: u64, address: u64) -> i64 {
     let found = checked_path(
         AT_FDCWD as u64,
         path,
-        false,
+        Access::Read,
         true,
         &mut copy,
         &mut normalized,
@@ -3118,7 +3120,14 @@ fn sleep_until_signal() -> i64 {
 fn sys_change_path(dirfd: u64, path: u64, follow: bool, change: impl FnOnce(&[u8]) -> i64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    match checked_path(dirfd, path, true, follow, &mut copy, &mut normalized) {
+    match checked_path(
+        dirfd,
+        path,
+        Access::Write,
+        follow,
+        &mut copy,
+        &mut normalized,
+    ) {
         Ok(path) => change(path),
         Err(error) => error,
     }
@@ -3307,7 +3316,7 @@ fn head_of_pid(before: u64, pid: usize) -> u64 {
 fn sys_access(dirfd: u64, path: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    match checked_path(dirfd, path, false, true, &mut copy, &mut normalized) {
+    match checked_path(dirfd, path, Access::Read, true, &mut copy, &mut normalized) {
         Ok(path) => match fd::stat_path(path, true) {
             Ok(_) => 0,
             Err(error) => error,
@@ -3336,7 +3345,7 @@ fn sys_symlink(target: u64, dirfd: u64, path: u64) -> i64 {
 fn sys_readlink(dirfd: u64, path: u64, address: u64, size: u64) -> i64 {
     let mut copy = [0u8; PATH_COPY_LEN];
     let mut normalized = [0u8; PATH_COPY_LEN];
-    let path = match checked_path(dirfd, path, false, false, &mut copy, &mut normalized) {
+    let path = match checked_path(dirfd, path, Access::Read, false, &mut copy, &mut normalized) {
         Ok(path) => path,
         Err(error) => return error,
     };
@@ -3369,7 +3378,7 @@ fn sys_chdir(path: u64) -> i64 {
     let path = match checked_path(
         AT_FDCWD as u64,
         path,
-        false,
+        Access::Read,
         true,
         &mut copy,
         &mut normalized,
@@ -4405,7 +4414,7 @@ fn from_directory(dirfd: u64, copy: &mut [u8; PATH_COPY_LEN], length: usize) -> 
 fn checked_path<'a>(
     dirfd: u64,
     address: u64,
-    write: bool,
+    access: Access,
     follow: bool,
     copy: &'a mut [u8; PATH_COPY_LEN],
     normalized: &'a mut [u8; PATH_COPY_LEN],
@@ -4429,7 +4438,7 @@ fn checked_path<'a>(
                     length = path.len();
                 }
             }
-            policy::check_open(&copy[..length], write, normalized)
+            policy::check_open(&copy[..length], access, normalized)
         }
     }
 }

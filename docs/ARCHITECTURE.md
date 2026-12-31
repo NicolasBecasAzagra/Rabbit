@@ -93,8 +93,8 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
 - **Enforced points**, each answering `EACCES` and printing one `POLICY deny`
   line (at most sixteen per boot):
   - `openat` (and `open`), and `newfstatat` by path: the path is copied into
-    the kernel once, normalized, and must lie under a read root, or under a
-    write root when the access mode is not read only. The string that was
+    the kernel once, normalized, and must lie under a read root to be read and
+    under a write root to be written; `O_RDWR` needs both. The string that was
     checked is the string that is opened. A path with a `..` component, a NUL or
     256 bytes or more is refused, not resolved.
   - `socket`: a stream socket needs `NetTcp` and a datagram socket needs
