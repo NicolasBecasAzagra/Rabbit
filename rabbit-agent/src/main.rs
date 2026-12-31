@@ -96,8 +96,8 @@
 //! carries the size of the encoded policy, `kernel=without private syscall` says that
 //! the kernel has no such call, and on x86-64 Linux it goes on to say which of
 //! Landlock and seccomp are active, and that the address of an endpoint is not
-//! enforced there; `ERR errno=<n>` says that the kernel refused, and the run
-//! ends there. The serial
+//! enforced there; `ERR errno=<n>` says that the kernel refused. The run ends
+//! there, and it ends too where Landlock cannot restrict the files. The serial
 //! console mixes stderr into the guest log, so the line appears there; the
 //! greps of the gates are anchored on the other lines and ignore it.
 
@@ -488,31 +488,35 @@ use rabbit_policy::{Endpoint as PolicyEndpoint, Protocol};
 #[cfg(target_os = "linux")]
 use crate::tools::Outcome;
 
-/// Whether a run may go on after `answer`, what the kernel answered to the
-/// install of its policy.
+/// Whether a run may go on: `answer` is what the kernel answered to the install
+/// of its policy, and `enforced` whether something holds the program to it.
 ///
-/// A kernel that took it goes on, and so does one without the call. Any other
-/// answer is a kernel that has policies and did not take this one: the tools
-/// would run with no limit, or with the limit of another run.
-fn refused(answer: i64) -> Result<(), String> {
-    match capability::kernel(answer) {
-        "unknown" => Err(format!(
+/// A kernel that took it goes on, and so does one without the call where Landlock
+/// took its place. With anything else the tools would run with no limit, or with
+/// the limit of another run.
+fn may_run(answer: i64, enforced: bool) -> Result<(), String> {
+    if capability::kernel(answer) == "unknown" {
+        return Err(format!(
             "the kernel refused the policy: errno={}",
             answer.saturating_neg()
-        )),
-        _ => Ok(()),
+        ));
     }
+    if !enforced {
+        return Err("the policy is not enforced by this kernel".to_string());
+    }
+    Ok(())
 }
 
 /// Install the policy of a run, log what became of it, and return the answer of
-/// the kernel. A refusal is an error: no tool may run after it.
+/// the kernel. A policy that nothing enforces is an error: no tool may run.
 #[cfg(target_os = "linux")]
 fn install_policy(policy: &rabbit_policy::Policy, wire: &[u8]) -> Result<i64, String> {
     let answer = capability::install(wire);
+    let settled = capability::settle(policy, answer, wire.len());
     // The line goes to stderr. The serial console mixes stderr into the guest
     // log, and the greps of the gates are anchored on the other lines.
-    eprintln!("{}", capability::settle(policy, answer, wire.len()).line);
-    refused(answer)?;
+    eprintln!("{}", settled.line);
+    may_run(answer, settled.enforced)?;
     Ok(answer)
 }
 
@@ -1270,7 +1274,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     // endpoints of the policy cover, and the files the tools open are the
     // ones the scope allows. A kernel without the call is not Rabbit, and
     // there the policy is applied with Landlock and seccomp instead. A kernel
-    // that refuses the policy ends the run.
+    // that refuses the policy, or has nothing to enforce it with, ends the run.
     install_policy(&policy, &wire)?;
     // The default bound on the argument strings: a path, a command or the
     // answer of `done` fits, and an unterminated string stops the call. The
@@ -1546,13 +1550,17 @@ mod tests {
     }
 
     #[test]
-    fn a_kernel_that_refuses_the_policy_stops_the_run() {
-        assert_eq!(super::refused(0), Ok(()));
-        // ENOSYS: a kernel without the call.
-        assert_eq!(super::refused(-38), Ok(()));
+    fn a_run_goes_on_only_when_something_enforces_its_policy() {
+        assert_eq!(super::may_run(0, true), Ok(()));
+        // ENOSYS: a kernel without the call, where Landlock took the policy.
+        assert_eq!(super::may_run(-38, true), Ok(()));
+        assert_eq!(
+            super::may_run(-38, false),
+            Err("the policy is not enforced by this kernel".to_string())
+        );
         for errno in [1, 12, 14, 22] {
             assert_eq!(
-                super::refused(-errno),
+                super::may_run(-errno, false),
                 Err(format!("the kernel refused the policy: errno={errno}"))
             );
         }
