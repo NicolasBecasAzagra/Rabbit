@@ -1688,6 +1688,9 @@ fn sys_socket(domain: u64, socket_type: u64, protocol: u64) -> i64 {
             _ => EPROTONOSUPPORT,
         };
     }
+    if domain == AF_UNIX {
+        return policy::refuse(EAFNOSUPPORT, format_args!("socket family=unix"));
+    }
     if domain != u64::from(AF_INET) {
         return EAFNOSUPPORT;
     }
@@ -1758,7 +1761,7 @@ fn bind_local(local: usize, address: u64, length: u64) -> i64 {
 /// it is a path.
 fn bind_name(address: u64, length: u64, bound: bool, give: impl FnOnce(fd::Name) -> i64) -> i64 {
     if policy::is_installed() {
-        return EACCES;
+        return policy::deny(format_args!("bind family=unix"));
     }
     let name = match local_address(address, length) {
         Ok(name) => name,
@@ -1788,7 +1791,7 @@ fn bind_name(address: u64, length: u64, bound: bool, give: impl FnOnce(fd::Name)
 /// a path.
 fn peer_name(address: u64, length: u64) -> Result<fd::Name, i64> {
     if policy::is_installed() {
-        return Err(EACCES);
+        return Err(policy::deny(format_args!("send family=unix")));
     }
     let name = local_address(address, length)?;
     if name.bytes[0] != 0 {
@@ -1807,7 +1810,7 @@ fn peer_name(address: u64, length: u64) -> Result<fd::Name, i64> {
 /// `connect` of a local socket.
 fn connect_local(descriptor: u64, address: u64, length: u64) -> i64 {
     if policy::is_installed() {
-        return EACCES;
+        return policy::deny(format_args!("connect family=unix"));
     }
     let name = match local_address(address, length) {
         Ok(name) => name,
@@ -2205,7 +2208,7 @@ fn sys_setpriority(which: u64, who: u64, nice: u64) -> i64 {
         return ESRCH;
     };
     if nice < current && policy::is_installed() {
-        return EACCES;
+        return policy::deny(format_args!("setpriority nice={nice}"));
     }
     super::process::set_nice(who, group, nice);
     0
@@ -2832,7 +2835,7 @@ fn terminal_ioctl(request: u32, argument: u64) -> Option<i64> {
         FIONREAD => written(&(super::tty::pending() as u32).to_le_bytes()),
         KEYMAP_GET => written(&super::tty::layouts()),
         // It is the machine's: a program under a policy does not choose it.
-        KEYMAP_SET if policy::is_installed() => EPERM,
+        KEYMAP_SET if policy::is_installed() => policy::refuse(EPERM, format_args!("keymap")),
         KEYMAP_SET => match read_user::<[u8; 16]>(argument) {
             Some(name) => {
                 let length = name.iter().position(|&byte| byte == 0).unwrap_or(16);
@@ -2897,7 +2900,7 @@ fn sys_reboot(magic: u64, second: u64, command: u64) -> i64 {
     const CAD_OFF: u32 = 0;
     // Not for a program the policy keeps in.
     if policy::is_installed() {
-        return EPERM;
+        return policy::refuse(EPERM, format_args!("reboot"));
     }
     if magic as u32 != MAGIC || !SECOND.contains(&(second as u32)) {
         return EINVAL;
@@ -4149,6 +4152,11 @@ fn sys_kill(pid: u64, signal: u64) -> i64 {
     };
     match sent {
         Ok(()) => 0,
+        // Only a policy forbids a signal.
+        Err(error @ super::process::SignalError::NotAllowed) => policy::refuse(
+            signal_error(error),
+            format_args!("kill pid={} signal={signal}", pid as u32 as i32),
+        ),
         Err(error) => signal_error(error),
     }
 }

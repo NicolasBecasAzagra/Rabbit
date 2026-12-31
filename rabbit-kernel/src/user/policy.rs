@@ -161,15 +161,21 @@ pub fn report_denials() {
     }
 }
 
-/// Print one denial line, within the limit, and return the error to answer.
-fn deny(line: fmt::Arguments<'_>) -> i64 {
+/// Count a refusal under the policy and print its line, within the limit, and
+/// return `EACCES`.
+pub fn deny(line: fmt::Arguments<'_>) -> i64 {
+    refuse(EACCES, line)
+}
+
+/// [`deny`] for a call that answers another error than `EACCES`.
+pub fn refuse(error: i64, line: fmt::Arguments<'_>) -> i64 {
     let seen = DENIALS.fetch_add(1, Ordering::Relaxed);
     if seen < MAX_DENIAL_LINES {
         crate::kprintln!("POLICY deny {line}");
     } else if seen == MAX_DENIAL_LINES {
         crate::kprintln!("POLICY deny log limit reached");
     }
-    EACCES
+    error
 }
 
 /// Ask whether the program may open `path` with `access`, and return the path to
