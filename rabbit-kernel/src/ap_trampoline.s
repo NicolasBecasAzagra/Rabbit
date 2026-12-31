@@ -51,12 +51,13 @@ ap_pm32:
     movl AP_TRAMPOLINE_PHYS + (ap_trampoline_cr3 - ap_trampoline_start), %eax
     movl %eax, %cr3
 
-    /* PAE, OSFXSR and OSXMMEXCPT; clear EM and TS in CR0. */
+    /* PAE, OSFXSR and OSXMMEXCPT; clear EM and TS in CR0, and CD and NW:
+     * INIT keeps them, and a processor must not run with its caches off. */
     movl %cr4, %eax
     orl $((1 << 5) | (1 << 9) | (1 << 10)), %eax
     movl %eax, %cr4
     movl %cr0, %eax
-    andl $~((1 << 2) | (1 << 3)), %eax
+    andl $~((1 << 2) | (1 << 3) | (1 << 29) | (1 << 30)), %eax
     orl $((1 << 1) | (1 << 5)), %eax
     movl %eax, %cr0
     fninit
