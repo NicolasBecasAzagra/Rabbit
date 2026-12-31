@@ -522,10 +522,10 @@ impl Controller {
     }
 
     /// Reset every port with a device not dealt with yet, and set up those that
-    /// are keyboards, until `until` when there is such a limit.
-    fn scan(&mut self, until: Option<u64>) {
+    /// are keyboards.
+    fn scan(&mut self) {
         for port in 1..=self.ports {
-            if self.dead || until.is_some_and(|until| crate::clock::uptime_nanoseconds() >= until) {
+            if self.dead {
                 return;
             }
             let at = self.port(port);
@@ -913,10 +913,11 @@ pub fn init() {
     // that: look again for a while, but only while no keyboard has answered.
     pause(100);
     let until = crate::clock::uptime_nanoseconds() + SEARCH;
-    let mut limit = None;
     loop {
+        // A whole round each time: a port that takes long on one controller
+        // leaves the others their turn.
         for controller in controllers.iter_mut().flatten() {
-            controller.scan(limit);
+            controller.scan();
         }
         if controllers.iter().flatten().any(Controller::has_keyboard)
             || crate::clock::uptime_nanoseconds() >= until
@@ -924,7 +925,6 @@ pub fn init() {
             break;
         }
         pause(100);
-        limit = Some(until);
     }
 
     if !controllers.iter().flatten().any(Controller::has_keyboard) {
