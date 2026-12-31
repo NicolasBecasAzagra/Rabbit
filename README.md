@@ -265,8 +265,9 @@ families supported, that holds:
 - `model.safetensors`, or its shards and their index, in F32, BF16 or F16 (no GGUF);
 - `generation_config.json`, if the model has one.
 
-The folder is checked first, and one that cannot run is refused with the reason, before any
-weight is converted. The name of the folder is the name of the model in the shell. The path
+The folder is checked first, and most of what cannot run is refused there with the reason; the
+converter refuses the rest, such as a weight that is not finite or an `lm_head.weight` that
+differs from the embeddings it is tied to. The name of the folder is the name of the model in the shell. The path
 must have no space, since `MODELS` is split on spaces, and no `$`, backtick, `"` or `\`. The check
 does not measure memory: whether a large model fits in the machine is not tested.
 

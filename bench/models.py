@@ -10,8 +10,8 @@ Usage:
 A NAME is one of `models.json`, which pins the repository, the revision and the
 digest of every file. A DIR is a model of your own: config.json, vocab.json,
 merges.txt and safetensors weights in F32, BF16 or F16, of the Llama family
-(SmolLM2) or Qwen3, which also needs tokenizer_config.json. A folder the runtime
-could not run is refused before anything is quantized.
+(SmolLM2) or Qwen3, which also needs tokenizer_config.json. The folder is checked
+before anything is quantized; the converter checks the values of the weights.
 `stage` writes OUTPUT/models/<name>/ with the weights in eight bits, and
 OUTPUT/models/default with the first name. The weights are kept under CACHE.
 """
