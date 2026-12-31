@@ -220,9 +220,11 @@ pub enum Access {
 impl Access {
     /// The access of an `open` flags word: its two lowest bits, where zero is
     /// reading and one is writing. `O_RDWR` and the mode 3 are both, as the
-    /// kernel opens them.
+    /// kernel opens them. `O_CREAT` makes a file even when it only reads, so
+    /// it asks for writing too.
     pub const fn from_open_flags(flags: u64) -> Self {
         match flags & 0o3 {
+            0 if flags & 0o100 != 0 => Self::ReadWrite,
             0 => Self::Read,
             1 => Self::Write,
             _ => Self::ReadWrite,
@@ -882,6 +884,9 @@ mod tests {
             assert_eq!(ask("/in/a", mode), Err(Reason::OutsideRoots));
             assert_eq!(ask("/both/a", mode), Ok(()));
         }
+        // `O_CREAT` makes the file even when it only reads.
+        assert_eq!(ask("/in/a", 0o100), Err(Reason::OutsideRoots));
+        assert_eq!(ask("/both/a", 0o100), Ok(()));
         // The other bits of the flags word say nothing about the access.
         assert_eq!(ask("/in/a", 0o2000000), Ok(()));
     }

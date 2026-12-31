@@ -157,8 +157,18 @@ pub fn connect(host: &str, mut tcp: TcpStream) -> Result<Stream, String> {
 mod tests {
     use super::*;
 
+    /// The tests run in parallel and `RABBIT_CA_FILE` belongs to the process.
+    static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn environment() -> std::sync::MutexGuard<'static, ()> {
+        ENVIRONMENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn the_built_in_roots_are_the_mozilla_list() {
+        let _environment = environment();
         std::env::remove_var("RABBIT_CA_FILE");
         let store = roots().expect("the roots");
         assert!(store.roots.len() > 100);
@@ -166,6 +176,7 @@ mod tests {
 
     #[test]
     fn a_named_file_that_cannot_be_read_is_an_error_and_not_the_whole_web() {
+        let _environment = environment();
         std::env::set_var("RABBIT_CA_FILE", "/no/such/ca.pem");
         let error = roots().expect_err("the named file is missing");
         assert!(error.contains("/no/such/ca.pem"), "{error}");
@@ -174,6 +185,7 @@ mod tests {
 
     #[test]
     fn a_file_of_roots_replaces_the_built_in_ones() {
+        let _environment = environment();
         let path = std::env::temp_dir().join(format!("rabbit-ca-{}.pem", std::process::id()));
         std::fs::write(&path, "not a certificate\n").unwrap();
         std::env::set_var("RABBIT_CA_FILE", &path);

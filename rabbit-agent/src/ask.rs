@@ -21,6 +21,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufRead, IsTerminal, Write};
 use std::mem::ManuallyDrop;
+use std::ops::ControlFlow;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -247,6 +248,12 @@ pub fn manage(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The threads to give a model, one per processor up to [`THREADS`], or `None`
+/// when its config chose.
+fn threads_for(configured: Option<usize>, processors: usize) -> Option<usize> {
+    configured.is_none().then(|| processors.min(THREADS))
+}
+
 /// Open the model of that name, or the one at the root.
 fn open(folder: Option<&PathBuf>) -> Result<(Server, Encoder), Box<dyn std::error::Error>> {
     if let Some(folder) = folder {
@@ -254,8 +261,10 @@ fn open(folder: Option<&PathBuf>) -> Result<(Server, Encoder), Box<dyn std::erro
     }
     let mut server = Server::open()?;
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    server.set_threads(processors.min(THREADS));
-    let encoder = Encoder::new(server.vocab(), server.architecture())?;
+    if let Some(threads) = threads_for(server.config_threads(), processors) {
+        server.set_threads(threads);
+    }
+    let encoder = Encoder::new(server.vocab(), server.architecture(), server.splitter())?;
     Ok((server, encoder))
 }
 
@@ -451,11 +460,16 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut written = Ok(());
         let generated = server.generate_stream(&prompt, ANSWER, None, &mut |_, bytes| {
             if STOP.load(Ordering::Relaxed) {
-                return;
+                return ControlFlow::Break(());
             }
             let piece = joined.push(bytes);
             answer.push_str(&piece);
             written = out.write_all(piece.as_bytes()).and_then(|()| out.flush());
+            if written.is_ok() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
         });
         written?;
         let tail = joined.finish();
@@ -512,7 +526,14 @@ fn fit(
 
 #[cfg(test)]
 mod tests {
-    use super::{pick, typed};
+    use super::{pick, threads_for, typed};
+
+    #[test]
+    fn the_threads_of_the_config_are_left_alone() {
+        assert_eq!(threads_for(Some(1), 4), None);
+        assert_eq!(threads_for(None, 4), Some(4));
+        assert_eq!(threads_for(None, 64), Some(super::THREADS));
+    }
 
     #[test]
     fn what_the_arrows_send_is_no_part_of_a_question() {

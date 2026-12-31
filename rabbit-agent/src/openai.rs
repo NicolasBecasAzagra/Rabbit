@@ -42,6 +42,7 @@
 //! answer is at most [`MAX_NEW_TOKENS`] tokens.
 
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 
 use rabbit_infer::chat::Role;
 use rabbit_infer::json::Scanner;
@@ -461,10 +462,11 @@ pub trait Backend {
     /// stream has sent its status by the time [`Backend::complete`] can fail.
     fn check(&mut self, request: &ChatRequest) -> Result<(), Failure>;
     /// Answer `request`, telling `on_text` each piece of text as soon as it is whole.
+    /// The answer ends where `on_text` breaks: there is no one left to read it.
     fn complete(
         &mut self,
         request: &ChatRequest,
-        on_text: &mut dyn FnMut(&str),
+        on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Completion, Failure>;
 }
 
@@ -660,7 +662,7 @@ pub fn handle<W: Write>(
                 chat.model.clone()
             };
             if !chat.stream {
-                return match backend.complete(&chat, &mut |_| {}) {
+                return match backend.complete(&chat, &mut |_| ControlFlow::Continue(())) {
                     Ok(done) => reply(
                         stream,
                         Reply::json(200, completion_json(&id, created, &model, &done)),
@@ -696,6 +698,11 @@ pub fn handle<W: Write>(
                     {
                         broken = Some(error);
                     }
+                }
+                if broken.is_some() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
             });
             if let Some(error) = broken {
@@ -748,6 +755,7 @@ mod tests {
         finish: &'static str,
         fail: Option<Failure>,
         seen: Option<ChatRequest>,
+        told: usize,
     }
 
     impl Backend for Fake {
@@ -762,7 +770,7 @@ mod tests {
         fn complete(
             &mut self,
             request: &ChatRequest,
-            on_text: &mut dyn FnMut(&str),
+            on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
         ) -> Result<Completion, Failure> {
             self.seen = Some(request.clone());
             if let Some(failure) = self.fail.clone() {
@@ -770,8 +778,12 @@ mod tests {
             }
             let mut text = String::new();
             for piece in &self.pieces {
-                on_text(piece);
+                let next = on_text(piece);
+                self.told += 1;
                 text.push_str(piece);
+                if next.is_break() {
+                    break;
+                }
             }
             Ok(Completion {
                 completion_tokens: self.pieces.len(),
@@ -788,6 +800,7 @@ mod tests {
             finish: "stop",
             fail: None,
             seen: None,
+            told: 0,
         }
     }
 
@@ -954,6 +967,43 @@ mod tests {
         assert!(events[..4]
             .iter()
             .all(|event| event.contains("\"id\":\"chatcmpl-rabbit-1\"")));
+    }
+
+    /// A client that leaves after `room` writes.
+    struct Leaving {
+        room: usize,
+    }
+
+    impl Write for Leaving {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.room -= 1;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_client_that_leaves_in_a_stream_stops_the_answer() {
+        let body = BASIC.replace("\"stream\":false", "\"stream\":true");
+        // The head and the role chunk are written, then the client is gone.
+        for room in 4..12 {
+            let mut backend = fake(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]);
+            let result = handle(
+                &mut Leaving { room },
+                &request("POST", "/v1/chat/completions", &body),
+                &mut backend,
+                1,
+                1,
+            );
+            assert!(result.is_err());
+            assert!(backend.told <= room, "{} pieces after {room}", backend.told);
+        }
     }
 
     #[test]

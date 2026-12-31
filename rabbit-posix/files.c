@@ -589,6 +589,14 @@ static void links(void)
 	    failed(open("posix.tmp", O_WRONLY | O_CREAT | O_EXCL, 0600)),
 	    failed(open("posix.link", O_WRONLY | O_CREAT | O_EXCL, 0600)));
 
+	// Reading with O_CREAT makes the file too.
+	file = open("posix.read", O_RDONLY | O_CREAT, 0600);
+	say("files made by reading=%d there=%d write=%d\n", file >= 0, access("posix.read", F_OK) == 0,
+	    (int)write(file, "x", 1));
+	close(file);
+	say("files a directory with create=%d\n", failed(open(".", O_RDONLY | O_CREAT, 0600)));
+	unlink("posix.read");
+
 	// A link to nothing names what is made through it.
 	(void)!symlink("posix.later", "posix.dangling");
 	say("files dangling=%s\n", read_file("posix.dangling"));
