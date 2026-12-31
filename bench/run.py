@@ -993,6 +993,18 @@ def ensure_agent_net_initramfs(
     check_initramfs(path)
 
 
+def agent_append(label: str, append_extra: str) -> str:
+    """The kernel arguments of the agent run of one kernel.
+
+    The agent runs no tool where nothing enforces its policy. The reference
+    Linux is built without Landlock, so its runs ask to go on anyway, with an
+    argument of the program (after `--`). Rabbit runs never do.
+    """
+    if not label.startswith("mainline"):
+        return append_extra
+    return f"{append_extra} -- --allow-unenforced".strip()
+
+
 def run_agent_net(
     label: str,
     image: Path,
@@ -1776,6 +1788,9 @@ def main() -> int:
         }
 
     all_rows: list[dict[str, Any]] = []
+    # `--only` with an agent row says that the archive of `--initrd` is the agent's.
+    agent_initrd = any(name.startswith("agent-") for name in only)
+
     try:
         for label, image, append_extra in kernels:
             metadata["kernels"][label] = {
@@ -1793,7 +1808,7 @@ def main() -> int:
                     args.qemu,
                     args.accel,
                     args.timeout,
-                    append_extra,
+                    agent_append(label, append_extra) if agent_initrd else append_extra,
                     args.memory,
                     args.smp,
                     workload_expected,
@@ -1955,7 +1970,7 @@ def main() -> int:
                     args.qemu,
                     args.accel,
                     args.timeout,
-                    append_extra,
+                    agent_append(label, append_extra),
                     args.memory,
                     args.smp,
                 )

@@ -97,7 +97,9 @@
 //! the kernel has no such call, and on x86-64 Linux it goes on to say which of
 //! Landlock and seccomp are active, and that the address of an endpoint is not
 //! enforced there; `ERR errno=<n>` says that the kernel refused. The run ends
-//! there, and it ends too where Landlock cannot restrict the files. The serial
+//! there, and it ends too where Landlock cannot restrict the files, unless
+//! `--allow-unenforced` was passed to the loop, `--task`, `--tools` or `--models`,
+//! which then print an `AGENT WARNING` line. The serial
 //! console mixes stderr into the guest log, so the line appears there; the
 //! greps of the gates are anchored on the other lines and ignore it.
 
@@ -352,9 +354,19 @@ fn parse_flag(value: &str) -> Result<bool, String> {
     }
 }
 
+/// The argument that lets the loop, `--task`, `--tools` and `--models` go on where
+/// nothing enforces their policy. It exists to measure the agent on a reference
+/// Linux without Landlock: the tools then run with no limit on the files.
+const ALLOW_UNENFORCED: &str = "--allow-unenforced";
+
 /// The task from the command line, or the default when there is none.
 pub fn default_task(arguments: &[String], endpoint: &str) -> String {
-    let task = arguments.join(" ");
+    let words: Vec<&str> = arguments
+        .iter()
+        .map(String::as_str)
+        .filter(|argument| *argument != ALLOW_UNENFORCED)
+        .collect();
+    let task = words.join(" ");
     let task = task.trim();
     if task.is_empty() {
         DEFAULT_TASK.replace("{endpoint}", endpoint)
@@ -489,26 +501,30 @@ use rabbit_policy::{Endpoint as PolicyEndpoint, Protocol};
 use crate::tools::Outcome;
 
 /// Whether a run may go on: `answer` is what the kernel answered to the install
-/// of its policy, and `enforced` whether something holds the program to it.
+/// of its policy, `enforced` whether something holds the program to it, and
+/// `allowed` whether the run was asked to go on without that. `true` is such a
+/// run, which has to say so.
 ///
-/// A kernel that took it goes on, and so does one without the call where Landlock
-/// took its place. With anything else the tools would run with no limit, or with
-/// the limit of another run.
-fn may_run(answer: i64, enforced: bool) -> Result<(), String> {
+/// A kernel that took the policy goes on, and so does one without the call where
+/// Landlock took its place. With anything else the tools would run with no limit,
+/// or with the limit of another run. A refusal is never gone past: only a kernel
+/// that cannot enforce is.
+fn may_run(answer: i64, enforced: bool, allowed: bool) -> Result<bool, String> {
     if capability::kernel(answer) == "unknown" {
         return Err(format!(
             "the kernel refused the policy: errno={}",
             answer.saturating_neg()
         ));
     }
-    if !enforced {
+    if !enforced && !allowed {
         return Err("the policy is not enforced by this kernel".to_string());
     }
-    Ok(())
+    Ok(!enforced)
 }
 
 /// Install the policy of a run, log what became of it, and return the answer of
-/// the kernel. A policy that nothing enforces is an error: no tool may run.
+/// the kernel. A policy that nothing enforces is an error, so that no tool runs,
+/// unless [`ALLOW_UNENFORCED`] was passed.
 #[cfg(target_os = "linux")]
 fn install_policy(policy: &rabbit_policy::Policy, wire: &[u8]) -> Result<i64, String> {
     let answer = capability::install(wire);
@@ -516,7 +532,12 @@ fn install_policy(policy: &rabbit_policy::Policy, wire: &[u8]) -> Result<i64, St
     // The line goes to stderr. The serial console mixes stderr into the guest
     // log, and the greps of the gates are anchored on the other lines.
     eprintln!("{}", settled.line);
-    may_run(answer, settled.enforced)?;
+    let allowed = std::env::args_os().any(|argument| argument == ALLOW_UNENFORCED);
+    if may_run(answer, settled.enforced, allowed)? {
+        eprintln!(
+            "AGENT WARNING {ALLOW_UNENFORCED}: the policy is not enforced, the tools run without its limits"
+        );
+    }
     Ok(answer)
 }
 
@@ -1557,19 +1578,34 @@ mod tests {
 
     #[test]
     fn a_run_goes_on_only_when_something_enforces_its_policy() {
-        assert_eq!(super::may_run(0, true), Ok(()));
-        // ENOSYS: a kernel without the call, where Landlock took the policy.
-        assert_eq!(super::may_run(-38, true), Ok(()));
-        assert_eq!(
-            super::may_run(-38, false),
-            Err("the policy is not enforced by this kernel".to_string())
-        );
-        for errno in [1, 12, 14, 22] {
-            assert_eq!(
-                super::may_run(-errno, false),
-                Err(format!("the kernel refused the policy: errno={errno}"))
-            );
+        let unenforced = || Err("the policy is not enforced by this kernel".to_string());
+        for allowed in [false, true] {
+            assert_eq!(super::may_run(0, true, allowed), Ok(false));
+            // ENOSYS: a kernel without the call, where Landlock took the policy.
+            assert_eq!(super::may_run(-38, true, allowed), Ok(false));
+            // A kernel that refuses the policy stops the run, whatever was asked.
+            for errno in [1, 12, 14, 22] {
+                assert_eq!(
+                    super::may_run(-errno, false, allowed),
+                    Err(format!("the kernel refused the policy: errno={errno}"))
+                );
+            }
         }
+        assert_eq!(super::may_run(-38, false, false), unenforced());
+        assert_eq!(super::may_run(-38, false, true), Ok(true));
+    }
+
+    #[test]
+    fn the_flag_that_allows_no_enforcement_is_not_part_of_the_task() {
+        let flag = super::ALLOW_UNENFORCED.to_string();
+        assert_eq!(
+            default_task(std::slice::from_ref(&flag), "x"),
+            default_task(&[], "x")
+        );
+        assert_eq!(
+            default_task(&["read".to_string(), flag, "/a".to_string()], "x"),
+            "read /a"
+        );
     }
 
     #[test]

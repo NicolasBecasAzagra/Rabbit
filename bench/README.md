@@ -85,6 +85,13 @@ generated, the seconds the run lasted, and the milliseconds of a step. The
 initramfs of the agent carries 270 megabytes of weights, so the guest needs
 at least a gigabyte of memory.
 
+The agent runs no tool where nothing enforces its policy, and the reference
+Linux is built without Landlock. The rig passes `-- --allow-unenforced` to the
+agent on the mainline kernels only, so the agent goes on there with no limit on
+its tools and says so on an `AGENT WARNING` line. It does that for the agent
+round trip (`agent-net`, `agent-http`) and, for an archive given with
+`--initrd`, when `--only` names an `agent-` row.
+
 ### The quantized checkpoint
 
 The runtime carries a quantized checkpoint of the same model. The tool writes

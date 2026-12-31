@@ -13,6 +13,12 @@ things, on the same port:
 (8080 by default in the guest), and `--serve-requests=N` makes the server leave after N
 requests, which is what the gates use.
 
+No tool runs where nothing enforces the policy: neither the kernel of Rabbit nor Landlock
+on Linux. `--allow-unenforced` lets the agent loop, `--task`, `--tools` and `--models` go on
+there with no limit on what the tools reach, and they say so on an `AGENT WARNING` line; it
+is for measurements on a reference Linux, and `--serve` and `--serve-mcp` do not take it. A
+kernel that refuses the policy stops the run with or without it.
+
 ## The chat endpoint
 
 ```sh
