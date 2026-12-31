@@ -882,6 +882,67 @@ fn enforce_serving(endpoint: &Endpoint, port: u16) -> Result<&'static str, Strin
     Ok(capability::kernel(answer))
 }
 
+/// The most threads the model computes with when its config does not say: past the
+/// cores of a small machine each one more waits for the others.
+#[cfg(target_os = "linux")]
+const MAX_DEFAULT_THREADS: usize = 8;
+
+/// Whether the config of a model says with how many threads to compute. The
+/// runtime reads the number itself; here it only has to be left alone.
+fn config_sets_threads(config: &[u8]) -> bool {
+    let mut scanner = rabbit_infer::json::Scanner::new(config);
+    scanner.skip_whitespace();
+    if scanner.expect(b'{').is_err() {
+        return false;
+    }
+    loop {
+        scanner.skip_whitespace();
+        let Ok(key) = scanner.parse_string() else {
+            return false;
+        };
+        scanner.skip_whitespace();
+        if scanner.expect(b':').is_err() {
+            return false;
+        }
+        scanner.skip_whitespace();
+        if key == "threads" {
+            return scanner.peek() != Some(b'n');
+        }
+        if scanner.skip_value().is_err() {
+            return false;
+        }
+        scanner.skip_whitespace();
+        if scanner.expect(b',').is_err() {
+            return false;
+        }
+    }
+}
+
+/// The threads to give the model: one per processor, up to
+/// [`MAX_DEFAULT_THREADS`], or `None` when its config chose. It reads the config,
+/// so it runs before the policy is installed; the threads themselves start at the
+/// first generation, under the policy.
+#[cfg(target_os = "linux")]
+fn default_threads() -> Option<usize> {
+    use rabbit_infer::paths::{Paths, ROOT_ENV};
+
+    let paths = std::env::var(ROOT_ENV).map_or_else(|_| Paths::guest(), Paths::under);
+    if std::fs::read(paths.config).is_ok_and(|config| config_sets_threads(&config)) {
+        return None;
+    }
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    Some(processors.min(MAX_DEFAULT_THREADS))
+}
+
+/// Give the model its threads and say how many.
+#[cfg(target_os = "linux")]
+fn use_threads(server: &mut Server, threads: Option<usize>) {
+    if let Some(threads) = threads {
+        server.set_threads(threads);
+        println!("AGENT threads={threads}");
+    }
+}
+
 /// The model behind the chat endpoint: the runtime and the encoder of its prompts.
 #[cfg(target_os = "linux")]
 struct ModelBackend {
@@ -995,7 +1056,8 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
 
     use openai::Backend as _;
 
-    let server = Server::open().map_err(|error| format!("model: {error}"))?;
+    let mut server = Server::open().map_err(|error| format!("model: {error}"))?;
+    use_threads(&mut server, default_threads());
     let encoder = encode::Encoder::new(server.vocab(), server.architecture())
         .map_err(|error| format!("encoder: {error}"))?;
     let mut backend = ModelBackend { server, encoder };
@@ -1301,6 +1363,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
 
     let mut server = Server::open()?;
     let encoder = encode::Encoder::new(server.vocab(), server.architecture())?;
+    use_threads(&mut server, default_threads());
     // The policy goes in here, the earliest safe point. The kernel refuses
     // every open outside the read root `/agent` once it has the policy, and
     // the startup opens files elsewhere: `/net.conf` was read before `run`,
@@ -1557,6 +1620,22 @@ mod tests {
         Ending, Endpoint, DEFAULT_ADDRESS, DEFAULT_HTTP_PORT, DEFAULT_PORT, DEFAULT_TASK,
     };
     use crate::tools::{RoundTrip, Samples};
+
+    #[test]
+    fn a_config_that_says_its_threads_is_left_alone() {
+        use super::config_sets_threads as sets;
+        assert!(sets(br#"{"threads":2}"#));
+        assert!(sets(br#" { "a": {"b": [1, "}"]}, "threads" : 1 }"#));
+        for without in [
+            &br#"{}"#[..],
+            br#"{"threads":null}"#,
+            br#"{"a":{"threads":2}}"#,
+            br#"{"a":"threads"}"#,
+            b"",
+        ] {
+            assert!(!sets(without), "{without:?}");
+        }
+    }
 
     #[test]
     fn a_step_says_its_cost_and_a_run_how_it_ended() {
