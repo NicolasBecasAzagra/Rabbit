@@ -177,6 +177,11 @@ def check_config(folder):
         dims[key] = config[key]
     need(positive(config.get("rms_norm_eps")), "config.json needs a positive rms_norm_eps")
     rope = config.get("rope_parameters") or {}
+    # The runtime takes these absent, and refuses them as null.
+    for part in (config, rope):
+        need("rope_theta" not in part or positive(part["rope_theta"]), "rope_theta is not a positive number")
+        need(type(part.get("rope_interleaved", False)) is bool, "rope_interleaved is not true or false")
+    need(type(config.get("tie_word_embeddings", False)) is bool, "tie_word_embeddings is not true or false")
     need(positive(rope.get("rope_theta", config.get("rope_theta"))), "config.json needs a positive rope_theta")
     scaling = config.get("rope_scaling")
     plain = scaling is None or (isinstance(scaling, dict) and is_plain_rope(scaling)
