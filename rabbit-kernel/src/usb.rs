@@ -532,6 +532,13 @@ impl Controller {
         self.done[port as usize / 64] & 1 << (port % 64) != 0
     }
 
+    /// Whether every device on the ports has been dealt with.
+    fn settled(&self) -> bool {
+        self.dead
+            || (1..=self.ports)
+                .all(|port| read32(self.port(port)) & PORT_CONNECTED == 0 || self.is_done(port))
+    }
+
     /// Reset every port with a device not dealt with yet, and set up those that
     /// are keyboards.
     fn scan(&mut self) {
@@ -948,7 +955,8 @@ pub fn init() {
     }
 
     // Devices need a moment after power to be seen, and some need more than
-    // that: look again for a while, but only while no keyboard has answered.
+    // that: look again for a while, until a keyboard has answered and no device
+    // is left to hear from. The first keyboard may be the receiver of a mouse.
     pause(100);
     let until = crate::clock::uptime_nanoseconds() + SEARCH;
     loop {
@@ -957,9 +965,9 @@ pub fn init() {
         for controller in controllers.iter_mut().flatten() {
             controller.scan();
         }
-        if controllers.iter().flatten().any(Controller::has_keyboard)
-            || crate::clock::uptime_nanoseconds() >= until
-        {
+        let done = controllers.iter().flatten().any(Controller::has_keyboard)
+            && controllers.iter().flatten().all(Controller::settled);
+        if done || crate::clock::uptime_nanoseconds() >= until {
             break;
         }
         pause(100);
