@@ -144,6 +144,47 @@ pub fn keyboard_layout(cmdline: &[u8]) -> Option<&[u8]> {
         .find_map(|word| word.strip_prefix(b"rabbit.kbd="))
 }
 
+/// The word the UEFI loader gives the rate of the time stamp counter with.
+const TSC_KHZ: &[u8] = b"rabbit.tsc_khz=";
+/// Rates that are believed, in kHz: 50 MHz to 20 GHz.
+const TSC_KHZ_RANGE: core::ops::RangeInclusive<u64> = 50_000..=20_000_000;
+
+/// The rate of the time stamp counter in kHz, from the first `rabbit.tsc_khz=`
+/// word before the arguments of the program, when it is a plausible one.
+pub fn tsc_khz(cmdline: &[u8]) -> Option<u64> {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    let value = cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .take_while(|word| *word != b"--")
+        .find_map(|word| word.strip_prefix(TSC_KHZ))?;
+    let khz = core::str::from_utf8(value).ok()?.parse().ok()?;
+    TSC_KHZ_RANGE.contains(&khz).then_some(khz)
+}
+
+/// Write the word [`tsc_khz`] reads, followed by a space, into `out`, and answer
+/// its length. `None` when the rate is not plausible or does not fit.
+pub fn write_tsc_word(khz: u64, out: &mut [u8]) -> Option<usize> {
+    if !TSC_KHZ_RANGE.contains(&khz) {
+        return None;
+    }
+    let mut digits = [0u8; 8];
+    let mut first = digits.len();
+    let mut left = khz;
+    while left != 0 {
+        first -= 1;
+        digits[first] = b'0' + (left % 10) as u8;
+        left /= 10;
+    }
+    let parts = [TSC_KHZ, &digits[first..], b" "];
+    let mut length = 0;
+    for part in parts {
+        out.get_mut(length..length + part.len())?
+            .copy_from_slice(part);
+        length += part.len();
+    }
+    Some(length)
+}
+
 /// Reasons why a start info block is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -240,6 +281,25 @@ mod tests {
         assert!(asks_for_terminal(b"console=ttyS0 rabbit.tty -- shell\0"));
         assert!(!asks_for_terminal(b"console=ttyS0 -- rabbit.tty\0"));
         assert!(!asks_for_terminal(b"rabbit.ttyx\0"));
+    }
+
+    #[test]
+    fn the_rate_of_the_counter_is_written_and_read() {
+        let mut out = [0u8; 32];
+        let length = write_tsc_word(2_995_200, &mut out).unwrap();
+        assert_eq!(&out[..length], b"rabbit.tsc_khz=2995200 ");
+        assert_eq!(tsc_khz(&out), Some(2_995_200));
+        assert_eq!(write_tsc_word(2_995_200, &mut [0; 8]), None);
+        assert_eq!(write_tsc_word(7, &mut out), None);
+        for line in [
+            &b"-- rabbit.tsc_khz=2995200"[..],
+            b"rabbit.tsc_khz=0",
+            b"rabbit.tsc_khz=99999999999",
+            b"rabbit.tsc_khz=fast",
+            b"",
+        ] {
+            assert_eq!(tsc_khz(line), None, "{line:?}");
+        }
     }
 
     #[test]

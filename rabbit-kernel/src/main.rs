@@ -513,8 +513,12 @@ unsafe extern "C" fn _start(
         pit::IRQ_HZ,
         pit::TICK_HZ
     );
-    let tsc_hz = clock::init();
+    let loader_hz = rabbit_bootinfo::tsc_khz(&command_line).map(|khz| khz * 1_000);
+    let (tsc_hz, source) = clock::init(loader_hz);
     kprintln!("[time] TSC {} MHz", tsc_hz / 1_000_000);
+    if !clock::pit_answers() {
+        kprintln!("[time] the PIT does not answer: TSC rate from {source}");
+    }
     match rtc::read_unix() {
         Some(unix) => {
             clock::set_wall(unix);
@@ -558,6 +562,16 @@ unsafe extern "C" fn _start(
     // other one enters an idle loop on its own stack.
     let online = smp::init(start.rsdp_paddr);
     power::init(start.rsdp_paddr);
+    // Without a tick the first wait below would never end.
+    if !clock::pit_answers() && !pit::apic_timer_counts() {
+        if smp::tick_without_pit() {
+            kprintln!("[time] ticks from the local APIC timer");
+        } else if !pit::counts() {
+            kprintln!("Rabbit: boot FAILED: no timer: no PIT and no calibrated local APIC timer");
+            uart.flush();
+            debug_exit::exit(debug_exit::EXIT_SCHEDULER_FAILED);
+        }
+    }
     if online > 1 {
         match smp::wake_test() {
             Some(target) => kprintln!("SMP wake cpu={} OK", target),

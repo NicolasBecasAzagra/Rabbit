@@ -17,7 +17,8 @@
 //! firmware where its picture is (the graphics output protocol), so it can
 //! still draw an error once the firmware console is gone, and tells the kernel
 //! in the command line: a machine with no serial port shows the boot on its
-//! screen.
+//! screen. It also times the time stamp counter with `Stall`, for a machine
+//! whose 8254 timer does not count.
 
 #![no_std]
 #![no_main]
@@ -33,7 +34,9 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use rabbit_bootinfo::screen::Screen;
 use rabbit_bootinfo::uefi::{memmap_kind_from_uefi, merge_adjacent, Range, StartInfoWriter};
-use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo, MemmapKind};
+use rabbit_bootinfo::{
+    write_tsc_word, BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo, MemmapKind,
+};
 use rabbit_drivers::text::{Cell, TextScreen};
 use rabbit_uefi::elf;
 
@@ -95,8 +98,11 @@ const MODULE_SLOTS: usize = 1;
 /// Bytes of the command line the loader reads from the ESP and hands to the
 /// kernel, with the NUL.
 const CMDLINE_BYTES: usize = 512;
-/// Room for the word about the screen, in front of the command line of the file.
-const SCREEN_WORD_BYTES: usize = 96;
+/// Room for the words of the loader, about the screen and the time stamp
+/// counter, in front of the command line of the file.
+const LOADER_WORD_BYTES: usize = 96;
+/// One wait of the measure of the time stamp counter, in microseconds.
+const TSC_STALL_US: usize = 20_000;
 /// The file of the ESP that holds the initramfs, and the one that holds the
 /// command line (UCS-2, NUL terminated).
 const INITRAMFS_PATH: [u16; 16] = utf16(b"\\initramfs.cpio\0");
@@ -268,8 +274,9 @@ struct BootServices {
     /// Entries between `HandleProtocol` and `ExitBootServices`, unused here.
     unused_after: [usize; 9],
     exit_boot_services: ExitBootServices,
-    /// `GetNextMonotonicCount` and `Stall`, unused here.
-    unused_count: [usize; 2],
+    /// `GetNextMonotonicCount`, unused here.
+    unused_count: usize,
+    stall: unsafe extern "efiapi" fn(usize) -> Status,
     set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
     /// Entries between `SetWatchdogTimer` and `LocateProtocol`, unused here.
     unused_last: [usize; 7],
@@ -335,6 +342,32 @@ fn find_screen(bs: &BootServices) -> Option<Screen> {
         red_first: info.pixel_format == 0,
     };
     (info.pixel_format < 3 && screen.bytes() <= mode.frame_buffer_size as u64).then_some(screen)
+}
+
+/// The time stamp counter of the processor.
+fn read_tsc() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: `rdtsc` exists on every x86_64 processor and touches no memory.
+    unsafe {
+        asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags))
+    };
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// The rate of the time stamp counter in kHz, timed with `Stall`, for a kernel
+/// whose PIT does not count. The shortest of three waits: a wait can only be
+/// made longer by what interrupts it.
+fn measure_tsc_khz(bs: &BootServices) -> Option<u64> {
+    let mut shortest = u64::MAX;
+    for _ in 0..3 {
+        let start = read_tsc();
+        // SAFETY: `Stall` takes a count of microseconds and nothing else.
+        if unsafe { (bs.stall)(TSC_STALL_US) } != EFI_SUCCESS {
+            return None;
+        }
+        shortest = shortest.min(read_tsc().wrapping_sub(start));
+    }
+    Some(shortest / (TSC_STALL_US as u64 / 1_000))
 }
 
 /// `EFI_LOADED_IMAGE_PROTOCOL`, up to the device the image was loaded from.
@@ -429,6 +462,7 @@ const _: () = {
     assert!(offset_of!(BootServices, free_pool) == 72);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
+    assert!(offset_of!(BootServices, stall) == 248);
     assert!(offset_of!(BootServices, set_watchdog_timer) == 256);
     assert!(offset_of!(BootServices, locate_protocol) == 320);
     assert!(offset_of!(SimpleTextOutput, output_string) == 8);
@@ -1102,7 +1136,7 @@ fn allocate_buffers(bs: &BootServices) -> Buffers {
     };
     let entries = size / stride + MEMMAP_SLACK_ENTRIES;
     let pages =
-        (MEMMAP_OFFSET + entries * size_of::<HvmMemmapEntry>() + SCREEN_WORD_BYTES + CMDLINE_BYTES)
+        (MEMMAP_OFFSET + entries * size_of::<HvmMemmapEntry>() + LOADER_WORD_BYTES + CMDLINE_BYTES)
             .div_ceil(PAGE_SIZE);
     let area = match allocate_pages(
         bs,
@@ -1274,6 +1308,7 @@ fn build_start_info(
     buffers: Buffers,
     files: &BootFiles,
     screen: Option<Screen>,
+    tsc_khz: Option<u64>,
 ) -> Result<BootInfo<'static>, &'static str> {
     let count = collect_ranges(map, buffers.sorted)?;
     let merged = merge_adjacent(&buffers.sorted[..count], buffers.merged)
@@ -1299,16 +1334,20 @@ fn build_start_info(
             .map_err(|_| "the initramfs does not fit the module list")?;
     }
     let (mut start, memmap, modules) = writer.finish();
-    let mut word = [0u8; SCREEN_WORD_BYTES];
-    let word_length = screen.and_then(|screen| screen.write_word(&mut word));
-    if files.cmdline_length != 0 || word_length.is_some() {
+    let mut word = [0u8; LOADER_WORD_BYTES];
+    let mut word_length = screen
+        .and_then(|screen| screen.write_word(&mut word))
+        .unwrap_or(0);
+    word_length += tsc_khz
+        .and_then(|khz| write_tsc_word(khz, &mut word[word_length..]))
+        .unwrap_or(0);
+    if files.cmdline_length != 0 || word_length != 0 {
         // The command line lives at the end of the area, below 1 MiB with the
-        // rest of the start info, where the kernel reads it: the word about the
-        // screen first, then the file, which may hold the `--` of the program.
+        // rest of the start info, where the kernel reads it: the words of the
+        // loader first, then the file, which may hold the `--` of the program.
         let at =
             buffers.area + (MEMMAP_OFFSET + buffers.entries * size_of::<HvmMemmapEntry>()) as u64;
-        let word_length = word_length.unwrap_or(0);
-        // SAFETY: `allocate_buffers` reserved `SCREEN_WORD_BYTES` and then
+        // SAFETY: `allocate_buffers` reserved `LOADER_WORD_BYTES` and then
         // `CMDLINE_BYTES` after the memory map entries of the area, and nothing
         // else uses them. `word_length` is at most the first.
         unsafe {
@@ -1369,6 +1408,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     // The files of the volume are read before the buffers of the map, because
     // each allocation changes the map that `ExitBootServices` is given.
     let files = load_boot_files(bs, image);
+    let tsc_khz = measure_tsc_khz(bs);
     // The last line of the firmware console: printing can change the memory
     // map, and after a first call to `ExitBootServices` no console is safe.
     say(format_args!("rabbit-uefi: leaving boot services"));
@@ -1382,8 +1422,8 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
         "rabbit-uefi: boot services exited, rsdp=0x{rsdp:x}"
     ));
 
-    let info =
-        build_start_info(&map, rsdp, buffers, &files, screen).unwrap_or_else(|reason| fail(reason));
+    let info = build_start_info(&map, rsdp, buffers, &files, screen, tsc_khz)
+        .unwrap_or_else(|reason| fail(reason));
     say(format_args!(
         "rabbit-uefi: start info ok, memmap={} entries, ram={} MiB, rsdp=0x{:x}, kernel=0x{:x}..0x{:x}",
         info.memmap().len(),

@@ -26,6 +26,14 @@ fn tables() -> Option<acpi::Power> {
 
 /// Give the machine a while to do what it was asked.
 fn settle() {
+    // Without the counter the clock counts ticks, which stand still while
+    // interrupts are off.
+    if crate::clock::tsc_hz() == 0 {
+        for _ in 0..50_000_000 {
+            core::hint::spin_loop();
+        }
+        return;
+    }
     let end = crate::clock::uptime_nanoseconds() + 500_000_000;
     while crate::clock::uptime_nanoseconds() < end {
         core::hint::spin_loop();

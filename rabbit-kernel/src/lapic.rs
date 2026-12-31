@@ -2,7 +2,7 @@
 //! Local APIC and its timer (milestone E3b).
 //!
 //! The local APIC is the interrupt controller inside each processor. The boot
-//! processor calibrates its timer against the PIT once, and every processor
+//! processor calibrates its timer once (against the PIT, or the TSC without one), and every processor
 //! then programs the same count, so each processor has its own one millisecond
 //! tick without another global clock.
 //!
@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rabbit_arch::cpu;
 use rabbit_mm::{phys_to_virt, DIRECT_MAP_SPAN};
 
+use crate::clock;
 use crate::pit;
 use crate::sync;
 use crate::vectors::{LAPIC_TIMER_VECTOR, SPURIOUS_VECTOR};
@@ -166,21 +167,36 @@ pub fn eoi() {
     write(REG_EOI, 0);
 }
 
-/// Calibrate the timer against the PIT and store the count for one millisecond.
+/// Measure the timer and store the count for one millisecond.
 ///
-/// The wait is polled, so no interrupt is needed. The returned count is zero
+/// The PIT times the wait when it answers, the time stamp counter otherwise.
+/// Both waits are polled, so no interrupt is needed. The returned count is zero
 /// when the counter cannot be measured.
 pub fn calibrate() -> u32 {
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
     write(REG_TIMER, u32::from(LAPIC_TIMER_VECTOR) | LVT_MASK);
     write(REG_TIMER_INITIAL, u32::MAX);
 
-    let Some((start, end)) = pit::timed(|| read(REG_TIMER_CURRENT)) else {
-        return 0;
-    };
-    // The timer counts down.
-    let elapsed = u64::from(start.wrapping_sub(end));
-    let per_ms = elapsed * pit::INPUT_HZ / u64::from(pit::WAIT_COUNT) / 1_000;
+    let by_pit = clock::pit_answers()
+        .then(|| pit::timed(|| read(REG_TIMER_CURRENT)))
+        .flatten()
+        // The timer counts down.
+        .map(|(start, end)| {
+            u64::from(start.wrapping_sub(end)) * pit::INPUT_HZ / u64::from(pit::WAIT_COUNT) / 1_000
+        });
+    let per_ms = by_pit.unwrap_or_else(|| {
+        // 50 ms of the time stamp counter.
+        let cycles = clock::tsc_hz() / 20;
+        if cycles == 0 {
+            return 0;
+        }
+        let start = read(REG_TIMER_CURRENT);
+        let begin = cpu::read_tsc();
+        while cpu::read_tsc().wrapping_sub(begin) < cycles {
+            core::hint::spin_loop();
+        }
+        u64::from(start.wrapping_sub(read(REG_TIMER_CURRENT))) / 50
+    });
     let count = u32::try_from(per_ms).unwrap_or(0);
     TIMER_COUNT.store(count, Ordering::Release);
     count
@@ -225,13 +241,17 @@ pub fn timer_active() -> bool {
     TIMER_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Reads of the command register after which a delivery is no longer waited for.
+const DELIVERY_SPINS: u32 = 10_000_000;
+
 /// Wait until the interrupt command register accepts another command.
 fn wait_for_delivery() {
     let mut spins = 0u32;
     while read(REG_ICR_LOW) & ICR_DELIVERY_PENDING != 0 {
         core::hint::spin_loop();
         spins = spins.wrapping_add(1);
-        if spins == u32::MAX {
+        // A pending command is accepted within microseconds.
+        if spins == DELIVERY_SPINS {
             break;
         }
     }

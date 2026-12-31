@@ -213,6 +213,22 @@ pub fn init(rsdp_paddr: u64) -> usize {
     online
 }
 
+/// Take the ticks from the local APIC timer when the PIT does not give them:
+/// the startup of the processors does it, but not on a machine where it gave up
+/// before. Returns `false` when there is no local APIC timer to take them from.
+pub fn tick_without_pit() -> bool {
+    if !lapic::timer_active() {
+        boot_apic_id();
+        lapic::init();
+        if lapic::calibrate() == 0 || !lapic::start_timer() {
+            return false;
+        }
+    }
+    crate::pic::mask_all();
+    pit::count_on_apic_timer();
+    true
+}
+
 /// Identifier of the local APIC of the boot processor.
 ///
 /// The register window is read directly instead of the CPUID leaf: the leaf
