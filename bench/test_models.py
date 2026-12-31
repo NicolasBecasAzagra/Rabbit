@@ -353,6 +353,7 @@ class Gguf(Case):
             (b"not a model", "not a GGUF file"),
             (gguf()[:60], "truncated"),
             (gguf(general__architecture="mamba"), "architecture 'mamba'"),
+            (gguf(split__count=2), "2 shards"),
             (gguf(tensors=(("blk.0.attn_q.weight", 2),)), "ggml type 2"),
             (gguf(tokenizer__ggml__model="llama"), "tokenizer 'llama'"),
             (gguf(tokenizer__ggml__pre="llama-bpe"), "pre-tokenizer 'llama-bpe'"),

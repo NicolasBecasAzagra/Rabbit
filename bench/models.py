@@ -423,6 +423,8 @@ def read_gguf(path):
 def check_gguf(path):
     """Refuse what gguf_model.rs and gguf_vocab.rs would."""
     metadata, types = read_gguf(path)
+    shards = metadata.get("split.count", 0)
+    need(shards <= 1, f"it is one of {shards} shards of a split model, merge them into one file first")
     architecture = metadata.get("general.architecture")
     need(architecture in MODEL_TYPES, f"architecture {architecture!r} is not supported (llama or qwen3)")
     for name, kind in types:
