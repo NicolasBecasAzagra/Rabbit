@@ -12,6 +12,7 @@
 //! cryptography.
 
 use core::arch::x86_64::{_rdrand64_step, _rdseed64_step};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use rabbit_arch::cpu;
 
@@ -39,6 +40,9 @@ static STATE: Guarded = Guarded(core::cell::UnsafeCell::new(State {
     rdrand: false,
 }));
 static LOCK: IrqSpinLock = IrqSpinLock::new("random");
+
+/// A key of its own for [`boot_keyed`], drawn once by [`init`].
+static BOOT_KEY: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 /// One quarter round of ChaCha20.
 fn quarter(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
@@ -174,7 +178,7 @@ pub fn init() {
     let tsc = cpu::read_tsc();
     key[0] ^= tsc as u32;
     key[1] ^= (tsc >> 32) as u32;
-    let _guard = LOCK.lock();
+    let guard = LOCK.lock();
     // SAFETY: `LOCK` is held.
     let state = unsafe { &mut *STATE.0.get() };
     state.key = key;
@@ -191,6 +195,24 @@ pub fn init() {
             "[random] WARNING no RDSEED or RDRAND: the numbers are not for cryptography"
         );
     }
+    drop(guard);
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes);
+    for (word, chunk) in BOOT_KEY.iter().zip(bytes.as_chunks::<4>().0) {
+        word.store(u32::from_le_bytes(*chunk), Ordering::Relaxed);
+    }
+}
+
+/// A pseudorandom function of 128 bits of input under a secret of the boot: the
+/// same input gives the same word until the machine starts again, and a word
+/// says nothing about the one of another input.
+pub fn boot_keyed(counter: u32, nonce: &[u32; 3]) -> u32 {
+    let mut key = [0u32; 8];
+    for (word, stored) in key.iter_mut().zip(&BOOT_KEY) {
+        *word = stored.load(Ordering::Relaxed);
+    }
+    let block = chacha20_block(&key, counter, nonce);
+    u32::from_le_bytes([block[0], block[1], block[2], block[3]])
 }
 
 /// Fill `bytes` with random bytes.

@@ -375,17 +375,21 @@ impl Stream {
 
     /// Initial sequence number of a connection that starts on this socket.
     ///
-    /// The value only has to differ between connections; the tick of the
-    /// clock and the local port make it differ between two runs and between
-    /// two sockets of one run.
+    /// As RFC 6528 says: a clock, which keeps two connections of the same ports
+    /// apart in time, plus a keyed hash of the two addresses and ports, so that
+    /// the numbers of one connection tell a host that is not on the path nothing
+    /// about those of another. The other end has to be set before the call.
     fn initial_sequence(&self) -> u32 {
-        // The clock keeps two connections of the same ports apart in time; the
-        // secret of the boot (RFC 6528) keeps a host that is not on the path from
-        // guessing the number.
+        let ports = u32::from(self.local_port) << 16 | u32::from(self.remote_port);
+        let addresses = [
+            u32::from_be_bytes(self.local_address),
+            u32::from_be_bytes(self.remote_address),
+            // What the hash is for.
+            u32::from_be_bytes(*b"ISN\0"),
+        ];
         (pit::ticks() as u32)
             .wrapping_mul(64_000)
-            .wrapping_add(isn_secret())
-            .wrapping_add(u32::from(self.local_port).wrapping_mul(0x9e37_79b1))
+            .wrapping_add(crate::random::boot_keyed(ports, &addresses))
     }
 
     /// Apply the time that passed since the last call to the connection.
@@ -2166,23 +2170,6 @@ fn log_segment(
             segment.payload.len(),
             crate::user::Sanitized(segment.payload)
         );
-    }
-}
-
-/// A number that is drawn once per boot and kept: the key of the initial sequence
-/// numbers.
-fn isn_secret() -> u32 {
-    static SECRET: AtomicU32 = AtomicU32::new(0);
-    let known = SECRET.load(Ordering::Relaxed);
-    if known != 0 {
-        return known;
-    }
-    let mut bytes = [0u8; 4];
-    crate::random::fill(&mut bytes);
-    let drawn = u32::from_le_bytes(bytes) | 1;
-    match SECRET.compare_exchange(0, drawn, Ordering::Relaxed, Ordering::Relaxed) {
-        Ok(_) => drawn,
-        Err(other) => other,
     }
 }
 
