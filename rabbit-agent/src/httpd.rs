@@ -20,7 +20,7 @@
 //! |---|---|
 //! | one endpoint, `/mcp` | another path is `404` |
 //! | only `POST` | `GET`, `DELETE` and the rest are `405` with `Allow: POST` |
-//! | an `Origin` that is present has to be this host or a loopback name | `403` |
+//! | an `Origin` that is present has to be a loopback name, or `Host` when that is an IP address | `403` |
 //! | `Accept` lists `application/json` and `text/event-stream` | `406` when it does not |
 //! | the body is JSON | `415` when the type is not, `400` when it does not parse |
 //! | a notification | `202`, no body |
@@ -34,6 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 
 use rabbit_http::{Error, Framing, MessageReader, Method, Progress};
 
@@ -237,24 +238,32 @@ pub fn read_failure(error: ReadError) -> Option<Reply> {
     }
 }
 
-/// `true` when `origin` names this host or a loopback name.
+/// The host of an authority, without its port and its brackets.
+fn host_name(authority: &str) -> &str {
+    match authority.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    }
+}
+
+/// `true` when `origin` is a loopback name, or is this host by an IP address.
 ///
 /// A browser sends `Origin` on a request that a page made; a tool does not. A page
 /// of another site that makes the request is the attack the rule is for (DNS
-/// rebinding), so an origin that is neither this host nor loopback is refused.
+/// rebinding): the name of the page then resolves to this machine, so `Origin`
+/// and `Host` agree. Matching them says something only when `Host` is an address,
+/// which no resolver can point somewhere else.
 pub(crate) fn origin_is_local(origin: &str, host: Option<&str>) -> bool {
     let Some((_, rest)) = origin.split_once("://") else {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or("");
-    if host.is_some_and(|host| host.eq_ignore_ascii_case(authority)) {
+    if matches!(host_name(authority), "localhost" | "127.0.0.1" | "::1") {
         return true;
     }
-    let name = match authority.strip_prefix('[') {
-        Some(inner) => inner.split(']').next().unwrap_or(""),
-        None => authority.split(':').next().unwrap_or(""),
-    };
-    matches!(name, "localhost" | "127.0.0.1" | "::1")
+    host.is_some_and(|host| {
+        host.eq_ignore_ascii_case(authority) && host_name(host).parse::<IpAddr>().is_ok()
+    })
 }
 
 /// Route one request of the MCP endpoint.
@@ -394,6 +403,29 @@ mod tests {
         assert_eq!(
             route_mcp(&post(LEGACY_LIST, &[("origin", "null")])).status,
             403
+        );
+    }
+
+    #[test]
+    fn a_name_that_was_rebound_to_this_host_is_refused() {
+        let with = |host: &str, origin: &str| {
+            route_mcp(&post(LEGACY_LIST, &[("host", host), ("origin", origin)])).status
+        };
+        // DNS rebinding: the page and the request carry the same foreign name.
+        assert_eq!(with("evil.example:8080", "http://evil.example:8080"), 403);
+        assert_eq!(
+            with("127.0.0.1.evil.example", "http://127.0.0.1.evil.example"),
+            403
+        );
+        assert_eq!(with("192.168.1.20:8080", "http://192.168.1.20:8080"), 200);
+        assert_eq!(with("[fd00::2]:8080", "http://[fd00::2]:8080"), 200);
+        assert_eq!(with("192.168.1.20:8080", "http://192.168.1.99:8080"), 403);
+        // A page of this machine may reach the server by a name.
+        assert_eq!(with("rabbit.lan:8080", "http://localhost:3000"), 200);
+        // A tool sends no Origin, so the name it used is not checked.
+        assert_eq!(
+            route_mcp(&post(LEGACY_LIST, &[("host", "rabbit.lan:8080")])).status,
+            200
         );
     }
 

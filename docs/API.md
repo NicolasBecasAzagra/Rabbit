@@ -52,8 +52,11 @@ pretend:
 | other endpoints (completions, embeddings, files, audio, images, the Responses API) | `404` (`/mcp` is the only other path) |
 | authentication | the `Authorization` header is not read |
 
-The `Origin` header, when a browser sends it, has to be this host or a loopback name,
-else `403` (the rule of the transport of the protocol against DNS rebinding).
+The `Origin` header, when a browser sends it, has to be a loopback name, or the same as
+`Host` when `Host` is an IP address, else `403` (the rule of the transport of the protocol
+against DNS rebinding: a name can be pointed at this machine, an address cannot). So a
+page served by this host under a name is refused; open it by its address. A tool sends no
+`Origin` and may use any name.
 
 ### Limits of this server
 
