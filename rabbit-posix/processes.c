@@ -897,6 +897,89 @@ static void given_back(void)
 	    !on_rabbit() || before - free_bytes() < 8 << 20);
 }
 
+// More arguments than the stack a program starts with holds, with enough memory
+// and, on Rabbit, with next to none: the call fails or the program runs.
+static void long_arguments(void)
+{
+	static char argument[4000];
+	static char *arguments[102];
+	char *environment[] = { 0 };
+	pid_t child;
+
+	memset(argument, 'a', sizeof argument - 1);
+	arguments[0] = "true";
+	for (int i = 1; i <= 100; i++)
+		arguments[i] = argument;
+	child = fork();
+	if (child == 0) {
+		execve("busybox", arguments, environment);
+		_exit(errno);
+	}
+	say("processes long arguments child=%d\n", status_of(child));
+
+	// Linux would have to run out of memory to say anything here.
+	int survived = 1;
+
+	if (on_rabbit()) {
+		child = fork();
+		if (child == 0) {
+			// The ones that try are made while there is memory, and
+			// wait to be told.
+			enum { ATTEMPTS = 40 };
+			int gates[ATTEMPTS][2];
+			pid_t attempts[ATTEMPTS];
+			char byte = 0;
+
+			for (int i = 0; i < ATTEMPTS; i++) {
+				if (pipe(gates[i]))
+					_exit(1);
+				attempts[i] = fork();
+				if (attempts[i] == 0) {
+					// So that the end of the maker ends the wait.
+					for (int gate = 0; gate <= i; gate++)
+						close(gates[gate][1]);
+					(void)!read(gates[i][0], &byte, 1);
+					execve("busybox", arguments, environment);
+					_exit(0);
+				}
+			}
+
+			// Rabbit keeps an eighth, at most 32 MiB, for itself: stop
+			// just above that.
+			struct sysinfo memory;
+			sysinfo(&memory);
+			long total = (long)memory.totalram * memory.mem_unit;
+			long floor = (total / 8 < 32 << 20 ? total / 8 : 32 << 20) + (64 << 10);
+			// Each other processor keeps some frames to itself.
+			floor += (sysconf(_SC_NPROCESSORS_ONLN) - 1) * (256 << 10);
+			size_t size = 1ul << 30, used = 0;
+			char *all = mmap(0, size, PROT_READ | PROT_WRITE,
+					 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+			if (all == MAP_FAILED)
+				_exit(1);
+			// Page by page at the end, so that what is left is known.
+			madvise(all, size, MADV_NOHUGEPAGE);
+			while (used < size && free_bytes() > floor) {
+				size_t step = free_bytes() > floor + (8 << 20) ? 4 << 20 : 4096;
+
+				memset(all + used, 1, step);
+				used += step;
+			}
+			// Each attempt finds a little more than the one before.
+			for (int i = 0; i < ATTEMPTS; i++) {
+				(void)!write(gates[i][1], "x", 1);
+				waitpid(attempts[i], 0, 0);
+				used -= 32768;
+				madvise(all + used, 32768, MADV_DONTNEED);
+			}
+			_exit(0);
+		}
+		survived = status_of(child) == 0;
+	}
+	say("processes arguments without memory survived=%d\n", survived);
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
@@ -921,4 +1004,5 @@ void processes(void)
 	collected_once();
 	futex_value();
 	given_back();
+	long_arguments();
 }

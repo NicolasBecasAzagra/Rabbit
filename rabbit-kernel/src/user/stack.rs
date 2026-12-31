@@ -102,15 +102,26 @@ pub fn build(
     environment: &[&[u8]],
 ) -> Result<u64, StackError> {
     let top = STACK_TOP - super::layout::slide(super::layout::STACK_BITS);
-    paging::map_range(top, STACK_PAGES).ok_or(StackError::OutOfMemory)?;
+    let arguments = &arguments[..arguments.len().min(MAX_ARGUMENTS)];
+    let environment = &environment[..environment.len().min(MAX_ARGUMENTS)];
+    // The whole block is mapped here: a fault while it is written would find the
+    // kernel on a page of the program, and with no frame left nothing answers it.
+    let strings: usize = arguments
+        .iter()
+        .chain(environment)
+        .map(|s| s.len() + 1)
+        .sum();
+    // With room for the random bytes, the pointers, the auxiliary vector and
+    // the alignment.
+    let block = strings + (arguments.len() + environment.len()) * 8 + 512;
+    let pages = STACK_PAGES + (block as u64).div_ceil(rabbit_mm::paging::PAGE_SIZE);
+    paging::map_range(top, pages).ok_or(StackError::OutOfMemory)?;
     mappings::record(Mapping::anonymous(
         top - STACK_LIMIT,
         STACK_LIMIT,
         PROT_READ | PROT_WRITE,
     ))
     .map_err(|_| StackError::OutOfMemory)?;
-    let arguments = &arguments[..arguments.len().min(MAX_ARGUMENTS)];
-    let environment = &environment[..environment.len().min(MAX_ARGUMENTS)];
     Ok(write_block(top, loaded, random, arguments, environment))
 }
 

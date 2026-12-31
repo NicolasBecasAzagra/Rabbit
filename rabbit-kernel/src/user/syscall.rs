@@ -3854,6 +3854,7 @@ fn copy_user_string(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
         if bytes.len() >= EXEC_ARGUMENT_LEN {
             return Err(E2BIG);
         }
+        bytes.try_reserve(1).map_err(|_| ENOMEM)?;
         bytes.push(one[0]);
     }
 }
@@ -3871,6 +3872,7 @@ fn copy_user_strings(address: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>
         if pointer == 0 {
             return Ok(strings);
         }
+        strings.try_reserve(1).map_err(|_| ENOMEM)?;
         strings.push(copy_user_string(pointer)?);
     }
     Err(E2BIG)
@@ -3952,11 +3954,15 @@ fn replace_program(path: u64, argv: u64, envp: u64) -> Result<super::UserStart, 
             unsafe { super::space::release(old) };
             Ok(start)
         }
-        Err(_) => {
+        Err(error) => {
             old.enter();
             // SAFETY: nobody runs in it and no thread keeps its address.
             unsafe { super::space::release(new) };
-            Err(ENOEXEC)
+            Err(match error {
+                super::UserError::Stack(super::stack::StackError::OutOfMemory)
+                | super::UserError::Load(super::loader::LoadError::OutOfMemory) => ENOMEM,
+                _ => ENOEXEC,
+            })
         }
     }
 }
