@@ -57,6 +57,9 @@ else `403` (the rule of the transport of the protocol against DNS rebinding).
 
 ### Limits of this server
 
+A request is at most 16 KiB of head and 1 MiB of body (a chunked body counts with its
+encoding on the way in), else `413`.
+
 One connection at a time, one request on it, no timeout: a client that stops in the
 middle of a request holds the server until it closes. It is for a trusted client on a
 private address. Generating a long answer holds the connection while the model runs;

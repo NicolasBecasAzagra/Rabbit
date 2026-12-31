@@ -110,6 +110,15 @@ impl<'buf> MessageReader<'buf> {
             };
             self.head_len = Some(head_end);
             self.framing = framing;
+            // A length that cannot fit is refused now, not after the reader
+            // collected what it could of it.
+            if let Framing::Length(length) = framing {
+                if length > self.body.len() {
+                    return Err(Error::BufferFull {
+                        capacity: self.body.len(),
+                    });
+                }
+            }
             if framing == Framing::None {
                 self.body_len = None;
                 self.complete = true;
@@ -210,6 +219,16 @@ impl<'buf> MessageReader<'buf> {
         Ok(Response { head, body })
     }
 
+    /// Bytes of the head, the empty line included, once it arrived whole.
+    pub fn head_len(&self) -> Option<usize> {
+        self.head_len
+    }
+
+    /// How the body ends, once the head arrived whole.
+    pub fn framing(&self) -> Option<Framing> {
+        self.head_len.map(|_| self.framing)
+    }
+
     /// Number of bytes of the message that arrived so far.
     pub fn filled(&self) -> usize {
         self.filled
@@ -275,6 +294,18 @@ mod tests {
             reader.feed(b"HTTP/1.1 200 OK\r\nX"),
             Err(Error::BufferFull { capacity: 16 })
         );
+    }
+
+    #[test]
+    fn a_declared_length_over_the_body_buffer_is_refused_with_the_head() {
+        let input = Box::leak(vec![0u8; 256].into_boxed_slice());
+        let body = Box::leak(vec![0u8; 16].into_boxed_slice());
+        let mut reader = MessageReader::for_request(input, body);
+        assert_eq!(reader.head_len(), None);
+        let head = b"POST / HTTP/1.1\r\nContent-Length: 17\r\n\r\n";
+        assert_eq!(reader.feed(head), Err(Error::BufferFull { capacity: 16 }));
+        assert_eq!(reader.head_len(), Some(head.len()));
+        assert_eq!(reader.framing(), Some(Framing::Length(17)));
     }
 
     #[test]

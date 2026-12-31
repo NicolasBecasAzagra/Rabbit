@@ -35,7 +35,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-use rabbit_http::{MessageReader, Method, Progress};
+use rabbit_http::{Error, Framing, MessageReader, Method, Progress};
 
 use crate::mcp;
 
@@ -43,6 +43,8 @@ use crate::mcp;
 const HEAD_BYTES: usize = 16 * 1024;
 /// Bytes of the body of a request the reader accepts.
 const BODY_BYTES: usize = 1024 * 1024;
+/// Bytes of a refused body that are read and dropped before the answer.
+const DRAIN_BYTES: usize = 8 * 1024 * 1024;
 
 /// One request, with the names of its headers in lower case.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,29 +76,44 @@ impl Req {
 pub enum ReadError {
     /// The client closed before it sent a whole request.
     Closed,
-    /// The bytes are not an HTTP request, or a length is over the limit.
+    /// The bytes are not an HTTP request.
     Malformed,
+    /// The head or the body is over its limit.
+    TooLarge,
     /// The socket failed.
     Io,
 }
 
 /// Read one request from `stream`.
 pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
-    let mut head = vec![0u8; HEAD_BYTES];
+    // The reader keeps the head and the body as they arrived in one buffer, and
+    // the decoded body in the other.
+    let mut input = vec![0u8; HEAD_BYTES + BODY_BYTES];
     let mut body = vec![0u8; BODY_BYTES];
-    let mut reader = MessageReader::for_request(&mut head, &mut body);
+    let mut reader = MessageReader::for_request(&mut input, &mut body);
     let mut chunk = [0u8; 4096];
+    let mut received = 0usize;
     loop {
         let count = stream.read(&mut chunk).map_err(|_| ReadError::Io)?;
         if count == 0 {
             return Err(ReadError::Closed);
         }
-        match reader
-            .feed(&chunk[..count])
-            .map_err(|_| ReadError::Malformed)?
-        {
-            Progress::Complete => break,
-            Progress::NeedMore => {}
+        received += count;
+        let progress = reader.feed(&chunk[..count]);
+        let head = reader.head_len();
+        if head.unwrap_or(received) > HEAD_BYTES {
+            return Err(ReadError::TooLarge);
+        }
+        match progress {
+            Ok(Progress::Complete) => break,
+            Ok(Progress::NeedMore) => {}
+            Err(Error::BufferFull { .. }) => {
+                if let (Some(head), Some(Framing::Length(length))) = (head, reader.framing()) {
+                    drain(stream, head.saturating_add(length).saturating_sub(received));
+                }
+                return Err(ReadError::TooLarge);
+            }
+            Err(_) => return Err(ReadError::Malformed),
         }
     }
     let request = reader.request().map_err(|_| ReadError::Malformed)?;
@@ -117,6 +134,13 @@ pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
         headers,
         body: request.body.map(<[u8]>::to_vec).unwrap_or_default(),
     })
+}
+
+/// Read and drop up to `left` bytes of a request that was refused. A close with
+/// bytes still to read resets the connection, and the client loses the answer.
+fn drain<R: Read>(stream: &mut R, left: usize) {
+    let left = left.min(DRAIN_BYTES) as u64;
+    let _ = std::io::copy(&mut stream.take(left), &mut std::io::sink());
 }
 
 /// An answer.
@@ -208,6 +232,7 @@ pub fn write_reply<W: Write>(stream: &mut W, reply: &Reply) -> std::io::Result<(
 pub fn read_failure(error: ReadError) -> Option<Reply> {
     match error {
         ReadError::Malformed => Some(Reply::rpc_error(400, -32700, "Bad request")),
+        ReadError::TooLarge => Some(Reply::rpc_error(413, -32600, "The request is too large")),
         ReadError::Closed | ReadError::Io => None,
     }
 }
@@ -451,6 +476,58 @@ mod tests {
         let reply = route_mcp(&post(&old, &headers));
         assert_eq!(reply.status, 400);
         assert!(String::from_utf8_lossy(&reply.body).contains("-32022"));
+    }
+
+    fn raw_post(headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut raw = format!("POST /mcp HTTP/1.1\r\nHost: x\r\n{headers}\r\n").into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    #[test]
+    fn a_body_over_the_limit_of_the_head_is_read() {
+        let body = vec![b'a'; BODY_BYTES];
+        let raw = raw_post(&format!("Content-Length: {BODY_BYTES}\r\n"), &body);
+        let request = read_request(&mut raw.as_slice()).unwrap();
+        assert_eq!(request.body, body);
+
+        let mut chunked = format!("{:x}\r\n", 64 * 1024).into_bytes();
+        chunked.extend_from_slice(&[b'b'; 64 * 1024]);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let raw = raw_post("Transfer-Encoding: chunked\r\n", &chunked);
+        let request = read_request(&mut raw.as_slice()).unwrap();
+        assert_eq!(request.body.len(), 64 * 1024);
+    }
+
+    #[test]
+    fn a_request_over_a_limit_is_413() {
+        // A declared length over the limit: the body is read away, so that the
+        // close does not reset the connection before the client reads the answer.
+        let body = vec![b'a'; BODY_BYTES + 1];
+        let raw = raw_post(&format!("Content-Length: {}\r\n", body.len()), &body);
+        let mut stream = raw.as_slice();
+        assert_eq!(read_request(&mut stream), Err(ReadError::TooLarge));
+        assert!(stream.is_empty(), "{} bytes left", stream.len());
+
+        let filler = "a".repeat(HEAD_BYTES);
+        let whole = raw_post(&format!("X-Filler: {filler}\r\n"), b"");
+        assert_eq!(
+            read_request(&mut whole.as_slice()),
+            Err(ReadError::TooLarge)
+        );
+        let endless = format!("POST /mcp HTTP/1.1\r\nX-Filler: {filler}");
+        assert_eq!(
+            read_request(&mut endless.as_bytes()),
+            Err(ReadError::TooLarge)
+        );
+
+        let mut chunked = format!("{:x}\r\n", BODY_BYTES + 1).into_bytes();
+        chunked.extend_from_slice(&body);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let raw = raw_post("Transfer-Encoding: chunked\r\n", &chunked);
+        assert_eq!(read_request(&mut raw.as_slice()), Err(ReadError::TooLarge));
+
+        assert_eq!(read_failure(ReadError::TooLarge).unwrap().status, 413);
     }
 
     #[test]
