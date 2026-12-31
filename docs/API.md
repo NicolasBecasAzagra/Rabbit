@@ -47,6 +47,7 @@ pretend:
 | `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `n` other than 1 | `400`, `unsupported_parameter`, `param` names the field; `null`, `false`, an empty `tools`, `functions` or `tool_calls` and `response_format` of type `text` ask for nothing and are accepted |
 | a message part that is not text (images, audio), the `tool` role | `400`, `unsupported_parameter` |
 | a prompt of more than 4096 tokens | `400`, `context_length_exceeded` |
+| content of more than 128 KiB in all, or more than 8 KiB of one kind of character (letters, digits, spaces, other) in a row | `400`, `context_length_exceeded`, before the prompt is encoded |
 | more than 512 new tokens | `max_tokens` is cut to 512 |
 | `usage` inside a stream | the chunks carry none |
 | other endpoints (completions, embeddings, files, audio, images, the Responses API) | `404` (`/mcp` is the only other path) |
