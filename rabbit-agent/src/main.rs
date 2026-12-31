@@ -925,6 +925,27 @@ impl openai::Backend for ModelBackend {
     }
 }
 
+/// The connection of an `accept`, or `None` when it failed: one failure, a
+/// client that left early or a full table, does not end the server.
+#[cfg(target_os = "linux")]
+fn accepted(
+    stream: std::io::Result<std::net::TcpStream>,
+    failures: &mut u32,
+) -> Option<std::net::TcpStream> {
+    match stream {
+        Ok(stream) => {
+            *failures = 0;
+            Some(stream)
+        }
+        Err(error) => {
+            *failures = failures.saturating_add(1);
+            println!("SERVE accept failed: {error}");
+            std::thread::sleep(httpd::accept_backoff(*failures));
+            None
+        }
+    }
+}
+
 /// Serve the model over HTTP on `http_port`: the chat endpoint of the API of OpenAI
 /// and the model context protocol, under the policy of the agent plus the one port.
 /// The model is opened before the policy goes in, as the loop does.
@@ -961,8 +982,11 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
         TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
     println!("SERVE kernel={kernel} api port={port} ready");
     let mut served = 0usize;
+    let mut failures = 0u32;
     for stream in listener.incoming() {
-        let mut stream = stream.map_err(|error| format!("accept: {error}"))?;
+        let Some(mut stream) = accepted(stream, &mut failures) else {
+            continue;
+        };
         match httpd::read_request(&mut stream) {
             Ok(request) => {
                 let created = SystemTime::now()
@@ -1024,8 +1048,11 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
         TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
     println!("SERVE kernel={kernel} mcp port={port} ready");
     let mut served = 0usize;
+    let mut failures = 0u32;
     for stream in listener.incoming() {
-        let mut stream = stream.map_err(|error| format!("accept: {error}"))?;
+        let Some(mut stream) = accepted(stream, &mut failures) else {
+            continue;
+        };
         let reply = match httpd::read_request(&mut stream) {
             Ok(request) => {
                 let reply = httpd::route_mcp(&request);

@@ -35,6 +35,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::IpAddr;
+use std::time::Duration;
 
 use rabbit_http::{Error, Framing, MessageReader, Method, Progress};
 
@@ -238,6 +239,12 @@ pub fn read_failure(error: ReadError) -> Option<Reply> {
     }
 }
 
+/// How long to wait after the `failures`th `accept` in a row that failed. A
+/// failure that lasts must not turn the server into a busy loop.
+pub fn accept_backoff(failures: u32) -> Duration {
+    Duration::from_millis((10 << failures.clamp(1, 8).saturating_sub(1)).min(1000))
+}
+
 /// The host of an authority, without its port and its brackets.
 fn host_name(authority: &str) -> &str {
     match authority.strip_prefix('[') {
@@ -362,6 +369,14 @@ mod tests {
 
     const LEGACY_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
     const STATELESS_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+
+    #[test]
+    fn a_failing_accept_waits_longer_each_time_and_never_long() {
+        assert_eq!(accept_backoff(1), Duration::from_millis(10));
+        assert_eq!(accept_backoff(2), Duration::from_millis(20));
+        assert_eq!(accept_backoff(8), Duration::from_secs(1));
+        assert_eq!(accept_backoff(u32::MAX), Duration::from_secs(1));
+    }
 
     #[test]
     fn only_post_to_the_endpoint_is_served() {
