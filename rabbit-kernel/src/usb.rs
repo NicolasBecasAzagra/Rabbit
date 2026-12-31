@@ -94,6 +94,11 @@ struct Ring {
 }
 
 impl Ring {
+    /// Where the next block pushed goes, which is how its events name it.
+    fn address(&self) -> u64 {
+        self.base + (self.next * 16) as u64
+    }
+
     fn new(base: u64) -> Ring {
         Ring {
             base,
@@ -302,16 +307,16 @@ impl Controller {
         Some((parameter, status, control))
     }
 
-    /// Wait for the event `wanted` accepts, given its parameter and control
-    /// words: its completion code and slot.
-    fn completion(&mut self, wanted: impl Fn(u64, u32) -> bool) -> Option<(u32, u32)> {
+    /// Wait for the event `wanted` accepts, given its parameter, status and
+    /// control words: its completion code and slot.
+    fn completion(&mut self, wanted: impl Fn(u64, u32, u32) -> bool) -> Option<(u32, u32)> {
         let until = crate::clock::uptime_nanoseconds() + 1_000_000_000;
         while crate::clock::uptime_nanoseconds() < until {
             let Some((parameter, status, control)) = self.event() else {
                 core::hint::spin_loop();
                 continue;
             };
-            if wanted(parameter, control) {
+            if wanted(parameter, status, control) {
                 return Some((status >> 24, control >> 24));
             }
         }
@@ -321,11 +326,12 @@ impl Controller {
     /// A command, and the slot its completion names.
     fn execute(&mut self, parameter: u64, control: u32) -> Option<u32> {
         // The completion names the command by its address.
-        let at = self.command.base + (self.command.next * 16) as u64;
+        let at = self.command.address();
         self.command.push(parameter, 0, control);
         self.doorbell(0, 0);
-        let done = self
-            .completion(|command, control| control >> 10 & 0x3f == COMMAND_EVENT && command == at);
+        let done = self.completion(|command, _, control| {
+            control >> 10 & 0x3f == COMMAND_EVENT && command == at
+        });
         let Some((code, slot)) = done else {
             self.dead = true;
             return None;
@@ -344,22 +350,29 @@ impl Controller {
         length: u16,
     ) -> Option<()> {
         let kind = if length != 0 { 3 } else { 0 };
+        let first = ring.address();
         ring.push(
             u64::from_le_bytes(setup),
             8,
             SETUP << 10 | IMMEDIATE | kind << 16,
         );
+        let mut data = first;
         if length != 0 {
+            data = ring.address();
             ring.push(buffer, u32::from(length), DATA << 10 | DIRECTION_IN);
         }
         let direction = if length != 0 { 0 } else { DIRECTION_IN };
+        let last = ring.address();
         ring.push(0, 0, STATUS << 10 | INTERRUPT | direction);
         self.doorbell(slot, 1);
-        // Of this slot's first endpoint.
-        let (code, _) = self.completion(|_, control| {
+        // The status stage ends it, or an error at any stage. A short data
+        // stage may be reported too, and is not the end.
+        let (code, _) = self.completion(|block, status, control| {
+            let failed = !matches!(status >> 24, SUCCESS | SHORT_PACKET);
             control >> 10 & 0x3f == TRANSFER_EVENT
                 && control >> 24 == slot
                 && control >> 16 & 0x1f == 1
+                && (block == last || failed && (block == first || block == data))
         })?;
         (code == SUCCESS || code == SHORT_PACKET).then_some(())
     }
