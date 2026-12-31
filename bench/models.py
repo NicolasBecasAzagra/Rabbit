@@ -85,6 +85,28 @@ def fetch(name):
     return folder
 
 
+def quantize(source, output):
+    status = subprocess.run(["make", "--no-print-directory", "quantize", f"QUANT_IN={source}", f"QUANT_OUT={output}"],
+                            cwd=HERE.parent).returncode
+    if status:
+        raise SystemExit(f"models: {source}: quantization failed")
+
+
+def quantized(name, source):
+    """The eight bit weights of `source`, made again when its files changed."""
+    # One place for each source, so that two folders of one name never meet.
+    place = hashlib.sha256(os.fsencode(source)).hexdigest()[:12]
+    output = CACHE / f"{name}-q8-{place}"
+    stats = ((path.name, path.stat()) for path in sorted(source.iterdir()) if path.is_file())
+    state = json.dumps([[file, stat.st_size, stat.st_mtime_ns] for file, stat in stats])
+    weights, stamp = output / "model.safetensors", output / "source.json"
+    if not (weights.is_file() and stamp.is_file() and stamp.read_text() == state):
+        stamp.unlink(missing_ok=True)
+        quantize(source, output)
+        stamp.write_text(state)
+    return weights
+
+
 def stage(output, wanted):
     root = pathlib.Path(output) / "models"
     root.mkdir(parents=True, exist_ok=True)
@@ -99,12 +121,7 @@ def stage(output, wanted):
             raise SystemExit(f"models: {item!r} is neither a model of the list nor a folder with one")
         if len(name) > 40 or not all(c.isalnum() or c in "-_." for c in name) or name in names or name == "default":
             raise SystemExit(f"models: {name!r} is not a name a model can have here")
-        quantized = CACHE / f"{name}-q8"
-        weights = quantized / "model.safetensors"
-        newest = max(path.stat().st_mtime for path in source.iterdir())
-        if not weights.is_file() or weights.stat().st_mtime < newest:
-            subprocess.run(["make", "--no-print-directory", "quantize", f"QUANT_IN={source}", f"QUANT_OUT={quantized}"],
-                           cwd=HERE.parent, check=True)
+        weights = quantized(name, source)
         target = root / name
         target.mkdir()
         for file in ("config.json", "vocab.json", "merges.txt", "tokenizer_config.json"):
