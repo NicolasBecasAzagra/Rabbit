@@ -38,8 +38,7 @@
 //!
 //! The limits of the request are the ones of the model: a prompt of more than
 //! [`MAX_PROMPT_TOKENS`] tokens is refused with `context_length_exceeded`, as is a
-//! content over [`MAX_CONTENT_BYTES`] or with more than [`MAX_RUN_BYTES`] bytes of
-//! one kind of character in a row, both before it is encoded, and the
+//! content over [`MAX_CONTENT_BYTES`], before it is encoded, and the
 //! answer is at most [`MAX_NEW_TOKENS`] tokens.
 
 use std::io::{self, Write};
@@ -51,14 +50,10 @@ use crate::httpd::{origin_is_local, Reply, Req};
 
 /// Tokens of a prompt the server accepts.
 pub const MAX_PROMPT_TOKENS: usize = 4096;
-/// Bytes of the content of all messages the server encodes. The token limit is
-/// only known after encoding, and encoding costs the square of the length of a
-/// piece, so a huge content would hold the server for hours. Text and code take
-/// about four bytes a token; this leaves thirty two.
-pub const MAX_CONTENT_BYTES: usize = 32 * MAX_PROMPT_TOKENS;
-/// Bytes in a row of one kind of character (letters, digits, spaces, the rest),
-/// which the tokenizer may take as one piece.
-pub const MAX_RUN_BYTES: usize = 8 * 1024;
+/// Bytes of the content of all messages the server encodes. A token of the
+/// vocabularies the runtime serves is at most 128 bytes, so no content of
+/// [`MAX_PROMPT_TOKENS`] tokens is longer; more is refused without encoding it.
+pub const MAX_CONTENT_BYTES: usize = 128 * MAX_PROMPT_TOKENS;
 /// Tokens of an answer the server writes at most.
 pub const MAX_NEW_TOKENS: usize = 512;
 /// Tokens of an answer when the request does not say.
@@ -432,32 +427,8 @@ fn parse_content(scanner: &mut Scanner<'_>) -> Parsed<String> {
 /// Why the content of `messages` is too big to encode, if it is.
 fn too_big(messages: &[(Role, String)]) -> Option<String> {
     let total: usize = messages.iter().map(|(_, text)| text.len()).sum();
-    if total > MAX_CONTENT_BYTES {
-        return Some(format!(
-            "the content has {total} bytes and this server takes {MAX_CONTENT_BYTES}"
-        ));
-    }
-    let kind = |character: char| {
-        (
-            character.is_alphabetic(),
-            character.is_numeric(),
-            character.is_whitespace(),
-        )
-    };
-    for (_, text) in messages {
-        let (mut last, mut run) = (None, 0);
-        for character in text.chars() {
-            let this = Some(kind(character));
-            run = if this == last { run } else { 0 } + character.len_utf8();
-            last = this;
-            if run > MAX_RUN_BYTES {
-                return Some(format!(
-                    "the content has more than {MAX_RUN_BYTES} bytes in a row without a break"
-                ));
-            }
-        }
-    }
-    None
+    (total > MAX_CONTENT_BYTES)
+        .then(|| format!("the content has {total} bytes and this server takes {MAX_CONTENT_BYTES}"))
 }
 
 /// What the model produced for a request.
@@ -1051,16 +1022,10 @@ mod tests {
             }
             status.unwrap()
         };
-        // Words, so that no run is long: 16 bytes each.
-        let words = |bytes: usize| "abcdefg 1234567 ".repeat(bytes / 16);
         for stream in [false, true] {
-            assert_eq!(ask(&[words(MAX_CONTENT_BYTES)], stream), 200);
-            assert_eq!(ask(&[words(MAX_CONTENT_BYTES), "x".into()], stream), 400);
-            for unit in ["a", "-", " ", "7", "\u{e9}"] {
-                let run = unit.repeat(MAX_RUN_BYTES / unit.len());
-                assert_eq!(ask(std::slice::from_ref(&run), stream), 200, "{unit:?}");
-                assert_eq!(ask(&[run + unit], stream), 400, "{unit:?}");
-            }
+            let most = "-".repeat(MAX_CONTENT_BYTES);
+            assert_eq!(ask(std::slice::from_ref(&most), stream), 200);
+            assert_eq!(ask(&[most, "x".into()], stream), 400);
         }
     }
 
