@@ -25,11 +25,22 @@ import models  # noqa: E402
 SIZES = {"F32": 4, "BF16": 2, "F16": 2, "I64": 8}
 
 
+def byte_tokens():
+    """The 256 characters of the byte level alphabet, as GPT-2 writes them."""
+    printable = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    other = [byte for byte in range(256) if byte not in printable]
+    return [chr(byte) if byte in printable else chr(256 + other.index(byte)) for byte in range(256)]
+
+
+def vocabulary(tokens=None):
+    return json.dumps({token: at for at, token in enumerate(tokens or byte_tokens())})
+
+
 def config(**changes):
     value = {
         "architectures": ["LlamaForCausalLM"], "model_type": "llama",
         "hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2,
-        "num_key_value_heads": 1, "intermediate_size": 64, "vocab_size": 4,
+        "num_key_value_heads": 1, "intermediate_size": 64, "vocab_size": 256,
         "rms_norm_eps": 1e-05, "rope_theta": 10000, "rope_scaling": None,
         "attention_bias": False, "tie_word_embeddings": True, "eos_token_id": 3,
     }
@@ -39,10 +50,10 @@ def config(**changes):
 
 def qwen3_config(**changes):
     return config(**{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "head_dim": 32,
-                     "vocab_size": 8, **changes})
+                     "vocab_size": 260, **changes})
 
 
-def shapes(qwen3=False, vocab=4):
+def shapes(qwen3=False, vocab=256):
     found = {"model.embed_tokens.weight": [vocab, 64], "model.norm.weight": [64]}
     layer = {"self_attn.q_proj": [64, 64], "self_attn.k_proj": [32, 64], "self_attn.v_proj": [32, 64],
              "self_attn.o_proj": [64, 64], "mlp.gate_proj": [64, 64], "mlp.up_proj": [64, 64],
@@ -70,14 +81,14 @@ def folder(root, name, qwen3=False, settings=None, files=None):
     path.mkdir(parents=True)
     content = {
         "config.json": json.dumps(settings or (qwen3_config() if qwen3 else config())),
-        "vocab.json": json.dumps({"a": 0, "b": 1, "c": 2, "d": 3}),
+        "vocab.json": vocabulary(),
         "merges.txt": "#version: 0.2\na b\n",
-        "model.safetensors": safetensors(shapes(qwen3, 8 if qwen3 else 4)),
+        "model.safetensors": safetensors(shapes(qwen3, 260 if qwen3 else 256)),
     }
     if qwen3:
         markers = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
         content["tokenizer_config.json"] = json.dumps(
-            {"added_tokens_decoder": {str(4 + at): {"content": text} for at, text in enumerate(markers)}})
+            {"added_tokens_decoder": {str(256 + at): {"content": text} for at, text in enumerate(markers)}})
     content.update(files or {})
     for file, data in content.items():
         if data is not None:
@@ -146,7 +157,7 @@ class Preflight(Case):
             ("rope_theta", {"rope_theta": "absent"}),
             ("num_key_value_heads", {"num_key_value_heads": "absent"}),
             ("eos_token_id", {"eos_token_id": "absent"}),
-            ("eos_token_id", {"eos_token_id": [1, 4]}),
+            ("eos_token_id", {"eos_token_id": [1, 256]}),
         ):
             self.refused(why, settings=config(**changes))
         self.refused("use_sliding_window", qwen3=True, settings=qwen3_config(use_sliding_window=True))
@@ -164,6 +175,22 @@ class Preflight(Case):
         self.refused("rope_theta", settings=config(
             rope_theta=None, rope_parameters={"rope_type": "default", "rope_theta": 10000}))
         models.preflight(folder(self.root, "absent", settings=config(tie_word_embeddings="absent")))
+
+    def test_a_vocabulary_that_is_not_byte_level(self):
+        tokens = byte_tokens()
+        # A SentencePiece vocabulary writes the space its own way.
+        tokens[tokens.index("\u0120")] = "\u2581"
+        self.refused("byte-level", files={"vocab.json": vocabulary(tokens)})
+
+    def test_bytes_that_no_text_holds_may_be_missing(self):
+        # SmolLM2 has no token for some control bytes, nor for 0xc0 or 0xff.
+        tokens = byte_tokens()
+        for byte in (0x04, 0xc0, 0xc1, 0xf1, 0xff):
+            tokens[byte] = f"<unused{byte}>"
+        models.preflight(folder(self.root, "gaps", files={"vocab.json": vocabulary(tokens)}))
+
+    def test_a_repeated_merge(self):
+        self.refused("repeats", files={"merges.txt": "#version: 0.2\na b\nc d\na b\r\n"})
 
     def test_eos_as_a_list_and_nested_rope(self):
         settings = config(eos_token_id=[2, 3], rope_theta="absent",
@@ -183,9 +210,9 @@ class Preflight(Case):
 
     def test_a_vocabulary_that_does_not_cover_the_model(self):
         self.refused("vocab", files={"vocab.json": json.dumps({"a": 0, "b": 1})})
-        self.refused("out of range", qwen3=True, settings=qwen3_config(vocab_size=7))
+        self.refused("out of range", qwen3=True, settings=qwen3_config(vocab_size=259))
         self.refused("<think>", qwen3=True, files={"tokenizer_config.json": json.dumps(
-            {"added_tokens_decoder": {"4": {"content": "<|im_start|>"}, "5": {"content": "<|im_end|>"}}})})
+            {"added_tokens_decoder": {"256": {"content": "<|im_start|>"}, "257": {"content": "<|im_end|>"}}})})
 
 
 class Staging(Case):

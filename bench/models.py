@@ -38,6 +38,9 @@ DTYPES = {"F32": 4, "BF16": 2, "F16": 2}
 QWEN3_MARKERS = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
 # What make or the shell of its recipe would read as more than a character.
 UNSAFE = "$`\"\\\n"
+# The bytes a text can hold: new line, printable ASCII and what UTF-8 is made of
+# up to U+FFFF. SmolLM2 has no token for some of the rest.
+TEXT_BYTES = (10, *range(32, 127), *range(128, 192), *range(194, 240))
 # Weights in one block of the quantized format.
 BLOCK = 32
 
@@ -219,6 +222,13 @@ def check_config(folder):
     return {**dims, "kind": kind, "head_dim": width, "tied": tied}
 
 
+def byte_characters():
+    """The character a byte level BPE writes for each byte, as vocab.rs does."""
+    printable = {*range(33, 127), *range(161, 173), *range(174, 256)}
+    other = iter(range(256, 512))
+    return [chr(byte if byte in printable else next(other)) for byte in range(256)]
+
+
 def check_tokenizer(folder, model):
     """The vocabulary has to name the ids of the model, as runtime.rs asks."""
     for file in ("vocab.json", "merges.txt"):
@@ -228,11 +238,17 @@ def check_tokenizer(folder, model):
     need(all(map(is_id, vocab.values())), "vocab.json has an id that is not a number")
     tokens = {number: text for text, number in vocab.items()}
     need(len(tokens) == len(vocab), "vocab.json gives one id to two tokens")
+    characters = byte_characters()
+    need(all(characters[byte] in vocab for byte in TEXT_BYTES),
+         "vocab.json is not a byte-level BPE vocabulary (SentencePiece and WordPiece are not supported)")
+    merges = set()
     for number, line in enumerate((folder / "merges.txt").read_bytes().split(b"\n"), 1):
         line = line.removesuffix(b"\r")
         if line and not (number == 1 and line.startswith(b"#")):
             pair = line.split(b" ")
             need(len(pair) == 2 and all(pair), f"merges.txt line {number} is not two tokens")
+            need(line not in merges, f"merges.txt line {number} repeats a merge")
+            merges.add(line)
 
     size = model["vocab_size"]
     if model["kind"] == "llama":
