@@ -97,6 +97,83 @@ class Case(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
 
+class Preflight(Case):
+    def refused(self, why, **arguments):
+        self.count = getattr(self, "count", 0) + 1
+        path = folder(self.root, f"m{self.count}", **arguments)
+        with self.assertRaises(SystemExit) as caught:
+            models.preflight(path)
+        message = str(caught.exception)
+        self.assertTrue(message.startswith("models: "), message)
+        self.assertNotIn("\n", message)
+        self.assertIn(why, message)
+
+    def test_good_folders_pass(self):
+        models.preflight(folder(self.root, "llama"))
+        models.preflight(folder(self.root, "qwen3", qwen3=True))
+        for dtype in ("F32", "F16"):
+            models.preflight(folder(self.root, dtype, files={"model.safetensors": safetensors(shapes(), dtype)}))
+
+    def test_missing_files(self):
+        for file in ("config.json", "vocab.json", "merges.txt", "model.safetensors"):
+            self.refused(file, files={file: None})
+        self.refused("tokenizer_config.json", qwen3=True, files={"tokenizer_config.json": None})
+
+    def test_files_that_do_not_parse(self):
+        self.refused("config.json", files={"config.json": "{"})
+        self.refused("config.json", files={"config.json": "[]"})
+        self.refused("vocab.json", files={"vocab.json": b"\xff"})
+        self.refused("merges.txt", files={"merges.txt": "abc\n"})
+        self.refused("model.safetensors", files={"model.safetensors": b"abc"})
+
+    def test_a_truncated_checkpoint(self):
+        self.refused("truncated", files={"model.safetensors": safetensors(shapes())[:-1]})
+
+    def test_architectures(self):
+        self.refused("mistral", settings=config(model_type="mistral"))
+        self.refused("MistralForCausalLM", settings=config(architectures=["MistralForCausalLM"]))
+        self.refused("model_type", settings=config(model_type="absent", architectures="absent"))
+        self.refused("disagree", settings=config(model_type="qwen3"))
+
+    def test_settings_the_runtime_does_not_implement(self):
+        for why, changes in (
+            ("rope_scaling", {"rope_scaling": {"rope_type": "llama3", "factor": 8}}),
+            ("rope", {"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000}}),
+            ("attention_bias", {"attention_bias": True}),
+            ("mlp_bias", {"mlp_bias": True}),
+            ("hidden_act", {"hidden_act": "gelu"}),
+            ("head_dim", {"head_dim": 16}),
+            ("rope_theta", {"rope_theta": "absent"}),
+            ("num_key_value_heads", {"num_key_value_heads": "absent"}),
+            ("eos_token_id", {"eos_token_id": "absent"}),
+            ("eos_token_id", {"eos_token_id": [1, 4]}),
+        ):
+            self.refused(why, settings=config(**changes))
+        self.refused("use_sliding_window", qwen3=True, settings=qwen3_config(use_sliding_window=True))
+
+    def test_eos_as_a_list_and_nested_rope(self):
+        settings = config(eos_token_id=[2, 3], rope_theta="absent",
+                          rope_parameters={"rope_type": "default", "rope_theta": 10000.0})
+        models.preflight(folder(self.root, "list", settings=settings))
+
+    def test_weights(self):
+        self.refused("I64", files={"model.safetensors": safetensors(shapes(), "I64")})
+        missing = shapes()
+        del missing["model.layers.0.mlp.up_proj.weight"]
+        self.refused("up_proj", files={"model.safetensors": safetensors(missing)})
+        self.refused("num_hidden_layers", settings=config(num_hidden_layers=2))
+        self.refused("shape", settings=config(intermediate_size=96))
+        biased = {**shapes(), "model.layers.0.self_attn.q_proj.bias": [64]}
+        self.refused("bias", files={"model.safetensors": safetensors(biased)})
+        self.refused("lm_head", settings=config(tie_word_embeddings=False))
+
+    def test_a_vocabulary_that_does_not_cover_the_model(self):
+        self.refused("vocab", files={"vocab.json": json.dumps({"a": 0, "b": 1})})
+        self.refused("out of range", qwen3=True, settings=qwen3_config(vocab_size=7))
+        self.refused("<think>", qwen3=True, files={"tokenizer_config.json": json.dumps(
+            {"added_tokens_decoder": {"4": {"content": "<|im_start|>"}, "5": {"content": "<|im_end|>"}}})})
+
+
 class Staging(Case):
     def setUp(self):
         super().setUp()
@@ -133,6 +210,18 @@ class Staging(Case):
         os.utime(source / "model.safetensors", (1, 1))
         self.stage(source)
         self.assertEqual(len(self.sources), 2)
+
+    def test_two_models_of_one_name_are_refused_before_any_work(self):
+        first, second = folder(self.root / "a", "mine"), folder(self.root / "b", "Mine")
+        with self.assertRaises(SystemExit) as caught:
+            self.stage(first, second)
+        self.assertIn("two models are named 'mine'", str(caught.exception))
+        self.assertEqual(self.sources, [])
+
+    def test_a_bad_second_folder_is_refused_before_any_work(self):
+        with self.assertRaises(SystemExit):
+            self.stage(folder(self.root, "good"), folder(self.root, "bad", files={"merges.txt": None}))
+        self.assertEqual(self.sources, [])
 
     def test_generation_config_is_staged(self):
         source = folder(self.root, "mine", files={"generation_config.json": '{"eos_token_id": [3, 2]}'})

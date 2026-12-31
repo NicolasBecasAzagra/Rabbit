@@ -9,7 +9,9 @@ Usage:
 
 A NAME is one of `models.json`, which pins the repository, the revision and the
 digest of every file. A DIR is a model of your own: config.json, vocab.json,
-merges.txt and safetensors weights, of the Llama family (SmolLM2) or Qwen3.
+merges.txt and safetensors weights in F32, BF16 or F16, of the Llama family
+(SmolLM2) or Qwen3, which also needs tokenizer_config.json. A folder the runtime
+could not run is refused before anything is quantized.
 `stage` writes OUTPUT/models/<name>/ with the weights in eight bits, and
 OUTPUT/models/default with the first name. The weights are kept under CACHE.
 """
@@ -18,6 +20,7 @@ import json
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -25,6 +28,25 @@ HERE = pathlib.Path(__file__).resolve().parent
 CACHE = pathlib.Path(os.environ.get("RABBIT_MODELS", "~/.cache/rabbit/models")).expanduser()
 CATALOGUE = json.loads((HERE / "models.json").read_text())
 HUB = "https://huggingface.co"
+
+# What rabbit-infer/src/config.rs takes.
+MODEL_TYPES = ("llama", "qwen3")
+CLASSES = {"LlamaForCausalLM": "llama", "Qwen3ForCausalLM": "qwen3"}
+# What the converter reads.
+DTYPES = {"F32": 4, "BF16": 2, "F16": 2}
+# The markers the agent asks a Qwen3 vocabulary for.
+QWEN3_MARKERS = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+# Weights in one block of the quantized format.
+BLOCK = 32
+
+
+class Refused(Exception):
+    """Why a model folder cannot go into an image."""
+
+
+def need(holds, why):
+    if not holds:
+        raise Refused(why)
 
 
 def size_of(entry):
@@ -110,6 +132,205 @@ def fetch(name):
     return folder
 
 
+def read_object(folder, file):
+    need((folder / file).is_file(), f"it has no {file}")
+    try:
+        value = json.loads((folder / file).read_bytes())
+    except ValueError:
+        raise Refused(f"{file} is not valid JSON") from None
+    need(isinstance(value, dict), f"{file} is not a JSON object")
+    return value
+
+
+def is_id(value):
+    return type(value) is int and value >= 0
+
+
+def positive(value):
+    return type(value) in (int, float) and value > 0
+
+
+def check_config(folder):
+    """The dimensions of the model, if the runtime would run what config.json says."""
+    config = read_object(folder, "config.json")
+    kind = config.get("model_type")
+    classes = config.get("architectures") or [None]
+    need(kind is None or kind in MODEL_TYPES, f"model_type {kind!r} is not supported (llama or qwen3)")
+    need(classes[0] is None or classes[0] in CLASSES,
+         f"architecture {classes[0]!r} is not supported (llama or qwen3)")
+    need(kind or classes[0], "config.json names no model_type")
+    need(not (kind and classes[0]) or CLASSES[classes[0]] == kind, "model_type and architectures disagree")
+    kind = kind or CLASSES[classes[0]]
+
+    dims = {}
+    for key in ("hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads",
+                "intermediate_size", "vocab_size"):
+        # The runtime would fill a missing one in with the value of SmolLM2-135M.
+        need(is_id(config.get(key)) and config[key] > 0, f"config.json needs a positive {key}")
+        dims[key] = config[key]
+    need(positive(config.get("rms_norm_eps")), "config.json needs a positive rms_norm_eps")
+    rope = config.get("rope_parameters") or {}
+    need(positive(rope.get("rope_theta", config.get("rope_theta"))), "config.json needs a positive rope_theta")
+    need(config.get("rope_scaling") is None
+         and rope.get("rope_type", rope.get("type")) in (None, "default") and rope.get("factor") in (None, 1),
+         "rope_scaling is not supported")
+    for bias in ("attention_bias", "mlp_bias"):
+        need(config.get(bias) is not True, f"{bias} is not supported")
+    need(config.get("hidden_act") in (None, "silu", "swish"),
+         f"hidden_act {config.get('hidden_act')!r} is not supported (silu)")
+
+    heads, shared = dims["num_attention_heads"], dims["num_key_value_heads"]
+    need(dims["hidden_size"] % heads == 0, "hidden_size is not divisible by num_attention_heads")
+    need(heads % shared == 0, "num_key_value_heads does not divide num_attention_heads")
+    derived = dims["hidden_size"] // heads
+    width = derived if config.get("head_dim") is None else config["head_dim"]
+    need(kind == "qwen3" or width == derived, f"head_dim {width} is not hidden_size / num_attention_heads")
+    need(is_id(width) and width > 0 and width % 2 == 0, "head_dim is not a positive even number")
+    if kind == "qwen3":
+        need(config.get("use_sliding_window") is not True, "use_sliding_window is not supported")
+        need(all(layer == "full_attention" for layer in config.get("layer_types") or []),
+             "layer_types other than full_attention are not supported")
+        need(rope.get("rope_interleaved", config.get("rope_interleaved")) is not True,
+             "rope_interleaved is not supported")
+
+    eos = config.get("eos_token_id")
+    eos = eos if isinstance(eos, list) else [eos]
+    if (folder / "generation_config.json").is_file():
+        more = read_object(folder, "generation_config.json").get("eos_token_id")
+        more = [] if more is None else more if isinstance(more, list) else [more]
+        need(all(map(is_id, more)), "generation_config.json has an eos_token_id that is not an id")
+    need(eos and all(is_id(token) and token < dims["vocab_size"] for token in eos),
+         "config.json needs an eos_token_id inside the vocabulary")
+
+    tied = config.get("tie_word_embeddings")
+    return {**dims, "kind": kind, "head_dim": width, "tied": tied}
+
+
+def check_tokenizer(folder, model):
+    """The vocabulary has to name the ids of the model, as runtime.rs asks."""
+    for file in ("vocab.json", "merges.txt"):
+        need((folder / file).is_file(),
+             f"it has no {file} (only byte-level BPE tokenizers, vocab.json and merges.txt, are supported)")
+    vocab = read_object(folder, "vocab.json")
+    need(all(map(is_id, vocab.values())), "vocab.json has an id that is not a number")
+    tokens = {number: text for text, number in vocab.items()}
+    need(len(tokens) == len(vocab), "vocab.json gives one id to two tokens")
+    for number, line in enumerate((folder / "merges.txt").read_bytes().split(b"\n"), 1):
+        line = line.removesuffix(b"\r")
+        if line and not (number == 1 and line.startswith(b"#")):
+            pair = line.split(b" ")
+            need(len(pair) == 2 and all(pair), f"merges.txt line {number} is not two tokens")
+
+    size = model["vocab_size"]
+    if model["kind"] == "llama":
+        need(len(tokens) == size and all(number < size for number in tokens),
+             f"vocab.json does not cover the {size} ids of the model")
+        return
+    added = read_object(folder, "tokenizer_config.json").get("added_tokens_decoder")
+    need(added, "tokenizer_config.json has no added_tokens_decoder")
+    ids = dict(vocab)
+    for number, token in added.items():
+        number, text = int(number), token.get("content")
+        need(text and 0 <= number < size, f"tokenizer_config.json: added token {number} is empty or out of range")
+        need(tokens.get(number, text) == text and ids.get(text, number) == number,
+             f"tokenizer_config.json: added token {number} clashes with vocab.json")
+        tokens[number], ids[text] = text, number
+    need(sorted(tokens) == list(range(len(tokens))) and len(tokens) <= size,
+         f"vocab.json and its added tokens leave gaps or exceed the {size} ids of the model")
+    for marker in QWEN3_MARKERS:
+        need(marker in ids, f"the vocabulary has no {marker} token")
+
+
+def read_header(path):
+    """The tensors of one safetensors file, each with its data inside the file."""
+    name = path.name
+    need(path.is_file(), f"it has no {name}")
+    size = path.stat().st_size
+    with open(path, "rb") as source:
+        prefix = source.read(8)
+        need(len(prefix) == 8, f"{name} is not a safetensors file")
+        length = struct.unpack("<Q", prefix)[0]
+        need(length <= size - 8, f"{name} is truncated or not a safetensors file")
+        try:
+            header = json.loads(source.read(length))
+        except ValueError:
+            raise Refused(f"{name} is not a safetensors file") from None
+    header.pop("__metadata__", None)
+    for tensor, info in header.items():
+        dtype, shape, (start, end) = info["dtype"], info["shape"], info["data_offsets"]
+        need(dtype in DTYPES, f"{tensor} is {dtype}, only F32, BF16 and F16 are supported")
+        need(1 <= len(shape) <= 2 and all(is_id(n) and n > 0 for n in shape), f"{tensor} has shape {shape}")
+        need(0 <= start <= end <= size - 8 - length, f"{name} is truncated: {tensor} is not all there")
+        count = shape[0] * (shape[1] if len(shape) == 2 else 1)
+        need(end - start == count * DTYPES[dtype], f"{tensor}: the data does not match the shape")
+    return header
+
+
+def check_weights(folder, model):
+    index = "model.safetensors.index.json"
+    if (folder / "model.safetensors").exists():
+        shards = ["model.safetensors"]
+    else:
+        need((folder / index).is_file(), "it has no model.safetensors (GGUF and PyTorch files are not taken)")
+        shards = sorted(set(read_object(folder, index).get("weight_map", {}).values()))
+        need(shards and all(pathlib.Path(shard).name == shard for shard in shards), f"{index} is not valid")
+    tensors = {}
+    for shard in shards:
+        tensors.update(read_header(folder / shard))
+
+    for name, info in tensors.items():
+        need(not name.endswith(".bias"), f"{name}: bias weights are not supported")
+        need(len(info["shape"]) == 1 or info["shape"][1] % BLOCK == 0,
+             f"{name}: a row of {info['shape'][-1]} weights is not a multiple of {BLOCK}")
+
+    def expect(name, *shape):
+        need(name in tensors, f"the checkpoint has no {name}")
+        need(tensors[name]["shape"] == list(shape),
+             f"{name} has shape {tensors[name]['shape']}, config.json says {list(shape)}")
+
+    hidden, inner, vocab = model["hidden_size"], model["intermediate_size"], model["vocab_size"]
+    query = model["num_attention_heads"] * model["head_dim"]
+    key = model["num_key_value_heads"] * model["head_dim"]
+    expect("model.embed_tokens.weight", vocab, hidden)
+    expect("model.norm.weight", hidden)
+    for layer in range(model["num_hidden_layers"]):
+        start = f"model.layers.{layer}."
+        need(start + "self_attn.q_proj.weight" in tensors,
+             f"num_hidden_layers is {model['num_hidden_layers']} and the checkpoint has no layer {layer}")
+        for name, shape in (("self_attn.q_proj", (query, hidden)), ("self_attn.k_proj", (key, hidden)),
+                            ("self_attn.v_proj", (key, hidden)), ("self_attn.o_proj", (hidden, query)),
+                            ("mlp.gate_proj", (inner, hidden)), ("mlp.up_proj", (inner, hidden)),
+                            ("mlp.down_proj", (hidden, inner)), ("input_layernorm", (hidden,)),
+                            ("post_attention_layernorm", (hidden,))):
+            expect(f"{start}{name}.weight", *shape)
+        for name in ("self_attn.q_norm", "self_attn.k_norm"):
+            if model["kind"] == "qwen3":
+                expect(f"{start}{name}.weight", model["head_dim"])
+            else:
+                need(f"{start}{name}.weight" not in tensors, f"a llama has no {name} and the checkpoint does")
+    need(f"model.layers.{model['num_hidden_layers']}.self_attn.q_proj.weight" not in tensors,
+         "the checkpoint has more layers than num_hidden_layers")
+    head = "lm_head.weight" in tensors
+    need(head or model["tied"] is not False, "tie_word_embeddings is false and there is no lm_head.weight")
+    need(not head or model["tied"] is not None, "config.json does not say tie_word_embeddings")
+    if head:
+        expect("lm_head.weight", vocab, hidden)
+
+
+def preflight(folder):
+    """Refuse, in one line, a folder the converter or the runtime would not take."""
+    try:
+        model = check_config(folder)
+        check_tokenizer(folder, model)
+        check_weights(folder, model)
+    except Refused as why:
+        raise SystemExit(f"models: {folder}: {why}") from None
+    except OSError as error:
+        raise SystemExit(f"models: {folder}: cannot read {error.filename}: {error.strerror}") from None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise SystemExit(f"models: {folder}: a JSON file of the model is not laid out as expected") from None
+
+
 def quantize(source, output):
     status = subprocess.run(["make", "--no-print-directory", "quantize", f"QUANT_IN={source}", f"QUANT_OUT={output}"],
                             cwd=HERE.parent).returncode
@@ -134,18 +355,29 @@ def quantized(name, source):
 
 def stage(output, wanted):
     root = pathlib.Path(output) / "models"
-    root.mkdir(parents=True, exist_ok=True)
-    names = []
+    # Every name and every folder of the user's is looked at before any work.
+    chosen = {}
     for item in wanted:
         if item in CATALOGUE:
-            name, source = item, fetch(item)
+            name, source = item, None
         elif (pathlib.Path(item).expanduser() / "config.json").is_file():
             source = pathlib.Path(item).expanduser().resolve()
             name = source.name.lower()
         else:
-            raise SystemExit(f"models: {item!r} is neither a model of the list nor a folder with one")
-        if len(name) > 40 or not all(c.isalnum() or c in "-_." for c in name) or name in names or name == "default":
-            raise SystemExit(f"models: {name!r} is not a name a model can have here")
+            raise SystemExit(f"models: {item!r} is neither a model of the list nor a folder with a config.json")
+        if len(name) > 40 or not all(c.isascii() and (c.isalnum() or c in "-_.") for c in name) or name == "default":
+            raise SystemExit(f"models: {name!r} is not a name a model can have here, rename the folder")
+        if name in chosen:
+            raise SystemExit(f"models: two models are named {name!r}, rename one of the folders")
+        if source:
+            preflight(source)
+        chosen[name] = source
+
+    root.mkdir(parents=True, exist_ok=True)
+    for name, source in chosen.items():
+        if source is None:
+            source = fetch(name)
+            preflight(source)
         weights = quantized(name, source)
         target = root / name
         target.mkdir()
@@ -157,8 +389,7 @@ def stage(output, wanted):
         config = json.loads((target / "config.json").read_text())
         config["int8"] = True
         (target / "config.json").write_text(json.dumps(config, indent=1))
-        names.append(name)
-    (root / "default").write_text(names[0] + "\n")
+    (root / "default").write_text(next(iter(chosen)) + "\n")
 
 
 def main():

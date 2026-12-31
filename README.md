@@ -256,8 +256,18 @@ models use smollm2                     # the one `ask` takes from now on
 
 They are small models and are often wrong. `make menu` asks which ones go into an image
 (`bench/models.py list` says which there are), and `make image MODELS="qwen3 /path/to/yours"`
-takes a model of your own: a folder with `config.json`, `vocab.json`, `merges.txt` and
-safetensors weights, of the Llama family (SmolLM2) or Qwen3. Other families are not supported.
+takes a model of your own: a folder of the Llama family (SmolLM2) or Qwen3, with no other
+families supported, that holds:
+
+- `config.json`, without `rope_scaling` or bias weights, with its `eos_token_id`;
+- `vocab.json` and `merges.txt`, a byte-level BPE tokenizer, plus `tokenizer_config.json` for
+  Qwen3 (a folder with only `tokenizer.json` or `tokenizer.model` is not taken);
+- `model.safetensors`, or its shards and their index, in F32, BF16 or F16 (no GGUF);
+- `generation_config.json`, if the model has one.
+
+The folder is checked first, and one that cannot run is refused with the reason, before any
+weight is converted. The name of the folder is the name of the model in the shell. The check
+does not measure memory: whether a large model fits in the machine is not tested.
 
 The [v0.2.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.2.0) has that
 image already built, with the Spanish keyboard layout.
