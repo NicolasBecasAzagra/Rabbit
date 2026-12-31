@@ -455,19 +455,27 @@ fn futex_wake(address: *const u32) {
 
 /// Wait until `word` holds `target`.
 ///
-/// A `FUTEX_WAIT` that races with the store returns `EAGAIN`, so the loop only
-/// sleeps while the value is still the one it just read.
+/// The value that is compared is the one the thread then sleeps on. Reading it
+/// a second time would let the store land in between: the thread would sleep on
+/// the target itself, after the wake that goes with it.
 fn wait_until(word: &AtomicU32, target: u32) {
-    while word.load(Ordering::Acquire) != target {
+    loop {
         let current = word.load(Ordering::Acquire);
+        if current == target {
+            break;
+        }
         futex_wait(word.as_ptr(), current);
     }
 }
 
-/// Wait for a thread that clears its completion word on exit.
+/// Wait for a thread that clears its completion word on exit. One load for
+/// both, as in [`wait_until`].
 fn join(done: &AtomicU32) {
-    while done.load(Ordering::Acquire) != 0 {
+    loop {
         let current = done.load(Ordering::Acquire);
+        if current == 0 {
+            break;
+        }
         futex_wait(done.as_ptr(), current);
     }
 }
