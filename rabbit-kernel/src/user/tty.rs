@@ -19,10 +19,10 @@ use crate::sync::IrqSpinLock;
 use super::errno::{EAGAIN, EINTR, EIO};
 use super::process;
 
-/// Bytes of a line being edited.
-const LINE: usize = 1024;
-/// Bytes typed and not yet read.
-const PENDING: usize = 4096;
+/// Bytes of a line being edited, its newline included, as on Linux.
+const LINE: usize = 4096;
+/// Bytes typed and not yet read: room for a line behind another.
+const PENDING: usize = 2 * LINE;
 
 /// The bytes of the `struct termios` of the kernel: four words of flags, the line
 /// discipline and nineteen characters.
@@ -183,7 +183,9 @@ impl State {
             } else {
                 self.end_line();
             }
-        } else if self.length < LINE {
+        } else if self.length < LINE - usize::from(byte != b'\n') {
+            // A full line drops what else is typed, but not the key that
+            // sends it.
             self.line[self.length] = byte;
             self.length += 1;
             if echo {
