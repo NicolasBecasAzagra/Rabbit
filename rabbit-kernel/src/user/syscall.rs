@@ -3571,9 +3571,9 @@ fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
                 Ok(timeout) => timeout,
                 Err(error) => return error,
             };
-            let Ok(expected) = u32::try_from(expected) else {
-                return EINVAL;
-            };
+            // The argument is an `int`: what the register holds above it
+            // says nothing, and a C library may extend its sign into it.
+            let expected = expected as u32;
             // `FUTEX_WAIT` takes how long to wait, `FUTEX_WAIT_BITSET` the
             // time at which to stop: `glibc` and the Rust standard library
             // wait that way.

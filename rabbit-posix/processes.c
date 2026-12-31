@@ -828,6 +828,16 @@ static void collected_once(void)
 	say("processes orphans at the edge=%d\n", made);
 }
 
+// The value `FUTEX_WAIT` compares is 32 bits, whatever the register holds above.
+static void futex_value(void)
+{
+	uint32_t word = 0xffffffffu;
+	struct timespec brief = { 0, 1000000 };
+	long result = syscall(SYS_futex, &word, 0 /* FUTEX_WAIT */, -1L, &brief, 0, 0);
+
+	say("processes futex of all ones errno=%d\n", result < 0 ? errno : 0);
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
@@ -850,4 +860,5 @@ void processes(void)
 	memory_outlives_its_maker();
 	vfork_and_a_signal();
 	collected_once();
+	futex_value();
 }
