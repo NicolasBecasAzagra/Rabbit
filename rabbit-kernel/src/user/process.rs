@@ -600,6 +600,9 @@ pub enum SignalError {
 }
 
 /// A signal the kernel itself sends to the process in `slot`, if it is running.
+///
+/// It can switch threads before it returns (see [`super::signal::send`]), so no
+/// spinlock may be held.
 pub fn raise(slot: usize, signal: u64) {
     let Some(entry) = TABLE.get(slot) else {
         return;
@@ -691,6 +694,7 @@ pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
 
 /// Have the process in `slot` end with `signal`: its threads leave at their next
 /// way out of the kernel, and the ones that sleep on a futex are woken for it.
+/// Waking one can switch to it at once, so no spinlock may be held.
 fn end_slot(slot: usize, signal: u64) {
     let _ = TABLE[slot].group_exit.compare_exchange(
         0,
