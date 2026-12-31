@@ -39,7 +39,7 @@ export const roadmapSteps: RoadmapStep[] = [
       { text: 'Done: close the gaps of the tool policy (Landlock measured on two ABIs)', issues: [21, 22, 23, 24, 25] },
       { text: 'Done: write and list files', issues: [15] },
       { text: 'Done: HTTPS, with the certificate checked', issues: [19] },
-      { text: 'The Model Context Protocol, so existing apps can use its tools (over standard input and output and over HTTP: done, with a client of the host checking the rules of the transport on Rabbit and on Linux)', issues: [18] },
+      { text: 'Done: the Model Context Protocol, so existing apps can use its tools (over standard input and output and over HTTP, with a client of the host checking the rules of the transport on Rabbit and on Linux)', issues: [18] },
     ],
   },
   {
@@ -49,7 +49,7 @@ export const roadmapSteps: RoadmapStep[] = [
     question: 'Does it run on hardware?',
     proof: 'A named machine starts from a USB stick and the agent finishes a task on it.',
     work: [
-      { text: 'Done in QEMU: start through UEFI with an initramfs and a command line (a screen is not required)', issues: [26] },
+      { text: 'Done in QEMU: start through UEFI with an initramfs and a command line (the console is also written on the screen)', issues: [26] },
       { text: 'Done in QEMU: load models from an NVMe disk (a 1.8 GB model in 2.1 s)', issues: [27] },
       { text: 'Waits for a machine: drive its network card', issues: [60] },
       { text: 'Waits for a machine: first start on it', issues: [28] },
@@ -68,14 +68,14 @@ export const roadmapSteps: RoadmapStep[] = [
   },
   {
     title: 'A system people install',
-    state: 'Later',
+    state: 'Partly done in QEMU; a v0.2.0 image is published',
     done: false,
     question: 'Can someone else use it?',
     proof: 'A downloadable image, the API their apps speak and a list of tested machines.',
     work: [
       { text: 'Done for chat: an API compatible with OpenAI’s, with streaming; the published client works with only the base URL changed (no sampling, no tools, one connection at a time)', issues: [36] },
       { text: 'Done in QEMU: ordinary software runs, with fork, pipes, signals from faults, dynamic linking against musl and glibc and a busybox shell; the output is the same as on Linux', issues: [16] },
-      { text: 'Done in QEMU: an image that firmware boots from a USB disk, a store of models with hashes checked, and an update that keeps the models. Left: a physical stick, and the list of tested machines', issues: [37, 38] },
+      { text: 'Done in QEMU: an image that firmware boots from a USB disk, a store of models with hashes checked, and an update that keeps the models. Left: a physical stick, and physical machines on the list of tested ones', issues: [37, 38] },
     ],
   },
 ];
