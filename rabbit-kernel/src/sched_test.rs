@@ -467,11 +467,18 @@ fn wakeup_test() -> bool {
 /// Measure how long a runnable thread waits for the slice in front of it.
 fn slice_test() -> bool {
     let finished_before = sched::finished_threads();
-    if sched::spawn_with_priority("R", slice_runner, Priority::HIGHEST).is_err() {
+    // Both before either runs: the runner outranks this thread, so a timer tick
+    // between the two would leave the observer unborn while the runner waits
+    // for it until the test gives up.
+    let flags = sync::interrupt_save_disable();
+    let runner = sched::spawn_with_priority("R", slice_runner, Priority::HIGHEST);
+    let observer = sched::spawn_with_priority("O", slice_observer, Priority::HIGHEST);
+    sync::interrupt_restore(flags);
+    if runner.is_err() {
         crate::kprintln!("SCHED slice FAILED: cannot create the runner");
         return false;
     }
-    if sched::spawn_with_priority("O", slice_observer, Priority::HIGHEST).is_err() {
+    if observer.is_err() {
         crate::kprintln!("SCHED slice FAILED: cannot create the observer");
         return false;
     }
