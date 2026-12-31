@@ -614,6 +614,16 @@ pub fn map_page(address: u64, physical: u64, protection: u64) -> Option<()> {
     Some(())
 }
 
+/// [`map_page`] for a frame nothing else holds yet. One that cannot be mapped
+/// goes back to the allocator: no table names it, so nothing else would free it.
+pub fn map_new_page(address: u64, frame: u64, protection: u64) -> Option<()> {
+    let mapped = map_page(address, frame, protection);
+    if mapped.is_none() {
+        let _ = memory::with(|manager| manager.free_frame(frame));
+    }
+    mapped
+}
+
 /// Map one page of a device at `address`, uncached, and marked so it is never freed or pinned.
 pub fn map_device_page(address: u64, physical: u64) -> Option<()> {
     if !physical.is_multiple_of(paging::PAGE_SIZE) {
@@ -695,7 +705,7 @@ pub fn map_range(top: u64, pages: u64) -> Option<u64> {
         unsafe {
             core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, FRAME_SIZE);
         }
-        map_page(address, frame, rabbit_mm::mapping::PROT_READ | PROT_WRITE)?;
+        map_new_page(address, frame, rabbit_mm::mapping::PROT_READ | PROT_WRITE)?;
     }
     Some(base)
 }
