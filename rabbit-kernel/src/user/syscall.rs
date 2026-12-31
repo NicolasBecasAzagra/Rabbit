@@ -1770,6 +1770,8 @@ fn bind_name(address: u64, length: u64, bound: bool, give: impl FnOnce(fd::Name)
     if bound {
         return EINVAL;
     }
+    // From the check that the name is free to the socket that has it.
+    let _names = super::ramfs::lock_names();
     if name.bytes[0] != 0 {
         let key = &name.bytes[..name.length];
         if super::ramfs::kind(key).is_some()

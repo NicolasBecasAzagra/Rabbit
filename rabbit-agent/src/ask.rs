@@ -17,14 +17,16 @@
 //! the answer alone.
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::fs::File;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::mem::ManuallyDrop;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use rabbit_infer::chat::{self, Role};
-use rabbit_infer::runtime::Server;
+use rabbit_infer::runtime::{Server, STOP};
 
 use crate::encode::Encoder;
 use crate::openai::TextStream;
@@ -257,17 +259,50 @@ fn open(folder: Option<&PathBuf>) -> Result<(Server, Encoder), Box<dyn std::erro
     Ok((server, encoder))
 }
 
-fn output() -> Box<dyn Write> {
+/// Where the answer goes, and its descriptor.
+fn output() -> (Box<dyn Write>, i32) {
     // SAFETY: the descriptor is only borrowed: it is never closed here.
     let third = ManuallyDrop::new(unsafe { File::from_raw_fd(3) });
     match third.try_clone() {
-        Ok(file) => Box::new(file),
-        Err(_) => Box::new(std::io::stdout()),
+        Ok(file) => {
+            let descriptor = file.as_raw_fd();
+            (Box::new(file), descriptor)
+        }
+        Err(_) => (Box::new(std::io::stdout()), 1),
     }
 }
 
+/// The chat waits for a line.
+static WAITING: AtomicBool = AtomicBool::new(false);
+/// Where its prompt is written.
+static PROMPT_TO: AtomicI32 = AtomicI32::new(1);
+
+/// `Ctrl+C` in a chat: stop the answer that is being written, or give a new
+/// prompt where there is none. The chat goes on.
+extern "C" fn interrupt(_: i32) {
+    extern "C" {
+        fn write(descriptor: i32, bytes: *const c_void, length: usize) -> isize;
+    }
+    if WAITING.load(Ordering::Relaxed) {
+        // SAFETY: `write` may be called from a handler, and reads two bytes.
+        unsafe { write(PROMPT_TO.load(Ordering::Relaxed), b"> ".as_ptr().cast(), 2) };
+    } else {
+        STOP.store(true, Ordering::Relaxed);
+    }
+}
+
+fn keep_chat_on_interrupt(prompt_to: i32) {
+    extern "C" {
+        fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    PROMPT_TO.store(prompt_to, Ordering::Relaxed);
+    // SAFETY: the handler only stores flags and writes.
+    unsafe { signal(SIGINT, interrupt) };
+}
+
 pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut out = output();
+    let (mut out, out_descriptor) = output();
     // Before any model is loaded: it takes long, and this is not a question.
     if wants_usage(words) {
         writeln!(out, "{USAGE}")?;
@@ -296,6 +331,8 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let chatting = question.is_none();
+    // At a terminal a chat keeps going after `Ctrl+C`.
+    let interactive = chatting && std::io::stdin().is_terminal();
     if models.is_empty() && !root_model() {
         return Err(NO_MODEL.into());
     }
@@ -309,6 +346,10 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut messages = vec![(Role::System, SYSTEM.to_string())];
     let mut input = std::io::stdin().lock();
     if chatting {
+        // Not before: `Ctrl+C` still ends the wait for the model.
+        if interactive {
+            keep_chat_on_interrupt(out_descriptor);
+        }
         writeln!(out, "Ask anything. /help lists what else there is.")?;
     }
     loop {
@@ -318,7 +359,13 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             write!(out, "\n> ")?;
             out.flush()?;
             let mut bytes = Vec::new();
-            if input.read_until(b'\n', &mut bytes)? == 0 {
+            WAITING.store(true, Ordering::Relaxed);
+            let read = input.read_until(b'\n', &mut bytes);
+            // Here and no later: a `Ctrl+C` right after `Enter` is for the
+            // answer to this line.
+            STOP.store(false, Ordering::Relaxed);
+            WAITING.store(false, Ordering::Relaxed);
+            if read? == 0 {
                 writeln!(out)?;
                 return Ok(());
             }
@@ -344,7 +391,12 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     let next = match others.remove(*name) {
                         Some(kept) => Ok(kept),
                         None => {
-                            write!(out, "Loading {name}...\r\n")?;
+                            let wait = if interactive {
+                                " Ctrl+C cannot interrupt this."
+                            } else {
+                                ""
+                            };
+                            write!(out, "Loading {name}...{wait}\r\n")?;
                             open(models.get(*name))
                         }
                     };
@@ -398,6 +450,9 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut joined = TextStream::default();
         let mut written = Ok(());
         let generated = server.generate_stream(&prompt, ANSWER, None, &mut |_, bytes| {
+            if STOP.load(Ordering::Relaxed) {
+                return;
+            }
             let piece = joined.push(bytes);
             answer.push_str(&piece);
             written = out.write_all(piece.as_bytes()).and_then(|()| out.flush());
@@ -407,6 +462,13 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         answer.push_str(&tail);
         writeln!(out, "{tail}")?;
         match generated {
+            Ok(_) if STOP.load(Ordering::Relaxed) => {
+                writeln!(out, "[Stopped.]")?;
+                // A question stopped before its answer began got none.
+                if answer.is_empty() {
+                    continue;
+                }
+            }
             Ok(done) if !done.eos_reached && done.tokens.len() >= ANSWER => {
                 eprintln!("[The answer is cut at {ANSWER} tokens.]");
             }

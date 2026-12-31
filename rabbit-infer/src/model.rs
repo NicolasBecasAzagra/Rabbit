@@ -64,6 +64,7 @@
 //! `Q8_0`, and the rows that reach into the final partial page are copied out
 //! and go through the same kernel as the rows of the mapping.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::config::{Architecture, Config};
@@ -1283,12 +1284,22 @@ impl Session<'_> {
     /// through [`Self::forward`]. The logits afterwards are those of the last
     /// token either way.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+        self.prefill_unless(tokens, &AtomicBool::new(false))
+            .map(|_| ())
+    }
+
+    /// [`Self::prefill`] that gives up, between two batches, once `stop` is
+    /// set. `false` when it did: the session has no logits to sample from then.
+    pub fn prefill_unless(&mut self, tokens: &[u32], stop: &AtomicBool) -> Result<bool> {
         let batch = self.int.as_ref().map_or(1, |scratch| scratch.batch);
         if self.int.is_none() {
             for &token in tokens {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
                 self.forward(token)?;
             }
-            return Ok(());
+            return Ok(true);
         }
         let chunks = tokens.chunks(batch);
         let last = chunks.len().saturating_sub(1);
@@ -1296,10 +1307,14 @@ impl Session<'_> {
         if let Some(scratch) = self.int.as_mut() {
             scratch.prompt = (self.position, tokens.len());
         }
-        let mut result = Ok(());
+        let mut result = Ok(true);
         for (index, chunk) in chunks.enumerate() {
-            result = self.forward_batch(chunk, index == last);
-            if result.is_err() {
+            if stop.load(Ordering::Relaxed) {
+                result = Ok(false);
+                break;
+            }
+            if let Err(error) = self.forward_batch(chunk, index == last) {
+                result = Err(error);
                 break;
             }
         }

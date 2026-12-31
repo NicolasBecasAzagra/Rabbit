@@ -1747,6 +1747,162 @@ static void process_groups(void)
 	close(go[1]);
 }
 
+#define RACERS 4
+#define ROUNDS 300
+
+// Several processes ask for the same new name at once: one of them gets it.
+static void one_winner(void)
+{
+	static const char *const what[] = { "open", "mkdir", "symlink", "link" };
+	volatile int *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (shared == MAP_FAILED)
+		return;
+	close(open("race.from", O_WRONLY | O_CREAT, 0600));
+	for (int kind = 0; kind < 4; kind++) {
+		volatile int *round = &shared[0], *arrived = &shared[1];
+		volatile int *won = &shared[2], *odd = &shared[3];
+		pid_t racers[RACERS];
+		int lost = 0;
+		*round = *arrived = *won = *odd = 0;
+		fflush(stdout);
+		for (int i = 0; i < RACERS; i++) {
+			racers[i] = fork();
+			if (racers[i])
+				continue;
+			for (int turn = 1; turn <= ROUNDS; turn++) {
+				while (__atomic_load_n(round, __ATOMIC_SEQ_CST) < turn)
+					sched_yield();
+				int made;
+				if (kind == 0)
+					made = open("race.new", O_WRONLY | O_CREAT | O_EXCL, 0600);
+				else if (kind == 1)
+					made = mkdir("race.new", 0700);
+				else if (kind == 2)
+					made = symlink("race.from", "race.new");
+				else
+					made = link("race.from", "race.new");
+				if (made >= 0)
+					__atomic_add_fetch(won, 1, __ATOMIC_SEQ_CST);
+				else if (errno != EEXIST)
+					__atomic_add_fetch(odd, 1, __ATOMIC_SEQ_CST);
+				if (kind == 0 && made >= 0)
+					close(made);
+				__atomic_add_fetch(arrived, 1, __ATOMIC_SEQ_CST);
+			}
+			_exit(0);
+		}
+		for (int turn = 1; turn <= ROUNDS; turn++) {
+			*arrived = *won = 0;
+			__atomic_store_n(round, turn, __ATOMIC_SEQ_CST);
+			while (__atomic_load_n(arrived, __ATOMIC_SEQ_CST) < RACERS)
+				sched_yield();
+			lost += *won != 1;
+			if (kind == 1)
+				rmdir("race.new");
+			else
+				unlink("race.new");
+		}
+		for (int i = 0; i < RACERS; i++)
+			waitpid(racers[i], NULL, 0);
+		say("files race %s rounds without one winner=%d other errors=%d\n",
+		    what[kind], lost, *odd);
+	}
+	unlink("race.from");
+	munmap((void *)shared, 4096);
+}
+
+// A name is opened while its file goes and another is made: the descriptor is
+// of the file that had the name, or of none.
+static void right_file(void)
+{
+	int wrong = 0;
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		for (;;) {
+			write_file("race.a", "a");
+			unlink("race.a");
+			write_file("race.b", "b");
+			unlink("race.b");
+		}
+	}
+	for (int i = 0; i < 20000; i++) {
+		char seen = 0;
+		int file = open("race.a", O_RDONLY);
+		if (file < 0)
+			continue;
+		sched_yield();
+		if (read(file, &seen, 1) == 1)
+			wrong += seen != 'a';
+		close(file);
+	}
+	kill(child, SIGKILL);
+	waitpid(child, NULL, 0);
+	unlink("race.a");
+	unlink("race.b");
+	say("files race reads of another file=%d\n", wrong);
+}
+
+// What waits on a listening socket, and files that are only on their way to
+// each other, go when nothing can reach them.
+static void nothing_left_behind(void)
+{
+	struct sockaddr_un first, second;
+	char text[32];
+	snprintf(text, sizeof text, "rabbit-l-%d", (int)getpid());
+	socklen_t first_length = local_name(&first, text, 1);
+	snprintf(text, sizeof text, "rabbit-m-%d", (int)getpid());
+	socklen_t second_length = local_name(&second, text, 1);
+	int other = socket(AF_UNIX, SOCK_STREAM, 0);
+	(void)!bind(other, (struct sockaddr *)&second, second_length);
+	(void)!listen(other, 1);
+	int refused = 0, made = 0;
+	for (int i = 0; i < 40; i++) {
+		int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+		int client = socket(AF_UNIX, SOCK_STREAM, 0);
+		(void)!bind(listener, (struct sockaddr *)&first, first_length);
+		(void)!listen(listener, 1);
+		made += !connect(client, (struct sockaddr *)&first, first_length);
+		refused += connect(listener, (struct sockaddr *)&second, second_length) &&
+			   errno == EINVAL;
+		close(listener);
+		close(client);
+	}
+	close(other);
+	say("files local connects=%d of a listener refused=%d\n", made, refused);
+	// Each end of a pair sent into its own queue, then the pair crossed.
+	int alone = 0, crossed = 0;
+	for (int i = 0; i < 40; i++) {
+		char control[CMSG_SPACE(sizeof(int))] = { 0 };
+		struct iovec part = { .iov_base = "x", .iov_len = 1 };
+		struct msghdr message = { .msg_iov = &part, .msg_iovlen = 1,
+					  .msg_control = control,
+					  .msg_controllen = sizeof control };
+		struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+		int ends[2];
+		header->cmsg_level = SOL_SOCKET;
+		header->cmsg_type = SCM_RIGHTS;
+		header->cmsg_len = CMSG_LEN(sizeof(int));
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends))
+			break;
+		memcpy(CMSG_DATA(header), &ends[0], sizeof(int));
+		alone += sendmsg(ends[1], &message, MSG_DONTWAIT) == 1;
+		if (i % 2) {
+			memcpy(CMSG_DATA(header), &ends[1], sizeof(int));
+			crossed += sendmsg(ends[0], &message, MSG_DONTWAIT) == 1;
+		}
+		close(ends[0]);
+		close(ends[1]);
+	}
+	int ends[2], after = socketpair(AF_UNIX, SOCK_STREAM, 0, ends);
+	if (!after) {
+		close(ends[0]);
+		close(ends[1]);
+	}
+	say("files passed in circles=%d crossed=%d after=%d\n", alone, crossed, after);
+}
+
 void files(void)
 {
 	seconds();
@@ -1784,5 +1940,8 @@ void files(void)
 	job_control();
 	priorities();
 	datagrams();
+	one_winner();
+	right_file();
+	nothing_left_behind();
 	works_while_others_wait();
 }

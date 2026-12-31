@@ -54,6 +54,7 @@
 //! one-shot server, so its output is the output it always had.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::{Architecture, Config};
@@ -66,6 +67,10 @@ use crate::model::{Dims, Model, ModelFile};
 use crate::paths::{choose_model, parse_path_request, resolve, ModelChoice, Paths};
 use crate::reference;
 use crate::vocab::Vocab;
+
+/// Set, from a signal handler for one, to end a generation after the token
+/// being computed. Whoever sets it clears it before the next one.
+pub static STOP: AtomicBool = AtomicBool::new(false);
 
 /// The guest paths, remapped through [`crate::paths`] when the host sets
 /// `RABBIT_INFER_ROOT`.
@@ -761,7 +766,7 @@ fn generate_session(
         .ok_or_else(|| Error::new("runtime: context length overflow"))?;
     let mut session = model.session(capacity)?;
     let dims = model.dims();
-    session.prefill(prompt)?;
+    session.prefill_unless(prompt, &STOP)?;
     print_profile("prefill", &mut session);
     let mut state = grammar.map(Grammar::start);
     let mut told = Vec::new();
@@ -775,6 +780,8 @@ fn generate_session(
     let mut eos_reached = false;
 
     let first = match grammar {
+        // Stopped while the prompt went in: nothing is sampled.
+        _ if STOP.load(Ordering::Relaxed) => None,
         Some(active) => {
             let current = state.ok_or_else(|| Error::new("runtime: grammar state is missing"))?;
             let allowed = active.allowed_tokens(current, vocab);
@@ -797,7 +804,8 @@ fn generate_session(
     let first_token = start.elapsed();
 
     let mut step_ms: Vec<f64> = Vec::with_capacity(count);
-    while tokens.len() < count && !eos_reached && !grammar_stopped {
+    while tokens.len() < count && !eos_reached && !grammar_stopped && !STOP.load(Ordering::Relaxed)
+    {
         let step_start = Instant::now();
         let token = *tokens
             .last()

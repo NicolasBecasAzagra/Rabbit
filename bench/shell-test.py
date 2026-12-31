@@ -139,6 +139,34 @@ def main() -> int:
         expect(b"through cat\n")
         type_(b"\x04")
         expect(PROMPT)
+        # A key that writes nothing shows as what it sends, and is not obeyed:
+        # an arrow does not move over what is above. Taken back, it is two
+        # columns wide.
+        type_(b"cat\r")
+        time.sleep(1)
+        type_(b"a\x1b[Db\x01\x7f\r")
+        expect(b"a^[[Db^A\x08 \x08\x08 \x08")
+        # The same where it is the only thing on the line.
+        type_(b"\r\x01\x7fz\r")
+        expect(b"^A\x08 \x08\x08 \x08z")
+        type_(b"\x04")
+        expect(PROMPT)
+        # A long line is not rubbed out column by column: the serial line takes
+        # seconds over it, inside the tick. A new line is begun instead.
+        type_(b"cat\r")
+        time.sleep(1)
+        type_(b"a" * 300 + b"\x15b\r")
+        expect(b"a\nb")
+        type_(b"\x04")
+        expect(PROMPT)
+        # A line longer than the terminal edits is cut, and can still be sent.
+        type_(b"wc -c\r")
+        time.sleep(1)
+        type_(b"a" * 5000 + b"\r")
+        time.sleep(1)
+        type_(b"\x04")
+        expect(b"\n4096")
+        expect(PROMPT)
         type_(b"echo one two three | wc -w\r")
         expect(b"\n3")
         expect(PROMPT)

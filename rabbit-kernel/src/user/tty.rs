@@ -19,10 +19,14 @@ use crate::sync::IrqSpinLock;
 use super::errno::{EAGAIN, EINTR, EIO};
 use super::process;
 
-/// Bytes of a line being edited.
-const LINE: usize = 1024;
-/// Bytes typed and not yet read.
-const PENDING: usize = 4096;
+/// Bytes of a line being edited, its newline included, as on Linux.
+const LINE: usize = 4096;
+/// The longest line `Ctrl+U` rubs out. A longer one is left on the screen and
+/// a new line is begun: the echo is written inside the tick, with interrupts
+/// off, and the serial line takes seconds over thousands of characters.
+const RUBBED: usize = 256;
+/// Bytes typed and not yet read: room for a line behind another.
+const PENDING: usize = 2 * LINE;
 
 /// The bytes of the `struct termios` of the kernel: four words of flags, the line
 /// discipline and nineteen characters.
@@ -32,6 +36,7 @@ const ICRNL: u32 = 0o400;
 const ISIG: u32 = 0o1;
 const ICANON: u32 = 0o2;
 const ECHO: u32 = 0o10;
+const ECHOCTL: u32 = 0o1000;
 /// Where the characters start, and which is which.
 const CC: usize = 17;
 const VINTR: usize = 0;
@@ -51,10 +56,11 @@ const SIGTTIN: u64 = 21;
 const fn defaults() -> [u8; TERMIOS] {
     let mut block = [0; TERMIOS];
     let words = [
-        0o400 | 0o2000,                            // ICRNL, IXON
-        0o1 | 0o4,                                 // OPOST, ONLCR
-        0o17 | 0o60 | 0o200,                       // B38400, CS8, CREAD
-        0o1 | 0o2 | 0o10 | 0o20 | 0o40 | 0o100000, // ISIG, ICANON, ECHO*, IEXTEN
+        0o400 | 0o2000,      // ICRNL, IXON
+        0o1 | 0o4,           // OPOST, ONLCR
+        0o17 | 0o60 | 0o200, // B38400, CS8, CREAD
+        // ISIG, ICANON, ECHO, ECHOE, ECHOK, ECHOCTL, ECHOKE, IEXTEN
+        0o1 | 0o2 | 0o10 | 0o20 | 0o40 | 0o1000 | 0o4000 | 0o100000,
     ];
     let mut index = 0;
     while index < words.len() {
@@ -110,6 +116,31 @@ impl State {
         }
     }
 
+    /// Whether `byte` is echoed as `^` and a letter: written as it is, an
+    /// arrow would move the cursor over what is above.
+    fn shows_as_caret(&self, byte: u8) -> bool {
+        self.flag(3, ECHOCTL) && byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n')
+    }
+
+    fn echo(&self, byte: u8) {
+        if self.shows_as_caret(byte) {
+            crate::console::write_bytes(&[b'^', byte ^ 0x40]);
+        } else {
+            crate::console::write_bytes(&[byte]);
+        }
+    }
+
+    /// Take the last character off the line, and off the screen with `echo`.
+    fn rub_out(&mut self, echo: bool) {
+        self.erase();
+        if echo {
+            let columns = 1 + usize::from(self.shows_as_caret(self.line[self.length]));
+            for _ in 0..columns {
+                crate::console::write_bytes(b"\x08 \x08");
+            }
+        }
+    }
+
     fn end_line(&mut self) {
         for index in 0..self.length {
             self.give(self.line[index]);
@@ -158,23 +189,21 @@ impl State {
         if !self.flag(3, ICANON) {
             self.give(byte);
             if echo {
-                crate::console::write_bytes(&[byte]);
+                self.echo(byte);
             }
             return None;
         }
         if byte == self.character(VERASE) || byte == 8 {
             if self.length != 0 {
-                self.erase();
-                if echo {
-                    crate::console::write_bytes(b"\x08 \x08");
-                }
+                self.rub_out(echo);
             }
         } else if byte == self.character(VKILL) {
+            if echo && self.length > RUBBED {
+                self.length = 0;
+                crate::console::write_bytes(b"\n");
+            }
             while self.length != 0 {
-                self.erase();
-                if echo {
-                    crate::console::write_bytes(b"\x08 \x08");
-                }
+                self.rub_out(echo);
             }
         } else if byte == self.character(VEOF) {
             // With a line begun it ends it, else it ends the file once.
@@ -183,11 +212,13 @@ impl State {
             } else {
                 self.end_line();
             }
-        } else if self.length < LINE {
+        } else if self.length < LINE - usize::from(byte != b'\n') {
+            // A full line drops what else is typed, but not the key that
+            // sends it.
             self.line[self.length] = byte;
             self.length += 1;
             if echo {
-                crate::console::write_bytes(&[byte]);
+                self.echo(byte);
             }
             if byte == b'\n' {
                 self.end_line();

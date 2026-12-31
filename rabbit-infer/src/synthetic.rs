@@ -957,6 +957,18 @@ mod tests {
             seen
         };
         let alone = run(&mut model, 1, 1);
+        // A prompt that is told to stop does not go through.
+        for integer in [true, false] {
+            model.set_integer(integer);
+            model.set_batch(4);
+            let mut session = model.session(prompt.len()).unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(true);
+            assert!(!session.prefill_unless(&prompt, &stop).unwrap());
+            stop.store(false, std::sync::atomic::Ordering::Relaxed);
+            // Nothing of it went into the cache: all of it fits still.
+            assert!(session.prefill_unless(&prompt, &stop).unwrap());
+        }
+        model.set_integer(true);
         for (threads, batch) in [(1, 2), (1, 4), (1, 11), (1, 64), (3, 1), (3, 5), (8, 11)] {
             assert_eq!(
                 run(&mut model, threads, batch),
