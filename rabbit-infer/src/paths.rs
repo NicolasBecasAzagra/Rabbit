@@ -90,7 +90,7 @@ impl Paths {
     /// whole model: the other files are then those beside it under its name,
     /// such as `model.gguf.config.json`, and none has to be there.
     pub fn under(root: String) -> Self {
-        if root.ends_with(".gguf") {
+        if root.ends_with(".gguf") && !std::path::Path::new(&root).is_dir() {
             let beside = |name: &str| format!("{root}.{name}");
             return Self {
                 model: beside("safetensors"),
@@ -333,6 +333,18 @@ mod tests {
         assert_eq!(paths.gguf, "/disk/models/tiny.gguf");
         assert_eq!(paths.config, "/disk/models/tiny.gguf.config.json");
         assert_eq!(paths.merges, "/disk/models/tiny.gguf.merges.txt");
+    }
+
+    #[test]
+    fn a_folder_named_as_a_gguf_file_is_a_folder() {
+        let folder = std::env::temp_dir().join(format!("rabbit-{}.gguf", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = folder.to_str().unwrap().to_string();
+        assert_eq!(
+            Paths::under(root.clone()).gguf,
+            format!("{root}/model.gguf")
+        );
+        std::fs::remove_dir(&folder).unwrap();
     }
 
     #[test]
