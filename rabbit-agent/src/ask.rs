@@ -315,6 +315,8 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let chatting = question.is_none();
+    // At a terminal a chat keeps going after `Ctrl+C`.
+    let interactive = chatting && std::io::stdin().is_terminal();
     if models.is_empty() && !root_model() {
         return Err(NO_MODEL.into());
     }
@@ -329,7 +331,7 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = std::io::stdin().lock();
     if chatting {
         // Not before: `Ctrl+C` still ends the wait for the model.
-        if std::io::stdin().is_terminal() {
+        if interactive {
             keep_chat_on_interrupt(out_descriptor);
         }
         writeln!(out, "Ask anything. /help lists what else there is.")?;
@@ -370,7 +372,12 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     let next = match others.remove(*name) {
                         Some(kept) => Ok(kept),
                         None => {
-                            write!(out, "Loading {name}...\r\n")?;
+                            let wait = if interactive {
+                                " Ctrl+C cannot interrupt this."
+                            } else {
+                                ""
+                            };
+                            write!(out, "Loading {name}...{wait}\r\n")?;
                             open(models.get(*name))
                         }
                     };
@@ -437,7 +444,13 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         answer.push_str(&tail);
         writeln!(out, "{tail}")?;
         match generated {
-            Ok(_) if STOP.load(Ordering::Relaxed) => writeln!(out, "[Stopped.]")?,
+            Ok(_) if STOP.load(Ordering::Relaxed) => {
+                writeln!(out, "[Stopped.]")?;
+                // A question stopped before its answer began got none.
+                if answer.is_empty() {
+                    continue;
+                }
+            }
             Ok(done) if !done.eos_reached && done.tokens.len() >= ANSWER => {
                 eprintln!("[The answer is cut at {ANSWER} tokens.]");
             }

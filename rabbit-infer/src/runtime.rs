@@ -754,7 +754,7 @@ fn generate_session(
         .ok_or_else(|| Error::new("runtime: context length overflow"))?;
     let mut session = model.session(capacity)?;
     let dims = model.dims();
-    session.prefill(prompt)?;
+    session.prefill_unless(prompt, &STOP)?;
     print_profile("prefill", &mut session);
     let mut state = grammar.map(Grammar::start);
     let mut told = Vec::new();
@@ -768,6 +768,8 @@ fn generate_session(
     let mut eos_reached = false;
 
     let first = match grammar {
+        // Stopped while the prompt went in: nothing is sampled.
+        _ if STOP.load(Ordering::Relaxed) => None,
         Some(active) => {
             let current = state.ok_or_else(|| Error::new("runtime: grammar state is missing"))?;
             let allowed = active.allowed_tokens(current, vocab);
