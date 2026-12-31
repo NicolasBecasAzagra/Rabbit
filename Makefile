@@ -350,7 +350,7 @@ quantize:
 	$(CARGO) run --release --manifest-path $(INFER_DIR)/Cargo.toml \
 		--target $(HOST_TARGET) --target-dir $(TARGET_DIR)/infer-host \
 		--bin rabbit-infer-quantize -- --bits $(QUANT_BITS) \
-		--in $(QUANT_IN) --out $(QUANT_OUT)
+		--in "$(QUANT_IN)" --out "$(QUANT_OUT)"
 
 # The development model. It is written into the directory of the model, and it
 # must never be written over a checkpoint that somebody downloaded: the
