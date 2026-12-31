@@ -194,6 +194,19 @@ pub fn check_open<'a>(
     }
 }
 
+/// Ask whether the program may change the mode, the owner or the times of an
+/// open file through its descriptor.
+///
+/// The policy names paths and a descriptor keeps none, so the right to write is
+/// the one the open was checked for: a descriptor that only reads was asked
+/// about the read roots, and does not change what it reads.
+pub fn check_change(writable: bool) -> Result<(), i64> {
+    if !writable && is_installed() {
+        return Err(deny(format_args!("change reason=ReadOnlyDescriptor")));
+    }
+    Ok(())
+}
+
 /// Ask whether the program may make a symbolic link. With a policy it may not:
 /// the policy lists paths, and a link would make one of them lead elsewhere.
 pub fn check_link() -> Result<(), i64> {

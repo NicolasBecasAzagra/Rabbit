@@ -97,6 +97,8 @@ those tools need. The pieces are in `rabbit-policy`, the manifest in
     under a write root to be written; `O_RDWR` needs both. The string that was
     checked is the string that is opened. A path with a `..` component, a NUL or
     256 bytes or more is refused, not resolved.
+  - `fchmod`, `fchown` and `futimens`: the descriptor must be open for writing,
+    because it keeps no path to ask the policy about.
   - `socket`: a stream socket needs `NetTcp` and a datagram socket needs
     `NetUdp`.
   - `connect`, and `sendto` with an explicit address on a datagram socket: the
