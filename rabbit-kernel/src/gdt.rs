@@ -4,7 +4,7 @@
 //! The table keeps the flat kernel code and data descriptors loaded by the
 //! 32-bit trampoline, adds the two ring 3 descriptors, and ends with one 64-bit
 //! TSS descriptor per processor. Each processor loads the same table and puts
-//! its own TSS selector in the task register, so `rsp0` and the IST1 stack are
+//! its own TSS selector in the task register, so `rsp0` and the IST stacks are
 //! private to that processor.
 //!
 //! `rsp0` points at the kernel stack of the thread that is running: the
@@ -51,8 +51,14 @@ pub const SYSRET_CODE_SELECTOR: u16 = 0x2b;
 /// First TSS descriptor selector.
 const TSS_SELECTOR_BASE: u16 = 0x30;
 
-/// IST index used by the double fault gate.
+/// IST indices of the gates that can land anywhere, the few instructions
+/// between `swapgs` and the change of ring included: a stack that is always
+/// good, and one each so that one of them does not overwrite another.
 pub const DOUBLE_FAULT_IST: u8 = 1;
+pub const NMI_IST: u8 = 2;
+pub const MACHINE_CHECK_IST: u8 = 3;
+/// How many of the stacks above every processor has.
+const FAULT_STACKS: usize = 3;
 
 // The selectors `SYSRET` derives from `IA32_STAR` must match the table above:
 // the instruction returns to code `STAR[63:48] + 16` and stack
@@ -129,21 +135,24 @@ unsafe impl Sync for TssCell {}
 
 static TSS: [TssCell; MAX_CPUS] = [const { TssCell(UnsafeCell::new(TSS_ZERO)) }; MAX_CPUS];
 
-const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
+const FAULT_STACK_SIZE: usize = 16 * 1024;
+/// Bytes above the IST pointer. The first word there is the address of the
+/// per processor block, which `isr_paranoid` of `isrs.s` reads; the pointer
+/// stays aligned to 16.
+const FAULT_STACK_RESERVED: u64 = 16;
 
 #[repr(C, align(16))]
-struct DoubleFaultStack([u8; DOUBLE_FAULT_STACK_SIZE]);
+struct FaultStack([u8; FAULT_STACK_SIZE]);
 
-struct DoubleFaultStackCell(UnsafeCell<DoubleFaultStack>);
+struct FaultStackCell(UnsafeCell<FaultStack>);
 
-// SAFETY: the double fault stack of a processor is only used by the CPU when
-// vector 8 is delivered on IST1 of that processor. Nothing else aliases it.
-unsafe impl Sync for DoubleFaultStackCell {}
+// SAFETY: a stack is only used by its processor, when the vector of its IST
+// index is delivered. The reserved word is written once, before the task
+// register names the stack.
+unsafe impl Sync for FaultStackCell {}
 
-static DOUBLE_FAULT_STACK: [DoubleFaultStackCell; MAX_CPUS] = [const {
-    DoubleFaultStackCell(UnsafeCell::new(DoubleFaultStack(
-        [0; DOUBLE_FAULT_STACK_SIZE],
-    )))
+static FAULT_STACK: [[FaultStackCell; FAULT_STACKS]; MAX_CPUS] = [const {
+    [const { FaultStackCell(UnsafeCell::new(FaultStack([0; FAULT_STACK_SIZE]))) }; FAULT_STACKS]
 }; MAX_CPUS];
 
 const INTERRUPT_STACK_SIZE: usize = 16 * 1024;
@@ -191,12 +200,12 @@ pub fn interrupt_stack_top(cpu: usize) -> u64 {
     addr_of!(*cell.0.get()) as u64 + size_of::<InterruptStack>() as u64
 }
 
-/// Address one past the last byte of the double fault stack of `cpu`.
-fn double_fault_stack_top(cpu: usize) -> u64 {
-    let Some(cell) = DOUBLE_FAULT_STACK.get(cpu) else {
+/// The IST pointer of stack `stack` of `cpu`: IST index `stack + 1`.
+fn fault_stack_top(cpu: usize, stack: usize) -> u64 {
+    let Some(cell) = FAULT_STACK.get(cpu).and_then(|stacks| stacks.get(stack)) else {
         return 0;
     };
-    addr_of!(*cell.0.get()) as u64 + size_of::<DoubleFaultStack>() as u64
+    cell.0.get() as u64 + size_of::<FaultStack>() as u64 - FAULT_STACK_RESERVED
 }
 
 /// Selector of the TSS descriptor of `cpu`.
@@ -238,14 +247,18 @@ pub fn init() {
             continue;
         };
         let tss = cell.0.get();
-        let ist_top = double_fault_stack_top(cpu);
         let rsp0 = interrupt_stack_top(cpu);
         // SAFETY: `tss` points at static storage owned by this module and
         // nothing else accesses it during boot. The TSS starts zeroed, so only
         // the non-zero fields need an unaligned store.
         unsafe {
             core::ptr::write_unaligned(addr_of_mut!((*tss).rsp0), rsp0);
-            core::ptr::write_unaligned(addr_of_mut!((*tss).ist[0]), ist_top);
+            for stack in 0..FAULT_STACKS {
+                core::ptr::write_unaligned(
+                    addr_of_mut!((*tss).ist[stack]),
+                    fault_stack_top(cpu, stack),
+                );
+            }
             core::ptr::write_unaligned(addr_of_mut!((*tss).iomap_base), size_of::<Tss>() as u16);
         }
         let (low, high) = tss_descriptor(tss as u64);
@@ -327,6 +340,12 @@ fn load(cpu: usize) {
     let address = tss_address(cpu);
     if let Some(processor) = percpu::get(cpu) {
         processor.tss_base.store(address, Ordering::Release);
+        for stack in 0..FAULT_STACKS {
+            let slot = fault_stack_top(cpu, stack) as *mut u64;
+            // SAFETY: the word is in the reserved bytes of a stack of this
+            // processor, which the CPU uses only once `ltr` below ran.
+            unsafe { slot.write(processor.base()) };
+        }
     }
 
     // SAFETY: the selector was just installed as a present, ring-0, available

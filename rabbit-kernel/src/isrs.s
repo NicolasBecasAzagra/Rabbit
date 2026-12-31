@@ -9,7 +9,8 @@
  * when the CPU did not, then the vector number, and jumps to isr_common.
  * isr_common saves the general purpose registers, calls
  * rabbit_interrupt_handler with a pointer to the InterruptFrame, restores the
- * frame and returns with iretq.
+ * frame and returns with iretq. The vectors in PARANOID_VECTORS jump to
+ * isr_paranoid, which does not trust CS to tell which GS base is loaded.
  */
 
     .section .text.isrs, "ax", @progbits
@@ -34,7 +35,7 @@ isr1:
 isr2:
     pushq $0
     pushq $2
-    jmp isr_common
+    jmp isr_paranoid
 
     .global isr3
     .type isr3, @function
@@ -75,7 +76,7 @@ isr7:
     .type isr8, @function
 isr8:
     pushq $8
-    jmp isr_common
+    jmp isr_paranoid
 
     .global isr9
     .type isr9, @function
@@ -139,7 +140,7 @@ isr17:
 isr18:
     pushq $0
     pushq $18
-    jmp isr_common
+    jmp isr_paranoid
 
     .global isr19
     .type isr19, @function
@@ -1797,25 +1798,7 @@ isr255:
     pushq $255
     jmp isr_common
 
-    .global isr_common
-    .type isr_common, @function
-isr_common:
-    /*
-     * From ring 3 the GS base is the program's: a selector load zeroes it.
-     * The kernel keeps its own block in IA32_KERNEL_GS_BASE meanwhile.
-     * RSP points at the vector, so the saved CS is at 24.
-     */
-    testb $3, 24(%rsp)
-    jz 1f
-    swapgs
-1:
-    cld
-    /* The gate keeps the program's alignment check flag, which lifts SMAP. */
-    cmpb $0, rabbit_smap(%rip)
-    je 1f
-    clac
-1:
-
+    .macro SAVE_FRAME
     /* Save the interrupted context in the InterruptFrame layout. */
     pushq %rax
     pushq %rbx
@@ -1843,7 +1826,9 @@ isr_common:
     movq 120(%rsp), %rax
     xchgq %rax, 128(%rsp)
     movq %rax, 120(%rsp)
+    .endm
 
+    .macro CALL_HANDLER
     /*
      * RSP points at the InterruptFrame. RBP is callee-saved, so the C handler
      * preserves this frame pointer across the call. The stack is aligned
@@ -1854,7 +1839,9 @@ isr_common:
     andq $-16, %rsp
     call rabbit_interrupt_handler
     movq %rbp, %rsp
+    .endm
 
+    .macro RESTORE_REGISTERS
     popq %r15
     popq %r14
     popq %r13
@@ -1870,6 +1857,34 @@ isr_common:
     popq %rcx
     popq %rbx
     popq %rax
+    .endm
+
+    .macro ENTRY_FLAGS
+    cld
+    /* The gate keeps the program's alignment check flag, which lifts SMAP. */
+    cmpb $0, rabbit_smap(%rip)
+    je 9f
+    clac
+9:
+    .endm
+
+    .global isr_common
+    .type isr_common, @function
+isr_common:
+    /*
+     * From ring 3 the GS base is the program's: a selector load zeroes it.
+     * The kernel keeps its own block in IA32_KERNEL_GS_BASE meanwhile.
+     * RSP points at the vector, so the saved CS is at 24.
+     */
+    testb $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:
+    ENTRY_FLAGS
+
+    SAVE_FRAME
+    CALL_HANDLER
+    RESTORE_REGISTERS
 
     /* Drop the vector number and the error code, then return to the
      * interrupted context. A handler may have enabled interrupts, and none
@@ -1880,6 +1895,52 @@ isr_common:
     jz 1f
     swapgs
 1:
+    iretq
+
+    .global isr_paranoid
+    .type isr_paranoid, @function
+isr_paranoid:
+    /*
+     * These arrive anywhere: on a system call before its swapgs, or between
+     * the swapgs and the iretq of a return, where CS says ring 0 and the GS
+     * base is the program's. So the base is read from its register and, when
+     * it is not the block of this processor, replaced for the handler and put
+     * back after. The block is the word above the frame, at the IST pointer
+     * (gdt.rs). swapgs is not used: IA32_KERNEL_GS_BASE stays as it was.
+     */
+    ENTRY_FLAGS
+    SAVE_FRAME
+
+    /* R12: the base found. R13: the block. Both outlive the call. */
+    movl $0xc0000101, %ecx      /* IA32_GS_BASE */
+    rdmsr
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq %rax, %r12
+    /* 15 registers and 7 words of the frame lie below the IST pointer. */
+    movq 176(%rsp), %r13
+    testq %r13, %r13
+    jz 1f
+    cmpq %r13, %r12
+    je 1f
+    movq %r13, %rax
+    movq %r13, %rdx
+    shrq $32, %rdx
+    wrmsr
+1:
+
+    CALL_HANDLER
+
+    cli
+    movq %r12, %rax
+    movq %r12, %rdx
+    shrq $32, %rdx
+    movl $0xc0000101, %ecx
+    wrmsr
+
+    RESTORE_REGISTERS
+
+    addq $16, %rsp
     iretq
 
     .section .rodata.isr_table, "a", @progbits
