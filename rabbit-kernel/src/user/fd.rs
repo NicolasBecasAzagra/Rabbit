@@ -665,7 +665,7 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
 
     match procfs::lookup(&key) {
         procfs::Lookup::Elsewhere => {}
-        procfs::Lookup::Directory if write => return EISDIR,
+        procfs::Lookup::Directory if write || flags & O_CREAT != 0 => return EISDIR,
         // `self` is who opens it, so the number is kept and not the word.
         procfs::Lookup::Directory => {
             return open_directory(&procfs::named(&key), flags);
@@ -787,6 +787,9 @@ fn open_disk(path: &[u8], write: bool, flags: u64) -> i64 {
             .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest));
         if let Some(relative) = relative {
             if super::disk::is_directory(relative) {
+                if flags & O_CREAT != 0 {
+                    return EISDIR;
+                }
                 return open_directory(&key, flags);
             }
         }
