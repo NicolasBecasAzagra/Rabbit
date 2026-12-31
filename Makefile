@@ -286,7 +286,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image menu chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz
+.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image menu chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-fuzz run-uefi-no-pit run-x2apic
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -1082,6 +1082,31 @@ run: build
 		echo "unexpected QEMU exit status $$status"; exit 1; \
 	fi
 
+# A PC whose 8254 does not count: no PIT and no HPET, booted through OVMF, so the
+# rate of the time stamp counter comes from the loader and the ticks from the
+# local APIC timer.
+run-uefi-no-pit: uefi
+	@$(MAKE) --no-print-directory -o uefi run-uefi QEMU="$(QEMU) -machine pit=off,hpet=off" \
+		> $(TARGET_DIR)/no-pit.log; status=$$?; \
+	cat $(TARGET_DIR)/no-pit.log; \
+	[ $$status -eq 0 ] || exit $$status; \
+	grep -q "the PIT does not answer: TSC rate from UEFI Stall" $(TARGET_DIR)/no-pit.log || \
+		{ echo "the clock did not come from the loader"; exit 1; }
+
+# Firmware that hands over in x2APIC mode: the kernel is told to enter it
+# before it looks at the APIC, and then has to start and drive four processors
+# through its MSRs.
+run-x2apic: build
+	@$(QEMU) -M q35 -cpu max,+x2apic -smp 4 -m $(or $(QEMU_MEM),512M) -kernel $(KERNEL) \
+		-append "console=ttyS0 rabbit.x2apic=on" -display none -monitor none -no-reboot \
+		-serial stdio -device isa-debug-exit,iobase=0xf4,iosize=0x04 > $(TARGET_DIR)/x2apic.log; \
+	status=$$?; cat $(TARGET_DIR)/x2apic.log; \
+	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
+	grep -q "^\[apic\] x2APIC mode" $(TARGET_DIR)/x2apic.log || \
+		{ echo "the kernel did not run in x2APIC mode"; exit 1; }; \
+	grep -q "^SMP OK cpus=4" $(TARGET_DIR)/x2apic.log || \
+		{ echo "not every processor came up"; exit 1; }
+
 # Boot with the IOMMU of AMD that QEMU emulates (issue 34, step M1/M2 groundwork): the kernel has to find
 # it in the IVRS table and read its registers. A machine without one is covered by `make run`.
 # QEMU 10 and later translate the DMA of an emulated device only with dma-remap=on; older ones always
@@ -1267,6 +1292,8 @@ run-iommu: build
 		{ echo "no IOMMU line in the boot log"; exit 1; }; \
 	grep -q "^IOMMU translation on devices=65536 pass-through" $(TARGET_DIR)/iommu.log || \
 		{ echo "translation was not turned on"; exit 1; }; \
+	grep -q "^\[iommu\] display 00:01.0 stays pass-through" $(TARGET_DIR)/iommu.log || \
+		{ echo "the display was not left pass-through"; exit 1; }; \
 	echo "IOMMU OK: found through the IVRS table and turned on"
 
 test:

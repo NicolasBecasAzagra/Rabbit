@@ -481,9 +481,14 @@ fn madt(physical: u64) -> Result<Info, Error> {
 ///
 /// The xAPIC destination field of the ICR is eight bits wide, so an identifier
 /// above `0xFF` cannot be addressed by the startup sequence and is not counted
-/// as a processor this kernel can start.
+/// as a processor this kernel can start, and `0xFF` itself is the broadcast
+/// destination. Some firmware lists a processor both as a local APIC and as an
+/// x2APIC: the second entry is skipped, or it would be started twice.
 fn accept(info: &mut Info, apic_id: u32, flags: u32) {
-    if flags & 1 == 0 || apic_id > 0xFF {
+    if flags & 1 == 0 || apic_id >= 0xFF {
+        return;
+    }
+    if info.processors[..info.processor_count].contains(&apic_id) {
         return;
     }
     info.described_processors += 1;

@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rabbit_arch::port;
+use rabbit_arch::{cpu, port};
 
 /// Accounting tick rate in hertz.
 pub const TICK_HZ: u64 = 100;
@@ -41,6 +41,14 @@ const PORT_B_OUT2: u8 = 0x20;
 /// Reads of the port after which the channel is taken to be absent. A read
 /// costs about a microsecond on a machine, so this is far above 50 ms.
 const WAIT_POLLS: u32 = 10_000_000;
+/// Time stamp counter cycles after which a wait is given up: longer than 50 ms
+/// at any rate a processor has, and at most a few seconds. A timer whose clock
+/// is gated answers its ports and never ends a count.
+const WAIT_CYCLES: u64 = 2_000_000_000;
+/// Reads of channel 0 in [`counts`], far more than one period of it.
+const COUNT_POLLS: u32 = 100_000;
+/// Latches the count of channel 0 so both of its bytes can be read.
+const CHANNEL0_LATCH: u8 = 0x00;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static QUANTA: AtomicU64 = AtomicU64::new(0);
@@ -87,12 +95,27 @@ pub fn timed<T>(read: impl Fn() -> T) -> Option<(T, T)> {
     if port::inb(PORT_B) & PORT_B_OUT2 != 0 {
         return None;
     }
+    let begin = cpu::read_tsc();
     for _ in 0..WAIT_POLLS {
         if port::inb(PORT_B) & PORT_B_OUT2 != 0 {
             return Some((start, read()));
         }
+        if cpu::read_tsc().wrapping_sub(begin) > WAIT_CYCLES {
+            break;
+        }
     }
     None
+}
+
+/// Whether channel 0 counts at all, after [`init`]. A missing or gated timer
+/// reads the same value for ever.
+pub fn counts() -> bool {
+    let read = || {
+        port::outb(CHANNEL0_COMMAND, CHANNEL0_LATCH);
+        u16::from_le_bytes([port::inb(CHANNEL0_DATA), port::inb(CHANNEL0_DATA)])
+    };
+    let first = read();
+    (0..COUNT_POLLS).any(|_| read() != first)
 }
 
 /// Count one timer interrupt and advance the accounting tick with it.

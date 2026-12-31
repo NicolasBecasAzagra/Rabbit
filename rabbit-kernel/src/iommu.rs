@@ -42,6 +42,7 @@ use rabbit_bootinfo::ivrs::{self, Alias, Unity};
 
 use crate::acpi;
 use crate::memory;
+use crate::pci;
 use crate::sync::IrqSpinLock;
 
 /// Device table base address register.
@@ -649,12 +650,46 @@ pub fn unmap(device: u16, phys: u64, bytes: usize) -> Result<(), &'static str> {
     state.flush_all()
 }
 
+/// Display controllers that are kept: more than a PC has.
+const MAX_DISPLAYS: usize = 8;
+/// Configuration register with the class code, and the base class of a display.
+const CLASS_REGISTER: u8 = 0x08;
+const CLASS_DISPLAY: u32 = 0x03;
+
+/// The identifiers whose accesses a display controller makes, with the ones it
+/// signs as. The kernel drives none of them, but the firmware left one scanning
+/// out the picture the console is on: blocked, the screen would go dark.
+fn displays() -> [Option<u16>; 2 * MAX_DISPLAYS] {
+    let mut found = [None; 2 * MAX_DISPLAYS];
+    let mut count = 0;
+    let _ = pci::find(|at, _| {
+        let class = pci::read_register(at.bus, at.device, at.function, CLASS_REGISTER)
+            .map_or(0, rabbit_arch::pci::class_code);
+        if class >> 16 == CLASS_DISPLAY && count < MAX_DISPLAYS {
+            let id = u16::from(at.bus) << 8 | u16::from(at.device) << 3 | u16::from(at.function);
+            crate::kprintln!(
+                "[iommu] display {:02x}:{:02x}.{} stays pass-through",
+                at.bus,
+                at.device,
+                at.function
+            );
+            found[2 * count] = Some(id);
+            found[2 * count + 1] = source_of(id);
+            count += 1;
+        }
+        false
+    });
+    found
+}
+
 /// Turn every entry that is still pass-through into a blocked one: valid, with a page table of
 /// three levels that all share one empty top table, so a device that no driver attached reaches
 /// nothing. Call it after the drivers of the kernel have attached their devices.
 ///
-/// What the firmware lists as unity maps stays reachable for the devices it names.
+/// What the firmware lists as unity maps stays reachable for the devices it names,
+/// and display controllers stay pass-through.
 pub fn deny_unattached() -> Result<usize, &'static str> {
+    let displays = displays();
     let _guard = LOCK.lock();
     // SAFETY: `LOCK` is held.
     let state = unsafe { (*STATE.0.get()).as_mut() }.ok_or("no IOMMU")?;
@@ -668,7 +703,7 @@ pub fn deny_unattached() -> Result<usize, &'static str> {
     for device in 0..=u16::MAX {
         let entry = state.entry(device);
         // SAFETY: the entry is inside the device table block.
-        if unsafe { (entry.read_volatile() >> 9) & 7 } != 0 {
+        if unsafe { (entry.read_volatile() >> 9) & 7 } != 0 || displays.contains(&Some(device)) {
             continue;
         }
         let named = unity()
