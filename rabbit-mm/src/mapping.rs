@@ -8,8 +8,9 @@
 //! host unit tests cover the logic the kernel runs on the fault path.
 //!
 //! The kernel owns one [`MappingTable`] behind its own lock. The table is a
-//! fixed array of optional records, which keeps the kernel state static and
-//! makes a full table a recoverable error instead of an allocation.
+//! fixed array of records, which keeps the kernel state static and makes a full
+//! table a recoverable error instead of an allocation. The records are sorted by
+//! address, and two that touch and are alike are always one.
 
 /// One past the last address of the user half.
 ///
@@ -142,6 +143,43 @@ impl Mapping {
             .checked_add(address.checked_sub(self.base)?)
     }
 
+    /// An unused slot of a table. All zeros, so a table costs no image space.
+    const EMPTY: Self = Self::anonymous(0, 0, 0);
+
+    /// The part of the record inside `[from, to)`, if any.
+    fn clip(self, from: u64, to: u64) -> Option<Self> {
+        let base = self.base.max(from);
+        let end = self.end().min(to);
+        (base < end).then(|| Self {
+            length: end - base,
+            ..self.tail(base)
+        })
+    }
+
+    /// `true` when `next` starts where this record ends and nothing but the
+    /// addresses tells the two apart.
+    fn continues_into(&self, next: &Self) -> bool {
+        let kinds = match (self.kind, next.kind) {
+            (MappingKind::Anonymous, MappingKind::Anonymous) => true,
+            (
+                MappingKind::File { physical, offset },
+                MappingKind::File {
+                    physical: next_physical,
+                    offset: next_offset,
+                },
+            ) => physical == next_physical && offset.checked_add(self.length) == Some(next_offset),
+            _ => false,
+        };
+        kinds
+            && self.end() == next.base
+            && Self {
+                base: next.base,
+                length: next.length,
+                kind: next.kind,
+                ..*self
+            } == *next
+    }
+
     /// The part of the record from `base` on, which must lie inside it. A file
     /// record starts that much further into its file.
     fn tail(mut self, base: u64) -> Self {
@@ -165,14 +203,91 @@ pub enum MappingError {
     ReadOnly,
 }
 
+/// What an edit does to the part of a record inside its range.
+#[derive(Clone, Copy)]
+enum Change {
+    /// Drop it.
+    Remove,
+    /// Give it this protection.
+    Protect(u64),
+    /// Set or clear its large page hint.
+    Advise(bool),
+}
+
+impl Change {
+    fn apply(self, mapping: Mapping) -> Option<Mapping> {
+        match self {
+            Self::Remove => None,
+            Self::Protect(protection) => Some(Mapping {
+                protection,
+                ..mapping
+            }),
+            Self::Advise(huge) => Some(Mapping {
+                huge,
+                small: !huge,
+                ..mapping
+            }),
+        }
+    }
+}
+
+/// One edit of the records of `[base, end)`.
+#[derive(Clone, Copy)]
+struct Edit {
+    base: u64,
+    end: u64,
+    change: Change,
+    /// A record that takes the place of what was removed.
+    add: Option<Mapping>,
+}
+
+impl Edit {
+    /// What `record` turns into, in order of address. `add` is taken by the
+    /// first record that reaches past the start of the range.
+    fn pieces(&self, record: Mapping, add: &mut Option<Mapping>) -> [Option<Mapping>; 4] {
+        [
+            record.clip(0, self.base),
+            (record.end() > self.base).then(|| add.take()).flatten(),
+            record
+                .clip(self.base, self.end)
+                .and_then(|inside| self.change.apply(inside)),
+            record.clip(self.end, u64::MAX),
+        ]
+    }
+}
+
+/// Joins the records that arrive in order of address.
+#[derive(Default)]
+struct Merger {
+    held: Option<Mapping>,
+}
+
+impl Merger {
+    /// Take the next record, and give back the one that can no longer grow.
+    fn push(&mut self, next: Mapping) -> Option<Mapping> {
+        match &mut self.held {
+            Some(held) if held.continues_into(&next) => {
+                held.length += next.length;
+                None
+            }
+            held => held.replace(next),
+        }
+    }
+}
+
+/// Records an edit can have made and not yet written over the ones it reads.
+const PENDING: usize = 4;
+
 /// Fixed-size table of user mappings.
 ///
-/// The table keeps its records in insertion order and never reorders them, so a
-/// lookup scans the slots. With tens of mappings the scan costs less than any
-/// index would, and the fault path stays allocation free.
+/// The records are the first `length` slots, sorted by address. They never
+/// overlap, and no two neighbours are alike: a program that opens a reserved
+/// span one page at a time, as an allocator does, costs two records and not one
+/// for each page. A lookup is a binary search.
 #[derive(Clone, Copy)]
 pub struct MappingTable<const CAPACITY: usize> {
-    slots: [Option<Mapping>; CAPACITY],
+    slots: [Mapping; CAPACITY],
+    length: usize,
 }
 
 impl<const CAPACITY: usize> Default for MappingTable<CAPACITY> {
@@ -185,7 +300,8 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
     /// An empty table.
     pub const fn new() -> Self {
         Self {
-            slots: [None; CAPACITY],
+            slots: [Mapping::EMPTY; CAPACITY],
+            length: 0,
         }
     }
 
@@ -195,8 +311,25 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
     }
 
     /// Number of slots in use.
-    pub fn count(&self) -> usize {
-        self.slots.iter().flatten().count()
+    pub const fn count(&self) -> usize {
+        self.length
+    }
+
+    /// The records in use, in order of address.
+    fn records(&self) -> &[Mapping] {
+        &self.slots[..self.length]
+    }
+
+    /// Index of the first record that ends after `address`.
+    fn ending_after(&self, address: u64) -> usize {
+        self.records()
+            .partition_point(|mapping| mapping.end() <= address)
+    }
+
+    /// The records that overlap `[base, end)`.
+    fn within(&self, base: u64, end: u64) -> &[Mapping] {
+        let records = &self.records()[self.ending_after(base)..];
+        &records[..records.partition_point(|mapping| mapping.base < end)]
     }
 
     /// Record that contains `address`, if any.
@@ -208,68 +341,51 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
         if address >= USER_HALF_END {
             return None;
         }
-        self.slots
-            .iter()
-            .flatten()
+        self.records()
+            .get(self.ending_after(address))
             .copied()
-            .find(|mapping| mapping.contains(address))
+            .filter(|mapping| mapping.contains(address))
     }
 
     /// `true` when any record overlaps `[base, base + length)`.
     pub fn overlaps(&self, base: u64, length: u64) -> bool {
-        let end = base.saturating_add(length);
-        self.slots
-            .iter()
-            .flatten()
-            .any(|mapping| mapping.length != 0 && mapping.base < end && base < mapping.end())
+        !self.within(base, base.saturating_add(length)).is_empty()
     }
 
     /// The lowest address at or above `from` where `length` bytes overlap no
     /// record. `align` moves a candidate up to where the caller can use it.
-    ///
-    /// One sweep over the records in order of address: the cost grows with the
-    /// number of records and not with its square. `scratch` holds them sorted.
-    pub fn first_fit(
-        &self,
-        from: u64,
-        length: u64,
-        scratch: &mut [(u64, u64); CAPACITY],
-        align: impl Fn(u64) -> u64,
-    ) -> u64 {
-        let mut count = 0;
-        for mapping in self.slots.iter().flatten() {
-            if mapping.length != 0 && mapping.end() > from {
-                scratch[count] = (mapping.base, mapping.end());
-                count += 1;
-            }
-        }
-        let records = &mut scratch[..count];
-        records.sort_unstable();
+    pub fn first_fit(&self, from: u64, length: u64, align: impl Fn(u64) -> u64) -> u64 {
         let mut candidate = align(from);
-        for &(base, end) in records.iter() {
-            if base >= candidate.saturating_add(length) {
+        for mapping in &self.records()[self.ending_after(from)..] {
+            if mapping.base >= candidate.saturating_add(length) {
                 break;
             }
-            if end > candidate {
-                candidate = align(end);
+            if mapping.end() > candidate {
+                candidate = align(mapping.end());
             }
         }
         candidate
     }
 
-    /// Add a record.
-    ///
-    /// The caller is responsible for the range not overlapping an existing
-    /// record: `mmap` removes the old records before it adds the new one.
+    /// Add a record over addresses that no record holds. It joins a neighbour
+    /// that is alike, and then takes no slot.
     pub fn insert(&mut self, mapping: Mapping) -> Result<(), MappingError> {
-        if mapping.length == 0 {
+        if mapping.length == 0 || self.overlaps(mapping.base, mapping.length) {
             return Err(MappingError::InvalidRange);
         }
-        let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) else {
-            return Err(MappingError::Full);
-        };
-        *slot = Some(mapping);
-        Ok(())
+        self.replace(mapping)
+    }
+
+    /// Put `mapping` in the place of whatever its range held.
+    ///
+    /// A table without room for the result refuses before it changes anything.
+    pub fn replace(&mut self, mapping: Mapping) -> Result<(), MappingError> {
+        self.edit(Edit {
+            base: mapping.base,
+            end: mapping.end(),
+            change: Change::Remove,
+            add: Some(mapping),
+        })
     }
 
     /// Remove every record of `[base, end)`.
@@ -278,56 +394,33 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
     /// record that covers one side is trimmed. A table without a free slot for
     /// the split refuses the edit before it changes anything.
     pub fn remove_range(&mut self, base: u64, end: u64) -> Result<(), MappingError> {
-        if base >= end {
-            return Err(MappingError::InvalidRange);
-        }
-        let splits = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|mapping| mapping.base < base && end < mapping.end())
-            .count();
-        let free = self.slots.iter().filter(|slot| slot.is_none()).count();
-        if splits > free {
-            return Err(MappingError::Full);
-        }
+        self.edit(Edit {
+            base,
+            end,
+            change: Change::Remove,
+            add: None,
+        })
+    }
 
-        for index in 0..CAPACITY {
-            let Some(mapping) = self.slots[index] else {
-                continue;
-            };
-            let mapping_end = mapping.end();
-            if mapping_end <= base || mapping.base >= end {
-                continue;
-            }
-            if mapping.base >= base && mapping_end <= end {
-                self.slots[index] = None;
-                continue;
-            }
-            if mapping.base < base && mapping_end > end {
-                let left = Mapping {
-                    length: base - mapping.base,
-                    ..mapping
-                };
-                let right = mapping.tail(end);
-                self.slots[index] = Some(left);
-                let Some(free_index) = self.slots.iter().position(|slot| slot.is_none()) else {
-                    // The capacity check above guarantees a slot; keeping the
-                    // record whole is the only non-panicking fallback.
-                    self.slots[index] = Some(mapping);
-                    return Err(MappingError::Full);
-                };
-                self.slots[free_index] = Some(right);
-            } else if mapping.base < base {
-                self.slots[index] = Some(Mapping {
-                    length: base - mapping.base,
-                    ..mapping
-                });
-            } else {
-                self.slots[index] = Some(mapping.tail(end));
-            }
-        }
-        Ok(())
+    /// `false` when [`Self::remove_range`] would refuse for lack of a slot. A
+    /// caller that gives pages back asks before it touches them.
+    pub fn can_remove(&self, base: u64, end: u64) -> bool {
+        self.length < CAPACITY
+            || !self
+                .within(base, end)
+                .iter()
+                .any(|mapping| mapping.base < base && end < mapping.end())
+    }
+
+    /// `false` when [`Self::replace`] would refuse for lack of a slot.
+    pub fn can_replace(&self, mapping: Mapping) -> bool {
+        let edit = Edit {
+            base: mapping.base,
+            end: mapping.end(),
+            change: Change::Remove,
+            add: Some(mapping),
+        };
+        self.length_after(edit) <= CAPACITY
     }
 
     /// Set the protection of every record of `[base, end)`.
@@ -335,139 +428,119 @@ impl<const CAPACITY: usize> MappingTable<CAPACITY> {
     /// Records that straddle a boundary are split there, so the requested range
     /// carries the new protection exactly and its neighbours keep theirs.
     pub fn protect(&mut self, base: u64, end: u64, protection: u64) -> Result<(), MappingError> {
-        if base >= end {
-            return Err(MappingError::InvalidRange);
-        }
         // A file mapping borrows reserved memory and cannot take a write
         // protection, so refuse the edit before it changes any record.
-        if protection & PROT_WRITE != 0 {
-            let writes_file = self
-                .slots
-                .iter()
-                .flatten()
-                .any(|mapping| mapping.is_file() && mapping.base < end && base < mapping.end());
-            if writes_file {
-                return Err(MappingError::ReadOnly);
-            }
+        if protection & PROT_WRITE != 0 && self.within(base, end).iter().any(Mapping::is_file) {
+            return Err(MappingError::ReadOnly);
         }
-        self.split_at(base)?;
-        self.split_at(end)?;
-        for slot in &mut self.slots {
-            if let Some(mapping) = *slot {
-                if mapping.base >= base && mapping.end() <= end {
-                    *slot = Some(Mapping {
-                        protection,
-                        ..mapping
-                    });
-                }
-            }
-        }
-        Ok(())
+        self.edit(Edit {
+            base,
+            end,
+            change: Change::Protect(protection),
+            add: None,
+        })
     }
 
     /// Set or clear the large page hint of every record of `[base, end)`.
     ///
     /// The range is split at both boundaries, so the hint covers exactly the
-    /// Mark the records of `[base, end)` as holding the copy of a file.
-    pub fn mark_copied(&mut self, base: u64, end: u64) -> Result<(), MappingError> {
-        self.split_at(base)?;
-        self.split_at(end)?;
-        for mapping in self.slots.iter_mut().flatten() {
-            if mapping.base >= base && mapping.end() <= end {
-                mapping.copied = true;
-            }
-        }
-        Ok(())
-    }
-
     /// records the program advised. The hint does not change the addresses.
     pub fn advise(&mut self, base: u64, end: u64, huge: bool) -> Result<(), MappingError> {
-        if base >= end {
-            return Err(MappingError::InvalidRange);
-        }
-        self.split_at(base)?;
-        self.split_at(end)?;
-        for slot in &mut self.slots {
-            if let Some(mapping) = *slot {
-                if mapping.base >= base && mapping.end() <= end {
-                    *slot = Some(Mapping {
-                        huge,
-                        small: !huge,
-                        ..mapping
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Mark the records of `[base, end)` as shared memory, which takes 4 KiB
-    /// pages only: `fork` shares frames one by one.
-    pub fn mark_shared(&mut self, base: u64, end: u64) -> Result<(), MappingError> {
-        self.split_at(base)?;
-        self.split_at(end)?;
-        for mapping in self.slots.iter_mut().flatten() {
-            if mapping.base >= base && mapping.end() <= end {
-                mapping.shared = true;
-                mapping.small = true;
-            }
-        }
-        Ok(())
-    }
-
-    /// Keep the records of `[base, end)` from ever being made writable.
-    pub fn seal(&mut self, base: u64, end: u64) -> Result<(), MappingError> {
-        self.split_at(base)?;
-        self.split_at(end)?;
-        for mapping in self.slots.iter_mut().flatten() {
-            if mapping.base >= base && mapping.end() <= end {
-                mapping.sealed = true;
-            }
-        }
-        Ok(())
+        self.edit(Edit {
+            base,
+            end,
+            change: Change::Advise(huge),
+            add: None,
+        })
     }
 
     /// `true` when part of `[base, end)` may not be made writable.
     pub fn is_sealed(&self, base: u64, end: u64) -> bool {
-        self.slots
-            .iter()
-            .flatten()
-            .any(|mapping| mapping.sealed && mapping.base < end && base < mapping.end())
+        self.within(base, end).iter().any(|mapping| mapping.sealed)
     }
 
     /// The shared record with the lowest base at or above `from`.
     pub fn next_shared(&self, from: u64) -> Option<Mapping> {
-        self.slots
+        self.records()
             .iter()
-            .flatten()
             .copied()
-            .filter(|mapping| mapping.shared && mapping.base >= from)
-            .min_by_key(|mapping| mapping.base)
+            .find(|mapping| mapping.shared && mapping.base >= from)
     }
 
     /// Drop every record.
     pub fn clear(&mut self) {
-        self.slots = [None; CAPACITY];
+        self.length = 0;
     }
 
-    /// Split any record that strictly contains `point` into two records.
-    fn split_at(&mut self, point: u64) -> Result<(), MappingError> {
-        for index in 0..CAPACITY {
-            let Some(mapping) = self.slots[index] else {
-                continue;
-            };
-            if mapping.base >= point || point >= mapping.end() {
-                continue;
+    /// The records an edit can change: those it overlaps and the one on each
+    /// side, which the result may join.
+    fn window(&self, edit: Edit) -> (usize, usize) {
+        let first = self.ending_after(edit.base);
+        let last =
+            first + self.records()[first..].partition_point(|mapping| mapping.base < edit.end);
+        (first.saturating_sub(1), (last + 1).min(self.length))
+    }
+
+    /// Number of records the table would hold after `edit`.
+    fn length_after(&self, edit: Edit) -> usize {
+        let (low, high) = self.window(edit);
+        let mut add = edit.add;
+        let mut merger = Merger::default();
+        let mut made = 0;
+        for &record in &self.slots[low..high] {
+            for piece in edit.pieces(record, &mut add).into_iter().flatten() {
+                made += usize::from(merger.push(piece).is_some());
             }
-            let Some(free_slot) = self.slots.iter_mut().find(|slot| slot.is_none()) else {
-                return Err(MappingError::Full);
-            };
-            *free_slot = Some(mapping.tail(point));
-            self.slots[index] = Some(Mapping {
-                length: point - mapping.base,
-                ..mapping
-            });
         }
+        if let Some(piece) = add {
+            made += usize::from(merger.push(piece).is_some());
+        }
+        made += usize::from(merger.held.is_some());
+        self.length - (high - low) + made
+    }
+
+    /// Apply `edit` in place.
+    ///
+    /// The records of the window are rewritten as they are read, with the few
+    /// that have no room yet held aside, and the records after the window move
+    /// once. A copy of the table would be larger than a kernel stack.
+    fn edit(&mut self, edit: Edit) -> Result<(), MappingError> {
+        if edit.base >= edit.end {
+            return Err(MappingError::InvalidRange);
+        }
+        let length = self.length_after(edit);
+        if length > CAPACITY {
+            return Err(MappingError::Full);
+        }
+        let (low, high) = self.window(edit);
+        let mut add = edit.add;
+        let mut merger = Merger::default();
+        let mut pending = [Mapping::EMPTY; PENDING];
+        let mut held = 0;
+        let mut write = low;
+        for read in low..high {
+            let record = self.slots[read];
+            for piece in edit.pieces(record, &mut add).into_iter().flatten() {
+                if let Some(done) = merger.push(piece) {
+                    pending[held] = done;
+                    held += 1;
+                }
+            }
+            while held > 0 && write <= read {
+                self.slots[write] = pending[0];
+                pending.copy_within(1..held, 0);
+                held -= 1;
+                write += 1;
+            }
+        }
+        let last = add.and_then(|piece| merger.push(piece));
+        for done in [last, merger.held].into_iter().flatten() {
+            pending[held] = done;
+            held += 1;
+        }
+        self.slots.copy_within(high..self.length, write + held);
+        self.slots[write..write + held].copy_from_slice(&pending[..held]);
+        self.length = length;
         Ok(())
     }
 }
@@ -500,8 +573,15 @@ mod tests {
             .insert(Mapping::anonymous(0x10000, 0x3000, 3))
             .unwrap();
         assert_eq!(table.next_shared(0), None);
-        table.mark_shared(0x20000, 0x22000).unwrap();
-        table.mark_shared(0x11000, 0x12000).unwrap();
+        let shared = |base, length, sealed| Mapping {
+            shared: true,
+            small: true,
+            sealed,
+            ..Mapping::anonymous(base, length, 3)
+        };
+        table.replace(shared(0x20000, 0x1000, true)).unwrap();
+        table.replace(shared(0x21000, 0x1000, false)).unwrap();
+        table.replace(shared(0x11000, 0x1000, false)).unwrap();
         let first = table.next_shared(0).unwrap();
         assert_eq!((first.base, first.length), (0x11000, 0x1000));
         assert!(first.small);
@@ -509,8 +589,6 @@ mod tests {
         assert_eq!(table.next_shared(0x22000), None);
         assert!(!table.find(0x10000).unwrap().shared);
 
-        assert!(!table.is_sealed(0x20000, 0x22000));
-        table.seal(0x20000, 0x21000).unwrap();
         assert!(table.is_sealed(0x1f000, 0x20001));
         assert!(!table.is_sealed(0x21000, 0x22000));
     }
@@ -593,7 +671,7 @@ mod tests {
             .insert(Mapping::anonymous(0x1000, PAGE, 0x3))
             .expect("the only slot fits");
         assert_eq!(
-            table.insert(Mapping::anonymous(0x2000, PAGE, 0x3)),
+            table.insert(Mapping::anonymous(0x2000, PAGE, 0x1)),
             Err(MappingError::Full)
         );
     }
@@ -711,5 +789,153 @@ mod tests {
         assert!(table.overlaps(0x5000, PAGE));
         assert!(!table.overlaps(0x3000, PAGE));
         assert!(!table.overlaps(0x7000, PAGE));
+    }
+
+    #[test]
+    fn a_span_opened_page_by_page_stays_two_records() {
+        let mut table = MappingTable::<4>::new();
+        table
+            .insert(Mapping::anonymous(0x10000, 64 * PAGE, 0))
+            .expect("record fits");
+        for page in 0..64 {
+            let base = 0x10000 + page * PAGE;
+            table.protect(base, base + PAGE, 0x3).expect("merges");
+        }
+        assert_eq!(table.count(), 1);
+    }
+
+    #[test]
+    fn file_records_merge_only_where_the_file_goes_on() {
+        let mut table = MappingTable::<8>::new();
+        let file = |base, offset| Mapping::file(base, PAGE, 0x1, 0x20_0000, offset);
+        table.insert(file(0x2000, PAGE)).unwrap();
+        table.insert(file(0x1000, 0)).unwrap();
+        assert_eq!(table.count(), 1);
+        // The same page of the file again, and memory: neither goes on from it.
+        table.insert(file(0x3000, PAGE)).unwrap();
+        table.insert(Mapping::anonymous(0x4000, PAGE, 0x1)).unwrap();
+        assert_eq!(table.count(), 3);
+    }
+
+    #[test]
+    fn a_full_table_takes_what_joins_and_refuses_a_split() {
+        let mut table = MappingTable::<2>::new();
+        table
+            .insert(Mapping::anonymous(0x1000, 3 * PAGE, 0x3))
+            .unwrap();
+        table.insert(Mapping::anonymous(0x8000, PAGE, 0x1)).unwrap();
+        assert!(!table.can_remove(0x2000, 0x3000));
+        assert_eq!(table.remove_range(0x2000, 0x3000), Err(MappingError::Full));
+        assert_eq!(table.protect(0x2000, 0x3000, 0x1), Err(MappingError::Full));
+        assert!(!table.can_replace(Mapping::anonymous(0x2000, PAGE, 0x1)));
+        assert_eq!(table.count(), 2);
+        assert_eq!(
+            table.find(0x2000).map(|mapping| mapping.length),
+            Some(3 * PAGE)
+        );
+        // These need no slot.
+        assert!(table.can_remove(0x1000, 0x2000));
+        table.insert(Mapping::anonymous(0x4000, PAGE, 0x3)).unwrap();
+        assert_eq!(
+            table.insert(Mapping::anonymous(0x6000, PAGE, 0x3)),
+            Err(MappingError::Full)
+        );
+        assert_eq!(
+            table.insert(Mapping::anonymous(0x4000, PAGE, 0x3)),
+            Err(MappingError::InvalidRange)
+        );
+    }
+
+    /// Small pages of the model: a record for each, or none.
+    const PAGES: usize = 24;
+
+    /// The records a table has to hold for `model`: a new one wherever a page
+    /// does not go on from the one before.
+    fn expected(model: &[Option<Mapping>; PAGES]) -> usize {
+        let mut count = 0;
+        for (index, page) in model.iter().enumerate() {
+            let Some(page) = page else { continue };
+            let joins = index
+                .checked_sub(1)
+                .and_then(|before| model[before])
+                .is_some_and(|before| before.continues_into(page));
+            count += usize::from(!joins);
+        }
+        count
+    }
+
+    #[test]
+    fn random_edits_match_a_model_of_pages() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |limit: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % limit
+        };
+        let address = |index: usize| 0x10000 + index as u64 * PAGE;
+        let mut refused = 0;
+        for _ in 0..400 {
+            // A small table, so that it fills.
+            let mut table = MappingTable::<6>::new();
+            let mut model = [None::<Mapping>; PAGES];
+            for _ in 0..200 {
+                let first = random(PAGES as u64) as usize;
+                let last = first + 1 + random((PAGES - first).min(6) as u64) as usize;
+                let (base, end) = (address(first), address(last));
+                let protection = random(3);
+                let mut next = model;
+                let record = match random(3) {
+                    0 => Mapping::file(base, end - base, 0x1, 0x20_0000, base - 0x10000),
+                    _ => Mapping::anonymous(base, end - base, protection),
+                };
+                let huge = random(2) == 0;
+                let operation = random(4);
+                for (index, page) in next.iter_mut().enumerate().take(last).skip(first) {
+                    *page = match operation {
+                        0 => None,
+                        1 => record.clip(address(index), address(index + 1)),
+                        2 => page.map(|page| Mapping { protection, ..page }),
+                        _ => page.map(|page| Mapping {
+                            huge,
+                            small: !huge,
+                            ..page
+                        }),
+                    };
+                }
+                let writes_file = operation == 2
+                    && protection & PROT_WRITE != 0
+                    && model[first..last].iter().flatten().any(Mapping::is_file);
+                let fits = expected(&next) <= table.capacity();
+                if operation == 0 {
+                    assert_eq!(table.can_remove(base, end), fits);
+                } else if operation == 1 {
+                    assert_eq!(table.can_replace(record), fits);
+                }
+                let result = match operation {
+                    0 => table.remove_range(base, end),
+                    1 => table.replace(record),
+                    2 => table.protect(base, end, protection),
+                    _ => table.advise(base, end, huge),
+                };
+                if writes_file {
+                    assert_eq!(result, Err(MappingError::ReadOnly));
+                } else if fits {
+                    assert_eq!(result, Ok(()));
+                    model = next;
+                } else {
+                    assert_eq!(result, Err(MappingError::Full));
+                    refused += 1;
+                }
+                assert_eq!(table.count(), expected(&model));
+                for (index, page) in model.iter().enumerate() {
+                    let found = table
+                        .find(address(index))
+                        .and_then(|found| found.clip(address(index), address(index + 1)));
+                    assert_eq!(found, *page, "page {index}");
+                }
+            }
+        }
+        assert!(refused > 100, "the table rarely filled: {refused}");
     }
 }
