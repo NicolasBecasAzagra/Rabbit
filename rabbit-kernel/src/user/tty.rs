@@ -21,6 +21,10 @@ use super::process;
 
 /// Bytes of a line being edited, its newline included, as on Linux.
 const LINE: usize = 4096;
+/// The longest line `Ctrl+U` rubs out. A longer one is left on the screen and
+/// a new line is begun: the echo is written inside the tick, with interrupts
+/// off, and the serial line takes seconds over thousands of characters.
+const RUBBED: usize = 256;
 /// Bytes typed and not yet read: room for a line behind another.
 const PENDING: usize = 2 * LINE;
 
@@ -194,6 +198,10 @@ impl State {
                 self.rub_out(echo);
             }
         } else if byte == self.character(VKILL) {
+            if echo && self.length > RUBBED {
+                self.length = 0;
+                crate::console::write_bytes(b"\n");
+            }
             while self.length != 0 {
                 self.rub_out(echo);
             }

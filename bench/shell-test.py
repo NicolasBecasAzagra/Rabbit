@@ -151,6 +151,14 @@ def main() -> int:
         expect(b"^A\x08 \x08\x08 \x08z")
         type_(b"\x04")
         expect(PROMPT)
+        # A long line is not rubbed out column by column: the serial line takes
+        # seconds over it, inside the tick. A new line is begun instead.
+        type_(b"cat\r")
+        time.sleep(1)
+        type_(b"a" * 300 + b"\x15b\r")
+        expect(b"a\nb")
+        type_(b"\x04")
+        expect(PROMPT)
         # A line longer than the terminal edits is cut, and can still be sent.
         type_(b"wc -c\r")
         time.sleep(1)
