@@ -216,12 +216,24 @@ them to their rules. It is a goal, not a result.
 
 *`make shell` in QEMU. It has not been booted on a machine yet.*
 
-Requirements:
+To only try Rabbit on a PC, nothing has to be built: follow
+[the first boot on a PC](docs/HARDWARE.md#the-first-boot-on-a-pc).
 
-- Rust nightly (pinned in `rust-toolchain.toml`), with the `rust-src` and
+To build it:
+
+- Rust nightly (pinned in `rust-toolchain.toml`, through `rustup`), with the `rust-src` and
   `llvm-tools` components.
 - QEMU 8.2 or newer (`qemu-system-x86_64`).
-- `xorriso` and `mtools` only if you build disk images.
+
+`make shell`, `make chat` and `make image` also build programs against `musl`:
+
+| system | what they need besides |
+|---|---|
+| Ubuntu (what the CI runs) | `sudo apt-get install cpio python3 musl-tools busybox-static`; `curl` for the models and `mtools` for the image |
+| macOS | `python3`, `clang`, an `ld.lld`, `musl` and `musl-dev` of x86_64 unpacked (the Alpine packages work) and a static x86_64 `busybox`, given as `MUSL_SYSROOT=`, `LLD=` and `BUSYBOX=` ([`build.sh`](rabbit-posix/build.sh)); `mtools` for the image |
+| Windows | building there has not been tried; the released image can be written from Windows |
+
+`make chat` runs a guest with 2 GB of memory. `make run-usb` also needs the OVMF firmware.
 
 ```sh
 rustup toolchain install nightly-2026-10-24 \
@@ -274,7 +286,9 @@ does not measure memory: whether a large model fits in the machine is not tested
 The [v0.2.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.2.0) has that
 image already built, with the Spanish keyboard layout.
 
-To try it on a machine with UEFI, `make image` builds the image of a stick that boots into
+To try it on a machine with UEFI, follow
+[the first boot on a PC](docs/HARDWARE.md#the-first-boot-on-a-pc): it has the released image,
+its checksum and how not to erase the wrong disk. To build the image yourself, `make image` builds the image of a stick that boots into
 that shell, with the models, and says where it is (`make usb` builds it without). Writing it
 destroys what the stick holds, so check the device twice:
 
@@ -284,8 +298,7 @@ sudo dd if=<the image> of=/dev/<the stick> bs=4M
 ```
 
 Secure Boot has to be off, since the loader is not signed. `poweroff` turns the machine off.
-[The first boot on a PC](docs/HARDWARE.md#the-first-boot-on-a-pc) says what to check. `make run-usb`, which CI runs, boots that
-image in QEMU. It has not been booted on a machine.
+`make run-usb`, which CI runs, boots that image in QEMU. It has not been booted on a machine.
 
 The boots that need more than the kernel (each one is a step of the CI):
 
@@ -406,8 +419,10 @@ all it is tested on: an emulated firmware. It reads `\initramfs.cpio` and
 `\cmdline.txt` from the disk it was started from and hands them over as the
 module and the command line (`make run-uefi-user` boots the user program that
 way, and the CI checks its arguments and the exit status). It needs `0x100000`
-and the page at `0x8000` to be free, writes only to COM1 and has no
-framebuffer, so no physical machine has booted it.
+and the page at `0x8000` to be free. The loader reports its own errors on COM1
+only; from the memory manager on, the kernel writes on the framebuffer of the
+firmware too ([the screen](docs/BOOT.md#the-screen)). No physical machine has
+booted it.
 
 A disk is read through NVMe ([#27](https://github.com/NicolasBecasAzagra/Rabbit/issues/27)):
 `rabbit-kernel/src/nvme.rs` brings up one controller (admin queue and one I/O

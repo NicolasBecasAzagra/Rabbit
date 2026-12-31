@@ -11,8 +11,9 @@ data, and a loss is published like a win. There are no dates.
 
 | | today |
 |---|---|
-| the kernel | boots in virtual machines, runs static Linux binaries, llama.cpp among them |
-| models | up to Qwen3-1.7B on the CPU |
+| the kernel | boots in virtual machines, runs static and dynamically linked Linux programs, llama.cpp among them, and a busybox shell; memory protections on, not audited |
+| models | up to Qwen3-1.7B on the CPU; the shell asks Qwen3-0.6B or SmolLM2-135M-Instruct with `ask` |
+| to try it | the [v0.2.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.2.0): an image for a USB stick with the shell and those two models; booted only in QEMU ([first boot](HARDWARE.md#the-first-boot-on-a-pc)) |
 | agent | finishes a task that fetches a page over HTTPS, keeps it in a file, reads it back and lists it, on both kernels; its files, addresses and sockets are limited by the kernel; speaks the Model Context Protocol over standard input and output and over HTTP |
 | llama.cpp on Rabbit | the same tokens as on Linux and **within 1% of its speed when it writes**; KVM on a Ryzen server, five sessions ([data](../bench/results/compare-kvm/README.md)). Its speed reading a prompt with two threads on Linux swings between two values, so no difference is claimed |
 | our runtime against llama.cpp on Linux | **writes 1.29x to 1.52x and reads 1.02x to 1.09x as fast (1.05x to 1.09x with a prompt of 512 tokens, 1.02x to 1.06x with one of 59), with the same logits bit for bit** (SmolLM2 135M, 360M, 1.7B and Qwen3-0.6B), against llama.cpp on the same kernel, one thread (0.54x and 0.20x at the start); load 53 ms against 75 ms on the 135M ([data](../bench/results/compare-kvm/models-20261218/README.md)); one processor |
@@ -87,7 +88,7 @@ to know where the speed is: the same program writes at the same speed on both
 kernels (within 1%), so the kernel is not the lever for the CPU. The gap was in
 our runtime, and the profile found its cause (the kernel read the weights in a
 pattern the memory system handles badly). The runtime now writes and reads a
-prompt faster than llama.cpp on one small model. The runtime stays
+prompt faster than llama.cpp on four models. The runtime stays
 as the reference that proves the tokens: every integer row of the comparison has
 to write the tokens of llama.cpp.
 
@@ -164,7 +165,7 @@ work.
 | work | issue |
 |---|---|
 | An API compatible with the one of OpenAI. Done for the chat endpoint, with a stream ([docs/API.md](API.md)): `make run-serve-api`, the tokens equal those of the runtime, and the published `openai` package works with only its base URL changed, in CI. Not supported, and said so by the server: sampling, tools in the request, `logprobs`, other endpoints. One connection at a time | [#36](https://github.com/NicolasBecasAzagra/Rabbit/issues/36) |
-| An image to boot, with a store of models. Done in QEMU: an image with a partition table and an EFI partition that the firmware boots from a USB disk, a store on an NVMe disk with the hashes checked, and an update that leaves the store untouched (`make run-image`, `make run-store`, in CI); not done: a physical stick, a driver for USB, and copying a model onto the disk from Rabbit | [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37) |
+| An image to boot, with a store of models. Done in QEMU: an image with a partition table and an EFI partition that the firmware boots from a USB disk, a store on an NVMe disk with the hashes checked, and an update that leaves the store untouched (`make run-image`, `make run-store`, in CI); not done: a physical stick, a driver for USB storage, and copying a model onto the disk from Rabbit | [#37](https://github.com/NicolasBecasAzagra/Rabbit/issues/37) |
 | A list of tested machines, and only tested ones. Done for what exists: [docs/HARDWARE.md](HARDWARE.md) has two rows, both virtual, each with its boot log, and a check in CI (`bench/matrix/check.py`) fails when a row has no log; a physical machine joins when #28 is done | [#38](https://github.com/NicolasBecasAzagra/Rabbit/issues/38) |
 | Processes, signals and dynamic linking, so ordinary software runs. Done in QEMU, in CI ([docs/PROCESSES.md](PROCESSES.md)): `fork` with copy on write, per process descriptors and blocking pipes, faults turned into signals, `sigaltstack`, and dynamic linking with the loader of `musl`; a suite run in the guest and natively on the runner, whose outputs are identical. Since 2026-12-24 also the programs of `glibc`. A `fork` costs 9 to 47 times that of Linux ([data](../bench/results/fork-kvm-runners/README.md)). Not shown: a distribution userland, a physical machine | [#16](https://github.com/NicolasBecasAzagra/Rabbit/issues/16) |
 | AVX-512, an arm64 runner and scheduled runs of the real model files. Done: the kernel keeps the AVX-512 state (tested under KVM in CI) and the runtime has an AVX-512 product, off by default because it was slower on Zen 4 | [#39](https://github.com/NicolasBecasAzagra/Rabbit/issues/39), [#41](https://github.com/NicolasBecasAzagra/Rabbit/issues/41), [#42](https://github.com/NicolasBecasAzagra/Rabbit/issues/42) |

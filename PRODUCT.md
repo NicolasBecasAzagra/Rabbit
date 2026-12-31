@@ -16,7 +16,7 @@ Rabbit is a from-scratch x86_64 kernel written in Rust that speaks the Linux use
 
 ## Positioning
 
-Confirmed by the owner: Rabbit is a kernel and operating system for local AI, and the goal the owner wants to reach is to be the fastest in the world at it. That is a goal, not a result: no dataset supports a speed claim beyond ratios measured on one host, under QEMU TCG and inside a KVM virtual machine, so the site states it as the aim, next to what is measured today and what is still open (a boot on a physical machine, an accelerator, the comparison with llama.cpp), and never as a current fact. What a neighbour could not truthfully copy is the method and the evidence: the same static binary runs on Rabbit and on mainline Linux, the raw data is committed, the losses are published, and the newest result is a tool policy enforced by the kernel and measured against Linux with Landlock and seccomp (bench/results/policy/, REPORT.md).
+Confirmed by the owner: Rabbit is a kernel and operating system for local AI, and the goal the owner wants to reach is to be the fastest in the world at it. That is a goal, not a result: no dataset supports a speed claim beyond ratios measured on one host, under QEMU TCG and inside a KVM virtual machine, so the site states it as the aim, next to what is measured today and what is still open (a boot on a physical machine, an accelerator, more than one host and one thread in the comparison with llama.cpp), and never as a current fact. What a neighbour could not truthfully copy is the method and the evidence: the same static binary runs on Rabbit and on mainline Linux, the raw data is committed, the losses are published, and one of the results is a tool policy enforced by the kernel and measured against Linux with Landlock and seccomp (bench/results/policy/, REPORT.md).
 
 ## Operating Context
 
@@ -25,8 +25,8 @@ The site is an Astro project in website/, deployed to GitHub Pages from main on 
 ## Capabilities and Constraints
 
 - Today the kernel boots in virtual machines only, serves models up to Qwen3-1.7B on the CPU, and runs an agent whose tool calls are forced by a grammar. Figures measured under KVM on a physical server lead; those measured under QEMU TCG, an emulator, are labelled as emulation.
-- The newest measured result is the tool policy: Rabbit refuses calls outside the manifest of the tools of the agent, and on a Linux 7.0 kernel with Landlock ABI 8 plus seccomp the same agent could still reach another IP on the allowed port, send UDP to another port and stat files outside its read root.
-- Terminology: an `unavailable` answer (ENOSYS) is a system call the kernel does not have, never enforcement; 22 of the 43 raw calls of the compromised binary on Rabbit are of that kind.
+- The tool policy is measured: Rabbit refuses calls outside the manifest of the tools of the agent, and on a Linux 7.0 kernel with Landlock ABI 8 plus seccomp the same agent could still reach another IP on the allowed port, send UDP to another port and stat files outside its read root.
+- Terminology: an `unavailable` answer (ENOSYS) is a system call the kernel does not have, never enforcement; 8 of the 47 raw calls of the compromised binary on Rabbit are of that kind (28 are refused), as of 2026-12-28 on a CI runner (bench/results/policy/ci-runner-2026-12-28/); the measurement of 2026-12-19, which summary.json and the site page still show, is older.
 - The agent finishes one task with Qwen3-1.7B under KVM on one host, 3% slower than on Linux as measured, about 1% with a clock error of Rabbit taken out; the 135M and 360M models fail the probe.
 - Undecided: how strongly the site states the positioning "a kernel for local agents" given the evidence. Every statement of that positioning must be bounded by what the datasets show, and the limits stay visible next to it.
 

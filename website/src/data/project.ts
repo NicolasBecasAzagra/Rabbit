@@ -63,7 +63,7 @@ export const layers: Layer[] = [
     id: 'agent',
     name: 'The agent',
     role: 'An agent that acts',
-    body: 'The model answers with a tool call, the program runs the tool, and the model answers again. The shape of the call is not a request in the prompt but an automaton over bytes: the answer cannot be anything but a well formed call of a declared tool, with the keys that tool needs, each of them once, with the type the tool expects. The tools read, write and list files, fetch over HTTPS and send datagrams, and the kernel limits each one to what its manifest declares. The agent also speaks the Model Context Protocol over standard input and output.',
+    body: 'The model answers with a tool call, the program runs the tool, and the model answers again. The shape of the call is not a request in the prompt but an automaton over bytes: the answer cannot be anything but a well formed call of a declared tool, with the keys that tool needs, each of them once, with the type the tool expects. The tools read, write and list files, fetch over HTTPS and send datagrams, and the kernel limits each one to what its manifest declares. The agent also speaks the Model Context Protocol over standard input and output and over HTTP.',
     crates: ['rabbit-agent', 'rabbit-http'],
     differentiator: 'A grammar that forces the answer to be a well formed call of a declared tool.',
   },
@@ -279,7 +279,7 @@ export const milestones: Milestone[] = [
     id: 'E8',
     name: 'The tools of an agent',
     delivers: 'The agent writes a file and lists a directory: the tools need a file system the kernel serves.',
-    state: 'next',
+    state: 'done',
     exit: 'The tools need a file system the kernel serves.',
     verification: 'The tools against the same program on both kernels.',
   },
@@ -504,15 +504,15 @@ export const milestones: Milestone[] = [
   {
     id: 'M5',
     name: 'A shell',
-    delivers: 'A /init busybox shell runs "ls | wc -l" with the same output as Linux.',
-    state: 'deferred',
+    delivers: 'A busybox shell runs a script with pipes with the same output as Linux. Delivered with M26.',
+    state: 'done',
     exit: 'The same output as Linux.',
-    verification: 'Diff suite.',
+    verification: 'make run-posix in CI, then diff with Linux.',
   },
   {
     id: 'M6',
     name: 'Dynamic linking',
-    delivers: 'A musl dynamic binary runs from a read-only ext2 rootfs.',
+    delivers: 'A musl dynamic binary runs from a read-only ext2 rootfs. Dynamic linking came with M26, from the initramfs; ext2 was not built.',
     state: 'deferred',
     exit: 'A musl dynamic binary runs from a read-only ext2 rootfs.',
     verification: 'Golden log.',
@@ -520,10 +520,10 @@ export const milestones: Milestone[] = [
   {
     id: 'M7',
     name: 'Signals and pipelines',
-    delivers: 'A signal and pipeline test suite produces identical output to Linux.',
-    state: 'deferred',
+    delivers: 'A signal and pipeline test suite produces identical output to Linux. Delivered with M26.',
+    state: 'done',
     exit: 'Identical output to Linux.',
-    verification: 'Diff suite in CI.',
+    verification: 'make run-posix in CI, then diff with Linux.',
   },
 ];
 
@@ -676,12 +676,12 @@ export const faq: { question: string; answer: string }[] = [
   {
     question: 'Does it run on my machine?',
     answer:
-      'It runs inside a virtual machine: QEMU on x86_64, with -M q35, emulated or with KVM. It also starts through UEFI and reads an NVMe disk, in QEMU. It has never booted directly on hardware, because the owner has no machine for it yet; that is step 3 of the roadmap.',
+      'So far it has run only in virtual machines: QEMU on x86_64, emulated or with KVM, also through UEFI. No physical computer has booted it, because the owner has no machine for it yet. The v0.2.0 pre-release is an image for a USB stick, for an x86_64 PC with UEFI: before writing it, read "The first boot on a PC" in docs/HARDWARE.md (the hardware matrix, under Docs), and report what happens with the boot report form of the repository.',
   },
   {
     question: 'What does it need?',
     answer:
-      'QEMU 8.2 or newer, 512 MiB of memory for the operations or 1024 MiB for the model and the agent, and a virtio network device for the network. The full comparison against mainline Linux needs a Linux host.',
+      'In QEMU (8.2 or newer): 512 MiB of memory for the operations or 1024 MiB for the model and the agent, and a virtio network device for the network. On a PC, untried: x86_64 with UEFI, 2 GB of memory or more, a screen, a keyboard, a USB stick of 1 GB or more, and Secure Boot off. The full comparison against mainline Linux needs a Linux host.',
   },
   {
     question: 'Which models has it run?',
@@ -696,7 +696,7 @@ export const faq: { question: string; answer: string }[] = [
   {
     question: 'Is it safe to run?',
     answer:
-      'It is not production ready, and it is not hardened on purpose: no KPTI, no retpoline, no SMAP enforcement. The threat model is a private single tenant VM, and the limitation is documented rather than quietly dropped.',
+      'It is not production ready, and it is not hardened on purpose: no KPTI and no retpoline. It has the memory protections of milestone M28, SMEP and SMAP among them where the processor has them, not audited. The threat model is a private single tenant VM, and the limitation is documented rather than quietly dropped.',
   },
   {
     question: 'What licence is it under?',
@@ -721,7 +721,8 @@ export const build = {
     { name: 'Components', detail: 'rust-src, llvm-tools, rustfmt, clippy.' },
     { name: 'Target', detail: 'x86_64-unknown-linux-musl for the userland, installed by make musl-std.' },
     { name: 'QEMU', detail: 'qemu-system-x86_64, 8.2 or newer.' },
-    { name: 'Disk images', detail: 'xorriso and mtools, only if you build disk images.' },
+    { name: 'Shell and models', detail: 'cpio, python3, a musl C compiler and a static busybox (Ubuntu: musl-tools and busybox-static); curl for the models. Elsewhere set MUSL_SYSROOT, LLD and BUSYBOX for rabbit-posix/build.sh, with clang.' },
+    { name: 'Disk images', detail: 'mtools, only if you build disk images.' },
   ],
   commands: [
     { cmd: 'make build', what: 'Build the kernel.' },
@@ -735,7 +736,9 @@ export const build = {
     { cmd: 'make run-nvme', what: 'Boot with an NVMe disk and read a file of known hash from it.' },
     { cmd: 'make infer-disk', what: 'Run the inference runtime with its model on the NVMe disk.' },
     { cmd: 'make shell', what: 'A shell in the guest, on the serial line (needs the musl tools of the POSIX suite).' },
+    { cmd: 'make chat', what: 'The shell with two models to ask, in a guest of 2 GB.' },
     { cmd: 'make usb', what: 'The image of a stick that boots into that shell by UEFI (needs mtools).' },
+    { cmd: 'make image', what: 'The same image with the models (needs mtools).' },
     { cmd: 'make print-kernel-path', what: 'Print the path of the built kernel.' },
   ],
   qemu: `qemu-system-x86_64 -M q35 -m 512M \\
