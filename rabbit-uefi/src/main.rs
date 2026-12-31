@@ -25,6 +25,7 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use rabbit_bootinfo::screen::Screen;
 use rabbit_bootinfo::uefi::{memmap_kind_from_uefi, merge_adjacent, Range, StartInfoWriter};
@@ -677,27 +678,43 @@ fn serial_init() {
     outb(COM1 + REG_MCR, MCR_DTR_RTS);
 }
 
-/// Send one byte, polling the line status register while the FIFO is full.
-fn serial_byte(byte: u8) {
-    while inb(COM1 + REG_LSR) & LSR_THRE == 0 {
-        core::hint::spin_loop();
-    }
-    outb(COM1 + REG_DATA, byte);
-}
+/// Polls of the line status register before a wait gives up.
+const SERIAL_SPINS: u32 = 1_000_000;
 
-/// Polls of the line status register `serial_flush` makes before it gives up.
-const FLUSH_SPINS: u32 = 1_000_000;
+/// Set when the transmitter did not answer in time: one poll per byte then, so
+/// a stuck UART cannot stall the loader.
+static SERIAL_STUCK: AtomicBool = AtomicBool::new(false);
 
-/// Wait until the transmitter has sent every byte, so the kernel resetting the
-/// UART right after the handover cannot drop the last line. The wait is
-/// bounded: a missing or stuck UART must not hang the loader.
-fn serial_flush() {
-    for _ in 0..FLUSH_SPINS {
-        if inb(COM1 + REG_LSR) & LSR_TEMT != 0 {
-            return;
+/// Poll until `bit` of the line status register is set, a bounded number of
+/// times. Answers whether it was.
+fn serial_wait(bit: u8) -> bool {
+    let spins = if SERIAL_STUCK.load(Ordering::Relaxed) {
+        1
+    } else {
+        SERIAL_SPINS
+    };
+    for _ in 0..spins {
+        if inb(COM1 + REG_LSR) & bit != 0 {
+            return true;
         }
         core::hint::spin_loop();
     }
+    false
+}
+
+/// Send one byte. It is dropped if the transmitter does not take it in time.
+fn serial_byte(byte: u8) {
+    let ready = serial_wait(LSR_THRE);
+    SERIAL_STUCK.store(!ready, Ordering::Relaxed);
+    if ready {
+        outb(COM1 + REG_DATA, byte);
+    }
+}
+
+/// Wait until the transmitter has sent every byte, so the kernel resetting the
+/// UART right after the handover cannot drop the last line.
+fn serial_flush() {
+    serial_wait(LSR_TEMT);
 }
 
 fn serial_str(text: &str) {

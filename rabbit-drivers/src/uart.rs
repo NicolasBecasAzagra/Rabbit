@@ -2,6 +2,7 @@
 //! 16550A-compatible UART driver.
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use rabbit_arch::port;
 
@@ -35,6 +36,14 @@ const FCR_ENABLE_CLEAR_14: u8 = 0xC7;
 /// Modem control register: data terminal ready and request to send.
 const MCR_DTR_RTS: u8 = 0x03;
 
+/// Polls of the line status register before a wait gives up: about a second on
+/// real hardware, far more than the 1.4 ms a full FIFO takes to drain.
+const TX_SPINS: u32 = 1_000_000;
+
+/// Set when the transmitter did not answer in time. Until it does again, a byte
+/// gets one poll and is dropped, so a stuck UART cannot stall the boot.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
 /// A 16550A-compatible UART.
 #[derive(Clone, Copy, Debug)]
 pub struct Uart16550 {
@@ -63,18 +72,26 @@ impl Uart16550 {
         port::outb(self.base + REG_MCR, MCR_DTR_RTS);
     }
 
-    /// Wait until the transmitter can accept a byte.
-    fn wait_tx_ready(&self) {
-        while port::inb(self.base + REG_LSR) & LSR_THRE == 0 {
+    /// Poll until `bit` of the line status register is set, `spins` times at
+    /// most. Answers whether it was.
+    fn wait_for(&self, bit: u8, spins: u32) -> bool {
+        for _ in 0..spins {
+            if port::inb(self.base + REG_LSR) & bit != 0 {
+                return true;
+            }
             core::hint::spin_loop();
         }
+        false
     }
 
-    /// Wait until the transmitter has fully drained.
+    /// Wait until the transmitter has drained. The wait is bounded.
     pub fn flush(&self) {
-        while port::inb(self.base + REG_LSR) & LSR_TEMT == 0 {
-            core::hint::spin_loop();
-        }
+        let spins = if STUCK.load(Ordering::Relaxed) {
+            1
+        } else {
+            TX_SPINS
+        };
+        self.wait_for(LSR_TEMT, spins);
     }
 
     /// The next byte that was received, if one waits. A machine with no port
@@ -84,10 +101,19 @@ impl Uart16550 {
         (status != 0xff && status & LSR_DR != 0).then(|| port::inb(self.base + REG_DATA))
     }
 
-    /// Send one byte, blocking while the FIFO is full.
+    /// Send one byte, waiting while the FIFO is full. The byte is dropped if
+    /// the transmitter does not take it in time.
     pub fn write_byte(&mut self, byte: u8) {
-        self.wait_tx_ready();
-        port::outb(self.base + REG_DATA, byte);
+        let spins = if STUCK.load(Ordering::Relaxed) {
+            1
+        } else {
+            TX_SPINS
+        };
+        let ready = self.wait_for(LSR_THRE, spins);
+        STUCK.store(!ready, Ordering::Relaxed);
+        if ready {
+            port::outb(self.base + REG_DATA, byte);
+        }
     }
 
     /// Send a string as-is; no newline translation is performed.
