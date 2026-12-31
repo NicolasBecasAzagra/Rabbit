@@ -62,6 +62,8 @@
 //! * [`synthetic`] writes the synthetic development model: the checkpoint in
 //!   `safetensors` and its twin in GGUF, with the rows of the query and key
 //!   projections permuted as the `llama.cpp` converter does.
+//! * [`gguf_vocab`] reads the tokenizer and the chat template a GGUF file
+//!   carries, for a model given as that one file.
 //! * [`gguf_twin`] is the proof that the permutation and the RoPE convention of
 //!   the GGUF reader are right: the two twins decode the same tokens, and two
 //!   wrong readings of the GGUF file do not.
@@ -102,6 +104,7 @@ pub mod fattn_tiled;
 pub mod gguf;
 pub mod gguf_model;
 pub mod gguf_twin;
+pub mod gguf_vocab;
 pub mod glibc;
 pub mod golden_compare;
 pub mod grammar;

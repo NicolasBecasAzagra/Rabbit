@@ -38,7 +38,8 @@
 //! `safetensors` file ([`choose_model`]). A `safetensors` model takes its
 //! architecture from `config.json`. A GGUF model takes it from its own metadata,
 //! and an optional `config.json` adds only `prompt_ids` and `expected_tokens`.
-//! The vocabulary is `vocab.json` for both: the GGUF tokenizer is not read. A
+//! The vocabulary is `vocab.json`, or, for a GGUF model without that file and
+//! without `merges.txt`, the one in its metadata ([`crate::gguf_vocab`]). A
 //! Qwen3 model adds the tokens of its `tokenizer_config.json`.
 //!
 //! The files live at the initramfs root in the guest. A native run sets
@@ -57,6 +58,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Architecture, Config};
 use crate::error::{Error, Result};
+use crate::gguf_vocab::{self, GgufTokenizer};
 use crate::grammar::{Grammar, State};
 use crate::mapping::{open_readonly, open_readonly_optional};
 use crate::matvec;
@@ -248,7 +250,7 @@ fn load_gguf_config(file: &ModelFile, path: &str) -> Result<Config> {
 /// The files are only opened to see whether they exist, and any error other
 /// than a missing file stops the run. The GGUF file is not looked at when the
 /// `safetensors` file exists.
-fn open_model(paths: &Paths) -> Result<(ModelFile, Config)> {
+fn open_model(paths: &Paths) -> Result<(ModelFile, Config, Option<GgufTokenizer>)> {
     // The advice for large pages is given when the weights are mapped, and a GGUF
     // file is mapped before its config is read, so the setting is looked at first.
     if let Some(bytes) = read_optional(&paths.config)? {
@@ -270,6 +272,11 @@ fn open_model(paths: &Paths) -> Result<(ModelFile, Config)> {
             (file, config)
         }
     };
+    let tokenizer = gguf_vocab::for_run(paths)?;
+    if let Some(tokenizer) = &tokenizer {
+        println!("INFER tokenizer=gguf path={}", paths.gguf);
+        config.add_stop_ids(&tokenizer.stop);
+    }
     if let Some(bytes) = read_optional(&paths.generation_config)? {
         config.read_generation_config(&bytes)?;
         println!(
@@ -278,7 +285,7 @@ fn open_model(paths: &Paths) -> Result<(ModelFile, Config)> {
             ids(config.generation_eos())
         );
     }
-    Ok((file, config))
+    Ok((file, config, tokenizer))
 }
 
 /// Tokens of the prompt that go through a layer together when the config turns the
@@ -295,6 +302,7 @@ fn load_model<'a>(
     file: &'a ModelFile,
     config: &Config,
     paths: &Paths,
+    tokenizer: Option<GgufTokenizer>,
 ) -> Result<(Vocab, Model<'a>, f64, f64)> {
     let model_start = Instant::now();
     let mut model = Model::new(file, config)?;
@@ -326,20 +334,23 @@ fn load_model<'a>(
     }
     let dims = model.dims();
     let vocab_start = Instant::now();
-    let vocab = {
-        let bytes = read_file(&paths.vocab)?;
-        let mut vocab = Vocab::parse(&bytes)?;
-        if config.architecture == Architecture::Qwen3 {
-            vocab.add_tokens(&read_file(&paths.tokenizer_config)?, dims.vocab)?;
+    let from_gguf = tokenizer.is_some();
+    let vocab = match tokenizer {
+        Some(tokenizer) => tokenizer.vocab,
+        None => {
+            let bytes = read_file(&paths.vocab)?;
+            let mut vocab = Vocab::parse(&bytes)?;
+            if config.architecture == Architecture::Qwen3 {
+                vocab.add_tokens(&read_file(&paths.tokenizer_config)?, dims.vocab)?;
+            }
+            vocab
         }
-        vocab
     };
     // A Qwen3 model has more rows than its tokenizer has tokens.
+    // So may the list of a GGUF file be shorter than the embedding.
     let covered = match config.architecture {
-        Architecture::Llama => vocab.covers(dims.vocab),
-        Architecture::Qwen3 => {
-            vocab.token_count() <= dims.vocab && vocab.covers(vocab.token_count())
-        }
+        Architecture::Llama if !from_gguf => vocab.covers(dims.vocab),
+        _ => vocab.token_count() <= dims.vocab && vocab.covers(vocab.token_count()),
     };
     let vocab_ms = vocab_start.elapsed().as_secs_f64() * 1000.0;
     if !covered {
@@ -437,7 +448,7 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
     apply_path_request(&paths)?;
     println!("INFER root source={} path={}", root_source, paths.root);
     let open_start = Instant::now();
-    let (file, config) = open_model(&paths)?;
+    let (file, config, tokenizer) = open_model(&paths)?;
     let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
     // As in [`Server`], the weights stay mapped until the process leaves, so the
     // memory the kernel reports at exit holds them.
@@ -456,7 +467,7 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
         file,
         &paths,
         grammar,
-        (entered, open_ms),
+        (entered, open_ms, tokenizer),
     )
 }
 
@@ -568,9 +579,9 @@ impl Server {
         let (paths, root_source) = resolve()?;
         apply_path_request(&paths)?;
         println!("INFER root source={} path={}", root_source, paths.root);
-        let (file, config) = open_model(&paths)?;
+        let (file, config, tokenizer) = open_model(&paths)?;
         let file = Box::leak(Box::new(file));
-        let (vocab, model, _, _) = load_model(file, &config, &paths)?;
+        let (vocab, model, _, _) = load_model(file, &config, &paths, tokenizer)?;
 
         let start = Instant::now();
         let pinned = file.pin();
@@ -656,13 +667,13 @@ fn generate_with_prompt(
     file: &ModelFile,
     paths: &Paths,
     grammar: Option<&Grammar>,
-    (entered, open_ms): (Instant, f64),
+    (entered, open_ms, tokenizer): (Instant, f64, Option<GgufTokenizer>),
 ) -> Result<Generation> {
     if prompt.is_empty() {
         return Err(Error::new("runtime: the prompt is empty"));
     }
 
-    let (vocab, model, model_ms, vocab_ms) = load_model(file, config, paths)?;
+    let (vocab, model, model_ms, vocab_ms) = load_model(file, config, paths, tokenizer)?;
     println!(
         "INFER prompt={} tokens source={}",
         prompt.len(),

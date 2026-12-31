@@ -34,6 +34,7 @@ use rabbit_infer::bpe::Bpe;
 use rabbit_infer::chat::{self, Part};
 use rabbit_infer::config::Architecture;
 use rabbit_infer::error::{Error, Result};
+use rabbit_infer::gguf_vocab::{self, GgufTokenizer};
 #[cfg(target_os = "linux")]
 use rabbit_infer::paths;
 use rabbit_infer::prompt::ByteTokens;
@@ -62,7 +63,26 @@ impl Encoder {
     /// token for every byte. The mode appears on one log line, so a run says
     /// which path it took.
     pub fn new(vocab: &Vocab, architecture: Architecture) -> Result<Self> {
-        Self::from_merges(vocab, architecture, read_merges().as_deref())
+        if let Some(bytes) = read_merges() {
+            return Self::from_merges(vocab, architecture, Some(&bytes));
+        }
+        match read_gguf_tokenizer()? {
+            Some(tokenizer) => Self::from_gguf(vocab, architecture, &tokenizer),
+            None => Self::from_merges(vocab, architecture, None),
+        }
+    }
+
+    /// The encoder of the tokenizer a GGUF file carries.
+    fn from_gguf(
+        vocab: &Vocab,
+        architecture: Architecture,
+        tokenizer: &GgufTokenizer,
+    ) -> Result<Self> {
+        let mut encoder = Self::from_merges(vocab, architecture, Some(&tokenizer.merges))?;
+        if let Text::Merge(bpe) = encoder.text {
+            encoder.text = Text::Merge(bpe.with_pre_tokenizer(tokenizer.pre_tokenizer));
+        }
+        Ok(encoder)
     }
 
     /// The pure half of [`new`](Self::new), so both modes are tested without a
@@ -170,6 +190,18 @@ fn read_merges() -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+/// The tokenizer of the GGUF file, when that is where the run takes it from.
+#[cfg(target_os = "linux")]
+fn read_gguf_tokenizer() -> Result<Option<GgufTokenizer>> {
+    gguf_vocab::for_run(&paths::resolve()?.0)
+}
+
+/// The host build has no guest to read a GGUF file from.
+#[cfg(not(target_os = "linux"))]
+fn read_gguf_tokenizer() -> Result<Option<GgufTokenizer>> {
+    Ok(None)
 }
 
 /// The host build has no guest to read the merges from.
