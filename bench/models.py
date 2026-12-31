@@ -36,6 +36,8 @@ CLASSES = {"LlamaForCausalLM": "llama", "Qwen3ForCausalLM": "qwen3"}
 DTYPES = {"F32": 4, "BF16": 2, "F16": 2}
 # The markers the agent asks a Qwen3 vocabulary for.
 QWEN3_MARKERS = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+# What make or the shell of its recipe would read as more than a character.
+UNSAFE = "$`\"\\\n"
 # Weights in one block of the quantized format.
 BLOCK = 32
 
@@ -337,7 +339,15 @@ def preflight(folder):
         raise SystemExit(f"models: {folder}: a JSON file of the model is not laid out as expected") from None
 
 
+def safe_path(path):
+    """The path goes through a make variable into a shell command."""
+    if any(character in str(path) for character in UNSAFE):
+        raise SystemExit(f"models: the path {str(path)!r} holds one of $ ` \" \\ or a new line, rename it")
+
+
 def quantize(source, output):
+    safe_path(source)
+    safe_path(output)
     status = subprocess.run(["make", "--no-print-directory", "quantize", f"QUANT_IN={source}", f"QUANT_OUT={output}"],
                             cwd=HERE.parent).returncode
     if status:
@@ -376,6 +386,7 @@ def stage(output, wanted):
         if name in chosen:
             raise SystemExit(f"models: two models are named {name!r}, rename one of the folders")
         if source:
+            safe_path(source)
             preflight(source)
         chosen[name] = source
 

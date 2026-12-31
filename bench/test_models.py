@@ -230,6 +230,14 @@ class Staging(Case):
             self.stage(folder(self.root, "good"), folder(self.root, "bad", files={"merges.txt": None}))
         self.assertEqual(self.sources, [])
 
+    def test_a_path_that_make_or_a_shell_would_read_is_refused(self):
+        for at, odd in enumerate(("a$(x)", "a`x`", 'a"x', "a\\x")):
+            source = folder(self.root / f"p{at}" / odd, "mine")
+            with self.assertRaises(SystemExit) as caught:
+                self.stage(source)
+            self.assertIn("path", str(caught.exception))
+        self.assertEqual(self.sources, [])
+
     def test_generation_config_is_staged(self):
         source = folder(self.root, "mine", files={"generation_config.json": '{"eos_token_id": [3, 2]}'})
         staged = self.stage(source) / "mine"
