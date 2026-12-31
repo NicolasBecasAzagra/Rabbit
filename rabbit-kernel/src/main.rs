@@ -552,6 +552,7 @@ unsafe extern "C" fn _start(
     }
     kprintln!("[cpu] CR0.WP set");
     let (smep, umip, smap) = rabbit_arch::cpu::protect_supervisor();
+    rabbit_arch::cpu::enable_machine_check();
     kprintln!(
         "[cpu] SMEP={} UMIP={} SMAP={}",
         u8::from(smep),

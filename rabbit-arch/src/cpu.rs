@@ -229,6 +229,25 @@ mod imp {
         true
     }
 
+    /// Set `CR4.MCE` on the calling processor, so that a machine check raises
+    /// `#MC` instead of shutting the processor down without a word. The IDT and
+    /// the task register must be loaded. `false` when the processor has no
+    /// machine check exception.
+    pub fn enable_machine_check() -> bool {
+        const CR4_MCE: u64 = 1 << 6;
+        if super::cpuid(1).edx & (1 << 7) == 0 {
+            return false;
+        }
+        let cr4: u64;
+        // SAFETY: the processor reports the bit, and the caller has a handler
+        // for the exception it lets through.
+        unsafe {
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            asm!("mov cr4, {}", in(reg) cr4 | CR4_MCE, options(nostack, preserves_flags));
+        }
+        true
+    }
+
     /// Read CR3, the physical address of the top level page table.
     pub fn read_cr3() -> u64 {
         let value: u64;
@@ -415,6 +434,11 @@ mod imp {
         false
     }
 
+    /// Host stub: there is no exception to enable.
+    pub fn enable_machine_check() -> bool {
+        false
+    }
+
     /// Host stub: nothing is on.
     pub fn protect_supervisor() -> (bool, bool, bool) {
         (false, false, false)
@@ -451,7 +475,7 @@ mod imp {
 
 pub use imp::{
     cpuid, cpuid_subleaf, disable_interrupts, enable_interrupts, enable_interrupts_and_hlt,
-    enable_no_execute, flush_tlb, halt_loop, hlt, invalidate_page, protect_supervisor, read_cr2,
-    read_cr3, read_msr, read_tsc, smap_on, user_access, write_cr3, write_msr, write_protect_on,
-    Cpuid,
+    enable_machine_check, enable_no_execute, flush_tlb, halt_loop, hlt, invalidate_page,
+    protect_supervisor, read_cr2, read_cr3, read_msr, read_tsc, smap_on, user_access, write_cr3,
+    write_msr, write_protect_on, Cpuid,
 };

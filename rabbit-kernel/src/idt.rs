@@ -3,6 +3,7 @@
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_elf::USER_SPACE_END;
@@ -164,7 +165,6 @@ fn exception_name(vector: u64) -> &'static str {
         8 => "DOUBLEFAULT",
         13 => "GP",
         14 => "PAGEFAULT",
-        18 => "MACHINECHECK",
         _ => "UNKNOWN",
     }
 }
@@ -267,6 +267,22 @@ fn user_fault(frame: &mut InterruptFrame, address: u64, outcome: PageFaultOutcom
 #[no_mangle]
 pub extern "C" fn rabbit_interrupt_handler(frame: &mut InterruptFrame) {
     let vector = frame.vector;
+
+    // A machine check is the hardware's failure, whatever was running: it is
+    // not reported as a fault of a program, and nothing goes on after it.
+    if vector == 18 {
+        // It can reach every processor at once: the first one reports, so that
+        // the lines do not run into each other.
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        if REPORTED.swap(true, Ordering::SeqCst) {
+            cpu::halt_loop();
+        }
+        crate::console::fatal(format_args!(
+            "\r\nRabbit: machine check: the hardware reported an error it could not correct, RIP=0x{:016x} CS=0x{:x}\r\n",
+            frame.rip, frame.cs
+        ));
+        cpu::halt_loop();
+    }
 
     // The local APIC timer of this processor drives preemption. The end of
     // interrupt comes first: the switch may keep this thread off the CPU for a
