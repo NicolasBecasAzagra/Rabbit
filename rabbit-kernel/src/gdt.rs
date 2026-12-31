@@ -320,16 +320,21 @@ fn reload_code_segment() {
 fn load(cpu: usize) {
     reload_code_segment();
 
-    // SAFETY: selector 0x10 is the ring-0 data descriptor in the table, so
-    // loading it cannot fault.
+    // FS and GS take the null selector. An `iretq` to ring 3 would otherwise
+    // null a ring 0 one on its own, and the processor may then clear the base
+    // that the kernel set for the thread.
+    //
+    // SAFETY: selector 0x10 is the ring-0 data descriptor in the table, and the
+    // null selector is valid for FS and GS, so neither load can fault.
     unsafe {
         asm!(
             "mov ds, ax",
             "mov es, ax",
             "mov ss, ax",
-            "mov fs, ax",
-            "mov gs, ax",
+            "mov fs, {null:x}",
+            "mov gs, {null:x}",
             in("ax") DATA_SELECTOR,
+            null = in(reg) 0u16,
             options(nomem, nostack, preserves_flags),
         );
     }
