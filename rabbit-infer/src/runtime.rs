@@ -273,10 +273,6 @@ fn open_model(paths: &Paths) -> Result<(ModelFile, Config, Option<GgufTokenizer>
         }
     };
     let tokenizer = gguf_vocab::for_run(paths)?;
-    if let Some(tokenizer) = &tokenizer {
-        println!("INFER tokenizer=gguf path={}", paths.gguf);
-        config.add_stop_ids(&tokenizer.stop);
-    }
     if let Some(bytes) = read_optional(&paths.generation_config)? {
         config.read_generation_config(&bytes)?;
         println!(
@@ -284,6 +280,11 @@ fn open_model(paths: &Paths) -> Result<(ModelFile, Config, Option<GgufTokenizer>
             paths.generation_config,
             ids(config.generation_eos())
         );
+    }
+    // After `generation_config.json`, which replaces the ids it names.
+    if let Some(tokenizer) = &tokenizer {
+        println!("INFER tokenizer=gguf path={}", paths.gguf);
+        config.add_stop_ids(&tokenizer.stop);
     }
     Ok((file, config, tokenizer))
 }
