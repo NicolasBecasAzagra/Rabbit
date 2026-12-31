@@ -88,6 +88,22 @@ def main() -> int:
         type_(b"/model nothing\r")
         expect(b"No model nothing")
         expect(CHAT)
+        # Ctrl+C stops the answer and not the chat, and at the prompt gives
+        # another one.
+        type_(b"Tell me a long story about a rabbit.\r")
+        # The answer has begun once its second word is there.
+        expect(b"rabbit.")
+        expect(b"\n")
+        expect(b" ")
+        type_(b"\x03")
+        expect(b"[Stopped.]")
+        expect(CHAT)
+        type_(b"\x03")
+        expect(b"^C")
+        expect(b"> ")
+        type_(b"/models\r")
+        expect(b"* smollm2")
+        expect(CHAT)
         type_(b"/exit\r")
         expect(SHELL)
         type_(b"mkdir /models/broken; echo x > /models/broken/config.json\r")
