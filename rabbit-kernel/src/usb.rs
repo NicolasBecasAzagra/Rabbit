@@ -52,6 +52,7 @@ const DATA: u32 = 3;
 const STATUS: u32 = 4;
 const LINK: u32 = 6;
 const ENABLE_SLOT: u32 = 9;
+const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
 const CONFIGURE_ENDPOINT: u32 = 12;
 const EVALUATE_CONTEXT: u32 = 13;
@@ -83,6 +84,14 @@ struct Ring {
 }
 
 impl Ring {
+    fn new(base: u64) -> Ring {
+        Ring {
+            base,
+            next: 0,
+            cycle: CYCLE,
+        }
+    }
+
     fn push(&mut self, parameter: u64, status: u32, control: u32) {
         write_block(
             self.base,
@@ -129,6 +138,23 @@ struct Keyboard {
     held: Option<(u8, u64)>,
 }
 
+/// The frames a device is set up with. They stay with a keyboard, and serve the
+/// next device after anything else.
+#[derive(Clone, Copy)]
+struct Workspace {
+    output: u64,
+    input: u64,
+    control: u64,
+    buffer: u64,
+    interrupt: u64,
+}
+
+/// What a device that answered turned out to be.
+enum Device {
+    Keyboard(Keyboard),
+    Other,
+}
+
 struct Controller {
     runtime: u64,
     doorbells: u64,
@@ -137,6 +163,11 @@ struct Controller {
     event_next: usize,
     event_cycle: u32,
     keyboard: Option<Keyboard>,
+    /// The device context base address array.
+    dcbaa: u64,
+    spare: Option<Workspace>,
+    /// A command got no answer, so the ones after it would get none either.
+    dead: bool,
     /// The identifier the IOMMU knows the controller by, when it limits it.
     device: Option<u16>,
     context: usize,
@@ -195,11 +226,31 @@ impl Controller {
     }
 
     fn ring(&self) -> Option<Ring> {
-        Some(Ring {
-            base: self.frame()?,
-            next: 0,
-            cycle: CYCLE,
-        })
+        Some(Ring::new(self.frame()?))
+    }
+
+    /// Zeroed frames for one device.
+    fn workspace(&mut self) -> Option<Workspace> {
+        let Some(work) = self.spare.take() else {
+            return Some(Workspace {
+                output: self.frame()?,
+                input: self.frame()?,
+                control: self.frame()?,
+                buffer: self.frame()?,
+                interrupt: self.frame()?,
+            });
+        };
+        for frame in [
+            work.output,
+            work.input,
+            work.control,
+            work.buffer,
+            work.interrupt,
+        ] {
+            // SAFETY: a frame of this driver, whose slot was disabled.
+            unsafe { core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, FRAME_SIZE) }
+        }
+        Some(work)
     }
 
     fn doorbell(&self, slot: u32, target: u32) {
@@ -230,15 +281,16 @@ impl Controller {
         Some((parameter, status, control))
     }
 
-    /// Wait for the event of type `kind`: its completion code and slot.
-    fn completion(&mut self, kind: u32) -> Option<(u32, u32)> {
+    /// Wait for the event `wanted` accepts, given its parameter and control
+    /// words: its completion code and slot.
+    fn completion(&mut self, wanted: impl Fn(u64, u32) -> bool) -> Option<(u32, u32)> {
         let until = crate::clock::uptime_nanoseconds() + 1_000_000_000;
         while crate::clock::uptime_nanoseconds() < until {
-            let Some((_, status, control)) = self.event() else {
+            let Some((parameter, status, control)) = self.event() else {
                 core::hint::spin_loop();
                 continue;
             };
-            if control >> 10 & 0x3f == kind {
+            if wanted(parameter, control) {
                 return Some((status >> 24, control >> 24));
             }
         }
@@ -247,9 +299,16 @@ impl Controller {
 
     /// A command, and the slot its completion names.
     fn execute(&mut self, parameter: u64, control: u32) -> Option<u32> {
+        // The completion names the command by its address.
+        let at = self.command.base + (self.command.next * 16) as u64;
         self.command.push(parameter, 0, control);
         self.doorbell(0, 0);
-        let (code, slot) = self.completion(COMMAND_EVENT)?;
+        let done = self
+            .completion(|command, control| control >> 10 & 0x3f == COMMAND_EVENT && command == at);
+        let Some((code, slot)) = done else {
+            self.dead = true;
+            return None;
+        };
         (code == SUCCESS).then_some(slot)
     }
 
@@ -275,18 +334,41 @@ impl Controller {
         let direction = if length != 0 { 0 } else { DIRECTION_IN };
         ring.push(0, 0, STATUS << 10 | INTERRUPT | direction);
         self.doorbell(slot, 1);
-        let (code, _) = self.completion(TRANSFER_EVENT)?;
+        // Of this slot's first endpoint.
+        let (code, _) = self.completion(|_, control| {
+            control >> 10 & 0x3f == TRANSFER_EVENT
+                && control >> 24 == slot
+                && control >> 16 & 0x1f == 1
+        })?;
         (code == SUCCESS || code == SHORT_PACKET).then_some(())
     }
 
-    /// Set up the device on `port`, if it is a keyboard.
-    fn attach(&mut self, port: u32, speed: u32, dcbaa: u64) -> Option<Keyboard> {
-        let slot = self.execute(0, ENABLE_SLOT << 10)?;
-        let output = self.frame()?;
-        write64(phys_to_virt(dcbaa) + u64::from(slot) * 8, output);
-        let input = self.frame()?;
-        let mut control = self.ring()?;
-        let buffer = self.frame()?;
+    /// Set up the device on `port`, and keep its slot only if it is a keyboard:
+    /// there are few slots. `None` when it did not answer as it should.
+    fn attach(&mut self, port: u32, speed: u32) -> Option<Device> {
+        let work = self.workspace()?;
+        let Some(slot) = self.execute(0, ENABLE_SLOT << 10) else {
+            self.spare = Some(work);
+            return None;
+        };
+        let entry = phys_to_virt(self.dcbaa) + u64::from(slot) * 8;
+        write64(entry, work.output);
+        let device = self.describe(slot, port, speed, work);
+        if matches!(device, Some(Device::Keyboard(_))) {
+            return device;
+        }
+        // Frames of a slot that stays enabled are not used again.
+        if !self.dead && self.execute(0, DISABLE_SLOT << 10 | slot << 24).is_some() {
+            write64(entry, 0);
+            self.spare = Some(work);
+        }
+        device
+    }
+
+    /// Address the device of `slot` and set it up if it is a keyboard.
+    fn describe(&mut self, slot: u32, port: u32, speed: u32, work: Workspace) -> Option<Device> {
+        let Workspace { input, buffer, .. } = work;
+        let mut control = Ring::new(work.control);
         let size = self.context as u64;
         let words = phys_to_virt(input);
         let mut packet: u32 = match speed {
@@ -329,7 +411,9 @@ impl Controller {
             total,
         )?;
         let all = read_bytes::<512>(buffer);
-        let found = find_keyboard(&all[..usize::from(total)])?;
+        let Some(found) = find_keyboard(&all[..usize::from(total)]) else {
+            return Some(Device::Other);
+        };
 
         // The configuration, then the boot protocol and no repeats of its own.
         self.transfer(slot, &mut control, [0, 9, head[5], 0, 0, 0, 0, 0], 0, 0)?;
@@ -350,7 +434,7 @@ impl Controller {
         );
 
         let dci = u32::from(found.address & 0x0f) * 2 + 1;
-        let ring = self.ring()?;
+        let ring = Ring::new(work.interrupt);
         // In microframes, as a power of two.
         let interval = match speed {
             3.. => u32::from(found.interval.clamp(1, 16)) - 1,
@@ -383,7 +467,7 @@ impl Controller {
             held: None,
         };
         self.ask(&mut keyboard);
-        Some(keyboard)
+        Some(Device::Keyboard(keyboard))
     }
 
     /// Ask for the next report.
@@ -557,11 +641,16 @@ fn setup(at: Function) -> Option<Controller> {
         event_next: 0,
         event_cycle: CYCLE,
         keyboard: None,
+        dcbaa: 0,
+        spare: None,
+        dead: false,
         device: limited.then_some(identifier),
         context: if capabilities & 1 << 2 != 0 { 64 } else { 32 },
     };
 
-    let slots = (parameters & 0xff).min(8);
+    // Every slot the controller has: a device keeps one only if it is a keyboard,
+    // and the array of 256 pointers is less than a frame.
+    let slots = parameters & 0xff;
     write32(operational + CONFIG as u64, slots);
     let dcbaa = controller.frame()?;
     // Memory the controller keeps for itself, if it asks for any.
@@ -578,6 +667,7 @@ fn setup(at: Function) -> Option<Controller> {
         write64(phys_to_virt(dcbaa), array);
     }
     write64(operational + DCBAAP as u64, dcbaa);
+    controller.dcbaa = dcbaa;
     controller.command = controller.ring()?;
     write64(
         operational + CRCR as u64,
@@ -614,7 +704,7 @@ fn setup(at: Function) -> Option<Controller> {
         write32(at, PORT_POWER | (read32(at) & PORT_CHANGES));
         pause(20);
         let speed = read32(at) >> 10 & 0xf;
-        if let Some(keyboard) = controller.attach(port, speed, dcbaa) {
+        if let Some(Device::Keyboard(keyboard)) = controller.attach(port, speed) {
             controller.keyboard = Some(keyboard);
             break;
         }
