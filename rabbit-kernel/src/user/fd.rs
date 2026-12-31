@@ -585,6 +585,11 @@ pub fn open(path: &[u8], flags: u64, permissions: u32) -> i64 {
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
             return EEXIST;
         }
+        // With no source of entropy `/dev/random` gives nothing, like
+        // `getrandom`; `/dev/urandom` answers (see `random.rs`).
+        if key == b"dev/random" && !crate::random::seeded() {
+            return EIO;
+        }
         return install_descriptor(device.0, flags);
     }
 

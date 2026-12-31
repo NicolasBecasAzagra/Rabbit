@@ -10,7 +10,8 @@
 //! mixed in too, but it is not entropy: a machine with neither instruction has
 //! no source the kernel can name and says so in the log. There `getrandom` fails
 //! unless the caller asks for weak numbers (`GRND_INSECURE`): a program that
-//! wants a key gets an error and not a key that can be guessed. `/dev/urandom`
+//! wants a key gets an error and not a key that can be guessed, and opening
+//! `/dev/random` fails with `EIO`. `/dev/urandom`
 //! and `AT_RANDOM` still answer, as they do on Linux before it has entropy, and
 //! what they give is not for cryptography.
 //!

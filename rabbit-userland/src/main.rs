@@ -622,6 +622,13 @@ fn no_entropy() -> Result<&'static str, &'static str> {
     (get(GRND_INSECURE) == 64)
         .then_some(())
         .ok_or("getrandom-insecure")?;
+    // `/dev/random` is the same promise as `getrandom`, `/dev/urandom` is not.
+    (open("/dev/random", O_RDONLY) == -5)
+        .then_some(())
+        .ok_or("dev-random")?;
+    (open("/dev/urandom", O_RDONLY) >= 0)
+        .then_some(())
+        .ok_or("dev-urandom")?;
     Ok("no-entropy-refused")
 }
 
