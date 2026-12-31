@@ -138,6 +138,8 @@ mod tls;
 mod tools;
 
 use std::net::Ipv4Addr;
+#[cfg(target_os = "linux")]
+use std::ops::ControlFlow;
 
 /// Steps the loop may take before it gives up.
 pub const MAX_STEPS: usize = 4;
@@ -979,7 +981,7 @@ impl openai::Backend for ModelBackend {
     fn complete(
         &mut self,
         request: &openai::ChatRequest,
-        on_text: &mut dyn FnMut(&str),
+        on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<openai::Completion, openai::Failure> {
         let model = |error: &dyn std::fmt::Display| openai::Failure::Model(error.to_string());
         let prompt = self.prompt(request)?;
@@ -993,15 +995,17 @@ impl openai::Backend for ModelBackend {
             .server
             .generate_stream(&prompt, count, None, &mut |_, bytes| {
                 let piece = joined.push(bytes);
-                if !piece.is_empty() {
-                    on_text(&piece);
-                    text.push_str(&piece);
+                if piece.is_empty() {
+                    return ControlFlow::Continue(());
                 }
+                text.push_str(&piece);
+                on_text(&piece)
             })
             .map_err(|error| model(&error))?;
         let tail = joined.finish();
         if !tail.is_empty() {
-            on_text(&tail);
+            // The end of the answer: nothing is left to stop.
+            let _ = on_text(&tail);
             text.push_str(&tail);
         }
         let completion_tokens = generation.tokens.len() - usize::from(generation.eos_reached);
@@ -1076,7 +1080,7 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
                 max_tokens: Some(16),
                 stream: false,
             },
-            &mut |_| {},
+            &mut |_| ControlFlow::Continue(()),
         )
         .map_err(|failure| format!("direct generation: {failure:?}"))?;
     println!("CHAT direct text={}", sanitize(&direct.text));

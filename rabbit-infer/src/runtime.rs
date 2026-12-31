@@ -54,6 +54,7 @@
 //! one-shot server, so its output is the output it always had.
 
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -551,12 +552,14 @@ impl Server {
     /// while the rest is still being computed. The end of sequence token is not
     /// told: it is no text; [`Generation::eos_reached`] says it came. The bytes of a
     /// token can be the half of a character, so a caller that writes text joins them.
+    /// [`ControlFlow::Break`] ends the generation there, for a caller that has no
+    /// one left to tell.
     pub fn generate_stream(
         &mut self,
         prompt: &[u32],
         count: usize,
         grammar: Option<&Grammar>,
-        on_token: &mut dyn FnMut(u32, &[u8]),
+        on_token: &mut dyn FnMut(u32, &[u8]) -> ControlFlow<()>,
     ) -> Result<Generation> {
         self.generate_inner_with(prompt, count, grammar, false, on_token)
     }
@@ -621,7 +624,9 @@ impl Server {
         grammar: Option<&Grammar>,
         legacy: bool,
     ) -> Result<Generation> {
-        self.generate_inner_with(prompt, count, grammar, legacy, &mut |_, _| {})
+        self.generate_inner_with(prompt, count, grammar, legacy, &mut |_, _| {
+            ControlFlow::Continue(())
+        })
     }
 
     fn generate_inner_with(
@@ -630,7 +635,7 @@ impl Server {
         count: usize,
         grammar: Option<&Grammar>,
         legacy: bool,
-        on_token: &mut dyn FnMut(u32, &[u8]),
+        on_token: &mut dyn FnMut(u32, &[u8]) -> ControlFlow<()>,
     ) -> Result<Generation> {
         if count == 0 {
             return Err(Error::new("runtime: nothing to generate"));
@@ -712,7 +717,7 @@ fn generate_with_prompt(
         &vocab,
         &model,
         start,
-        &mut |_, _| {},
+        &mut |_, _| ControlFlow::Continue(()),
     )
 }
 
@@ -758,7 +763,7 @@ fn generate_session(
     vocab: &Vocab,
     model: &Model<'_>,
     start: Instant,
-    on_token: &mut dyn FnMut(u32, &[u8]),
+    on_token: &mut dyn FnMut(u32, &[u8]) -> ControlFlow<()>,
 ) -> Result<Generation> {
     let capacity = prompt
         .len()
@@ -770,9 +775,12 @@ fn generate_session(
     print_profile("prefill", &mut session);
     let mut state = grammar.map(Grammar::start);
     let mut told = Vec::new();
+    let mut cancelled = false;
     let mut tell = |token: u32, eos: bool, told: &mut Vec<u8>| {
         if !eos && vocab.token_bytes_into(token, told) {
-            on_token(token, told);
+            on_token(token, told)
+        } else {
+            ControlFlow::Continue(())
         }
     };
     let mut grammar_stopped = false;
@@ -799,12 +807,16 @@ fn generate_session(
     if let Some(token) = first {
         eos_reached = config.is_eos(token);
         tokens.push(token);
-        tell(token, eos_reached, &mut told);
+        cancelled = tell(token, eos_reached, &mut told).is_break();
     }
     let first_token = start.elapsed();
 
     let mut step_ms: Vec<f64> = Vec::with_capacity(count);
-    while tokens.len() < count && !eos_reached && !grammar_stopped && !STOP.load(Ordering::Relaxed)
+    while tokens.len() < count
+        && !eos_reached
+        && !grammar_stopped
+        && !cancelled
+        && !STOP.load(Ordering::Relaxed)
     {
         let step_start = Instant::now();
         let token = *tokens
@@ -835,7 +847,7 @@ fn generate_session(
         };
         eos_reached = config.is_eos(next);
         tokens.push(next);
-        tell(next, eos_reached, &mut told);
+        cancelled = tell(next, eos_reached, &mut told).is_break();
         step_ms.push(step_start.elapsed().as_secs_f64() * 1000.0);
     }
     let total = start.elapsed();

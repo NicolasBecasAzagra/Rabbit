@@ -21,6 +21,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufRead, IsTerminal, Write};
 use std::mem::ManuallyDrop;
+use std::ops::ControlFlow;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -451,11 +452,16 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut written = Ok(());
         let generated = server.generate_stream(&prompt, ANSWER, None, &mut |_, bytes| {
             if STOP.load(Ordering::Relaxed) {
-                return;
+                return ControlFlow::Break(());
             }
             let piece = joined.push(bytes);
             answer.push_str(&piece);
             written = out.write_all(piece.as_bytes()).and_then(|()| out.flush());
+            if written.is_ok() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
         });
         written?;
         let tail = joined.finish();
