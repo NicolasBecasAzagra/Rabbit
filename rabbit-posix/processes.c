@@ -783,6 +783,51 @@ static void vfork_and_a_signal(void)
 	sigaction(SIGALRM, &before, 0);
 }
 
+static pid_t awaited;
+
+static void *await(void *argument)
+{
+	int status = 0;
+
+	*(int *)argument = waitpid(awaited, &status, 0) == awaited;
+	return 0;
+}
+
+// One child is collected once however many wait for it, and children that end
+// with their parent leave nothing behind.
+static void collected_once(void)
+{
+	int once = 0;
+
+	for (int round = 0; round < 100; round++) {
+		pthread_t other;
+		int first = 0, second = 0;
+
+		awaited = fork();
+		if (awaited == 0)
+			_exit(0);
+		pthread_create(&other, 0, await, &first);
+		await(&second);
+		pthread_join(other, 0);
+		once += first + second == 1;
+	}
+	say("processes collected once=%d\n", once);
+
+	int made = 0;
+
+	for (int round = 0; round < 300; round++) {
+		pid_t middle = fork();
+
+		if (middle == 0) {
+			if (fork() == 0)
+				_exit(0);
+			_exit(0);
+		}
+		made += status_of(middle) == 0;
+	}
+	say("processes orphans at the edge=%d\n", made);
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
@@ -804,4 +849,5 @@ void processes(void)
 	signals_while_waiting();
 	memory_outlives_its_maker();
 	vfork_and_a_signal();
+	collected_once();
 }

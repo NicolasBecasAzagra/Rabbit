@@ -26,6 +26,8 @@ const FREE: u8 = 0;
 const RUNNING: u8 = 1;
 /// All its threads ended and its parent has not collected the status.
 const ZOMBIE: u8 = 2;
+/// One `wait4` took the zombie and is reading its status.
+const REAPING: u8 = 3;
 
 /// Set with [`GROUP_EXITING`] when a signal ended the process: the low byte is
 /// the signal, not an exit code.
@@ -437,7 +439,16 @@ pub fn thread_ended(status: u64) {
         slot.state.store(FREE, Ordering::Release);
     } else {
         slot.status.store(wait_status, Ordering::Release);
-        slot.state.store(ZOMBIE, Ordering::Release);
+        slot.state.store(ZOMBIE, Ordering::SeqCst);
+        // The parent can have ended on another processor since it was read, and
+        // passed over this child while it still ran. One of the two sees what
+        // the other stored, and frees the slot.
+        if slot.parent.load(Ordering::SeqCst) == 0 {
+            let _ = slot
+                .state
+                .compare_exchange(ZOMBIE, FREE, Ordering::SeqCst, Ordering::SeqCst);
+            return;
+        }
         let _ = super::signal::send(parent - 1, SIGCHLD);
         // A parent that waits on another processor stops in `hlt`: the
         // interrupt ends it, and it looks again.
@@ -451,13 +462,17 @@ pub fn thread_ended(status: u64) {
 /// ended already are forgotten, the others are when they do.
 fn orphan_children(parent: usize) {
     for slot in TABLE.iter().skip(1) {
-        if slot.parent.load(Ordering::Acquire) != parent {
+        // The slot can have been freed and made again for another parent.
+        if slot
+            .parent
+            .compare_exchange(parent, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             continue;
         }
-        slot.parent.store(0, Ordering::Release);
         let _ = slot
             .state
-            .compare_exchange(ZOMBIE, FREE, Ordering::AcqRel, Ordering::Acquire);
+            .compare_exchange(ZOMBIE, FREE, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -539,6 +554,15 @@ pub fn reap(pid: i64, options: u64) -> Reaped {
         }
         match slot.state.load(Ordering::Acquire) {
             ZOMBIE => {
+                // Another thread of this process can be waiting too: one of
+                // them collects it.
+                if slot
+                    .state
+                    .compare_exchange(ZOMBIE, REAPING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
                 let status = slot.status.load(Ordering::Acquire);
                 slot.parent.store(0, Ordering::Release);
                 slot.state.store(FREE, Ordering::Release);
