@@ -5,7 +5,8 @@
 //! every shard `input/model.safetensors.index.json` names when that file is
 //! absent, quantizes every two dimensional matrix into blocks of thirty-two
 //! weights, keeps the one dimensional norm weights in the type they were
-//! written with, and writes the result as one `safetensors` file. The tensors
+//! written with (`F16` ones become `F32`, since the runtime reads no `F16`
+//! `safetensors`), and writes the result as one `safetensors` file. The tensors
 //! keep the order of their header, shard after shard by file name. One tensor
 //! at a time is held in memory. It copies the
 //! configs, the vocabulary and the merges next to it when they are there,
@@ -178,7 +179,11 @@ pub fn checkpoint(input: &Path, output: &Path, width: Width) -> Result<Report> {
             out_header.push_str(&escape(name));
             out_header.push_str("\":{\"dtype\":\"");
             let size;
-            if info.shape().len() == 2 {
+            if info.shape().len() == 1 && info.dtype == DType::F16 {
+                size = info.element_count() * 4;
+                out_header.push_str(DType::F32.name());
+                kept += 1;
+            } else if info.shape().len() == 2 {
                 size = width.row_bytes(info.shape()[1])? * info.shape()[0];
                 out_header.push_str(width.dtype());
                 quantized += 1;
@@ -276,6 +281,14 @@ fn write_checkpoint(
                 Error::new(format!("cannot read {}: {error}", shard.path.display()))
             })?;
             if info.shape().len() != 2 {
+                if info.dtype == DType::F16 {
+                    let wide: Vec<u8> = decode_elements(&body, info.dtype, name)?
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect();
+                    write(&wide)?;
+                    continue;
+                }
                 write(&body)?;
                 continue;
             }
@@ -470,6 +483,7 @@ fn open_shard(path: PathBuf) -> Result<Shard> {
     file.read_exact(&mut header).map_err(failed)?;
     let data_len = usize::try_from(length - 8 - header_len).map_err(too_large)?;
     let directory = safetensors::parse(&header, data_len)
+        .and_then(|directory| with_half_types(&header, directory))
         .map_err(|error| Error::new(format!("{}: {error}", path.display())))?;
     Ok(Shard {
         path,
@@ -478,6 +492,79 @@ fn open_shard(path: PathBuf) -> Result<Shard> {
         data_start: 8 + header_len,
         bytes: header.len() + data_len,
     })
+}
+
+/// `directory` with the `F16` tensors of `header` typed as such. The reader of
+/// the runtime files them under [`DType::Other`], because the runtime does not
+/// load them; the converter does.
+fn with_half_types(header: &[u8], directory: Header) -> Result<Header> {
+    let halves = half_names(header)?;
+    if halves.is_empty() {
+        return Ok(directory);
+    }
+    let mut typed = Header::empty();
+    for info in directory.tensors() {
+        let name = directory.name(info);
+        let dtype = if halves.contains(name) {
+            if info.element_count().checked_mul(2) != Some(info.byte_len()) {
+                return Err(Error::new(format!(
+                    "{name}: the data does not match the shape"
+                )));
+            }
+            DType::F16
+        } else {
+            info.dtype
+        };
+        typed.push(name, dtype, info.shape(), info.start, info.end)?;
+    }
+    Ok(typed)
+}
+
+/// The names of the tensors a `safetensors` header calls `F16`.
+fn half_names(header: &[u8]) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let mut scanner = Scanner::new(header);
+    scanner.skip_whitespace();
+    scanner.expect(b'{')?;
+    loop {
+        scanner.skip_whitespace();
+        if scanner.peek() == Some(b'}') {
+            return Ok(names);
+        }
+        let name = scanner.parse_string()?;
+        scanner.skip_whitespace();
+        scanner.expect(b':')?;
+        scanner.skip_whitespace();
+        if name == "__metadata__" {
+            scanner.skip_value()?;
+        } else {
+            scanner.expect(b'{')?;
+            loop {
+                scanner.skip_whitespace();
+                let field = scanner.parse_string()?;
+                scanner.skip_whitespace();
+                scanner.expect(b':')?;
+                scanner.skip_whitespace();
+                if field == "dtype" {
+                    if scanner.parse_string()? == "F16" {
+                        names.insert(name.clone());
+                    }
+                } else {
+                    scanner.skip_value()?;
+                }
+                scanner.skip_whitespace();
+                match scanner.bump()? {
+                    b',' => continue,
+                    b'}' => break,
+                    _ => return Err(Error::new("expected ',' or '}' in a tensor")),
+                }
+            }
+        }
+        scanner.skip_whitespace();
+        if scanner.peek() != Some(b'}') {
+            scanner.expect(b',')?;
+        }
+    }
 }
 
 /// Read the bytes of one tensor.
@@ -563,7 +650,20 @@ fn decode_elements(body: &[u8], dtype: DType, name: &str) -> Result<Vec<f32>> {
         DType::Q4B32 | DType::Q8B32 | DType::Q5_0 | DType::Q4K | DType::Q6K => Err(Error::new(
             format!("{name}: the checkpoint is already quantized"),
         )),
-        DType::F16 | DType::Other => Err(Error::new(format!("{name}: unsupported source dtype"))),
+        DType::F16 => {
+            if !body.len().is_multiple_of(2) {
+                return Err(Error::new(format!(
+                    "{name}: F16 data is not a whole number of elements"
+                )));
+            }
+            Ok(body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| quant::half_to_f32(u16::from_le_bytes(*pair)))
+                .collect())
+        }
+        DType::Other => Err(Error::new(format!("{name}: unsupported source dtype"))),
     }
 }
 
@@ -696,6 +796,7 @@ mod tests {
                 let value = ((index * 7 + seed) % 23) as f32 * 0.125 - 1.25;
                 match dtype {
                     DType::F32 => value.to_le_bytes().to_vec(),
+                    DType::F16 => quant::f32_to_half(value).to_le_bytes().to_vec(),
                     _ => ((value.to_bits() >> 16) as u16).to_le_bytes().to_vec(),
                 }
             })
@@ -878,6 +979,67 @@ mod tests {
         let report = checkpoint(&input, &output, Width::Eight).unwrap();
         assert_eq!(report.tensors, 14);
         fs::remove_dir_all(input).unwrap();
+    }
+
+    /// The tensors of `qwen3` as a checkpoint in `dtype` holds them.
+    fn retyped(dtype: DType) -> Vec<Tensor> {
+        qwen3()
+            .into_iter()
+            .map(|(name, _, shape)| (name, dtype, shape))
+            .collect()
+    }
+
+    #[test]
+    fn an_f16_checkpoint_quantizes_like_the_f32_one_with_the_same_values() {
+        // `body` only writes values that binary16 and bfloat16 hold exactly.
+        let half = directory("f16");
+        fs::write(half.join("model.safetensors"), file(&retyped(DType::F16))).unwrap();
+        let single = directory("f16-as-f32");
+        fs::write(single.join("model.safetensors"), file(&retyped(DType::F32))).unwrap();
+        for width in [Width::Four, Width::Eight] {
+            let outputs = [&half, &single].map(|input| {
+                let output = input.join(width.dtype());
+                checkpoint(input, &output, width).unwrap();
+                fs::read(output.join("model.safetensors")).unwrap()
+            });
+            // The one dimensional weights of the F16 source come out as F32,
+            // which the runtime reads, so the two files are the same.
+            assert_eq!(outputs[0], outputs[1]);
+        }
+        fs::remove_dir_all(half).unwrap();
+        fs::remove_dir_all(single).unwrap();
+    }
+
+    #[test]
+    fn f16_elements_decode_exactly() {
+        // One, the smallest and the largest subnormal, minus zero, the
+        // infinities.
+        let halves: [u16; 6] = [0x3c00, 0x0001, 0x03ff, 0x8000, 0x7c00, 0xfc00];
+        let body: Vec<u8> = halves.iter().flat_map(|half| half.to_le_bytes()).collect();
+        let values = decode_elements(&body, DType::F16, "a").unwrap();
+        let bits: Vec<u32> = values.iter().map(|value| value.to_bits()).collect();
+        let unit = 2f32.powi(-24);
+        let expected = [
+            1.0,
+            unit,
+            1023.0 * unit,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        assert_eq!(bits, expected.map(f32::to_bits));
+        assert!(decode_elements(&[0], DType::F16, "a").is_err());
+    }
+
+    #[test]
+    fn bf16_elements_keep_their_subnormals_and_infinities() {
+        let body: Vec<u8> = [0x0001u16, 0x7f80, 0xff80]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let values = decode_elements(&body, DType::Bf16, "a").unwrap();
+        let bits: Vec<u32> = values.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(bits, [0x0001_0000, 0x7f80_0000, 0xff80_0000]);
     }
 
     #[test]
