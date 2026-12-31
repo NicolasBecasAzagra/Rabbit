@@ -1,0 +1,91 @@
+name: Boot report
+description: What happened when you booted Rabbit on a physical PC, good or bad.
+title: "Boot report: <PC make and model>"
+labels: ["area:kernel"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Follow [the first boot on a PC](https://github.com/NicolasBecasAzagra/Rabbit/blob/main/docs/HARDWARE.md#the-first-boot-on-a-pc).
+        A boot that failed is as useful as one that worked. This issue is public: check that your
+        photo shows no serial numbers or anything else you do not want to share.
+  - type: dropdown
+    id: result
+    attributes:
+      label: How far did it get?
+      options:
+        - The stick was not offered or the firmware refused it
+        - Black screen or the logo of the PC
+        - Lines of the boot, then it stopped
+        - The prompt, but the keyboard did nothing
+        - The prompt, and I could type
+        - The model answered a question
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: PC make and model
+      placeholder: Make and model of the PC, or of the motherboard
+    validations:
+      required: true
+  - type: input
+    id: cpu
+    attributes:
+      label: Processor
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: Memory (RAM)
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware (UEFI) version and Secure Boot
+      placeholder: Version and date from the setup screen; Secure Boot off
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics (GPU) and how the screen is connected
+      placeholder: Integrated or card, HDMI, DisplayPort or a laptop panel
+    validations:
+      required: true
+  - type: input
+    id: image
+    attributes:
+      label: Image and SHA-256
+      description: The file you wrote and the checksum you computed for the downloaded file, or the commit you built from.
+      placeholder: rabbit-0.2.0-es.img.gz 1e1b760d...
+    validations:
+      required: true
+  - type: input
+    id: usb
+    attributes:
+      label: USB port used for the stick
+      placeholder: USB 2 or USB 3, type A or C, front, back or hub
+    validations:
+      required: true
+  - type: input
+    id: keyboard
+    attributes:
+      label: Keyboard
+      placeholder: Built into the laptop, USB (which port, through a hub or not), PS/2
+    validations:
+      required: true
+  - type: textarea
+    id: photo
+    attributes:
+      label: Photo of the screen
+      description: Drag the photo here. If it did not start, the whole screen with the last lines.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What you did and what happened
+      description: If it got to the prompt, the output of `free` and `nproc` helps, and the make of the network card.
