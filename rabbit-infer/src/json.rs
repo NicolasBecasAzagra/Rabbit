@@ -14,6 +14,13 @@
 
 use crate::error::{Error, Result};
 
+/// Objects and arrays [`Scanner::skip_value`] goes into, one inside another.
+///
+/// It recurses once per level and the stack of a program of Rabbit is small, so
+/// a document nested without a limit would overflow it. The files the runtime
+/// reads nest a handful of levels.
+const MAX_DEPTH: usize = 128;
+
 /// A cursor over a JSON document.
 pub struct Scanner<'a> {
     bytes: &'a [u8],
@@ -220,8 +227,18 @@ impl<'a> Scanner<'a> {
     }
 
     /// Consume one complete JSON value without building it.
+    ///
+    /// A value nested deeper than `MAX_DEPTH` is an error.
     pub fn skip_value(&mut self) -> Result<()> {
+        self.skip_nested(0)
+    }
+
+    /// Consume one value that sits inside `depth` objects and arrays.
+    fn skip_nested(&mut self, depth: usize) -> Result<()> {
         self.skip_whitespace();
+        if depth == MAX_DEPTH && matches!(self.peek(), Some(b'{' | b'[')) {
+            return Err(Error::new("json: nested too deeply"));
+        }
         match self.peek() {
             Some(b'"') => {
                 self.parse_string()?;
@@ -238,7 +255,7 @@ impl<'a> Scanner<'a> {
                     self.parse_string()?;
                     self.skip_whitespace();
                     self.expect(b':')?;
-                    self.skip_value()?;
+                    self.skip_nested(depth + 1)?;
                     self.skip_whitespace();
                     match self.bump()? {
                         b',' => continue,
@@ -255,7 +272,7 @@ impl<'a> Scanner<'a> {
                     return Ok(());
                 }
                 loop {
-                    self.skip_value()?;
+                    self.skip_nested(depth + 1)?;
                     self.skip_whitespace();
                     match self.bump()? {
                         b',' => continue,
@@ -331,6 +348,19 @@ mod tests {
         let mut scanner = Scanner::new(br#"{"a":[1,{"b":true},"c"],"d":null}"#);
         scanner.skip_value().unwrap();
         assert!(scanner.at_end());
+    }
+
+    #[test]
+    fn a_value_nested_too_deeply_is_an_error_and_not_a_stack_overflow() {
+        for open in ["[", "{\"a\":"] {
+            let text = open.repeat(100_000);
+            assert!(Scanner::new(text.as_bytes()).skip_value().is_err());
+        }
+        let limit = super::MAX_DEPTH;
+        let deepest = "[".repeat(limit) + &"]".repeat(limit);
+        assert!(Scanner::new(deepest.as_bytes()).skip_value().is_ok());
+        let deeper = "[".repeat(limit + 1) + &"]".repeat(limit + 1);
+        assert!(Scanner::new(deeper.as_bytes()).skip_value().is_err());
     }
 
     #[test]
