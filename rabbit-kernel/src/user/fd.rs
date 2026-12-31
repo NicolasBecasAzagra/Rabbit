@@ -456,6 +456,71 @@ impl Table {
         }
     }
 
+    /// Drop the messages with files that no process can receive any more: a
+    /// socket sent into its own queue, or sockets that are only on their way to
+    /// each other, would keep themselves for good.
+    fn collect(&mut self) {
+        if self.passed.iter().all(Option::is_none) {
+            return;
+        }
+        let mut on_the_way = [0u16; MAX_FILES];
+        for passed in self.passed.iter().flatten() {
+            for &file in &passed.files[..passed.count] {
+                on_the_way[file] += 1;
+            }
+        }
+        // First the files with a descriptor, then what they can receive.
+        let mut reached = [false; MAX_FILES];
+        for (index, file) in self.files.iter().enumerate() {
+            reached[index] = file.is_some_and(|file| file.references > on_the_way[index]);
+        }
+        let mut received = [false; MAX_IN_FLIGHT];
+        let mut more = true;
+        while more {
+            more = false;
+            for (index, passed) in self.passed.iter().enumerate() {
+                let Some(passed) = passed else { continue };
+                if received[index] || !self.can_receive(&reached, passed.pipe) {
+                    continue;
+                }
+                received[index] = true;
+                more = true;
+                for &file in &passed.files[..passed.count] {
+                    reached[file] = true;
+                }
+            }
+        }
+        // All taken out before any is dropped: dropping one closes pipes.
+        let mut lost = [None; MAX_IN_FLIGHT];
+        for index in 0..MAX_IN_FLIGHT {
+            if !received[index] {
+                lost[index] = self.passed[index].take();
+            }
+        }
+        for passed in lost.iter().flatten() {
+            for &file in &passed.files[..passed.count] {
+                // No socket of the card is passed, so there is none to close.
+                let _ = self.drop_reference(file);
+            }
+        }
+    }
+
+    /// Whether one of the `reached` files reads `pipe`, or will once it accepts.
+    fn can_receive(&self, reached: &[bool; MAX_FILES], pipe: usize) -> bool {
+        self.files.iter().zip(reached).any(|(file, &reached)| {
+            reached
+                && match file.map(|file| file.kind) {
+                    Some(Kind::Pair(reads, _)) => reads == pipe,
+                    Some(Kind::Local(local)) => self.locals[local].is_some_and(|local| {
+                        local.waiting[..local.queued]
+                            .iter()
+                            .any(|&(reads, _)| reads == pipe)
+                    }),
+                    _ => false,
+                }
+        })
+    }
+
     /// Drop one reference to an open file.
     fn drop_reference(&mut self, index: usize) -> Release {
         let Some(file) = &mut self.files[index] else {
@@ -499,7 +564,9 @@ impl Table {
         self.close_on_exec[slot].set(descriptor, false);
         let file = usize::from(entry).checked_sub(1)?;
         self.unlock(slot, file);
-        Some(self.drop_reference(file))
+        let release = self.drop_reference(file);
+        self.collect();
+        Some(release)
     }
 }
 
@@ -1519,6 +1586,10 @@ pub fn local_connect(descriptor: u64, name: &Name) -> i64 {
     if guard.table.locals[listener].is_some_and(|local| local.queued == BACKLOG) {
         return EAGAIN;
     }
+    // As on Linux. Those who wait on it would be left with nobody to accept.
+    if guard.table.locals[client].is_some_and(|local| local.listening) {
+        return EINVAL;
+    }
     let mut free = guard
         .table
         .pipes
@@ -1734,6 +1805,8 @@ pub fn receive_files(
                 // The reference it held on the way.
                 let _ = guard.table.drop_reference(index);
             }
+            // One that found no room may have been the last way to others.
+            guard.table.collect();
         }
         return Ok(received);
     }

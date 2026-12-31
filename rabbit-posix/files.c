@@ -1844,6 +1844,65 @@ static void right_file(void)
 	say("files race reads of another file=%d\n", wrong);
 }
 
+// What waits on a listening socket, and files that are only on their way to
+// each other, go when nothing can reach them.
+static void nothing_left_behind(void)
+{
+	struct sockaddr_un first, second;
+	char text[32];
+	snprintf(text, sizeof text, "rabbit-l-%d", (int)getpid());
+	socklen_t first_length = local_name(&first, text, 1);
+	snprintf(text, sizeof text, "rabbit-m-%d", (int)getpid());
+	socklen_t second_length = local_name(&second, text, 1);
+	int other = socket(AF_UNIX, SOCK_STREAM, 0);
+	(void)!bind(other, (struct sockaddr *)&second, second_length);
+	(void)!listen(other, 1);
+	int refused = 0, made = 0;
+	for (int i = 0; i < 40; i++) {
+		int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+		int client = socket(AF_UNIX, SOCK_STREAM, 0);
+		(void)!bind(listener, (struct sockaddr *)&first, first_length);
+		(void)!listen(listener, 1);
+		made += !connect(client, (struct sockaddr *)&first, first_length);
+		refused += connect(listener, (struct sockaddr *)&second, second_length) &&
+			   errno == EINVAL;
+		close(listener);
+		close(client);
+	}
+	close(other);
+	say("files local connects=%d of a listener refused=%d\n", made, refused);
+	// Each end of a pair sent into its own queue, then the pair crossed.
+	int alone = 0, crossed = 0;
+	for (int i = 0; i < 40; i++) {
+		char control[CMSG_SPACE(sizeof(int))] = { 0 };
+		struct iovec part = { .iov_base = "x", .iov_len = 1 };
+		struct msghdr message = { .msg_iov = &part, .msg_iovlen = 1,
+					  .msg_control = control,
+					  .msg_controllen = sizeof control };
+		struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+		int ends[2];
+		header->cmsg_level = SOL_SOCKET;
+		header->cmsg_type = SCM_RIGHTS;
+		header->cmsg_len = CMSG_LEN(sizeof(int));
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends))
+			break;
+		memcpy(CMSG_DATA(header), &ends[0], sizeof(int));
+		alone += sendmsg(ends[1], &message, MSG_DONTWAIT) == 1;
+		if (i % 2) {
+			memcpy(CMSG_DATA(header), &ends[1], sizeof(int));
+			crossed += sendmsg(ends[0], &message, MSG_DONTWAIT) == 1;
+		}
+		close(ends[0]);
+		close(ends[1]);
+	}
+	int ends[2], after = socketpair(AF_UNIX, SOCK_STREAM, 0, ends);
+	if (!after) {
+		close(ends[0]);
+		close(ends[1]);
+	}
+	say("files passed in circles=%d crossed=%d after=%d\n", alone, crossed, after);
+}
+
 void files(void)
 {
 	seconds();
@@ -1883,5 +1942,6 @@ void files(void)
 	datagrams();
 	one_winner();
 	right_file();
+	nothing_left_behind();
 	works_while_others_wait();
 }
