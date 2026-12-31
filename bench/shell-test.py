@@ -78,7 +78,8 @@ def main() -> int:
     guest = subprocess.Popen(
         sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
-    turns_off = "usb-kbd" in sys.argv
+    usb_keyboard = any(word.split(",")[0] == "usb-kbd" for word in sys.argv)
+    turns_off = usb_keyboard
     output = bytearray()
     seen = 0
     end = time.monotonic() + DEADLINE
@@ -215,7 +216,7 @@ def main() -> int:
     finally:
         if guest.poll() is None:
             guest.kill()
-    if "usb-kbd" in sys.argv and b"[usb] keyboard" not in output:
+    if usb_keyboard and b"[usb] keyboard on " not in output:
         print("the keyboard on USB was not found")
         return 1
     if b"job control turned off" in output:
