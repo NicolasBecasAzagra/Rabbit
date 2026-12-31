@@ -8,6 +8,10 @@
         "size": 861,
         "blob": "36293b6099200eb8aeb55ae2c01bca2ba46d80d0"
       },
+      "generation_config.json": {
+        "size": 132,
+        "blob": "da6c4d71a43aa7e6f785bdbb28ea5025438a73fa"
+      },
       "merges.txt": {
         "size": 466391,
         "blob": "69503b13f727ba3812b6803e97442a6de05ef5eb"
@@ -35,6 +39,10 @@
         "size": 846,
         "blob": "4f2ae86545bb5c1d4fcc55644deef86be50a7dee"
       },
+      "generation_config.json": {
+        "size": 132,
+        "blob": "da6c4d71a43aa7e6f785bdbb28ea5025438a73fa"
+      },
       "merges.txt": {
         "size": 466391,
         "blob": "69503b13f727ba3812b6803e97442a6de05ef5eb"
@@ -61,6 +69,10 @@
       "config.json": {
         "size": 726,
         "blob": "f5c3703b78ae2a478ae15b247e9f855e0ce2107b"
+      },
+      "generation_config.json": {
+        "size": 239,
+        "blob": "20a8a9156fc8c3f25295ca067f61fdf120d517c5"
       },
       "merges.txt": {
         "size": 1671853,

@@ -149,7 +149,7 @@ def stage(output, wanted):
         weights = quantized(name, source)
         target = root / name
         target.mkdir()
-        for file in ("config.json", "vocab.json", "merges.txt", "tokenizer_config.json"):
+        for file in ("config.json", "generation_config.json", "vocab.json", "merges.txt", "tokenizer_config.json"):
             if (source / file).is_file():
                 shutil.copy(source / file, target / file)
         shutil.copy(weights, target / "model.safetensors")

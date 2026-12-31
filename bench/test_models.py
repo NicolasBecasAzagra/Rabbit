@@ -134,6 +134,12 @@ class Staging(Case):
         self.stage(source)
         self.assertEqual(len(self.sources), 2)
 
+    def test_generation_config_is_staged(self):
+        source = folder(self.root, "mine", files={"generation_config.json": '{"eos_token_id": [3, 2]}'})
+        staged = self.stage(source) / "mine"
+        self.assertEqual((staged / "generation_config.json").read_text(), '{"eos_token_id": [3, 2]}')
+        self.assertIs(json.loads((staged / "config.json").read_text())["int8"], True)
+
 
 class Download(Case):
     DATA = bytes(range(256)) * 64
