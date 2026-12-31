@@ -201,7 +201,8 @@ fn wait_inner(
                     let word = read_word(address);
                     let changed = word != Some(expected);
                     let signalled = super::signal::deliverable();
-                    if word.is_none() || expired || changed || syscall::interrupted() {
+                    let exiting = syscall::exit_requested();
+                    if word.is_none() || expired || changed || signalled || exiting {
                         waiters[index] = EMPTY;
                         // The page went away under the wait (another thread
                         // unmapped it): the call fails, and the kernel lives.
@@ -209,7 +210,7 @@ fn wait_inner(
                             EFAULT
                         } else if expired {
                             ETIMEDOUT
-                        } else if signalled && !changed && !syscall::exit_requested() {
+                        } else if signalled && !changed && !exiting {
                             EINTR
                         } else {
                             0
@@ -272,12 +273,37 @@ pub fn on_tick() {
 ///
 /// Returns the number of threads that were woken.
 pub fn wake(address: u64, count: u64) -> i64 {
-    wake_matching(Some(address), count)
-}
+    let key = key_of(address);
+    let flags = sync::interrupt_save_disable();
+    let mut tokens = [0u64; MAX_WAITERS];
+    let mut woken = 0usize;
+    {
+        let _guard = TABLE_LOCK.lock();
+        // SAFETY: the guard owns the table lock. The lock is dropped before a
+        // thread is woken: `wake_thread` may preempt the caller, and the woken
+        // thread may enter this table on its own wait path.
+        let waiters = unsafe { table() };
+        for waiter in waiters.iter_mut() {
+            if woken >= MAX_WAITERS {
+                break;
+            }
+            if woken as u64 >= count {
+                break;
+            }
+            if !waiter.active || (waiter.space, waiter.address) != key {
+                continue;
+            }
+            tokens[woken] = waiter.thread;
+            woken += 1;
+            *waiter = EMPTY;
+        }
+    }
+    for token in tokens[..woken].iter().copied() {
+        sched::wake_thread(token);
+    }
 
-/// Wake every waiter, so the threads of an exiting program see that it exits.
-pub(super) fn wake_all() {
-    wake_matching(None, u64::MAX);
+    sync::interrupt_restore(flags);
+    i64::try_from(woken).unwrap_or(i64::MAX)
 }
 
 /// Let the waiters of the process in `slot` look again: a signal or the end of
@@ -302,40 +328,6 @@ pub(super) fn wake_process(slot: usize) {
         sched::wake_thread(token);
     }
     sync::interrupt_restore(flags);
-}
-
-fn wake_matching(address: Option<u64>, count: u64) -> i64 {
-    let key = address.map(key_of);
-    let flags = sync::interrupt_save_disable();
-    let mut tokens = [0u64; MAX_WAITERS];
-    let mut woken = 0usize;
-    {
-        let _guard = TABLE_LOCK.lock();
-        // SAFETY: the guard owns the table lock. The lock is dropped before a
-        // thread is woken: `wake_thread` may preempt the caller, and the woken
-        // thread may enter this table on its own wait path.
-        let waiters = unsafe { table() };
-        for waiter in waiters.iter_mut() {
-            if woken >= MAX_WAITERS {
-                break;
-            }
-            if woken as u64 >= count {
-                break;
-            }
-            if !waiter.active || key.is_some_and(|key| (waiter.space, waiter.address) != key) {
-                continue;
-            }
-            tokens[woken] = waiter.thread;
-            woken += 1;
-            *waiter = EMPTY;
-        }
-    }
-    for token in tokens[..woken].iter().copied() {
-        sched::wake_thread(token);
-    }
-
-    sync::interrupt_restore(flags);
-    i64::try_from(woken).unwrap_or(i64::MAX)
 }
 
 /// What tells one futex word from another: the address space and the address,

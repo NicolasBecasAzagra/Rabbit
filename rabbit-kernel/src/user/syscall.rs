@@ -4100,7 +4100,8 @@ fn leave_space() {
 /// finds them in ring 3 or in their wait. The first call decides the status.
 fn sys_exit_group(status: u64) -> ! {
     super::process::request_exit(status);
-    futex::wake_all();
+    // Its own threads only: a waiter of another process was not woken.
+    futex::wake_process(super::process::current_slot());
     super::devices::wake_all();
     sys_exit(status)
 }

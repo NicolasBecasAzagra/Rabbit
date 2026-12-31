@@ -836,6 +836,18 @@ static void futex_value(void)
 	long result = syscall(SYS_futex, &word, 0 /* FUTEX_WAIT */, -1L, &brief, 0, 0);
 
 	say("processes futex of all ones errno=%d\n", result < 0 ? errno : 0);
+
+	// Another process ends while this one waits: nothing woke it.
+	struct timespec while_it_ends = { 0, 300000000 }, soon = { 0, 50000000 };
+	pid_t child = fork();
+
+	if (child == 0) {
+		nanosleep(&soon, 0);
+		_exit(0);
+	}
+	result = syscall(SYS_futex, &word, 0 /* FUTEX_WAIT */, -1L, &while_it_ends, 0, 0);
+	say("processes futex while another ends errno=%d\n", result < 0 ? errno : 0);
+	status_of(child);
 }
 
 static int on_rabbit(void)
