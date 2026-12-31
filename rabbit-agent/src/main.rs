@@ -1025,7 +1025,7 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
         let Some(mut stream) = accepted(stream, &mut failures) else {
             continue;
         };
-        match httpd::read_request(&mut stream) {
+        match httpd::read_request(&mut httpd::Timed::request(&stream)) {
             Ok(request) => {
                 let created = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1058,6 +1058,9 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
                 );
             }
             Err(error) => {
+                if error == httpd::ReadError::TimedOut {
+                    println!("SERVE request timed out");
+                }
                 if let Some(reply) = httpd::read_failure(error) {
                     let _ = httpd::write_reply(&mut stream, &reply);
                     httpd::linger(&mut stream);
@@ -1093,7 +1096,7 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
             continue;
         };
         let mut unread = false;
-        let reply = match httpd::read_request(&mut stream) {
+        let reply = match httpd::read_request(&mut httpd::Timed::request(&stream)) {
             Ok(request) => {
                 let reply = httpd::route_mcp(&request);
                 println!(
@@ -1110,7 +1113,12 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
                     unread = true;
                     reply
                 }
-                None => continue,
+                None => {
+                    if error == httpd::ReadError::TimedOut {
+                        println!("SERVE request timed out");
+                    }
+                    continue;
+                }
             },
         };
         if let Err(error) = httpd::write_reply(&mut stream, &reply) {
