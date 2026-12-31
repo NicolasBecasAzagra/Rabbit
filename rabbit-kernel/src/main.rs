@@ -561,6 +561,13 @@ unsafe extern "C" fn _start(
 
     sched::init();
 
+    if rabbit_bootinfo::forces_x2apic(&command_line) && !lapic::enable_x2apic() {
+        kprintln!("[apic] rabbit.x2apic=on: the processor has no x2APIC");
+    }
+    if lapic::adopt_mode() {
+        kprintln!("[apic] x2APIC mode");
+    }
+
     // Discover the processors and start them before the workloads exist. The
     // boot processor keeps the loaded thread as its current context; every
     // other one enters an idle loop on its own stack.

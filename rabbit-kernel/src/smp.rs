@@ -231,25 +231,14 @@ pub fn tick_without_pit() -> bool {
 
 /// Identifier of the local APIC of the boot processor.
 ///
-/// The register window is read directly instead of the CPUID leaf: the leaf
-/// only describes the initial identifier and the firmware already mapped the
-/// controller for us. The window is installed in the direct map first.
+/// Read from the APIC, in the mode the firmware left it, and not from CPUID,
+/// which only describes the initial identifier. In xAPIC mode the register
+/// window is installed in the direct map first.
 fn boot_apic_id() -> u32 {
-    const MSR_APIC_BASE: u32 = 0x1b;
-    const DEFAULT_APIC_BASE: u64 = 0xfee0_0000;
-    const REG_ID: u64 = 0x20;
-    let configured = cpu::read_msr(MSR_APIC_BASE) & 0x000f_ffff_ffff_f000;
-    let base = if configured == 0 {
-        DEFAULT_APIC_BASE
-    } else {
-        configured
-    };
-    if !memory::map_mmio(base) {
+    if !lapic::adopt_mode() && !memory::map_mmio(lapic::window()) {
         return 0;
     }
-    // SAFETY: `map_mmio` installed the window in the direct map and the
-    // identifier register accepts a 32-bit read.
-    unsafe { core::ptr::read_volatile(phys_to_virt(base + REG_ID) as *const u32) >> 24 }
+    lapic::id()
 }
 
 /// `true` when the firmware listed `apic_id`.

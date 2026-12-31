@@ -154,6 +154,17 @@ pub fn iommu_off(cmdline: &[u8]) -> bool {
         .any(|word| word == b"rabbit.iommu=off")
 }
 
+/// Whether the command line has `rabbit.x2apic=on` before the arguments of the
+/// program. A switch for tests: the kernel then enters x2APIC mode itself, as
+/// some firmware does before it hands over.
+pub fn forces_x2apic(cmdline: &[u8]) -> bool {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .take_while(|word| *word != b"--")
+        .any(|word| word == b"rabbit.x2apic=on")
+}
+
 /// The word the UEFI loader gives the rate of the time stamp counter with.
 const TSC_KHZ: &[u8] = b"rabbit.tsc_khz=";
 /// Rates that are believed, in kHz: 50 MHz to 20 GHz.
