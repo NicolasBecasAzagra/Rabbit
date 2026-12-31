@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <time.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -288,6 +289,51 @@ static void moved_beside_locked(void)
 	    uname(&system) || !strstr(system.release, "rabbit") || lost < 8 * huge / 2);
 }
 
+// A private copy of a file whose protection cannot be set leaves nothing behind.
+// Linux has room for these mappings and Rabbit may not.
+static int copy_is_whole(int descriptor, char *at)
+{
+	char *copy = mmap(at, 2 * PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED, descriptor, 0);
+
+	if (copy != MAP_FAILED) {
+		munmap(copy, 2 * PAGE);
+		return 1;
+	}
+	// Nothing is mapped there, so this has nothing to change.
+	return errno == ENOMEM && mprotect(at, PAGE, PROT_READ | PROT_WRITE) && errno == ENOMEM;
+}
+
+static void copies_among_many_mappings(void)
+{
+	static void *held[1200];
+	int script = open("suite.sh", O_RDONLY);
+	int own = open("copied", O_RDWR | O_CREAT | O_TRUNC, 0600);
+	// The pair of copies first, and the other mappings a little further on.
+	char *room = vacant(2408 * PAGE), *far = room + 8 * PAGE;
+	int count = 0, sound;
+
+	// A writable copy that the next one joins.
+	sound = mmap(room, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, script, 0) == room;
+	sound &= write(own, "x", 1) == 1;
+	while (count < 1200) {
+		held[count] = mmap(far + 2L * count * PAGE, PAGE, PROT_READ,
+				   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+		if (held[count] == MAP_FAILED)
+			break;
+		count++;
+	}
+	say("memory copy of an archive file among many mappings sound=%d\n",
+	    sound && copy_is_whole(script, room + PAGE));
+	say("memory copy of an own file among many mappings sound=%d\n",
+	    sound && copy_is_whole(own, room + PAGE));
+	while (count)
+		munmap(held[--count], PAGE);
+	munmap(room, 3 * PAGE);
+	close(script);
+	close(own);
+	unlink("copied");
+}
+
 void memory(void)
 {
 	brk_shrinks();
@@ -300,4 +346,5 @@ void memory(void)
 	reserved_span_grows();
 	hole_with_many_mappings();
 	moved_beside_locked();
+	copies_among_many_mappings();
 }

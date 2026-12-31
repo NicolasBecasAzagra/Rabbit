@@ -652,6 +652,15 @@ fn reserve_copy(hint: u64, length: u64, flags: u64) -> Result<u64, i64> {
     )
 }
 
+/// Give a new copy the protection the program asked for. The copy can have
+/// joined a neighbour, and cutting it off again takes a slot of the table: an
+/// `mmap` that fails leaves nothing behind.
+fn protect_copy(base: u64, length: u64, protection: u64) -> Result<(), i64> {
+    mprotect(base, length, protection).inspect_err(|_| {
+        let _ = munmap(base, length);
+    })
+}
+
 /// A private file mapping made as anonymous memory with the bytes of the file,
 /// `filled` of them from `source`, and zeros after them.
 fn private_copy(
@@ -673,7 +682,7 @@ fn private_copy(
         return Err(ENOMEM);
     }
     if protection != writable {
-        mprotect(base, length, protection)?;
+        protect_copy(base, length, protection)?;
     }
     Ok(base)
 }
@@ -766,7 +775,7 @@ fn copy_of_own_file(
         done += count as u64;
     }
     if protection != writable {
-        mprotect(base, length, protection)?;
+        protect_copy(base, length, protection)?;
     }
     Ok(base)
 }
