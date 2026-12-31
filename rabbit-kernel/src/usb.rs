@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! A USB keyboard behind an xHCI controller, polled.
 //!
-//! Only what typing needs: the first controller, a keyboard of the boot protocol
-//! plugged into one of its own ports (not behind a hub), and the reports of its
-//! interrupt endpoint, one at a time. It is set up when there is a terminal, and
-//! read at each tick of the boot processor.
+//! Only what typing needs: every controller, the keyboards of the boot protocol
+//! plugged into their own ports (not behind a hub), and the reports of their
+//! interrupt endpoints, one at a time. They are set up when there is a terminal,
+//! and read at each tick of the boot processor. One plugged in after that is not
+//! seen.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicBool, Ordering};
@@ -68,6 +69,12 @@ const DIRECTION_IN: u32 = 1 << 16;
 
 const SUCCESS: u32 = 1;
 const SHORT_PACKET: u32 = 13;
+
+/// Controllers driven: a PC has one in its chipset, more in its processor and
+/// its Thunderbolt ports.
+const CONTROLLERS: usize = 8;
+/// Keyboards read on one controller. The receiver of a mouse can pass for one.
+const KEYBOARDS: usize = 4;
 
 /// Blocks of a ring, the last of which leads back to the first.
 const RING: usize = 64;
@@ -152,17 +159,26 @@ struct Workspace {
 /// What a device that answered turned out to be.
 enum Device {
     Keyboard(Keyboard),
+    Hub,
     Other,
 }
 
 struct Controller {
+    at: Function,
+    operational: u64,
+    /// Root hub ports, numbered from one.
+    ports: u32,
+    /// The ports whose device needs nothing more, a bit each.
+    done: [u64; 4],
+    /// Hubs found on them.
+    hubs: u32,
     runtime: u64,
     doorbells: u64,
     command: Ring,
     events: u64,
     event_next: usize,
     event_cycle: u32,
-    keyboard: Option<Keyboard>,
+    keyboards: [Option<Keyboard>; KEYBOARDS],
     /// The device context base address array.
     dcbaa: u64,
     spare: Option<Workspace>,
@@ -173,12 +189,14 @@ struct Controller {
     context: usize,
 }
 
-struct Cell(UnsafeCell<Option<Controller>>);
+/// Static: the boot stack is not to carry the table.
+struct Cell(UnsafeCell<[Option<Controller>; CONTROLLERS]>);
 
-// SAFETY: only reached with `LOCK` held.
+// SAFETY: written by `init` before `READY` is set, then only reached with `LOCK`
+// held.
 unsafe impl Sync for Cell {}
 
-static CONTROLLER: Cell = Cell(UnsafeCell::new(None));
+static DRIVEN: Cell = Cell(UnsafeCell::new([const { None }; CONTROLLERS]));
 static LOCK: IrqSpinLock = IrqSpinLock::new("usb");
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -388,6 +406,9 @@ impl Controller {
 
         // The device descriptor's first bytes say the size of a packet.
         self.transfer(slot, &mut control, [0x80, 6, 0, 1, 0, 0, 8, 0], buffer, 8)?;
+        if read32(phys_to_virt(buffer) + 4) & 0xff == 9 {
+            return Some(Device::Hub);
+        }
         let said = u32::from((read32(phys_to_virt(buffer) + 4) >> 24) as u8);
         let said = if speed >= 4 { 1 << said.min(10) } else { said };
         if speed == 1 && said != packet && matches!(said, 8 | 16 | 32 | 64) {
@@ -458,16 +479,141 @@ impl Controller {
         write32(endpoint + 16, 8 | u32::from(found.packet) << 16);
         self.execute(input, CONFIGURE_ENDPOINT << 10 | slot << 24)?;
 
-        let mut keyboard = Keyboard {
+        // Its first report is asked for when every device is set up: until then,
+        // what is waited for would take the answer.
+        Some(Device::Keyboard(Keyboard {
             slot,
             endpoint: dci,
             ring,
             report: buffer,
             last: [0; 8],
             held: None,
-        };
-        self.ask(&mut keyboard);
-        Some(Device::Keyboard(keyboard))
+        }))
+    }
+
+    fn port(&self, port: u32) -> u64 {
+        self.operational + PORTSC as u64 + u64::from(port - 1) * 0x10
+    }
+
+    fn has_keyboard(&self) -> bool {
+        self.keyboards.iter().any(Option::is_some)
+    }
+
+    fn is_done(&self, port: u32) -> bool {
+        self.done[port as usize / 64] & 1 << (port % 64) != 0
+    }
+
+    /// Reset every port with a device not dealt with yet, and set up those that
+    /// are keyboards.
+    fn scan(&mut self) {
+        for port in 1..=self.ports {
+            if self.dead {
+                return;
+            }
+            let at = self.port(port);
+            if read32(at) & PORT_CONNECTED == 0 {
+                self.done[port as usize / 64] &= !(1 << (port % 64));
+                continue;
+            }
+            if self.is_done(port) {
+                continue;
+            }
+            write32(at, PORT_POWER | PORT_RESET);
+            if !wait(500, || {
+                read32(at) & (PORT_RESET | PORT_ENABLED) == PORT_ENABLED
+            }) {
+                continue;
+            }
+            write32(at, PORT_POWER | (read32(at) & PORT_CHANGES));
+            pause(20);
+            let speed = read32(at) >> 10 & 0xf;
+            match self.attach(port, speed) {
+                Some(Device::Keyboard(keyboard)) => {
+                    if let Some(free) = self.keyboards.iter_mut().find(|k| k.is_none()) {
+                        *free = Some(keyboard);
+                        crate::kprintln!(
+                            "[usb] keyboard on {:02x}:{:02x}.{} port {port}",
+                            self.at.bus,
+                            self.at.device,
+                            self.at.function
+                        );
+                    }
+                }
+                Some(Device::Hub) => self.hubs += 1,
+                Some(Device::Other) => {}
+                // Not ready, perhaps: it is tried again.
+                None => continue,
+            }
+            self.done[port as usize / 64] |= 1 << (port % 64);
+        }
+    }
+
+    /// Ask every keyboard for its first report.
+    fn start(&mut self) {
+        for index in 0..KEYBOARDS {
+            if let Some(mut keyboard) = self.keyboards[index].take() {
+                self.ask(&mut keyboard);
+                self.keyboards[index] = Some(keyboard);
+            }
+        }
+    }
+
+    /// Give what the keyboards of this controller typed to `take`.
+    fn read(&mut self, now: u64, take: &mut impl FnMut(u8)) {
+        while let Some((_, status, control)) = self.event() {
+            if control >> 10 & 0x3f != TRANSFER_EVENT {
+                continue;
+            }
+            let Some(index) = self.keyboards.iter().position(|keyboard| {
+                keyboard.as_ref().is_some_and(|keyboard| {
+                    keyboard.slot == control >> 24 && keyboard.endpoint == control >> 16 & 0x1f
+                })
+            }) else {
+                continue;
+            };
+            let Some(mut keyboard) = self.keyboards[index].take() else {
+                continue;
+            };
+            if !matches!(status >> 24, SUCCESS | SHORT_PACKET) {
+                // Unplugged, or an error nothing here recovers from. No key of
+                // it stays down.
+                hid::changes(&keyboard.last, &[0; 8], &mut *take);
+                continue;
+            }
+            let report = read_bytes::<8>(keyboard.report);
+            hid::changes(&keyboard.last, &report, &mut *take);
+            let pressed = report[2..]
+                .iter()
+                .copied()
+                .find(|usage| *usage > 1 && !keyboard.last[2..].contains(usage));
+            if let Some(usage) = pressed {
+                keyboard.held = Some((usage, now + REPEAT_AFTER));
+            }
+            if keyboard
+                .held
+                .is_some_and(|(usage, _)| !report[2..].contains(&usage))
+            {
+                keyboard.held = None;
+            }
+            keyboard.last = report;
+            self.ask(&mut keyboard);
+            self.keyboards[index] = Some(keyboard);
+        }
+        for keyboard in self.keyboards.iter_mut().flatten() {
+            let Some((usage, at)) = keyboard.held else {
+                continue;
+            };
+            if now < at {
+                continue;
+            }
+            if let Some((extended, code)) = hid::scan_code(usage) {
+                if extended {
+                    take(0xe0);
+                }
+                take(code);
+            }
+            keyboard.held = Some((usage, now + REPEAT_EVERY));
+        }
     }
 
     /// Ask for the next report.
@@ -528,11 +674,21 @@ fn find_keyboard(mut descriptors: &[u8]) -> Option<Found> {
     None
 }
 
-fn find() -> Option<Function> {
+/// The xHCI controllers, in the order of the bus, and how many there are.
+fn find() -> ([Option<Function>; CONTROLLERS], usize) {
+    let mut found = [None; CONTROLLERS];
+    let mut count = 0;
     pci::find(|at, _| {
-        read_register(at.bus, at.device, at.function, 0x08)
-            .is_ok_and(|class| pci_arch::class_code(class) == CLASS_XHCI)
-    })
+        let class = read_register(at.bus, at.device, at.function, 0x08);
+        if class.is_ok_and(|class| pci_arch::class_code(class) == CLASS_XHCI) {
+            if let Some(free) = found.get_mut(count) {
+                *free = Some(at);
+            }
+            count += 1;
+        }
+        false
+    });
+    (found, count)
 }
 
 /// Take the controller from the firmware, which may be typing with it.
@@ -561,27 +717,29 @@ fn take_over(registers: u64, capabilities: u32) {
     }
 }
 
-fn setup(at: Function) -> Option<Controller> {
+/// Reset a controller and start it, with no device set up yet.
+fn setup(at: Function) -> Result<Controller, &'static str> {
     let Function {
         bus,
         device,
         function,
     } = at;
-    let low = read_register(bus, device, function, BAR0_REGISTER).ok()?;
+    let gone = "its configuration space does not answer";
+    let low = read_register(bus, device, function, BAR0_REGISTER).map_err(|_| gone)?;
     if low & 1 != 0 {
-        return None;
+        return Err("its registers are not in memory");
     }
     let high = if low >> 1 & 3 == 2 {
-        read_register(bus, device, function, BAR1_REGISTER).ok()?
+        read_register(bus, device, function, BAR1_REGISTER).unwrap_or(u32::MAX)
     } else {
         0
     };
     // Where the firmware put it.
     let base = u64::from(high) << 32 | u64::from(low & !0xf);
-    if base == 0 {
-        return None;
+    if base == 0 || high == u32::MAX {
+        return Err("the firmware gave its registers no address");
     }
-    let command = read_register(bus, device, function, COMMAND_REGISTER).ok()?;
+    let command = read_register(bus, device, function, COMMAND_REGISTER).map_err(|_| gone)?;
     write_register(
         bus,
         device,
@@ -590,13 +748,13 @@ fn setup(at: Function) -> Option<Controller> {
         (command & 0xffff) | COMMAND_MEMORY | COMMAND_BUS_MASTER,
     );
     if !memory::map_mmio_uncached(base) || !memory::map_mmio_uncached(base + 0xf000) {
-        return None;
+        return Err("its registers could not be mapped");
     }
     let registers = phys_to_virt(base);
     // A controller that is powered down reads as all ones, which would be taken
     // for 255 ports and registers far outside the region.
     if read32(registers) == u32::MAX {
-        return None;
+        return Err("it does not answer (powered down?)");
     }
     let parameters = read32(registers + 4);
     let structural = read32(registers + 8);
@@ -610,13 +768,13 @@ fn setup(at: Function) -> Option<Controller> {
     if !wait(100, || {
         read32(operational + USBSTS as u64) & STS_HALTED != 0
     }) {
-        return None;
+        return Err("it did not halt");
     }
     let identifier = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
     pci::claim(identifier);
     let limited = iommu::enabled();
     if limited {
-        iommu::attach(identifier).ok()?;
+        iommu::attach(identifier).map_err(|_| "the IOMMU would not take it")?;
     }
     write32(operational + USBCMD as u64, CMD_RESET);
     // Intel controllers can hang the machine when a register is read in the
@@ -626,10 +784,16 @@ fn setup(at: Function) -> Option<Controller> {
         read32(operational + USBCMD as u64) & CMD_RESET == 0
             && read32(operational + USBSTS as u64) & STS_NOT_READY == 0
     }) {
-        return None;
+        return Err("its reset did not end");
     }
 
+    let no_memory = "no memory for its rings";
     let mut controller = Controller {
+        at,
+        operational,
+        ports: parameters >> 24,
+        done: [0; 4],
+        hubs: 0,
         runtime,
         doorbells,
         command: Ring {
@@ -640,7 +804,7 @@ fn setup(at: Function) -> Option<Controller> {
         events: 0,
         event_next: 0,
         event_cycle: CYCLE,
-        keyboard: None,
+        keyboards: [const { None }; KEYBOARDS],
         dcbaa: 0,
         spare: None,
         dead: false,
@@ -652,30 +816,30 @@ fn setup(at: Function) -> Option<Controller> {
     // and the array of 256 pointers is less than a frame.
     let slots = parameters & 0xff;
     write32(operational + CONFIG as u64, slots);
-    let dcbaa = controller.frame()?;
+    let dcbaa = controller.frame().ok_or(no_memory)?;
     // Memory the controller keeps for itself, if it asks for any.
     let scratch = (structural >> 27 & 0x1f) | (structural >> 21 & 0x1f) << 5;
     if scratch != 0 {
         if scratch as usize > FRAME_SIZE / 8 {
-            return None;
+            return Err("it asks for too much memory");
         }
-        let array = controller.frame()?;
+        let array = controller.frame().ok_or(no_memory)?;
         for index in 0..u64::from(scratch) {
-            let page = controller.frame()?;
+            let page = controller.frame().ok_or(no_memory)?;
             write64(phys_to_virt(array) + index * 8, page);
         }
         write64(phys_to_virt(dcbaa), array);
     }
     write64(operational + DCBAAP as u64, dcbaa);
     controller.dcbaa = dcbaa;
-    controller.command = controller.ring()?;
+    controller.command = controller.ring().ok_or(no_memory)?;
     write64(
         operational + CRCR as u64,
         controller.command.base | u64::from(CYCLE),
     );
     // One event ring of one segment.
-    controller.events = controller.frame()?;
-    let table = controller.frame()?;
+    controller.events = controller.frame().ok_or(no_memory)?;
+    let table = controller.frame().ok_or(no_memory)?;
     write64(phys_to_virt(table), controller.events);
     write32(phys_to_virt(table) + 8, (FRAME_SIZE / 16) as u32);
     write32(runtime + 0x28, 1);
@@ -685,46 +849,48 @@ fn setup(at: Function) -> Option<Controller> {
     if !wait(100, || {
         read32(operational + USBSTS as u64) & STS_HALTED == 0
     }) {
-        return None;
+        return Err("it did not start");
     }
 
-    // Devices need a moment after power to be seen.
-    pause(100);
-    for port in 1..=parameters >> 24 {
-        let at = operational + PORTSC as u64 + u64::from(port - 1) * 0x10;
-        if read32(at) & PORT_CONNECTED == 0 {
-            continue;
-        }
-        write32(at, PORT_POWER | PORT_RESET);
-        if !wait(500, || {
-            read32(at) & (PORT_RESET | PORT_ENABLED) == PORT_ENABLED
-        }) {
-            continue;
-        }
-        write32(at, PORT_POWER | (read32(at) & PORT_CHANGES));
-        pause(20);
-        let speed = read32(at) >> 10 & 0xf;
-        if let Some(Device::Keyboard(keyboard)) = controller.attach(port, speed) {
-            controller.keyboard = Some(keyboard);
-            break;
-        }
-    }
-    Some(controller)
+    Ok(controller)
 }
 
-/// Find a keyboard on the first xHCI controller, if there is one.
+/// Find the keyboards of every xHCI controller.
 pub fn init() {
-    let Some(controller) = find().and_then(setup) else {
-        return;
-    };
-    if controller.keyboard.is_none() {
+    let (found, count) = find();
+    if count == 0 {
         return;
     }
-    let _guard = LOCK.lock();
-    // SAFETY: the lock is held.
-    unsafe { *CONTROLLER.0.get() = Some(controller) };
+    if count > CONTROLLERS {
+        crate::kprintln!("[usb] {count} xHCI controllers, {CONTROLLERS} driven");
+    }
+    // SAFETY: nothing else reaches the table before `READY` is set.
+    let controllers = unsafe { &mut *DRIVEN.0.get() };
+    for (free, at) in controllers.iter_mut().zip(found.into_iter().flatten()) {
+        match setup(at) {
+            Ok(controller) => *free = Some(controller),
+            Err(reason) => crate::kprintln!(
+                "[usb] controller {:02x}:{:02x}.{} not driven: {reason}",
+                at.bus,
+                at.device,
+                at.function
+            ),
+        }
+    }
+    // Devices need a moment after power to be seen.
+    pause(100);
+    for controller in controllers.iter_mut().flatten() {
+        controller.scan();
+    }
+    // A controller with nothing to read is stopped.
+    for controller in controllers.iter_mut().flatten() {
+        if controller.has_keyboard() {
+            controller.start();
+        } else {
+            write32(controller.operational + USBCMD as u64, 0);
+        }
+    }
     READY.store(true, Ordering::Release);
-    crate::kprintln!("[usb] keyboard");
 }
 
 /// Give the scan codes of what was typed since the last time to `take`.
@@ -734,49 +900,11 @@ pub fn poll(mut take: impl FnMut(u8)) {
     }
     let _guard = LOCK.lock();
     // SAFETY: the lock is held.
-    let Some(controller) = (unsafe { &mut *CONTROLLER.0.get() }) else {
-        return;
-    };
-    let Some(mut keyboard) = controller.keyboard.take() else {
-        return;
-    };
+    let controllers = unsafe { &mut *DRIVEN.0.get() };
     let now = crate::clock::uptime_nanoseconds();
-    while let Some((_, status, control)) = controller.event() {
-        if control >> 10 & 0x3f != TRANSFER_EVENT {
-            continue;
-        }
-        if !matches!(status >> 24, SUCCESS | SHORT_PACKET) {
-            // Unplugged, or an error nothing here recovers from.
-            return;
-        }
-        let report = read_bytes::<8>(keyboard.report);
-        hid::changes(&keyboard.last, &report, &mut take);
-        let pressed = report[2..]
-            .iter()
-            .copied()
-            .find(|usage| *usage > 1 && !keyboard.last[2..].contains(usage));
-        if let Some(usage) = pressed {
-            keyboard.held = Some((usage, now + REPEAT_AFTER));
-        }
-        if keyboard
-            .held
-            .is_some_and(|(usage, _)| !report[2..].contains(&usage))
-        {
-            keyboard.held = None;
-        }
-        keyboard.last = report;
-        controller.ask(&mut keyboard);
-    }
-    if let Some((usage, at)) = keyboard.held {
-        if now >= at {
-            if let Some((extended, code)) = hid::scan_code(usage) {
-                if extended {
-                    take(0xe0);
-                }
-                take(code);
-            }
-            keyboard.held = Some((usage, now + REPEAT_EVERY));
+    for controller in controllers.iter_mut().flatten() {
+        if controller.has_keyboard() {
+            controller.read(now, &mut take);
         }
     }
-    controller.keyboard = Some(keyboard);
 }

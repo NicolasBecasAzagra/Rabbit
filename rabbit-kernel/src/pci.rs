@@ -81,8 +81,8 @@ pub fn write_register(bus: u8, device: u8, function: u8, offset: u8, value: u32)
 }
 
 /// The functions a driver of the kernel owns, as PCI identifiers plus one (zero is a free slot).
-static CLAIMED: [core::sync::atomic::AtomicU32; 8] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+static CLAIMED: [core::sync::atomic::AtomicU32; 16] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
 
 /// A driver of the kernel takes the function `id` for itself: no program may open it.
 pub fn claim(id: u16) {
