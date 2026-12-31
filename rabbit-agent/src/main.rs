@@ -1039,6 +1039,7 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
             Err(error) => {
                 if let Some(reply) = httpd::read_failure(error) {
                     let _ = httpd::write_reply(&mut stream, &reply);
+                    httpd::linger(&mut stream);
                 }
                 continue;
             }
@@ -1070,6 +1071,7 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
         let Some(mut stream) = accepted(stream, &mut failures) else {
             continue;
         };
+        let mut unread = false;
         let reply = match httpd::read_request(&mut stream) {
             Ok(request) => {
                 let reply = httpd::route_mcp(&request);
@@ -1084,6 +1086,7 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
             Err(error) => match httpd::read_failure(error) {
                 Some(reply) => {
                     println!("SERVE request unreadable status={}", reply.status);
+                    unread = true;
                     reply
                 }
                 None => continue,
@@ -1091,6 +1094,9 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
         };
         if let Err(error) = httpd::write_reply(&mut stream, &reply) {
             println!("SERVE write failed: {error}");
+        }
+        if unread {
+            httpd::linger(&mut stream);
         }
         served += 1;
         if requests.is_some_and(|limit| served >= limit) {

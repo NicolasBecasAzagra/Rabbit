@@ -34,10 +34,10 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::time::Duration;
 
-use rabbit_http::{Error, Framing, MessageReader, Method, Progress};
+use rabbit_http::{Error, MessageReader, Method, Progress};
 
 use crate::mcp;
 
@@ -45,7 +45,7 @@ use crate::mcp;
 const HEAD_BYTES: usize = 16 * 1024;
 /// Bytes of the body of a request the reader accepts.
 const BODY_BYTES: usize = 1024 * 1024;
-/// Bytes of a refused body that are read and dropped before the answer.
+/// Bytes of a refused request that are read and dropped after the answer.
 const DRAIN_BYTES: usize = 8 * 1024 * 1024;
 
 /// One request, with the names of its headers in lower case.
@@ -109,12 +109,7 @@ pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
         match progress {
             Ok(Progress::Complete) => break,
             Ok(Progress::NeedMore) => {}
-            Err(Error::BufferFull { .. }) => {
-                if let (Some(head), Some(Framing::Length(length))) = (head, reader.framing()) {
-                    drain(stream, head.saturating_add(length).saturating_sub(received));
-                }
-                return Err(ReadError::TooLarge);
-            }
+            Err(Error::BufferFull { .. }) => return Err(ReadError::TooLarge),
             Err(_) => return Err(ReadError::Malformed),
         }
     }
@@ -138,11 +133,14 @@ pub fn read_request<R: Read>(stream: &mut R) -> Result<Req, ReadError> {
     })
 }
 
-/// Read and drop up to `left` bytes of a request that was refused. A close with
-/// bytes still to read resets the connection, and the client loses the answer.
-fn drain<R: Read>(stream: &mut R, left: usize) {
-    let left = left.min(DRAIN_BYTES) as u64;
-    let _ = std::io::copy(&mut stream.take(left), &mut std::io::sink());
+/// Before the close of a connection whose request was not read to its end: say
+/// that the answer is over, then read and drop what the client still sends. A
+/// close with bytes still to read resets the connection, and the client loses the
+/// answer.
+pub fn linger(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut rest = stream.take(DRAIN_BYTES as u64);
+    let _ = std::io::copy(&mut rest, &mut std::io::sink());
 }
 
 /// An answer.
@@ -347,6 +345,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     fn post(body: &str, extra: &[(&str, &str)]) -> Req {
         let mut headers = BTreeMap::new();
@@ -548,13 +547,9 @@ mod tests {
 
     #[test]
     fn a_request_over_a_limit_is_413() {
-        // A declared length over the limit: the body is read away, so that the
-        // close does not reset the connection before the client reads the answer.
         let body = vec![b'a'; BODY_BYTES + 1];
         let raw = raw_post(&format!("Content-Length: {}\r\n", body.len()), &body);
-        let mut stream = raw.as_slice();
-        assert_eq!(read_request(&mut stream), Err(ReadError::TooLarge));
-        assert!(stream.is_empty(), "{} bytes left", stream.len());
+        assert_eq!(read_request(&mut raw.as_slice()), Err(ReadError::TooLarge));
 
         let filler = "a".repeat(HEAD_BYTES);
         let whole = raw_post(&format!("X-Filler: {filler}\r\n"), b"");
@@ -575,6 +570,36 @@ mod tests {
         assert_eq!(read_request(&mut raw.as_slice()), Err(ReadError::TooLarge));
 
         assert_eq!(read_failure(ReadError::TooLarge).unwrap().status, 413);
+    }
+
+    #[test]
+    fn a_refused_client_still_reads_the_413() {
+        let filler = vec![b'a'; 4 * BODY_BYTES];
+        let cases = [
+            format!("Content-Length: {}\r\n\r\n", filler.len()),
+            "Transfer-Encoding: chunked\r\n\r\n400000\r\n".to_string(),
+            "X-Filler: ".to_string(),
+        ];
+        for headers in cases {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let error = read_request(&mut stream).unwrap_err();
+                write_reply(&mut stream, &read_failure(error).unwrap()).unwrap();
+                linger(&mut stream);
+            });
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .write_all(format!("POST /mcp HTTP/1.1\r\n{headers}").as_bytes())
+                .unwrap();
+            client.write_all(&filler).unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 413 "), "{headers} {answer}");
+            drop(client);
+            server.join().unwrap();
+        }
     }
 
     #[test]
