@@ -98,6 +98,16 @@ def main() -> int:
         type_(b"\x03")
         expect(b"[Stopped.]")
         expect(CHAT)
+        # Pressed right after Enter, before any of the answer, it counts too.
+        type_(b"Tell me another story about a rabbit.\r")
+        expect(b"rabbit.")
+        expect(b"\n")
+        # No hand is faster than this, and the test without it is faster than
+        # `ask` takes the line.
+        time.sleep(0.2)
+        type_(b"\x03")
+        expect(b"[Stopped.]")
+        expect(CHAT)
         type_(b"\x03")
         expect(b"^C")
         expect(b"> ")

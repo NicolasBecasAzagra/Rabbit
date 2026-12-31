@@ -345,6 +345,9 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let mut bytes = Vec::new();
             WAITING.store(true, Ordering::Relaxed);
             let read = input.read_until(b'\n', &mut bytes);
+            // Here and no later: a `Ctrl+C` right after `Enter` is for the
+            // answer to this line.
+            STOP.store(false, Ordering::Relaxed);
             WAITING.store(false, Ordering::Relaxed);
             if read? == 0 {
                 writeln!(out)?;
@@ -430,7 +433,6 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut answer = String::new();
         let mut joined = TextStream::default();
         let mut written = Ok(());
-        STOP.store(false, Ordering::Relaxed);
         let generated = server.generate_stream(&prompt, ANSWER, None, &mut |_, bytes| {
             if STOP.load(Ordering::Relaxed) {
                 return;
