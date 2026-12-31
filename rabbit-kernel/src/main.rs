@@ -180,6 +180,15 @@ unsafe extern "C" fn _start(
     percpu::init_bsp();
 
     kprintln!("Rabbit: x86_64 kernel, M4b (SMP)");
+
+    // Before anything that can fault: without these an exception during the
+    // memory setup or the device probing is a triple fault, which resets the
+    // machine with no message. Both use static storage only, and interrupts
+    // stay off until the controllers are programmed below.
+    gdt::init();
+    kprintln!("[arch] GDT and TSS loaded");
+    idt::init();
+    kprintln!("[arch] IDT loaded");
     kprintln!(
         "[mm] kernel virtual: 0x{:016x}",
         memory::kernel_virtual_base()
@@ -486,10 +495,6 @@ unsafe extern "C" fn _start(
         Err(error) => kprintln!("[virtio] net: {:?}", error),
     }
 
-    gdt::init();
-    kprintln!("[arch] GDT and TSS loaded");
-    idt::init();
-    kprintln!("[arch] IDT loaded");
     user::init_cpu();
     pic::init();
     kprintln!("[irq] PIC remapped, IRQ0 unmasked");
