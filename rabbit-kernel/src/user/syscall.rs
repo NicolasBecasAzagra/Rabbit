@@ -580,7 +580,9 @@ pub extern "C" fn rabbit_syscall_dispatch(
     }
 
     stop_if_exiting();
-    let result = match number {
+    // What a futex wait asked for, to go back to it.
+    let mut waited = None;
+    let mut result = match number {
         SYS_READ => sys_read(argument1, argument2, argument3),
         SYS_WRITE => sys_write(argument1, argument2, argument3),
         SYS_PREAD64 => sys_pread(argument1, argument2, argument3, argument4),
@@ -741,7 +743,7 @@ pub extern "C" fn rabbit_syscall_dispatch(
         SYS_RABBIT_DEVICE => super::devices::call(
             argument1, argument2, argument3, argument4, argument5, argument6,
         ),
-        SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4),
+        SYS_FUTEX => sys_futex(argument1, argument2, argument3, argument4, &mut waited),
         SYS_EXECVE => sys_execve(argument1, argument2, argument3),
         SYS_WAIT4 => sys_wait4(argument1, argument2, argument3),
         SYS_CLONE => sys_clone(argument1, argument2, argument3, argument4, argument5),
@@ -821,10 +823,36 @@ pub extern "C" fn rabbit_syscall_dispatch(
             ENOSYS
         }
     };
-    super::process::park_while_stopped();
-    stop_if_exiting();
-    let restart = (result == EINTR && restarts(number, argument4)).then_some(number);
-    deliver_signal(result, restart)
+    loop {
+        super::process::park_while_stopped();
+        stop_if_exiting();
+        let restart = (result == EINTR && restarts(number, argument4)).then_some(number);
+        if let Some(result) = deliver_signal(result, restart) {
+            return result;
+        }
+        match waited {
+            // No handler runs on this thread: the signal that woke it was for
+            // another one, and the wait goes on to the same end.
+            Some(wait) if result == EINTR => result = wait_again(wait),
+            _ => return result,
+        }
+    }
+}
+
+/// A futex wait as it was asked for.
+#[derive(Clone, Copy)]
+struct Waited {
+    address: u64,
+    expected: u32,
+    /// Uptime in nanoseconds at which it gives up.
+    until: Option<u64>,
+}
+
+fn wait_again(wait: Waited) -> i64 {
+    let left = wait
+        .until
+        .map(|until| until.saturating_sub(crate::clock::uptime_nanoseconds()));
+    futex::wait(wait.address, wait.expected, left)
 }
 
 /// The calls that Linux runs again after a handler that asked with
@@ -851,9 +879,11 @@ fn restarts(number: u64, argument4: u64) -> bool {
 ///
 /// The registers are the ones the stub saved; the handler gets its own, and the
 /// result of the call is kept in the frame the handler returns through.
-fn deliver_signal(result: i64, restart: Option<u64>) -> i64 {
+///
+/// Returns what the call returns when a handler is to run, `None` when none is.
+fn deliver_signal(result: i64, restart: Option<u64>) -> Option<i64> {
     if !super::signal::deliverable() {
-        return result;
+        return None;
     }
     let frame = current_frame().cast_mut();
     // The slots of the frame, as `rabbit_syscall_entry` pushed them.
@@ -883,7 +913,7 @@ fn deliver_signal(result: i64, restart: Option<u64>) -> i64 {
         rsp: user_stack(),
     };
     if !super::signal::deliver(&mut regs, restart) {
-        return result;
+        return None;
     }
     // SAFETY: as above.
     let write = |index: usize, value: u64| unsafe { slot(index).write_volatile(value) };
@@ -896,7 +926,7 @@ fn deliver_signal(result: i64, restart: Option<u64>) -> i64 {
     if let Some(id) = crate::sched::current_id() {
         crate::thread::set_user_stack(id, regs.rsp);
     }
-    0
+    Some(0)
 }
 
 /// `true` when the program is exiting or a signal waits for it: what ends a
@@ -3563,7 +3593,13 @@ fn sys_sysinfo(address: u64) -> i64 {
 }
 
 /// `futex`: wait on or wake a futex word.
-fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
+fn sys_futex(
+    address: u64,
+    operation: u64,
+    expected: u64,
+    timeout: u64,
+    waited: &mut Option<Waited>,
+) -> i64 {
     if read_user_u32(address).is_none() {
         return EFAULT;
     }
@@ -3573,9 +3609,9 @@ fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
                 Ok(timeout) => timeout,
                 Err(error) => return error,
             };
-            let Ok(expected) = u32::try_from(expected) else {
-                return EINVAL;
-            };
+            // The argument is an `int`: what the register holds above it
+            // says nothing, and a C library may extend its sign into it.
+            let expected = expected as u32;
             // `FUTEX_WAIT` takes how long to wait, `FUTEX_WAIT_BITSET` the
             // time at which to stop: `glibc` and the Rust standard library
             // wait that way.
@@ -3585,6 +3621,11 @@ fn sys_futex(address: u64, operation: u64, expected: u64, timeout: u64) -> i64 {
                 }),
                 _ => timeout,
             };
+            *waited = Some(Waited {
+                address,
+                expected,
+                until: timeout.map(|left| crate::clock::uptime_nanoseconds().saturating_add(left)),
+            });
             futex::wait(address, expected, timeout)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => futex::wake(address, expected),
@@ -3772,7 +3813,11 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             parent_space.enter();
         }
     }
+    // Read before the child can run: once it ended, another can have its slot.
+    let generation = child_slot.map_or(0, super::process::generation);
     let altstack = crate::thread::altstack(current);
+    // Whether the thread was given a use of this space before it failed.
+    let retained = core::cell::Cell::new(false);
     let publish = |id: usize| {
         // The handed on registers, for a thread as for a process.
         crate::thread::inherit_vector(id);
@@ -3780,10 +3825,17 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             crate::thread::set_process(id, slot);
             crate::thread::set_altstack(id, altstack);
         }
-        if let (Some(slot), Some(space)) = (child_slot, child_space) {
-            let address = space as *const super::space::AddressSpace as usize;
-            super::process::give_space(slot, address);
-            crate::thread::set_space(id, address, space.cr3());
+        match child_space {
+            // The use `fork` made the space with is the one of this thread.
+            Some(space) => {
+                let address = space as *const super::space::AddressSpace as usize;
+                crate::thread::set_space(id, address, space.cr3());
+            }
+            // Before the thread can run and let go of it.
+            None => {
+                super::space::current().retain();
+                retained.set(true);
+            }
         }
         publish(id);
     };
@@ -3799,8 +3851,11 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
         Ok(id) => match child_slot {
             Some(slot) => {
                 if flags & CLONE_VFORK != 0 && !copy_memory {
-                    while super::process::holds_parent(slot) && !interrupted() {
-                        sleep_nanoseconds(1_000_000);
+                    // Only what ends the parent ends the wait: the child may
+                    // be on the parent's stack, and a handler runs after it.
+                    let held = || super::process::holds_parent(slot, generation);
+                    while held() && !exit_requested() {
+                        crate::sched::wait_turn(held);
                     }
                 }
                 (slot + 1) as i64
@@ -3811,6 +3866,9 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             // The reason belongs in the log: a bare EAGAIN sends the reader
             // looking for the problem in the program instead of in the kernel.
             crate::kprintln!("[user] clone refused: {error:?}");
+            if retained.get() {
+                super::space::current().cancel_retain();
+            }
             match child_slot {
                 Some(slot) => {
                     super::process::abandon(slot);
@@ -3819,9 +3877,7 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
                         unsafe { super::space::release(space) };
                     }
                 }
-                None => {
-                    let _ = super::process::thread_ended(0);
-                }
+                None => super::process::thread_ended(0),
             }
             // No thread has that identifier, so the word does not keep it.
             if set_parent_tid {
@@ -3852,6 +3908,7 @@ fn copy_user_string(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
         if bytes.len() >= EXEC_ARGUMENT_LEN {
             return Err(E2BIG);
         }
+        bytes.try_reserve(1).map_err(|_| ENOMEM)?;
         bytes.push(one[0]);
     }
 }
@@ -3869,6 +3926,7 @@ fn copy_user_strings(address: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>
         if pointer == 0 {
             return Ok(strings);
         }
+        strings.try_reserve(1).map_err(|_| ENOMEM)?;
         strings.push(copy_user_string(pointer)?);
     }
     Err(E2BIG)
@@ -3945,21 +4003,20 @@ fn replace_program(path: u64, argv: u64, envp: u64) -> Result<super::UserStart, 
             if let Some(id) = crate::sched::current_id() {
                 crate::thread::set_altstack(id, (0, 0));
             }
-            let before = super::process::set_owned_space(new as *const _ as usize);
-            if before != 0 {
-                // SAFETY: made by an earlier `execve` of this process, which
-                // has one thread (this one) and now runs in the new space.
-                unsafe {
-                    super::space::release(&*(before as *const super::space::AddressSpace));
-                }
-            }
+            // SAFETY: this thread, the only one of the process, now runs in the
+            // new space; a process that shares the old one holds its own use.
+            unsafe { super::space::release(old) };
             Ok(start)
         }
-        Err(_) => {
+        Err(error) => {
             old.enter();
             // SAFETY: nobody runs in it and no thread keeps its address.
             unsafe { super::space::release(new) };
-            Err(ENOEXEC)
+            Err(match error {
+                super::UserError::Stack(super::stack::StackError::OutOfMemory)
+                | super::UserError::Load(super::loader::LoadError::OutOfMemory) => ENOMEM,
+                _ => ENOEXEC,
+            })
         }
     }
 }
@@ -4034,16 +4091,20 @@ fn sys_exit(status: u64) -> ! {
             // Before the joiner wakes, so the thread it creates next sees this
             // processor as free.
             crate::sched::release_user_thread();
-            let ended = super::process::thread_ended(status);
+            super::process::thread_ended(status);
             if address != 0 && write_user_bytes(address, &0u32.to_le_bytes()) {
                 futex::wake(address, u64::MAX);
             }
-            if let Some(owned) = ended {
-                super::process::end_of_process(owned);
-            }
+            leave_space();
             crate::sched::retire_current()
         }
     }
+}
+
+/// The calling thread, which is about to retire, lets go of its address space.
+fn leave_space() {
+    // SAFETY: the thread is leaving for good and touches no user memory again.
+    unsafe { super::space::release(super::space::current()) };
 }
 
 /// `exit_group`: end every thread of the program.
@@ -4052,7 +4113,8 @@ fn sys_exit(status: u64) -> ! {
 /// finds them in ring 3 or in their wait. The first call decides the status.
 fn sys_exit_group(status: u64) -> ! {
     super::process::request_exit(status);
-    futex::wake_all();
+    // Its own threads only: a waiter of another process was not woken.
+    futex::wake_process(super::process::current_slot());
     super::devices::wake_all();
     sys_exit(status)
 }
@@ -4074,9 +4136,8 @@ pub(super) fn stop_if_exiting() {
         Some(0) | None => leave(0),
         Some(_) => {
             sched::release_user_thread();
-            if let Some(owned) = super::process::thread_ended(0) {
-                super::process::end_of_process(owned);
-            }
+            super::process::thread_ended(0);
+            leave_space();
             sched::retire_current()
         }
     }

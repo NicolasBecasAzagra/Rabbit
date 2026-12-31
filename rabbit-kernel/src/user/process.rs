@@ -26,6 +26,8 @@ const FREE: u8 = 0;
 const RUNNING: u8 = 1;
 /// All its threads ended and its parent has not collected the status.
 const ZOMBIE: u8 = 2;
+/// One `wait4` took the zombie and is reading its status.
+const REAPING: u8 = 3;
 
 /// Set with [`GROUP_EXITING`] when a signal ended the process: the low byte is
 /// the signal, not an exit code.
@@ -43,12 +45,12 @@ struct Slot {
     /// own: nothing made it.
     group: AtomicUsize,
     session: AtomicUsize,
+    /// How many processes the slot has held, so that one that waits for a
+    /// child does not take the next one in the slot for it.
+    generation: AtomicU64,
     /// Set when the process started another program: a parent that waits for a
     /// `CLONE_VFORK` child goes on from here.
     released: AtomicBool,
-    /// Address of the space the process made with `execve`, or zero while it
-    /// runs in the one of its parent: the space it gives back when it ends.
-    owned_space: AtomicUsize,
     /// Threads of the process that have not ended.
     threads: AtomicUsize,
     /// `nice`, from -20, the most favoured, to 19.
@@ -72,8 +74,8 @@ impl Slot {
             parent: AtomicUsize::new(0),
             group: AtomicUsize::new(0),
             session: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
             released: AtomicBool::new(false),
-            owned_space: AtomicUsize::new(0),
             // The first process has its boot thread; the others start with the
             // one `create` counts.
             threads: AtomicUsize::new(1),
@@ -320,9 +322,9 @@ pub fn park_while_stopped() {
 /// End every process but the first: what the end of the first one does when it
 /// is a shell someone closes.
 pub fn end_all() {
-    for slot in TABLE.iter().skip(1) {
+    for (index, slot) in TABLE.iter().enumerate().skip(1) {
         if slot.state.load(Ordering::Acquire) == RUNNING {
-            end_slot(slot, 9);
+            end_slot(index, 9);
         }
     }
 }
@@ -378,7 +380,7 @@ pub fn create() -> Option<usize> {
             slot.news.store(0, Ordering::Release);
             slot.threads.store(1, Ordering::Release);
             slot.released.store(false, Ordering::Release);
-            slot.owned_space.store(0, Ordering::Release);
+            slot.generation.fetch_add(1, Ordering::AcqRel);
             super::signal::inherit(current_slot(), index);
             super::fd::inherit(current_slot(), index);
             super::cwd::inherit(current_slot(), index);
@@ -413,14 +415,14 @@ pub fn thread_started() {
 const SIGCHLD: u64 = 17;
 
 /// A thread of the running process ended with `status`. The last one ends the
-/// process, with the status `exit_group` chose if it was called: the call then
-/// gives back the address of the space the process made for itself (zero when it
-/// ran in the one of its parent), for [`end_of_process`].
-pub fn thread_ended(status: u64) -> Option<usize> {
+/// process, with the status `exit_group` chose if it was called.
+pub fn thread_ended(status: u64) {
     let index = current_slot();
-    let slot = TABLE.get(index)?;
+    let Some(slot) = TABLE.get(index) else {
+        return;
+    };
     if slot.threads.fetch_sub(1, Ordering::AcqRel) != 1 || index == 0 {
-        return None;
+        return;
     }
     let wait_status = match slot.group_exit.load(Ordering::Acquire) {
         0 => (status & 0xff) << 8,
@@ -433,8 +435,6 @@ pub fn thread_ended(status: u64) -> Option<usize> {
     // The devices the process had open go with it.
     super::devices::release_all(index + 1);
     super::alarm::set(index, 0, 0);
-    // Taken now: once the slot is free another processor can fill it.
-    let owned = slot.owned_space.swap(0, Ordering::AcqRel);
     orphan_children(index + 1);
     let parent = slot.parent.load(Ordering::Acquire);
     // Nobody collects an orphan, nor the child of a process that ignores
@@ -444,7 +444,16 @@ pub fn thread_ended(status: u64) -> Option<usize> {
         slot.state.store(FREE, Ordering::Release);
     } else {
         slot.status.store(wait_status, Ordering::Release);
-        slot.state.store(ZOMBIE, Ordering::Release);
+        slot.state.store(ZOMBIE, Ordering::SeqCst);
+        // The parent can have ended on another processor since it was read, and
+        // passed over this child while it still ran. One of the two sees what
+        // the other stored, and frees the slot.
+        if slot.parent.load(Ordering::SeqCst) == 0 {
+            let _ = slot
+                .state
+                .compare_exchange(ZOMBIE, FREE, Ordering::SeqCst, Ordering::SeqCst);
+            return;
+        }
         let _ = super::signal::send(parent - 1, SIGCHLD);
         // A parent that waits on another processor stops in `hlt`: the
         // interrupt ends it, and it looks again.
@@ -452,42 +461,40 @@ pub fn thread_ended(status: u64) -> Option<usize> {
             crate::lapic::broadcast_ipi(crate::vectors::IPI_RESCHEDULE_VECTOR);
         }
     }
-    Some(owned)
 }
 
 /// The children of a process that ends have no parent any more: the ones that
 /// ended already are forgotten, the others are when they do.
 fn orphan_children(parent: usize) {
     for slot in TABLE.iter().skip(1) {
-        if slot.parent.load(Ordering::Acquire) != parent {
+        // The slot can have been freed and made again for another parent.
+        if slot
+            .parent
+            .compare_exchange(parent, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             continue;
         }
-        slot.parent.store(0, Ordering::Release);
         let _ = slot
             .state
-            .compare_exchange(ZOMBIE, FREE, Ordering::AcqRel, Ordering::Acquire);
+            .compare_exchange(ZOMBIE, FREE, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
-/// Give the process in `slot`, which has not run yet, a space of its own.
-pub fn give_space(slot: usize, address: usize) {
-    if let Some(slot) = TABLE.get(slot) {
-        slot.owned_space.store(address, Ordering::Release);
-    }
-}
-
-/// Note the space the running process made, and return the one it made before.
-pub fn set_owned_space(address: usize) -> usize {
+/// Which of the processes the slot has held is the one in it now.
+pub fn generation(slot: usize) -> u64 {
     TABLE
-        .get(current_slot())
-        .map_or(0, |slot| slot.owned_space.swap(address, Ordering::AcqRel))
+        .get(slot)
+        .map_or(0, |slot| slot.generation.load(Ordering::Acquire))
 }
 
-/// `true` while the process in `slot` has neither ended nor started another
-/// program: what a parent made with `CLONE_VFORK` waits for.
-pub fn holds_parent(slot: usize) -> bool {
+/// `true` while the process [`generation`] named in `slot` has neither ended nor
+/// started another program: what a parent made with `CLONE_VFORK` waits for.
+pub fn holds_parent(slot: usize, generation: u64) -> bool {
     TABLE.get(slot).is_some_and(|slot| {
-        slot.state.load(Ordering::Acquire) == RUNNING && !slot.released.load(Ordering::Acquire)
+        slot.generation.load(Ordering::Acquire) == generation
+            && slot.state.load(Ordering::Acquire) == RUNNING
+            && !slot.released.load(Ordering::Acquire)
     })
 }
 
@@ -561,6 +568,15 @@ pub fn reap(pid: i64, options: u64) -> Reaped {
         }
         match slot.state.load(Ordering::Acquire) {
             ZOMBIE => {
+                // Another thread of this process can be waiting too: one of
+                // them collects it.
+                if slot
+                    .state
+                    .compare_exchange(ZOMBIE, REAPING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
                 let status = slot.status.load(Ordering::Acquire);
                 slot.parent.store(0, Ordering::Release);
                 slot.state.store(FREE, Ordering::Release);
@@ -588,17 +604,6 @@ pub fn reap(pid: i64, options: u64) -> Reaped {
     }
 }
 
-/// The last thread of a process calls this when it has nothing left to do in
-/// user memory: the space the process made is given back.
-pub fn end_of_process(owned: usize) {
-    if owned != 0 {
-        // SAFETY: the space was made for this process alone (by `fork` or
-        // `execve`), its last thread is the caller, which is leaving it for good,
-        // and a child that shared it has already started a program or ended.
-        unsafe { super::space::release(&*(owned as *const super::space::AddressSpace)) };
-    }
-}
-
 /// Why a signal could not be sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignalError {
@@ -609,6 +614,9 @@ pub enum SignalError {
 }
 
 /// A signal the kernel itself sends to the process in `slot`, if it is running.
+///
+/// It can switch threads before it returns (see [`super::signal::send`]), so no
+/// spinlock may be held.
 pub fn raise(slot: usize, signal: u64) {
     let Some(entry) = TABLE.get(slot) else {
         return;
@@ -621,7 +629,7 @@ pub fn raise(slot: usize, signal: u64) {
         resume(slot);
     }
     match super::signal::send(slot, signal) {
-        super::signal::Fate::Ends if slot != 0 => end_slot(entry, signal),
+        super::signal::Fate::Ends if slot != 0 => end_slot(slot, signal),
         super::signal::Fate::Stops => stop(slot, signal),
         _ => {}
     }
@@ -691,28 +699,30 @@ pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
         resume(index);
     }
     match super::signal::send(index, signal) {
-        super::signal::Fate::Ends if !is_first => end_slot(slot, signal),
+        super::signal::Fate::Ends if !is_first => end_slot(index, signal),
         super::signal::Fate::Stops => stop(index, signal),
         _ => {}
     }
     Ok(())
 }
 
-fn end_slot(slot: &Slot, signal: u64) {
-    let _ = slot.group_exit.compare_exchange(
+/// Have the process in `slot` end with `signal`: its threads leave at their next
+/// way out of the kernel, and the ones that sleep on a futex are woken for it.
+/// Waking one can switch to it at once, so no spinlock may be held.
+fn end_slot(slot: usize, signal: u64) {
+    let _ = TABLE[slot].group_exit.compare_exchange(
         0,
         GROUP_EXITING | KILLED | (signal & 0x7f),
         Ordering::AcqRel,
         Ordering::Acquire,
     );
+    super::futex::wake_process(slot);
 }
 
 /// End the running process with `signal` whatever its handlers say: what
 /// happens to a program whose signal frame cannot be written.
 pub fn end_with(signal: u64) {
     if current_slot() != 0 {
-        if let Some(slot) = TABLE.get(current_slot()) {
-            end_slot(slot, signal);
-        }
+        end_slot(current_slot(), signal);
     }
 }

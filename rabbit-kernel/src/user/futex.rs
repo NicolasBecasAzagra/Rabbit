@@ -43,6 +43,8 @@ struct Waiter {
     address: u64,
     /// Address space the word is in: two processes have the same addresses.
     space: usize,
+    /// Slot of the process the thread belongs to.
+    process: usize,
     /// Thread token reported by [`crate::sched::current_token`].
     thread: u64,
     /// Uptime in nanoseconds at which the wait gives up, zero for no timeout.
@@ -56,6 +58,7 @@ struct Waiter {
 const EMPTY: Waiter = Waiter {
     address: 0,
     space: 0,
+    process: 0,
     thread: 0,
     deadline: 0,
     expired: false,
@@ -149,6 +152,7 @@ fn wait_inner(
             waiters[index] = Waiter {
                 address: key.1,
                 space: key.0,
+                process: super::process::current_slot(),
                 thread,
                 deadline,
                 expired: false,
@@ -197,7 +201,8 @@ fn wait_inner(
                     let word = read_word(address);
                     let changed = word != Some(expected);
                     let signalled = super::signal::deliverable();
-                    if word.is_none() || expired || changed || syscall::interrupted() {
+                    let exiting = syscall::exit_requested();
+                    if word.is_none() || expired || changed || signalled || exiting {
                         waiters[index] = EMPTY;
                         // The page went away under the wait (another thread
                         // unmapped it): the call fails, and the kernel lives.
@@ -205,7 +210,7 @@ fn wait_inner(
                             EFAULT
                         } else if expired {
                             ETIMEDOUT
-                        } else if signalled && !changed && !syscall::exit_requested() {
+                        } else if signalled && !changed && !exiting {
                             EINTR
                         } else {
                             0
@@ -268,16 +273,7 @@ pub fn on_tick() {
 ///
 /// Returns the number of threads that were woken.
 pub fn wake(address: u64, count: u64) -> i64 {
-    wake_matching(Some(address), count)
-}
-
-/// Wake every waiter, so the threads of an exiting program see that it exits.
-pub(super) fn wake_all() {
-    wake_matching(None, u64::MAX);
-}
-
-fn wake_matching(address: Option<u64>, count: u64) -> i64 {
-    let key = address.map(key_of);
+    let key = key_of(address);
     let flags = sync::interrupt_save_disable();
     let mut tokens = [0u64; MAX_WAITERS];
     let mut woken = 0usize;
@@ -294,7 +290,7 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
             if woken as u64 >= count {
                 break;
             }
-            if !waiter.active || key.is_some_and(|key| (waiter.space, waiter.address) != key) {
+            if !waiter.active || (waiter.space, waiter.address) != key {
                 continue;
             }
             tokens[woken] = waiter.thread;
@@ -308,6 +304,30 @@ fn wake_matching(address: Option<u64>, count: u64) -> i64 {
 
     sync::interrupt_restore(flags);
     i64::try_from(woken).unwrap_or(i64::MAX)
+}
+
+/// Let the waiters of the process in `slot` look again: a signal or the end of
+/// the process is theirs to see. Their entries stay, so one with nothing to do
+/// goes back to sleep.
+pub(super) fn wake_process(slot: usize) {
+    let flags = sync::interrupt_save_disable();
+    let mut tokens = [0u64; MAX_WAITERS];
+    let mut found = 0;
+    {
+        let _guard = TABLE_LOCK.lock();
+        // SAFETY: the guard owns the table lock and the borrow ends with it.
+        let waiters = unsafe { table() };
+        for waiter in waiters.iter() {
+            if waiter.active && waiter.process == slot {
+                tokens[found] = waiter.thread;
+                found += 1;
+            }
+        }
+    }
+    for token in tokens[..found].iter().copied() {
+        sched::wake_thread(token);
+    }
+    sync::interrupt_restore(flags);
 }
 
 /// What tells one futex word from another: the address space and the address,

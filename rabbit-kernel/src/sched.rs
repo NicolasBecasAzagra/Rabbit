@@ -704,10 +704,6 @@ pub fn schedule() {
         // longer on it, so its slot may be reclaimed. There can be more than
         // one, which is why the departures are kept in a ring.
         processor.take_departures(|out| thread::set_on_cpu(out, None));
-    } else if thread::state(current) == Some(ThreadState::Finished) {
-        // The last thread retired. There is nothing left to schedule.
-        cpu::enable_interrupts();
-        cpu::halt_loop();
     }
 }
 
@@ -753,6 +749,19 @@ pub extern "C" fn rabbit_thread_start(id: usize) {
     }
 }
 
+/// Give up the processor for a thread that is finished. It can be the only one
+/// that could run, with the others waiting for a time or for another processor:
+/// it halts here, with interrupts open, until one of them is queued. The halt is
+/// not inside [`schedule`], which the timer calls: each tick would halt again on
+/// top of the last one until the stack overflowed.
+fn leave_for_good() -> ! {
+    loop {
+        schedule();
+        cpu::enable_interrupts_and_hlt();
+        cpu::disable_interrupts();
+    }
+}
+
 /// Retirement path the assembly trampoline returns into.
 ///
 /// Marks the thread finished, counts it on this processor and schedules; the
@@ -764,9 +773,7 @@ pub extern "C" fn rabbit_thread_completed() -> ! {
         thread::set_state(current, ThreadState::Finished);
         percpu::this().finished.fetch_add(1, Ordering::Release);
     }
-    loop {
-        schedule();
-    }
+    leave_for_good()
 }
 
 /// Retire the calling thread after its exit system call.
@@ -776,7 +783,5 @@ pub fn retire_current() -> ! {
         thread::set_state(current, ThreadState::Finished);
         percpu::this().finished.fetch_add(1, Ordering::Release);
     }
-    loop {
-        schedule();
-    }
+    leave_for_good()
 }

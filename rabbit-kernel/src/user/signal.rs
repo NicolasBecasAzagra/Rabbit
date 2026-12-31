@@ -291,6 +291,10 @@ pub enum Fate {
 
 /// Decide what `signal` does to the process in `slot`, and make it pending
 /// when a handler is to run.
+///
+/// It wakes the futex waiters of the process, and waking a thread can switch to
+/// it before this returns: no caller may hold a spinlock. The same goes for
+/// whatever calls this, [`super::process::raise`] and `kill` among them.
 pub fn send(slot: usize, signal: u64) -> Fate {
     if signal == SIGSTOP {
         return Fate::Stops;
@@ -308,6 +312,7 @@ pub fn send(slot: usize, signal: u64) -> Fate {
             SENDER[slot][signal as usize - 1]
                 .store(super::process::current_pid() as u64, Ordering::Release);
             PENDING[slot].fetch_or(bit(signal), Ordering::AcqRel);
+            super::futex::wake_process(slot);
             Fate::Handled
         }
     }

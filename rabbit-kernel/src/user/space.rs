@@ -14,7 +14,7 @@
 
 use core::cell::UnsafeCell;
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rabbit_mm::mapping::MappingTable;
 use rabbit_mm::pin::PinTable;
@@ -55,6 +55,10 @@ pub struct AddressSpace {
     root: AtomicU64,
     /// Physical address of the root above, or zero while it is the boot table.
     root_physical: AtomicU64,
+    /// Threads that run in this space, of one process or of several that share
+    /// it. The last one to let go gives the memory back. Not counted for the
+    /// initial space, which stays.
+    users: AtomicUsize,
     /// Next address the bump allocator of anonymous mappings hands out.
     pub next_mapping: AtomicU64,
     /// Current program break, set by the loader before the program starts.
@@ -77,10 +81,22 @@ impl AddressSpace {
             pins_lock: IrqSpinLock::new("user pins"),
             root: AtomicU64::new(0),
             root_physical: AtomicU64::new(0),
+            users: AtomicUsize::new(1),
             next_mapping: AtomicU64::new(MMAP_BASE),
             program_break: AtomicU64::new(0),
             break_start: AtomicU64::new(0),
         }
+    }
+
+    /// One more thread runs in this space. [`release`] takes it off again.
+    pub(crate) fn retain(&self) {
+        self.users.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Take back a [`Self::retain`] for a thread that never came to be. The
+    /// caller runs in the space, so its own use is left.
+    pub(crate) fn cancel_retain(&self) {
+        self.users.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// The top level page table of this space, as the kernel reaches it.
@@ -233,40 +249,39 @@ pub(crate) fn leave() {
     INITIAL.enter();
 }
 
-/// Give back the memory of a space and then the space: every page the program
-/// mapped, loaded or touched, the tables, the root and the value.
+/// Let go of one use of a space. The last one gives back its memory and then the
+/// space: every page the program mapped, loaded or touched, the tables, the
+/// root and the value. The initial space is never given back.
 ///
-/// The calling thread goes into the space for the unmapping and comes back to
-/// the space it left (or the initial one when that is the space itself).
+/// A calling thread that runs in the space leaves it for the initial one first:
+/// once its use is gone another processor may free the root. For the unmapping
+/// the thread goes into the space and then comes back.
 ///
 /// # Safety
 ///
-/// No other thread runs in it and none keeps its address.
+/// The use being let go is the caller's to give up, and it does not touch the
+/// space afterwards.
 pub(crate) unsafe fn release(space: &'static AddressSpace) {
+    if core::ptr::eq(space, &INITIAL) {
+        return;
+    }
+    if core::ptr::eq(space, current()) {
+        INITIAL.enter();
+    }
+    if space.users.fetch_sub(1, Ordering::AcqRel) != 1 {
+        return;
+    }
     let back = current_address();
     space.enter();
     // What `mlock` still holds goes first, or its frames would stay taken.
-    let _ = super::vm::munlock(FRAME_SIZE as u64, super::vm::MMAP_LIMIT);
+    // `MAP_FIXED` reaches the whole user half, so all of it.
+    let page = FRAME_SIZE as u64;
+    let _ = super::vm::munlock(page, rabbit_elf::USER_SPACE_END - page);
     // The records go first: nothing faults here again, and with a full table
     // the unmapping of a span inside one of them would be refused.
     super::mappings::clear();
-    // Every span the page tables map, found first and unmapped after: the walk
-    // must not run while the tables change under it.
-    let mut spans: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-    super::paging::for_each_leaf(|address, size, _| match spans.last_mut() {
-        Some((start, length)) if *start + *length == address => *length += size,
-        _ => spans.push((address, size)),
-    });
-    for (start, length) in spans {
-        let mut done = 0;
-        while done < length {
-            let chunk = (length - done).min(super::vm::MMAP_LIMIT);
-            let _ = super::vm::munmap(start + done, chunk);
-            done += chunk;
-        }
-    }
-    let own = space as *const AddressSpace as usize;
-    if back == own || back == 0 {
+    unmap_all();
+    if back == 0 {
         INITIAL.enter();
     } else {
         // SAFETY: `back` is the address of a live space, the one the thread
@@ -275,6 +290,48 @@ pub(crate) unsafe fn release(space: &'static AddressSpace) {
     }
     // SAFETY: the caller promises nobody runs in it.
     unsafe { destroy(space) };
+}
+
+/// Spans [`unmap_all`] takes in one walk.
+const SPANS: usize = 64;
+
+/// Unmap all the page tables of the current space hold. The spans are found
+/// first and unmapped after, since the walk must not run while the tables
+/// change under it, and in batches: a space can have as many as it has pages,
+/// and a list of all of them could be more than there is memory for.
+fn unmap_all() {
+    let mut before = None;
+    loop {
+        let mut spans = [(0u64, 0u64); SPANS];
+        let mut count = 0;
+        // The walk ends at the first span that does not fit: going on over the
+        // rest of the space in every batch would take as long as it has pages
+        // times the batches, with interrupts masked.
+        super::paging::walk_leaves(|address, size, _| {
+            match spans[..count].last_mut() {
+                Some((start, length)) if *start + *length == address => *length += size,
+                _ if count < SPANS => {
+                    spans[count] = (address, size);
+                    count += 1;
+                }
+                _ => return false,
+            }
+            true
+        });
+        // Nothing left, or an unmapping was refused and going on would not end.
+        if count == 0 || before == Some(spans[0]) {
+            return;
+        }
+        before = Some(spans[0]);
+        for &(start, length) in &spans[..count] {
+            let mut done = 0;
+            while done < length {
+                let chunk = (length - done).min(super::vm::MMAP_LIMIT);
+                let _ = super::vm::munmap(start + done, chunk);
+                done += chunk;
+            }
+        }
+    }
 }
 
 /// Give back a space made by [`AddressSpace::create`]: its page table pages and
