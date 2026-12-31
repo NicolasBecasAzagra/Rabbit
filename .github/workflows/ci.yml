@@ -615,6 +615,7 @@ jobs:
           grep -qF "screen gate: passed" uefi-screen.log
 
       - name: Boot a machine with no PIT, and one handed over in x2APIC mode
+        timeout-minutes: 10
         run: |
           # Recent chipsets may gate the 8254, and some firmware enables x2APIC
           # before the kernel runs: neither may stop the boot.
