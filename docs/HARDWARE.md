@@ -29,15 +29,107 @@ No physical machine has booted Rabbit yet. This is what to do with the first one
 in QEMU with 2 GB, the shell with a model with 1 GB), a screen and a keyboard. A processor
 with AVX2 (most since 2014) computes much faster. A USB stick of 1 GB or more.
 
-**Before.** Build the image and write it (this erases the stick, check the device twice):
+Follow the steps in order. Steps 1 to 3 are on the computer you use now, the rest on the PC
+that boots Rabbit (it can be the same one).
+
+### 1. Download the image and check it
+
+From the [v0.2.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.2.0)
+take `rabbit-0.2.0-es.img.gz` and `SHA256SUMS` into one folder. Then:
 
 ```sh
-make image KBD=es
-sudo dd if=<the image> of=/dev/<the stick> bs=4M
+sha256sum --ignore-missing -c SHA256SUMS            # Linux
+shasum -a 256 --ignore-missing -c SHA256SUMS        # macOS
 ```
 
-In the firmware of the PC turn Secure Boot off and choose the stick in the boot menu (often
-F12, F11, F9 or Esc at power on). Nothing is installed: Rabbit runs from memory.
+```powershell
+Get-FileHash .\rabbit-0.2.0-es.img.gz                # Windows, PowerShell
+```
+
+The SHA-256 of the image is
+`1e1b760debb8494328a8715a3113ffa23bc15ef35cef65088131c25c69ec64c9`. If yours differs, do not
+write it: download it again. The keyboard of this image starts in the Spanish layout.
+
+Then unpack it: `gunzip -k rabbit-0.2.0-es.img.gz` on Linux and macOS, or 7-Zip on Windows.
+The result is `rabbit-0.2.0-es.img`, 819 MiB.
+
+To build your own image instead, `make image KBD=es` (what it needs is in the
+[README](../README.md#build-and-run)); it says where the file is.
+
+### 2. Find the stick
+
+**Writing the image erases the whole disk you name.** List the disks without the stick, plug
+it in, list them again: the new one is the stick. Check that its size and name are those of
+the stick.
+
+| system | list the disks | the stick is named like |
+|---|---|---|
+| Linux | `lsblk -o NAME,SIZE,MODEL,TRAN,MOUNTPOINT` | `/dev/sdX` (the disk, not a partition such as `sdX1`), with `usb` under `TRAN` |
+| macOS | `diskutil list external physical` | `/dev/diskN` |
+| Windows | `Get-Disk` in PowerShell, or Disk Management | a disk number, with the name of the stick |
+
+### 3. Unmount and write
+
+Replace `X` or `N` with what step 2 showed.
+
+```sh
+# Linux
+sudo umount /dev/sdX?*            # "not mounted" is fine
+sudo dd if=rabbit-0.2.0-es.img of=/dev/sdX bs=4M conv=fsync status=progress
+sync
+```
+
+```sh
+# macOS
+diskutil unmountDisk /dev/diskN
+sudo dd if=rabbit-0.2.0-es.img of=/dev/rdiskN bs=4m
+sync
+diskutil eject /dev/diskN
+```
+
+On Windows write the unpacked `.img` with [Rufus](https://rufus.ie) or
+[balenaEtcher](https://etcher.balena.io), choosing the stick by its name and size, and eject
+it. If the system then offers to format the stick, say no.
+
+### 4. Turn Secure Boot off and boot the stick
+
+The loader is not signed, so a PC with Secure Boot on will not start it.
+
+**If the PC runs Windows with BitLocker** (or "device encryption"), do this first. Microsoft
+documents that BitLocker can use the state of Secure Boot to
+[check the integrity of the boot](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/configure),
+and that a change in what it checks
+[asks for the recovery key](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/recovery-overview)
+at the next start of Windows. In a PowerShell run as administrator:
+
+```powershell
+manage-bde -protectors -get C:                     # write down the recovery password, off this PC
+Suspend-BitLocker -MountPoint "C:" -RebootCount 0  # suspended until you resume it
+```
+
+Then, in the firmware settings (often F2 or Del at power on), turn Secure Boot off. Choose the
+stick in the boot menu (often F12, F11, F9 or Esc at power on), in UEFI mode. Nothing is
+installed: Rabbit runs from memory.
+
+### 5. What you should see
+
+1. For a while, the logo of the PC or a black screen: the firmware is reading about 800 MiB
+   from the stick. How long this takes on a PC has not been measured.
+2. The lines of the boot of the kernel.
+3. The Rabbit logo in blue dots, beside the processor, the cores and the memory it found, then
+   `Type help to see what there is` and the prompt `root@rabbit /`. This is
+   [how it looks in QEMU](../website/public/screens/shell-boot.png).
+
+Type `poweroff` to turn the PC off. Do not use `exit`: it ends the shell, and with it the run.
+
+### What Rabbit does not write
+
+The kernel has no code that writes to a disk. Its NVMe driver
+([`nvme.rs`](../rabbit-kernel/src/nvme.rs)) has no write, flush or trim command and only
+reads, and there is no driver for SATA disks or for USB storage (the firmware reads the
+stick). The loader opens its files for reading. What you create in the shell is in memory and
+is lost at power off. This comes from the code and from runs in QEMU, not from a PC: if the
+PC holds something you cannot lose, back it up first.
 
 **Once it is up.**
 
@@ -53,6 +145,20 @@ F12, F11, F9 or Esc at power on). Nothing is installed: Rabbit runs from memory.
 A black screen means the loader or the firmware picture; no keys means the keyboard is behind
 a USB hub or a controller Rabbit does not drive (try another port); a stop before the prompt
 is in the kernel. Note the make and model of the PC and its network card (issue 60).
+
+**Afterwards**, turn Secure Boot back on in the firmware, start Windows, and run
+`Resume-BitLocker -MountPoint "C:"` if you suspended it.
+
+### If it does not start
+
+| what happens | what to try |
+|---|---|
+| the stick is not in the boot menu, or the firmware refuses it | Secure Boot is off, the boot mode is UEFI (not "legacy" or CSM), and the stick was written from the unpacked `.img` to the disk, not to a partition |
+| black screen or the logo of the PC, for minutes | the loader writes its errors to the serial port only, so the screen may show nothing; try another USB port, and report it |
+| lines of the boot, then nothing, or `boot FAILED` | photograph the whole screen and report it |
+
+**Report every first boot, good or bad**, with the
+[boot report form](https://github.com/NicolasBecasAzagra/Rabbit/issues/new?template=boot-report.yml).
 
 ## Rows still to come
 
