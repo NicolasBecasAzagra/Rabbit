@@ -24,6 +24,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 CACHE = pathlib.Path(os.environ.get("RABBIT_MODELS", "~/.cache/rabbit/models")).expanduser()
 CATALOGUE = json.loads((HERE / "models.json").read_text())
+HUB = "https://huggingface.co"
 
 
 def size_of(entry):
@@ -67,6 +68,33 @@ def matches(path, expected):
     return digest.hexdigest() == expected.get("sha256", expected.get("blob"))
 
 
+def download(url, partial, expected, label):
+    """Leave the pinned file at `partial`, going on from what is already there."""
+    wrong = f"models: {label} is not the file that was pinned"
+    while True:
+        have = partial.stat().st_size if partial.is_file() else 0
+        if have >= expected["size"]:
+            if matches(partial, expected):
+                return
+            partial.unlink()
+            have = 0
+        print(f"models: downloading {label} ({expected['size'] / 1e6:.0f} MB)"
+              + (f", from {have / 1e6:.0f} MB" if have else ""), flush=True)
+        status = subprocess.run(["curl", "--fail", "--location", "--progress-bar", "--show-error",
+                                 "--continue-at", "-", "--output", str(partial), url]).returncode
+        if matches(partial, expected):
+            return
+        size = partial.stat().st_size if partial.is_file() else 0
+        # A start that does not fit the file, or a server that cannot resume (33).
+        if have and (status == 33 or size >= expected["size"]):
+            partial.unlink()
+            continue
+        if status:
+            raise SystemExit(f"models: the download of {label} stopped (curl {status}), run it again to resume")
+        partial.unlink(missing_ok=True)
+        raise SystemExit(wrong)
+
+
 def fetch(name):
     entry = CATALOGUE[name]
     folder = CACHE / name
@@ -75,12 +103,9 @@ def fetch(name):
         target = folder / file
         if matches(target, expected):
             continue
-        print(f"models: downloading {name}/{file} ({expected['size'] / 1e6:.0f} MB)", flush=True)
         partial = target.with_name(file + ".partial")
-        url = f"https://huggingface.co/{entry['repo']}/resolve/{entry['revision']}/{file}"
-        subprocess.run(["curl", "--fail", "--location", "--silent", "--show-error", "--output", partial, url], check=True)
-        if not matches(partial, expected):
-            raise SystemExit(f"models: {name}/{file} is not the file that was pinned")
+        url = f"{HUB}/{entry['repo']}/resolve/{entry['revision']}/{file}"
+        download(url, partial, expected, f"{name}/{file}")
         partial.replace(target)
     return folder
 

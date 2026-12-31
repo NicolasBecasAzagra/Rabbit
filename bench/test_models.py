@@ -7,6 +7,9 @@ Run with `python3 -I bench/test_models.py`. Nothing is downloaded from the net.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import json
 import os
 import pathlib
@@ -130,6 +133,59 @@ class Staging(Case):
         os.utime(source / "model.safetensors", (1, 1))
         self.stage(source)
         self.assertEqual(len(self.sources), 2)
+
+
+class Download(Case):
+    DATA = bytes(range(256)) * 64
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "served").write_bytes(self.DATA)
+        self.url = (self.root / "served").as_uri()
+        self.partial = self.root / "file.partial"
+        self.expected = {"size": len(self.DATA), "sha256": hashlib.sha256(self.DATA).hexdigest()}
+
+    def download(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            models.download(self.url, self.partial, self.expected, "m/file")
+        self.assertEqual(self.partial.read_bytes(), self.DATA)
+
+    def test_from_nothing(self):
+        self.download()
+
+    def test_resumes_a_partial_file(self):
+        self.partial.write_bytes(self.DATA[:1000])
+        real = models.subprocess.run
+        with mock.patch.object(models.subprocess, "run", side_effect=real) as run:
+            self.download()
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("--continue-at", run.call_args.args[0])
+        self.assertNotIn("--silent", run.call_args.args[0])
+
+    def test_keeps_a_complete_partial_file_without_asking_again(self):
+        self.partial.write_bytes(self.DATA)
+        with mock.patch.object(models.subprocess, "run", side_effect=AssertionError):
+            self.download()
+
+    def test_starts_over_on_a_corrupt_partial_file(self):
+        for corrupt in (bytes(1000), bytes(len(self.DATA)), bytes(len(self.DATA) + 7)):
+            self.partial.write_bytes(corrupt)
+            self.download()
+
+    def test_refuses_a_file_that_is_not_the_pinned_one(self):
+        self.expected["sha256"] = "0" * 64
+        with self.assertRaises(SystemExit) as caught:
+            self.download()
+        self.assertIn("not the file that was pinned", str(caught.exception))
+        self.assertFalse(self.partial.exists())
+
+    def test_keeps_what_arrived_when_the_transfer_stops(self):
+        self.partial.write_bytes(self.DATA[:1000])
+        self.url = (self.root / "gone").as_uri()
+        with self.assertRaises(SystemExit) as caught:
+            self.download()
+        self.assertIn("run it again", str(caught.exception))
+        self.assertEqual(self.partial.read_bytes(), self.DATA[:1000])
 
 
 if __name__ == "__main__":
