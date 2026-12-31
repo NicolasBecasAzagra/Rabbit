@@ -614,6 +614,13 @@ jobs:
           make run-uefi-screen | tee uefi-screen.log
           grep -qF "screen gate: passed" uefi-screen.log
 
+      - name: Boot a machine with no PIT, and one handed over in x2APIC mode
+        run: |
+          # Recent chipsets may gate the 8254, and some firmware enables x2APIC
+          # before the kernel runs: neither may stop the boot.
+          make run-uefi-no-pit
+          make run-x2apic
+
       - name: Boot the user program through UEFI with an initramfs and a command line
         run: |
           # The loader reads \initramfs.cpio and \cmdline.txt from the disk
