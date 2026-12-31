@@ -50,6 +50,16 @@ const HELP: &str = "  /new          forget the conversation\n  \
 /model NAME   talk to another model\n  /models       list them\n  \
 /exit         leave (so does Ctrl+D)";
 
+const USAGE: &str = "usage: ask QUESTION         one question, one answer\n       \
+ask                  a conversation, /exit leaves it\n       \
+ask -m NAME ...      the same with another model\n       \
+models [use NAME]    list the models, or choose one\n\
+Put quotes around a question that has ' \" ? * ( ) ; & or | in it.";
+
+fn wants_usage(words: &[impl AsRef<str>]) -> bool {
+    matches!(words.first().map(AsRef::as_ref), Some("-h" | "--help"))
+}
+
 /// The names of the models there are, in order.
 fn models() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(MODELS)
@@ -96,6 +106,7 @@ pub fn manage(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let names = models();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        _ if wants_usage(&words) => writeln!(out, "{USAGE}")?,
         [] | ["list"] => {
             list(&mut out, &names, current(&names))?;
             writeln!(out, "models use NAME chooses one")?;
@@ -132,6 +143,11 @@ fn output() -> Box<dyn Write> {
 
 pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut out = output();
+    // Before any model is loaded: it takes long, and this is not a question.
+    if wants_usage(words) {
+        writeln!(out, "{USAGE}")?;
+        return Ok(());
+    }
     let names = models();
     let (asked, words) = match words {
         [flag, name, rest @ ..] if flag == "-m" => {
@@ -140,8 +156,13 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             (Some(name.as_str()), rest)
         }
+        [flag] if flag == "-m" => return Err(USAGE.into()),
         _ => (None, words),
     };
+    if wants_usage(words) {
+        writeln!(out, "{USAGE}")?;
+        return Ok(());
+    }
     let chatting = words.is_empty();
     let mut used = asked.or_else(|| current(&names)).map(str::to_string);
     write!(
