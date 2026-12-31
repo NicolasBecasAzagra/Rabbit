@@ -300,9 +300,11 @@ all: build
 # The user programs are standard library programs for Linux musl, so the
 # precompiled standard library of that target has to exist for the pinned
 # toolchain. Installing it here means a fresh machine builds without a manual
-# step.
+# step. Without rustup the toolchain has to bring that library itself, and cargo
+# says so if it does not.
 musl-std:
-	@rustup target list --installed --toolchain $(TOOLCHAIN) | grep -qx $(USER_TARGET) || \
+	@! command -v rustup >/dev/null 2>&1 || \
+		rustup target list --installed --toolchain $(TOOLCHAIN) | grep -qx $(USER_TARGET) || \
 		rustup target add --toolchain $(TOOLCHAIN) $(USER_TARGET)
 
 userland: musl-std
