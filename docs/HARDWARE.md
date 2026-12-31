@@ -34,8 +34,8 @@ that boots Rabbit (it can be the same one).
 
 ### 1. Download the image and check it
 
-From the [v0.2.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.2.0)
-take `rabbit-0.2.0-es.img.gz` and `SHA256SUMS` into one folder. Then:
+From the [v0.3.0 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.3.0)
+take `rabbit-0.3.0-es.img.gz` and `SHA256SUMS` into one folder. Then:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS            # Linux
@@ -43,15 +43,15 @@ shasum -a 256 --ignore-missing -c SHA256SUMS        # macOS
 ```
 
 ```powershell
-Get-FileHash .\rabbit-0.2.0-es.img.gz                # Windows, PowerShell
+Get-FileHash .\rabbit-0.3.0-es.img.gz                # Windows, PowerShell
 ```
 
 The SHA-256 of the image is
-`1e1b760debb8494328a8715a3113ffa23bc15ef35cef65088131c25c69ec64c9`. If yours differs, do not
+`4be15dcccf37d14a298ec467e2c4dae54d47ebab9136aa02b69122d5e3d88290`. If yours differs, do not
 write it: download it again. The keyboard of this image starts in the Spanish layout.
 
-Then unpack it: `gunzip -k rabbit-0.2.0-es.img.gz` on Linux and macOS, or 7-Zip on Windows.
-The result is `rabbit-0.2.0-es.img`, 819 MiB.
+Then unpack it: `gunzip -k rabbit-0.3.0-es.img.gz` on Linux and macOS, or 7-Zip on Windows.
+The result is `rabbit-0.3.0-es.img`, 819 MiB.
 
 To build your own image instead, `make image KBD=es` (what it needs is in the
 [README](../README.md#build-and-run)); it says where the file is.
@@ -75,14 +75,14 @@ Replace `X` or `N` with what step 2 showed.
 ```sh
 # Linux
 sudo umount /dev/sdX?*            # "not mounted" is fine
-sudo dd if=rabbit-0.2.0-es.img of=/dev/sdX bs=4M conv=fsync status=progress
+sudo dd if=rabbit-0.3.0-es.img of=/dev/sdX bs=4M conv=fsync status=progress
 sync
 ```
 
 ```sh
 # macOS
 diskutil unmountDisk /dev/diskN
-sudo dd if=rabbit-0.2.0-es.img of=/dev/rdiskN bs=4m
+sudo dd if=rabbit-0.3.0-es.img of=/dev/rdiskN bs=4m
 sync
 diskutil eject /dev/diskN
 ```
@@ -155,7 +155,8 @@ in later); a stop before the prompt is in the kernel. Note the make and model of
 | what happens | what to try |
 |---|---|
 | the stick is not in the boot menu, or the firmware refuses it | Secure Boot is off, the boot mode is UEFI (not "legacy" or CSM), and the stick was written from the unpacked `.img` to the disk, not to a partition |
-| black screen or the logo of the PC, for minutes | the loader writes its errors to the serial port only, so the screen may show nothing; try another USB port, and report it |
+| black screen or the logo of the PC, for minutes | try another USB port, and report it |
+| `rabbit-uefi: error: ...` | the loader cannot go on: photograph the line and report it |
 | lines of the boot, then nothing, or `boot FAILED` | photograph the whole screen and report it |
 
 **Report every first boot, good or bad**, with the
