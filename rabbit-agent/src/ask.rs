@@ -248,6 +248,12 @@ pub fn manage(words: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The threads to give a model, one per processor up to [`THREADS`], or `None`
+/// when its config chose.
+fn threads_for(configured: Option<usize>, processors: usize) -> Option<usize> {
+    configured.is_none().then(|| processors.min(THREADS))
+}
+
 /// Open the model of that name, or the one at the root.
 fn open(folder: Option<&PathBuf>) -> Result<(Server, Encoder), Box<dyn std::error::Error>> {
     if let Some(folder) = folder {
@@ -255,7 +261,9 @@ fn open(folder: Option<&PathBuf>) -> Result<(Server, Encoder), Box<dyn std::erro
     }
     let mut server = Server::open()?;
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    server.set_threads(processors.min(THREADS));
+    if let Some(threads) = threads_for(server.config_threads(), processors) {
+        server.set_threads(threads);
+    }
     let encoder = Encoder::new(server.vocab(), server.architecture())?;
     Ok((server, encoder))
 }
@@ -518,7 +526,14 @@ fn fit(
 
 #[cfg(test)]
 mod tests {
-    use super::{pick, typed};
+    use super::{pick, threads_for, typed};
+
+    #[test]
+    fn the_threads_of_the_config_are_left_alone() {
+        assert_eq!(threads_for(Some(1), 4), None);
+        assert_eq!(threads_for(None, 4), Some(4));
+        assert_eq!(threads_for(None, 64), Some(super::THREADS));
+    }
 
     #[test]
     fn what_the_arrows_send_is_no_part_of_a_question() {

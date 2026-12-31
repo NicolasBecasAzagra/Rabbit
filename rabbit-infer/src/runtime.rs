@@ -571,6 +571,11 @@ impl Server {
             .set_threads(threads.clamp(1, crate::pool::MAX_THREADS));
     }
 
+    /// The threads the config of the model asks for, when it does.
+    pub fn config_threads(&self) -> Option<usize> {
+        self.config.threads
+    }
+
     /// The vocabulary of the model, for the caller that encodes prompts.
     pub fn vocab(&self) -> &Vocab {
         &self.vocab
