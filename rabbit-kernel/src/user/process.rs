@@ -320,9 +320,9 @@ pub fn park_while_stopped() {
 /// End every process but the first: what the end of the first one does when it
 /// is a shell someone closes.
 pub fn end_all() {
-    for slot in TABLE.iter().skip(1) {
+    for (index, slot) in TABLE.iter().enumerate().skip(1) {
         if slot.state.load(Ordering::Acquire) == RUNNING {
-            end_slot(slot, 9);
+            end_slot(index, 9);
         }
     }
 }
@@ -621,7 +621,7 @@ pub fn raise(slot: usize, signal: u64) {
         resume(slot);
     }
     match super::signal::send(slot, signal) {
-        super::signal::Fate::Ends if slot != 0 => end_slot(entry, signal),
+        super::signal::Fate::Ends if slot != 0 => end_slot(slot, signal),
         super::signal::Fate::Stops => stop(slot, signal),
         _ => {}
     }
@@ -691,28 +691,29 @@ pub fn kill(pid: usize, signal: u64) -> Result<(), SignalError> {
         resume(index);
     }
     match super::signal::send(index, signal) {
-        super::signal::Fate::Ends if !is_first => end_slot(slot, signal),
+        super::signal::Fate::Ends if !is_first => end_slot(index, signal),
         super::signal::Fate::Stops => stop(index, signal),
         _ => {}
     }
     Ok(())
 }
 
-fn end_slot(slot: &Slot, signal: u64) {
-    let _ = slot.group_exit.compare_exchange(
+/// Have the process in `slot` end with `signal`: its threads leave at their next
+/// way out of the kernel, and the ones that sleep on a futex are woken for it.
+fn end_slot(slot: usize, signal: u64) {
+    let _ = TABLE[slot].group_exit.compare_exchange(
         0,
         GROUP_EXITING | KILLED | (signal & 0x7f),
         Ordering::AcqRel,
         Ordering::Acquire,
     );
+    super::futex::wake_process(slot);
 }
 
 /// End the running process with `signal` whatever its handlers say: what
 /// happens to a program whose signal frame cannot be written.
 pub fn end_with(signal: u64) {
     if current_slot() != 0 {
-        if let Some(slot) = TABLE.get(current_slot()) {
-            end_slot(slot, signal);
-        }
+        end_slot(current_slot(), signal);
     }
 }

@@ -308,6 +308,7 @@ pub fn send(slot: usize, signal: u64) -> Fate {
             SENDER[slot][signal as usize - 1]
                 .store(super::process::current_pid() as u64, Ordering::Release);
             PENDING[slot].fetch_or(bit(signal), Ordering::AcqRel);
+            super::futex::wake_process(slot);
             Fate::Handled
         }
     }

@@ -43,6 +43,8 @@ struct Waiter {
     address: u64,
     /// Address space the word is in: two processes have the same addresses.
     space: usize,
+    /// Slot of the process the thread belongs to.
+    process: usize,
     /// Thread token reported by [`crate::sched::current_token`].
     thread: u64,
     /// Uptime in nanoseconds at which the wait gives up, zero for no timeout.
@@ -56,6 +58,7 @@ struct Waiter {
 const EMPTY: Waiter = Waiter {
     address: 0,
     space: 0,
+    process: 0,
     thread: 0,
     deadline: 0,
     expired: false,
@@ -149,6 +152,7 @@ fn wait_inner(
             waiters[index] = Waiter {
                 address: key.1,
                 space: key.0,
+                process: super::process::current_slot(),
                 thread,
                 deadline,
                 expired: false,
@@ -274,6 +278,30 @@ pub fn wake(address: u64, count: u64) -> i64 {
 /// Wake every waiter, so the threads of an exiting program see that it exits.
 pub(super) fn wake_all() {
     wake_matching(None, u64::MAX);
+}
+
+/// Let the waiters of the process in `slot` look again: a signal or the end of
+/// the process is theirs to see. Their entries stay, so one with nothing to do
+/// goes back to sleep.
+pub(super) fn wake_process(slot: usize) {
+    let flags = sync::interrupt_save_disable();
+    let mut tokens = [0u64; MAX_WAITERS];
+    let mut found = 0;
+    {
+        let _guard = TABLE_LOCK.lock();
+        // SAFETY: the guard owns the table lock and the borrow ends with it.
+        let waiters = unsafe { table() };
+        for waiter in waiters.iter() {
+            if waiter.active && waiter.process == slot {
+                tokens[found] = waiter.thread;
+                found += 1;
+            }
+        }
+    }
+    for token in tokens[..found].iter().copied() {
+        sched::wake_thread(token);
+    }
+    sync::interrupt_restore(flags);
 }
 
 fn wake_matching(address: Option<u64>, count: u64) -> i64 {

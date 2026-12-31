@@ -600,6 +600,94 @@ static void timers(void)
 	sigaction(SIGALRM, &before, 0);
 }
 
+// Waits at most three seconds for a child, so one that never ends is reported
+// and not waited for.
+static int ends_in_time(pid_t child, int *status)
+{
+	struct timespec pause = { 0, 10000000 };
+
+	for (int tries = 0; tries < 300; tries++) {
+		if (waitpid(child, status, WNOHANG) == child)
+			return 1;
+		nanosleep(&pause, 0);
+	}
+	return 0;
+}
+
+static void *wait_for_nothing(void *argument)
+{
+	pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_cond_t never = PTHREAD_COND_INITIALIZER;
+
+	pthread_mutex_lock(&lock);
+	for (;;)
+		pthread_cond_wait(&never, &lock);
+	return argument;
+}
+
+static void *fault_soon(void *argument)
+{
+	struct timespec pause = { 0, 30000000 };
+
+	nanosleep(&pause, 0);
+	*(volatile int *)argument = 1;
+	return 0;
+}
+
+static void leave_seven(int signal)
+{
+	(void)signal;
+	_exit(7);
+}
+
+// A thread that waits for a lock or for another thread hears of what ends its
+// process: a `kill`, a fault of another thread, or a signal with a handler.
+static void signals_while_waiting(void)
+{
+	static const struct { const char *name; int signal; } cases[] = {
+		{ "kill", SIGKILL }, { "interrupt", SIGINT }, { "handler", SIGUSR1 },
+		{ "fault", 0 },
+	};
+
+	for (int which = 0; which < 4; which++) {
+		struct timespec pause = { 0, 50000000 };
+		int status = 0, ready[2];
+		char byte;
+		pid_t child;
+
+		(void)!pipe(ready);
+		child = fork();
+		if (child == 0) {
+			pthread_t thread;
+
+			signal(SIGINT, SIG_DFL);
+			signal(SIGUSR1, leave_seven);
+			if (!cases[which].signal) {
+				pthread_create(&thread, 0, fault_soon, (void *)16);
+				(void)!write(ready[1], "x", 1);
+				pthread_join(thread, 0);
+				_exit(1);
+			}
+			(void)!write(ready[1], "x", 1);
+			wait_for_nothing(0);
+		}
+		(void)!read(ready[0], &byte, 1);
+		nanosleep(&pause, 0);
+		if (cases[which].signal)
+			kill(child, cases[which].signal);
+		int ended = ends_in_time(child, &status);
+
+		say("processes waiting %s ended=%d status=%d\n", cases[which].name, ended,
+		    !ended ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
+		if (!ended) {
+			kill(child, SIGKILL);
+			ends_in_time(child, &status);
+		}
+		close(ready[0]);
+		close(ready[1]);
+	}
+}
+
 void processes(void)
 {
 	restarted(SA_RESTART, "restarting");
@@ -618,4 +706,5 @@ void processes(void)
 	shared_memory_child();
 	many();
 	run_again();
+	signals_while_waiting();
 }
