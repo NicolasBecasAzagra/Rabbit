@@ -2,6 +2,8 @@
 //! The keyboard behind an 8042 controller, which many machines have or emulate.
 //! It is polled. The layout is one of [`crate::keymap`].
 
+use core::sync::atomic::{AtomicPtr, Ordering};
+
 use rabbit_arch::port;
 
 use crate::keymap::{Layout, KEYS, LAYOUTS};
@@ -112,6 +114,35 @@ impl Typed {
     }
 }
 
+/// What a key asks of the text kept above the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scroll {
+    /// Shift and page up.
+    Up,
+    /// Shift and page down.
+    Down,
+    /// Anything typed: back to the last line.
+    End,
+}
+
+/// The `fn(Scroll)` of [`on_scroll`], null until one is set.
+static SCROLL: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Have `hook` told of the keys that scroll, by every [`Keyboard`].
+pub fn on_scroll(hook: fn(Scroll)) {
+    SCROLL.store(hook as *mut (), Ordering::Release);
+}
+
+fn scroll(how: Scroll) {
+    let hook = SCROLL.load(Ordering::Acquire);
+    if !hook.is_null() {
+        // SAFETY: only `on_scroll` stores here, and what it stores is a
+        // `fn(Scroll)`.
+        let hook = unsafe { core::mem::transmute::<*mut (), fn(Scroll)>(hook) };
+        hook(how);
+    }
+}
+
 /// Where the key of a scan code is in the tables of a layout.
 const fn position(code: u8) -> Option<usize> {
     let code = code as usize;
@@ -204,8 +235,17 @@ impl Keyboard {
         self.layout
     }
 
-    /// Take a scan code of the first set.
+    /// Take a scan code of the first set. Shift with page up or page down types
+    /// nothing: it scrolls, see [`on_scroll`].
     pub fn take(&mut self, code: u8) -> Option<Typed> {
+        let typed = self.decode(code);
+        if typed.is_some() {
+            scroll(Scroll::End);
+        }
+        typed
+    }
+
+    fn decode(&mut self, code: u8) -> Option<Typed> {
         if code == 0xe0 {
             self.extended = true;
             return None;
@@ -221,6 +261,8 @@ impl Keyboard {
             (true, 0x38) => self.alt_graph = pressed,
             (false, 0x3a) if pressed => self.caps = !self.caps,
             _ if !pressed => {}
+            (true, 0x49) if self.left_shift || self.right_shift => scroll(Scroll::Up),
+            (true, 0x51) if self.left_shift || self.right_shift => scroll(Scroll::Down),
             (false, 0x39) => return Some(self.character(' ')),
             (false, 0x01) => return Some(self.other(Typed::one('\x1b'))),
             (false, 0x0e) => return Some(self.other(Typed::one('\x7f'))),
@@ -338,6 +380,27 @@ mod tests {
         assert_eq!(typed(&codes), b"ls -l\r");
         assert_eq!(typed(&[0x2a, 0x10, 0x02, 0xaa, 0x10]), b"Q!q");
         assert_eq!(typed(&[0x36, 0x2b, 0xb6, 0x2b]), b"|\\");
+    }
+
+    std::thread_local! {
+        static SCROLLED: core::cell::RefCell<Vec<Scroll>> = Default::default();
+    }
+
+    #[test]
+    fn shift_and_the_page_keys_scroll_and_type_nothing() {
+        on_scroll(|how| SCROLLED.with(|seen| seen.borrow_mut().push(how)));
+        let seen = || SCROLLED.with(|seen| seen.take());
+        // As a PS/2 keyboard sends it: the shift is let go and pressed again
+        // around the key, with a prefix.
+        let codes = [0x2a, 0xe0, 0xaa, 0xe0, 0x49, 0xe0, 0xc9, 0xe0, 0x2a, 0xaa];
+        assert_eq!(typed(&codes), b"");
+        assert_eq!(seen(), [Scroll::Up]);
+        // As a USB one: the right shift.
+        assert_eq!(typed(&[0x36, 0xe0, 0x51, 0xb6]), b"");
+        assert_eq!(seen(), [Scroll::Down]);
+        // Without shift the key is the program's, and typing goes back.
+        assert_eq!(typed(&[0xe0, 0x49, 0x1e]), b"\x1b[5~a");
+        assert_eq!(seen(), [Scroll::End, Scroll::End]);
     }
 
     #[test]

@@ -9,8 +9,15 @@
 //! is scrolled at once. A write marks the cells it changes and then draws them a
 //! line of pixels at a time, composed in memory and copied in one run, which
 //! suits a write combining framebuffer.
+//!
+//! With a [`Scrollback`], the lines that leave the top are kept and
+//! [`TextScreen::scroll`] looks back at them. What is written meanwhile does not
+//! move the view; a dashed line along the bottom says that there is more below.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::ps2::Scroll;
+use crate::scrollback::Scrollback;
 
 /// Dots of a glyph.
 const GLYPH_ROWS: usize = 9;
@@ -44,6 +51,9 @@ const MAX_ROWS: usize = 160;
 /// Pixels of one line composed in memory before they are copied to the screen.
 const RUN: usize = 256;
 
+/// Lines of the grid of a cell of the dashes under a view of earlier lines.
+const MORE_ROWS: core::ops::Range<usize> = 18..GRID_HEIGHT;
+
 /// Glyphs from here are the 256 patterns of braille, drawn as dots.
 const BRAILLE: u16 = 0x100;
 /// Glyphs from here are lines from the middle of a cell to its sides, one bit
@@ -72,16 +82,34 @@ const SIGNS: [char; 3] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cell {
     /// A byte of ASCII, or [`BRAILLE`] plus its dots, [`BOX`] plus its sides,
-    /// [`BLOCK`] plus its number, or one of [`SIGNS`] or of [`EXTRA`].
-    glyph: u16,
+    /// [`BLOCK`] plus its number, or one of [`SIGNS`] or of [`EXTRA`]. In two
+    /// bytes, so that a cell takes three.
+    glyph: [u8; 2],
     colours: u8,
 }
 
 impl Cell {
     pub const BLANK: Self = Self {
-        glyph: b' ' as u16,
+        glyph: (b' ' as u16).to_le_bytes(),
         colours: INK | PAPER << 4,
     };
+
+    fn glyph(self) -> u16 {
+        u16::from_le_bytes(self.glyph)
+    }
+
+    /// Whether it shows nothing: a space on the plain background.
+    pub(crate) fn is_empty(self) -> bool {
+        self.glyph() == u16::from(b' ') && self.colours >> 4 == PAPER
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(glyph: u16) -> Self {
+        Self {
+            glyph: glyph.to_le_bytes(),
+            ..Self::BLANK
+        }
+    }
 }
 
 /// The first byte the font has a glyph for. It ends at `~`.
@@ -499,6 +527,10 @@ pub struct TextScreen {
     /// For each line, the columns that changed since they were drawn: from the
     /// first to before the second, none when they are equal.
     dirty: [(u16, u16); MAX_ROWS],
+    /// The lines that left the top, if any are kept, and how many of them the
+    /// view is above the last line.
+    history: Option<Scrollback>,
+    back: usize,
 }
 
 /// Where in a control sequence the writer is.
@@ -602,6 +634,8 @@ impl TextScreen {
             escape: Escape::No,
             pending: (0, 0),
             dirty: [(0, 0); MAX_ROWS],
+            history: None,
+            back: 0,
         };
         // The margins too, so that nothing of the firmware stays around.
         let run = [screen.pixel_of(PAPER); RUN];
@@ -618,6 +652,27 @@ impl TextScreen {
     /// Stop drawing, in the middle of a write too, once `flag` is set.
     pub fn stop_on(&mut self, flag: &'static AtomicBool) {
         self.stop = Some(flag);
+    }
+
+    /// Keep the lines that leave the top in `history`.
+    pub fn keep(&mut self, history: Scrollback) {
+        self.history = Some(history);
+    }
+
+    /// Look at earlier lines, a screen but one at a time, or go back.
+    pub fn scroll(&mut self, how: Scroll) {
+        let kept = self.history.as_ref().map_or(0, Scrollback::len);
+        let page = (self.rows - 1).max(1);
+        let back = match how {
+            Scroll::Up => (self.back + page).min(kept),
+            Scroll::Down => self.back.saturating_sub(page),
+            Scroll::End => 0,
+        };
+        if back != self.back {
+            self.back = back;
+            self.mark_all();
+            self.flush();
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -733,6 +788,9 @@ impl TextScreen {
         self.foreground = INK;
         self.background = PAPER;
         self.bold = false;
+        // What comes next has to be seen, over all of the picture.
+        self.back = 0;
+        self.mark_all();
     }
 
     /// Carry out the sequence that ends with `last`.
@@ -756,6 +814,8 @@ impl TextScreen {
                 match first {
                     0 => self.erase(at, all),
                     1 => self.erase(0, at),
+                    // The lines kept above, and nothing of the screen.
+                    3 => self.forget(),
                     _ => self.erase(0, all),
                 }
             }
@@ -775,6 +835,14 @@ impl TextScreen {
             }
             _ => {}
         }
+    }
+
+    fn forget(&mut self) {
+        if let Some(history) = &mut self.history {
+            history.clear();
+        }
+        self.back = 0;
+        self.mark_all();
     }
 
     /// One number of `ESC [ m`.
@@ -800,7 +868,7 @@ impl TextScreen {
         let bright = self.bold && self.foreground < 8;
         let foreground = self.foreground + if bright { 8 } else { 0 };
         Cell {
-            glyph,
+            glyph: glyph.to_le_bytes(),
             colours: foreground | self.background << 4,
         }
     }
@@ -821,6 +889,19 @@ impl TextScreen {
         // Many lines at once: one at a time would draw the screen for each.
         let lines = (self.rows / 4).max(1);
         let moved = (self.rows - lines) * self.columns;
+        if let Some(history) = &mut self.history {
+            for row in self.cells.chunks(self.columns).take(lines) {
+                history.push(row);
+            }
+            if self.back > 0 {
+                // The view stays on the lines it shows.
+                let wanted = self.back + lines;
+                self.back = wanted.min(history.len());
+                if self.back != wanted {
+                    self.mark_all();
+                }
+            }
+        }
         for index in 0..self.rows * self.columns {
             let cell = if index < moved {
                 self.cells[index + lines * self.columns]
@@ -849,7 +930,13 @@ impl TextScreen {
         }
     }
 
+    /// Mark a cell of the screen, which a view of earlier lines shows further
+    /// down or not at all.
     fn mark(&mut self, row: usize, column: usize) {
+        let row = row + self.back;
+        if row >= self.rows {
+            return;
+        }
         let (from, to) = self.dirty[row];
         let (column, after) = (column as u16, column as u16 + 1);
         self.dirty[row] = if from == to {
@@ -857,6 +944,22 @@ impl TextScreen {
         } else {
             (from.min(column), to.max(after))
         };
+    }
+
+    /// Mark every line of the view.
+    fn mark_all(&mut self) {
+        self.dirty[..self.rows].fill((0, self.columns as u16));
+    }
+
+    /// The cell the view has at `row`, `column`.
+    fn shown(&self, row: usize, column: usize) -> Cell {
+        if let Some(history) = &self.history {
+            if row < self.back {
+                let line = history.line(history.len() - self.back + row);
+                return line.get(column).copied().unwrap_or(Cell::BLANK);
+            }
+        }
+        self.cells[(row - self.back) * self.columns + column]
     }
 
     /// The column the cursor is drawn in.
@@ -910,17 +1013,20 @@ impl TextScreen {
 
     /// The pixels of a cell that line `line` of its grid gives.
     fn compose(&self, row: usize, column: usize, line: usize, pixels: &mut [u32]) {
-        let cell = self.cells[row * self.columns + column];
+        let cell = self.shown(row, column);
         let ink = self.pixel_of(cell.colours & 0x0f);
         let paper = self.pixel_of(cell.colours >> 4);
-        let cursor =
-            row == self.row && column == self.cursor_column() && CURSOR_ROWS.contains(&line);
-        let under = self.pixel_of(CURSOR);
+        let cursor = self.back == 0
+            && row == self.row
+            && column == self.cursor_column()
+            && CURSOR_ROWS.contains(&line);
+        let more = self.back > 0 && row == self.rows - 1 && MORE_ROWS.contains(&line);
+        let accent = self.pixel_of(CURSOR);
         for (x, pixel) in pixels.iter_mut().enumerate() {
             let x = x * DOT / self.scale;
-            *pixel = if cursor && x < GRID_WIDTH - DOT {
-                under
-            } else if lit(cell.glyph, x, line) {
+            *pixel = if (cursor || more) && x < GRID_WIDTH - DOT {
+                accent
+            } else if lit(cell.glyph(), x, line) {
                 ink
             } else {
                 paper
@@ -956,6 +1062,7 @@ impl TextScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scrollback::Line;
     use std::string::String;
     use std::vec;
     use std::vec::Vec;
@@ -966,7 +1073,8 @@ mod tests {
         (0..columns)
             .map(|column| {
                 let left = column * CELL_WIDTH;
-                let paper = pixels[(row * CELL_HEIGHT + CELL_HEIGHT - 1) * stride + left];
+                let paper =
+                    pixels[(row * CELL_HEIGHT + CELL_HEIGHT - 1) * stride + left + CELL_WIDTH - 1];
                 let mut glyph = [0u8; GLYPH_ROWS];
                 for (y, bits) in glyph.iter_mut().enumerate() {
                     for dot in 0..5 {
@@ -1206,6 +1314,51 @@ mod tests {
         assert!(ink('\u{250c}', 11, 9) && ink('\u{2500}', 0, 9) && !ink('\u{250c}', 0, 9));
         assert!(ink('\u{2518}', 0, 9) && ink('\u{2518}', 5, 0) && !ink('\u{2518}', 11, 9));
         assert!(ink('\u{250c}', 5, 19) && ink('\u{2502}', 5, 0) && !ink('\u{250c}', 5, 0));
+    }
+
+    /// The text of a screen that keeps two hundred cells of earlier lines.
+    fn kept(columns: usize, rows: usize) -> (Vec<u32>, TextScreen, usize) {
+        let (pixels, mut screen, stride) = screen(columns, rows);
+        screen.keep(Scrollback::new(
+            vec![Cell::BLANK; 200].leak(),
+            vec![Line::EMPTY; 20].leak(),
+        ));
+        (pixels, screen, stride)
+    }
+
+    fn view(pixels: &[u32], stride: usize, rows: usize) -> Vec<String> {
+        (0..rows)
+            .map(|row| line(pixels, stride, 4, row).trim_end().into())
+            .collect()
+    }
+
+    #[test]
+    fn earlier_lines_are_looked_at_and_stay_while_more_is_written() {
+        let (pixels, mut screen, stride) = kept(4, 4);
+        screen.write(b"a\nb\nc\nd\ne\nf\ng");
+        assert_eq!(view(&pixels, stride, 4), ["d", "e", "f", "g"]);
+        screen.scroll(Scroll::Up);
+        assert_eq!(view(&pixels, stride, 4), ["a", "b", "c", "d"]);
+        // There is no more above, and the dashes say there is more below.
+        screen.scroll(Scroll::Up);
+        let dashes = |pixels: &[u32]| pixels[(4 * CELL_HEIGHT - 1) * stride] == PALETTE[14];
+        assert!(dashes(&pixels));
+        screen.write(b"\nh\ni\nj");
+        assert_eq!(view(&pixels, stride, 4), ["a", "b", "c", "d"]);
+        screen.scroll(Scroll::Down);
+        assert_eq!(view(&pixels, stride, 4), ["d", "e", "f", "g"]);
+        screen.scroll(Scroll::End);
+        assert_eq!(view(&pixels, stride, 4), ["g", "h", "i", "j"]);
+        assert!(!dashes(&pixels));
+        // A reset, which a fatal report does, shows the last lines again.
+        screen.scroll(Scroll::Up);
+        screen.reset();
+        screen.write(b"!");
+        assert_eq!(view(&pixels, stride, 4), ["g", "h", "i", "j!"]);
+        // What `clear` sends forgets them.
+        screen.write(b"\x1b[3J");
+        screen.scroll(Scroll::Up);
+        assert_eq!(view(&pixels, stride, 4), ["g", "h", "i", "j!"]);
     }
 
     #[test]
