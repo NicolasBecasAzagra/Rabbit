@@ -722,14 +722,18 @@ impl Controller {
             }
             Step::Clearing(at) if kind == TRANSFER_EVENT && ours && endpoint == 1 => {
                 if code != SUCCESS {
-                    crate::kprintln!("[usb] keyboard on port {} given up", keyboard.port);
-                    return false;
+                    // Refused (QEMU's keyboard does): the typing goes on, and
+                    // the first endpoint, halted by that, is brought back.
+                    let first = keyboard.slot << 24 | 1 << 16;
+                    self.post(0, RESET_ENDPOINT << 10 | first);
+                    let next = keyboard.control.address() | u64::from(keyboard.control.cycle);
+                    self.post(next, SET_DEQUEUE << 10 | first);
+                } else if block != at {
+                    return true;
                 }
-                if block == at {
-                    let next = keyboard.ring.address() | u64::from(keyboard.ring.cycle);
-                    let target = keyboard.slot << 24 | keyboard.endpoint << 16;
-                    keyboard.step = Step::Moving(self.post(next, SET_DEQUEUE << 10 | target));
-                }
+                let next = keyboard.ring.address() | u64::from(keyboard.ring.cycle);
+                let target = keyboard.slot << 24 | keyboard.endpoint << 16;
+                keyboard.step = Step::Moving(self.post(next, SET_DEQUEUE << 10 | target));
             }
             Step::Moving(at) if kind == COMMAND_EVENT && block == at => {
                 if code != SUCCESS {
