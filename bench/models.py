@@ -150,6 +150,11 @@ def positive(value):
     return type(value) in (int, float) and value > 0
 
 
+def is_plain_rope(rope):
+    """Whether a rope object asks for nothing but the default RoPE."""
+    return all(rope.get(key) in (None, "default") for key in ("rope_type", "type")) and rope.get("factor") in (None, 1)
+
+
 def check_config(folder):
     """The dimensions of the model, if the runtime would run what config.json says."""
     config = read_object(folder, "config.json")
@@ -171,9 +176,10 @@ def check_config(folder):
     need(positive(config.get("rms_norm_eps")), "config.json needs a positive rms_norm_eps")
     rope = config.get("rope_parameters") or {}
     need(positive(rope.get("rope_theta", config.get("rope_theta"))), "config.json needs a positive rope_theta")
-    need(config.get("rope_scaling") is None
-         and rope.get("rope_type", rope.get("type")) in (None, "default") and rope.get("factor") in (None, 1),
-         "rope_scaling is not supported")
+    scaling = config.get("rope_scaling")
+    plain = scaling is None or (isinstance(scaling, dict) and is_plain_rope(scaling)
+                                and "default" in (scaling.get("rope_type"), scaling.get("type")))
+    need(plain and is_plain_rope(rope), "rope_scaling is not supported")
     for bias in ("attention_bias", "mlp_bias"):
         need(config.get(bias) is not True, f"{bias} is not supported")
     need(config.get("hidden_act") in (None, "silu", "swish"),

@@ -151,6 +151,13 @@ class Preflight(Case):
             self.refused(why, settings=config(**changes))
         self.refused("use_sliding_window", qwen3=True, settings=qwen3_config(use_sliding_window=True))
 
+    def test_a_rope_scaling_that_changes_nothing(self):
+        for at, scaling in enumerate(({"rope_type": "default"}, {"type": "default", "factor": 1.0})):
+            models.preflight(folder(self.root, f"plain{at}", settings=config(rope_scaling=scaling)))
+        for scaling in ({}, {"factor": 1}, {"rope_type": "default", "factor": 2},
+                        {"rope_type": "default", "type": "yarn"}, "default"):
+            self.refused("rope_scaling", settings=config(rope_scaling=scaling))
+
     def test_eos_as_a_list_and_nested_rope(self):
         settings = config(eos_token_id=[2, 3], rope_theta="absent",
                           rope_parameters={"rope_type": "default", "rope_theta": 10000.0})

@@ -32,7 +32,7 @@
 //! the first entry of `architectures`; the two have to agree when both are
 //! present, an unknown name is refused, and a config that names neither is a
 //! Llama. A config also has to leave out what the runtime does not implement:
-//! `attention_bias` and a `rope_scaling` object, and for a Qwen3 a sliding
+//! `attention_bias` and a `rope_scaling` other than the plain one, and for a Qwen3 a sliding
 //! window and interleaved RoPE, are refused instead of skipped, because
 //! skipping them would run a different model than the one the file describes.
 
@@ -349,7 +349,7 @@ impl Config {
                 "use_sliding_window" => {
                     declared.use_sliding_window = parse_optional_bool(&mut scanner)?;
                 }
-                "rope_scaling" => declared.rope_scaling = !skip_null(&mut scanner)?,
+                "rope_scaling" => declared.rope_scaling = parse_rope_scaling(&mut scanner)?,
                 "layer_types" => declared.other_layer_types = has_other_layer_type(&mut scanner)?,
                 "hidden_size" => {
                     config.hidden_size = scanner.parse_usize()?;
@@ -399,6 +399,7 @@ impl Config {
                         &mut nested_theta,
                         &mut nested_interleaved,
                         &mut declared.rope_parameters_scaled,
+                        &mut false,
                     )?;
                 }
                 "prompt_ids" => {
@@ -830,6 +831,7 @@ fn parse_rope_parameters(
     theta: &mut Option<f32>,
     interleaved: &mut Option<bool>,
     scaled: &mut bool,
+    plain: &mut bool,
 ) -> Result<()> {
     scanner.skip_whitespace();
     if scanner.peek() != Some(b'{') {
@@ -851,7 +853,11 @@ fn parse_rope_parameters(
             "rope_theta" => *theta = Some(scanner.parse_number()? as f32),
             "rope_interleaved" => *interleaved = Some(scanner.parse_bool()?),
             "rope_type" | "type" => match scanner.peek() {
-                Some(b'"') => *scaled |= scanner.parse_string()? != "default",
+                Some(b'"') => {
+                    let default = scanner.parse_string()? == "default";
+                    *plain |= default;
+                    *scaled |= !default;
+                }
                 _ => *scaled |= !skip_null(scanner)?,
             },
             "factor" => match scanner.peek() {
@@ -871,6 +877,19 @@ fn parse_rope_parameters(
             _ => return Err(Error::new("config: expected ',' or '}' in rope_parameters")),
         }
     }
+}
+
+/// `true` when a `rope_scaling` value asks for a RoPE other than the plain
+/// one. It is plain when it is `null`, or an object whose type is `default`
+/// with no factor other than one.
+fn parse_rope_scaling(scanner: &mut Scanner<'_>) -> Result<bool> {
+    scanner.skip_whitespace();
+    if scanner.peek() != Some(b'{') {
+        return Ok(!skip_null(scanner)?);
+    }
+    let (mut scaled, mut plain) = (false, false);
+    parse_rope_parameters(scanner, &mut None, &mut None, &mut scaled, &mut plain)?;
+    Ok(scaled || !plain)
 }
 
 /// Format an optional id array for the log.
@@ -939,6 +958,30 @@ mod tests {
         ] {
             let error = Config::parse(text.as_bytes()).unwrap_err().to_string();
             assert!(error.contains(field), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_rope_scaling_that_changes_nothing_loads() {
+        for scaling in [
+            r#"{"rope_type":"default"}"#,
+            r#"{"type":"default","factor":1.0}"#,
+        ] {
+            for kind in ["llama", "qwen3"] {
+                let text = format!(r#"{{"model_type":"{kind}","rope_scaling":{scaling}}}"#);
+                assert!(Config::parse(text.as_bytes()).is_ok(), "{text}");
+            }
+        }
+        for scaling in [
+            "{}",
+            r#"{"factor":1.0}"#,
+            r#"{"rope_type":"default","factor":2.0}"#,
+            r#"{"rope_type":"default","type":"yarn"}"#,
+            r#""default""#,
+        ] {
+            let text = format!(r#"{{"rope_scaling":{scaling}}}"#);
+            let error = Config::parse(text.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains("rope_scaling"), "{text}: {error}");
         }
     }
 
