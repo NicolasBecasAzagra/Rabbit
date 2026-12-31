@@ -76,6 +76,9 @@ const CONTROLLERS: usize = 8;
 /// Keyboards read on one controller. The receiver of a mouse can pass for one.
 const KEYBOARDS: usize = 4;
 
+/// How long a keyboard is looked for when none answers at once.
+const SEARCH: u64 = 2_000_000_000;
+
 /// Blocks of a ring, the last of which leads back to the first.
 const RING: usize = 64;
 /// Ticks before a held key repeats, and between repeats, in nanoseconds.
@@ -504,10 +507,10 @@ impl Controller {
     }
 
     /// Reset every port with a device not dealt with yet, and set up those that
-    /// are keyboards.
-    fn scan(&mut self) {
+    /// are keyboards, until `until` when there is such a limit.
+    fn scan(&mut self, until: Option<u64>) {
         for port in 1..=self.ports {
-            if self.dead {
+            if self.dead || until.is_some_and(|until| crate::clock::uptime_nanoseconds() >= until) {
                 return;
             }
             let at = self.port(port);
@@ -855,10 +858,11 @@ fn setup(at: Function) -> Result<Controller, &'static str> {
     Ok(controller)
 }
 
-/// Find the keyboards of every xHCI controller.
+/// Find the keyboards of every xHCI controller, and say why when there is none.
 pub fn init() {
     let (found, count) = find();
     if count == 0 {
+        crate::kprintln!("[usb] no keyboard: no xHCI controller");
         return;
     }
     if count > CONTROLLERS {
@@ -877,10 +881,45 @@ pub fn init() {
             ),
         }
     }
-    // Devices need a moment after power to be seen.
+    let driven = controllers.iter().flatten().count();
+    if driven == 0 {
+        crate::kprintln!("[usb] no keyboard: no controller could be driven");
+        return;
+    }
+
+    // Devices need a moment after power to be seen, and some need more than
+    // that: look again for a while, but only while no keyboard has answered.
     pause(100);
-    for controller in controllers.iter_mut().flatten() {
-        controller.scan();
+    let until = crate::clock::uptime_nanoseconds() + SEARCH;
+    let mut limit = None;
+    loop {
+        for controller in controllers.iter_mut().flatten() {
+            controller.scan(limit);
+        }
+        if controllers.iter().flatten().any(Controller::has_keyboard)
+            || crate::clock::uptime_nanoseconds() >= until
+        {
+            break;
+        }
+        pause(100);
+        limit = Some(until);
+    }
+
+    if !controllers.iter().flatten().any(Controller::has_keyboard) {
+        let (mut devices, mut silent, mut hubs) = (0, 0, 0);
+        for controller in controllers.iter().flatten() {
+            hubs += controller.hubs;
+            for port in 1..=controller.ports {
+                if read32(controller.port(port)) & PORT_CONNECTED != 0 {
+                    devices += 1;
+                    silent += u32::from(!controller.is_done(port));
+                }
+            }
+        }
+        crate::kprintln!(
+            "[usb] no keyboard: {driven} controller(s), {devices} device(s) on their ports, \
+             {silent} not answering, {hubs} hub(s), behind which nothing is read"
+        );
     }
     // A controller with nothing to read is stopped.
     for controller in controllers.iter_mut().flatten() {
