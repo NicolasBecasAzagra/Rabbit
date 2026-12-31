@@ -93,6 +93,12 @@ impl AddressSpace {
         self.users.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Take back a [`Self::retain`] for a thread that never came to be. The
+    /// caller runs in the space, so its own use is left.
+    pub(crate) fn cancel_retain(&self) {
+        self.users.fetch_sub(1, Ordering::AcqRel);
+    }
+
     /// The top level page table of this space, as the kernel reaches it.
     ///
     /// Every walk of the user half starts here and nowhere else, so a second

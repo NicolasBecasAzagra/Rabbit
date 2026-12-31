@@ -3814,6 +3814,8 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
     // Read before the child can run: once it ended, another can have its slot.
     let generation = child_slot.map_or(0, super::process::generation);
     let altstack = crate::thread::altstack(current);
+    // Whether the thread was given a use of this space before it failed.
+    let retained = core::cell::Cell::new(false);
     let publish = |id: usize| {
         // The handed on registers, for a thread as for a process.
         crate::thread::inherit_vector(id);
@@ -3828,7 +3830,10 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
                 crate::thread::set_space(id, address, space.cr3());
             }
             // Before the thread can run and let go of it.
-            None => super::space::current().retain(),
+            None => {
+                super::space::current().retain();
+                retained.set(true);
+            }
         }
         publish(id);
     };
@@ -3859,6 +3864,9 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls:
             // The reason belongs in the log: a bare EAGAIN sends the reader
             // looking for the problem in the program instead of in the kernel.
             crate::kprintln!("[user] clone refused: {error:?}");
+            if retained.get() {
+                super::space::current().cancel_retain();
+            }
             match child_slot {
                 Some(slot) => {
                     super::process::abandon(slot);
