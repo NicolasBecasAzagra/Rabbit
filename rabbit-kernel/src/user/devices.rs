@@ -573,6 +573,18 @@ fn quiesce(slot: usize, open: &Open) {
     free_buffers(open);
 }
 
+/// Stop every device a program has open, because the machine is going away.
+pub fn stop_all() {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let table = unsafe { &mut *TABLE.0.get() };
+    for (slot, entry) in table.iter_mut().enumerate() {
+        if let Some(open) = entry.take() {
+            quiesce(slot, &open);
+        }
+    }
+}
+
 /// Close every device the process had open, when it ends.
 pub fn release_all(owner: usize) {
     let _guard = LOCK.lock();

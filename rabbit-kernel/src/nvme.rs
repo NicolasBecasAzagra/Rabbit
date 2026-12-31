@@ -105,6 +105,12 @@ const CC_ENABLE: u32 = 1;
 /// `CC` with the I/O queue entry sizes set (64 bytes and 16 bytes), the NVM
 /// command set, 4 KiB pages and round robin arbitration.
 const CC_SETUP: u32 = (6 << 16) | (4 << 20);
+/// `CC.SHN`: the field, and the value that asks for a normal shutdown.
+const CC_SHUTDOWN_MASK: u32 = 0b11 << 14;
+const CC_SHUTDOWN_NORMAL: u32 = 0b01 << 14;
+/// `CSTS.SHST`: the field, and the value that says the shutdown is done.
+const CSTS_SHUTDOWN_MASK: u32 = 0b11 << 2;
+const CSTS_SHUTDOWN_COMPLETE: u32 = 0b10 << 2;
 /// `CSTS.RDY`.
 const CSTS_READY: u32 = 1;
 /// `CSTS.CFS`: the controller reports a fatal status.
@@ -230,6 +236,24 @@ pub fn read(offset: u64, out: &mut [u8]) -> Result<(), Error> {
         done += disk.read_some(offset + done as u64, &mut out[done..])?;
     }
     Ok(())
+}
+
+/// Tell the controller the machine is going away (NVMe 2.0, `CC.SHN`), so that
+/// a disk does not count an unsafe shutdown.
+pub fn stop() {
+    let _guard = LOCK.lock();
+    // SAFETY: `LOCK` is held.
+    let Some(disk) = (unsafe { (*DISK.0.get()).take() }) else {
+        return;
+    };
+    let configuration = read32(disk.registers, REG_CC) & !CC_SHUTDOWN_MASK;
+    write32(disk.registers, REG_CC, configuration | CC_SHUTDOWN_NORMAL);
+    for _ in 0..SETUP_SPINS {
+        if read32(disk.registers, REG_CSTS) & CSTS_SHUTDOWN_MASK == CSTS_SHUTDOWN_COMPLETE {
+            break;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// Find the controller and bring it up. Returns whether a disk exists.
