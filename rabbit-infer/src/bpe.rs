@@ -52,7 +52,8 @@
 //! bytes, the offsets 195,604, the first side lengths 97,800 and the sorted
 //! ranks 195,600: 906,481 bytes, about 885 KiB, in four allocations.
 
-use core::cmp::Ordering;
+use core::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BinaryHeap};
 
 use crate::config::Architecture;
 use crate::error::{Error, Result};
@@ -206,6 +207,9 @@ impl Bpe {
         let alphabet: [char; 256] = core::array::from_fn(|byte| byte_to_character(byte as u8));
         let mut piece = String::new();
         let mut symbols = Vec::new();
+        // [`Vocab::find_token`] reads the whole vocabulary, and a long text asks
+        // for the same symbols again and again.
+        let mut known: BTreeMap<String, u32> = BTreeMap::new();
 
         for (start, end) in pieces(text, self.pre_tokenizer) {
             piece.clear();
@@ -216,9 +220,16 @@ impl Bpe {
             ids.reserve(symbols.len());
             for &(symbol_start, symbol_end) in &symbols {
                 let token = &piece[symbol_start..symbol_end];
-                let id = vocab.find_token(token).ok_or_else(|| {
-                    Error::new(format!("bpe: the vocabulary has no token for {token:?}"))
-                })?;
+                let id = match known.get(token) {
+                    Some(&id) => id,
+                    None => {
+                        let id = vocab.find_token(token).ok_or_else(|| {
+                            Error::new(format!("bpe: the vocabulary has no token for {token:?}"))
+                        })?;
+                        known.insert(token.to_string(), id);
+                        id
+                    }
+                };
                 ids.push(id);
             }
         }
@@ -247,11 +258,17 @@ impl Bpe {
         None
     }
 
-    /// Join the adjacent pair with the lowest rank until no pair has one.
+    /// Join the adjacent pair with the lowest rank, the leftmost of them when
+    /// it stands in several places, until no pair has one.
     ///
     /// `symbols` is refilled with the byte ranges of the symbols that are left,
     /// so a merged symbol is always one range of `piece` and the concatenation
     /// is never copied.
+    ///
+    /// The pairs that have a rank wait in a heap, and a merge asks only for the
+    /// two pairs it made, so a long piece costs `n log n` and not the square of
+    /// its length. A pair that a merge took apart stays in the heap and is
+    /// dropped when it comes out: its symbols no longer end where they did.
     fn merge(&self, piece: &str, symbols: &mut Vec<(usize, usize)>) {
         symbols.clear();
         symbols.extend(
@@ -259,29 +276,47 @@ impl Bpe {
                 .char_indices()
                 .map(|(at, character)| (at, at + character.len_utf8())),
         );
+        let count = symbols.len();
+        if count < 2 {
+            return;
+        }
         let bytes = piece.as_bytes();
-        while symbols.len() > 1 {
-            let mut best: Option<(u32, usize)> = None;
-            for (index, pair) in symbols.windows(2).enumerate() {
-                let first = &bytes[pair[0].0..pair[0].1];
-                let second = &bytes[pair[1].0..pair[1].1];
-                let Some(rank) = self.rank(first, second) else {
-                    continue;
-                };
-                let lower = match best {
-                    Some((lowest, _)) => rank < lowest,
-                    None => true,
-                };
-                if lower {
-                    best = Some((rank, index));
+        // The symbols that are left, as a list over the vector: `count` is past
+        // the last one, and a symbol that was joined to its left is empty.
+        let mut next: Vec<usize> = (1..=count).collect();
+        let mut previous: Vec<usize> = (0..count).map(|at| at.saturating_sub(1)).collect();
+        // Lowest rank first, then the leftmost: (rank, left symbol, end of the pair).
+        let mut pairs = BinaryHeap::new();
+        let ranked = |symbols: &[(usize, usize)], left: usize, right: usize| {
+            let (start, middle) = symbols[left];
+            let end = symbols[right].1;
+            let rank = self.rank(&bytes[start..middle], &bytes[middle..end])?;
+            Some(Reverse((rank, left, end)))
+        };
+        pairs.extend((1..count).filter_map(|right| ranked(symbols, right - 1, right)));
+        while let Some(Reverse((_, left, end))) = pairs.pop() {
+            let right = next[left];
+            let joined_to_its_left = symbols[left].0 == symbols[left].1;
+            if joined_to_its_left || right == count || symbols[right].1 != end {
+                continue;
+            }
+            symbols[left].1 = end;
+            symbols[right] = (end, end);
+            let after = next[right];
+            next[left] = after;
+            if after < count {
+                previous[after] = left;
+                if let Some(pair) = ranked(symbols, left, after) {
+                    pairs.push(pair);
                 }
             }
-            let Some((_, index)) = best else {
-                break;
-            };
-            symbols[index].1 = symbols[index + 1].1;
-            symbols.remove(index + 1);
+            if left > 0 {
+                if let Some(pair) = ranked(symbols, previous[left], left) {
+                    pairs.push(pair);
+                }
+            }
         }
+        symbols.retain(|&(start, end)| start < end);
     }
 
     /// The record of one rank.
@@ -774,6 +809,93 @@ mod tests {
         assert_eq!(bpe.rank(b"third", b"fourth"), Some(1));
         assert_eq!(bpe.rank(b"first", b"fourth"), None);
         assert_eq!(bpe.rank(b"second", b"first"), None);
+    }
+
+    /// The merge loop written the plain way, the reference of [`Bpe::merge`]:
+    /// look at every pair, join the leftmost of those with the lowest rank, and
+    /// start again. It costs the square of the piece.
+    fn merge_by_rescan(bpe: &Bpe, piece: &str) -> Vec<(usize, usize)> {
+        let mut symbols: Vec<(usize, usize)> = piece
+            .char_indices()
+            .map(|(at, character)| (at, at + character.len_utf8()))
+            .collect();
+        let bytes = piece.as_bytes();
+        loop {
+            let best = symbols
+                .windows(2)
+                .enumerate()
+                .filter_map(|(index, pair)| {
+                    let first = &bytes[pair[0].0..pair[0].1];
+                    let second = &bytes[pair[1].0..pair[1].1];
+                    bpe.rank(first, second).map(|rank| (rank, index))
+                })
+                .min();
+            let Some((_, index)) = best else {
+                return symbols;
+            };
+            symbols[index].1 = symbols[index + 1].1;
+            symbols.remove(index + 1);
+        }
+    }
+
+    #[test]
+    fn the_merge_joins_what_the_rescan_of_every_pair_joins() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        // Few letters and many rules made of the results of other rules: long
+        // runs, overlapping pairs and the same rank in many places.
+        let letters = ["a", "b", "c", "é"];
+        let mut symbols_seen = 0;
+        for table in 0..300 {
+            let mut parts: Vec<String> =
+                letters[..1 + table % 4].iter().map(|&l| l.into()).collect();
+            let mut pairs: Vec<String> = Vec::new();
+            for _ in 0..next(40) {
+                let first = parts[next(parts.len())].clone();
+                let second = parts[next(parts.len())].clone();
+                let pair = format!("{first} {second}");
+                if !pairs.contains(&pair) {
+                    parts.push(first + &second);
+                    pairs.push(pair);
+                }
+            }
+            let merges = format!("#version: 0.2\n{}\n", pairs.join("\n"));
+            let bpe = Bpe::new(merges.as_bytes()).expect("the table is valid");
+            let mut symbols = Vec::new();
+            for case in 0..100 {
+                let length = next(if case == 0 { 400 } else { 40 });
+                // Pieces made of whole results too, so that high ranks are hit.
+                let piece: String = match case % 3 {
+                    0 => (0..length).map(|_| letters[0]).collect(),
+                    1 => (0..length).map(|_| letters[next(letters.len())]).collect(),
+                    _ => (0..length / 4)
+                        .map(|_| parts[next(parts.len())].as_str())
+                        .collect(),
+                };
+                bpe.merge(&piece, &mut symbols);
+                assert_eq!(
+                    symbols,
+                    merge_by_rescan(&bpe, &piece),
+                    "{merges:?} {piece:?}"
+                );
+                symbols_seen += symbols.len();
+            }
+        }
+        assert!(symbols_seen > 10_000);
+    }
+
+    #[test]
+    fn a_long_piece_is_merged_without_looking_at_every_pair_again() {
+        // The rescan of every pair takes hours on this.
+        let bpe = Bpe::new(b"#version: 0.2\na a\naa aa\n").expect("the table is valid");
+        let mut symbols = Vec::new();
+        bpe.merge(&"a".repeat(1 << 20), &mut symbols);
+        assert_eq!(symbols.len(), 1 << 18);
     }
 
     #[test]
