@@ -34,13 +34,12 @@
 //! A message of an older revision (`initialize`, no `_meta` version) is accepted
 //! without the headers of the new one, and no session id is ever minted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rabbit_http::{Error, MessageReader, Method, Progress};
@@ -306,11 +305,74 @@ pub struct Incoming {
     pub place: Place,
 }
 
+/// The connections that were read and wait for their turn.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<VecDeque<Incoming>>,
+    ready: Condvar,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Incoming>> {
+        // The programs end at a panic, so no guard is ever left poisoned.
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, client: Incoming) {
+        self.lock().push_back(client);
+        self.ready.notify_one();
+    }
+
+    /// Drop the waiting clients that left, which gives their places back.
+    fn prune(&self) {
+        self.lock().retain(|client| {
+            let left = client.request.is_ok() && client_gone(&client.stream);
+            if left {
+                println!("SERVE waiting client went away");
+            }
+            !left
+        });
+    }
+}
+
+/// The clients of [`accept_all`], in the order their requests were whole.
+pub struct Clients(Arc<Queue>);
+
+impl Clients {
+    /// The next client, waiting for one until `time` passes.
+    #[cfg(test)]
+    fn recv_timeout(&self, time: Duration) -> Option<Incoming> {
+        let waiting = self.0.lock();
+        let (mut waiting, _) = self
+            .0
+            .ready
+            .wait_timeout_while(waiting, time, |waiting| waiting.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        waiting.pop_front()
+    }
+}
+
+impl Iterator for Clients {
+    type Item = Incoming;
+
+    fn next(&mut self) -> Option<Incoming> {
+        let waiting = self.0.lock();
+        let mut waiting = self
+            .0
+            .ready
+            .wait_while(waiting, |waiting| waiting.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        waiting.pop_front()
+    }
+}
+
 /// Accept the clients of `listener` on a thread, read each on a thread of its
 /// own, and hand over what they sent in the order the requests were whole. At
-/// most `limit` connections at a time.
-pub fn accept_all(listener: TcpListener, limit: usize) -> Receiver<Incoming> {
-    let (sender, receiver) = channel();
+/// most `limit` connections at a time; when they are all taken, those that
+/// waited and left are dropped first.
+pub fn accept_all(listener: TcpListener, limit: usize) -> Clients {
+    let queue = Arc::new(Queue::default());
+    let clients = Clients(Arc::clone(&queue));
     let open = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         let mut failures = 0u32;
@@ -330,12 +392,15 @@ pub fn accept_all(listener: TcpListener, limit: usize) -> Receiver<Incoming> {
             bound_writes(&stream, WRITE_IDLE_TIME);
             // This thread alone adds, so the check and the addition agree.
             if open.load(Ordering::Acquire) >= limit {
+                queue.prune();
+            }
+            if open.load(Ordering::Acquire) >= limit {
                 refuse(&mut stream);
                 continue;
             }
             open.fetch_add(1, Ordering::AcqRel);
             let place = Place(Arc::clone(&open));
-            let sender = sender.clone();
+            let queue = Arc::clone(&queue);
             let reader = std::thread::Builder::new().stack_size(READER_STACK);
             if let Err(error) = reader.spawn(move || {
                 let request = read_request(&mut Timed::request(&stream));
@@ -345,8 +410,7 @@ pub fn accept_all(listener: TcpListener, limit: usize) -> Receiver<Incoming> {
                         linger(&mut stream);
                     }
                 }
-                // The receiver is gone when the server is leaving.
-                let _ = sender.send(Incoming {
+                queue.push(Incoming {
                     stream,
                     request,
                     place,
@@ -356,7 +420,7 @@ pub fn accept_all(listener: TcpListener, limit: usize) -> Receiver<Incoming> {
             }
         }
     });
-    receiver
+    clients
 }
 
 /// Tell a client over the limit to come back.
@@ -946,7 +1010,23 @@ mod tests {
         // The place is free again once the first one is done.
         drop(held);
         let _next = connect(address, WHOLE);
-        assert!(clients.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(clients.recv_timeout(Duration::from_secs(2)).is_some());
+    }
+
+    #[test]
+    fn a_waiting_client_that_left_gives_its_place_to_the_next() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let clients = accept_all(listener, 1);
+        let gone = connect(address, WHOLE);
+        // Read and waiting for its turn when it leaves.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(gone);
+        std::thread::sleep(Duration::from_millis(100));
+        let _next = connect(address, b"GET /next HTTP/1.1\r\nHost: x\r\n\r\n");
+        std::thread::sleep(Duration::from_millis(300));
+        let first = clients.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.request.unwrap().path(), "/next");
     }
 
     #[test]
