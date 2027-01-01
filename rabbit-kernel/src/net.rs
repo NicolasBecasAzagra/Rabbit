@@ -1468,16 +1468,7 @@ pub fn socket_accept(index: usize) -> Result<usize, SocketError> {
             if !listener.listening {
                 return Err(SocketError::Invalid);
             }
-            for stream in streams.iter_mut().flatten() {
-                if stream.parent != Some(index) {
-                    continue;
-                }
-                let response = stream.advance(pit::ticks());
-                if let (Some(interface), Some(response)) = (interface.as_mut(), response) {
-                    let _ = emit(interface, stream, response);
-                }
-            }
-            drop_failed(streams, index);
+            advance_waiting(interface, streams, index);
             if let Some(ready) = next_to_accept(streams, index) {
                 if let Some(stream) = streams[ready].as_mut() {
                     stream.parent = None;
@@ -1490,6 +1481,26 @@ pub fn socket_accept(index: usize) -> Result<usize, SocketError> {
         }
         pause();
     }
+}
+
+/// Let time pass for the waiting connections of `listener` and free those that
+/// ended. A program calls this from `accept` and from `poll`: one that only
+/// polls would keep its backlog full of handshakes that never end.
+fn advance_waiting(
+    interface: &mut Option<Interface>,
+    streams: &mut [Option<Stream>; MAX_SOCKETS],
+    listener: usize,
+) {
+    for stream in streams.iter_mut().flatten() {
+        if stream.parent != Some(listener) {
+            continue;
+        }
+        let response = stream.advance(pit::ticks());
+        if let (Some(interface), Some(response)) = (interface.as_mut(), response) {
+            let _ = emit(interface, stream, response);
+        }
+    }
+    drop_failed(streams, listener);
 }
 
 /// The waiting connection of `listener` that `accept` takes next. One that the
@@ -1854,7 +1865,11 @@ pub fn socket_readable(index: usize) -> bool {
     if let Some(stream) = network.streams.get(index).and_then(Option::as_ref) {
         // A listener is readable when `accept` has a connection to give.
         if stream.listening {
-            return next_to_accept(&network.streams, index).is_some();
+            let Network {
+                interface, streams, ..
+            } = network;
+            advance_waiting(interface, streams, index);
+            return next_to_accept(streams, index).is_some();
         }
         if !stream.ready().is_empty() {
             return true;
