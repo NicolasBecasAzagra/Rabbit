@@ -676,7 +676,7 @@ export const faq: { question: string; answer: string }[] = [
   {
     question: 'Does it run on my machine?',
     answer:
-      'So far it has run only in virtual machines: QEMU on x86_64, emulated or with KVM, also through UEFI. No physical computer has booted it, because the owner has no machine for it yet. The v0.3.1 pre-release is an image for a USB stick, for an x86_64 PC with UEFI: before writing it, read "The first boot on a PC" in docs/HARDWARE.md (the hardware matrix, under Docs), and report what happens with the boot report form of the repository.',
+      'So far it has run only in virtual machines: QEMU on x86_64, emulated or with KVM, also through UEFI. No physical computer has booted it, because the owner has no machine for it yet. The v0.3.2 pre-release is an image for a USB stick, for an x86_64 PC with UEFI: before writing it, read "The first boot on a PC" in docs/HARDWARE.md (the hardware matrix, under Docs), and report what happens with the boot report form of the repository.',
   },
   {
     question: 'What does it need?',
