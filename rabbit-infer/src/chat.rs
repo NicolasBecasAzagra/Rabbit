@@ -175,7 +175,8 @@ impl Role {
 /// The system block comes first. When `tools` is not empty its names are
 /// appended to the system text on one `Available tools: ...` line, separated by
 /// `, `. `history` is then written in order, each entry as its own block, and
-/// `user` is the current turn. The prompt ends with the assistant marker so the
+/// `user` is the current turn; for Mistral `user` comes before the history,
+/// which then has to be pairs of a call of the model and its result. The prompt ends with the assistant marker so the
 /// model continues the conversation.
 ///
 /// Adjacent text is one [`Part::Text`], so the tokenizer reads a message
@@ -187,10 +188,20 @@ pub fn tool_prompt(
     tools: &[&str],
     history: &[(Role, String)],
 ) -> Vec<Part> {
+    let format = format.into();
     let system = system_text(system, tools);
     let mut messages = vec![(Role::System, system)];
-    messages.extend_from_slice(history);
-    messages.push((Role::User, user.to_string()));
+    let user = (Role::User, user.to_string());
+    // The history of a tool loop starts with the call of the model. Mistral
+    // alternates the instruction and the answer, so there the task has to be
+    // the instruction that the first call answers.
+    if matches!(format, ChatFormat::MistralV1 | ChatFormat::MistralV3) {
+        messages.push(user);
+        messages.extend_from_slice(history);
+    } else {
+        messages.extend_from_slice(history);
+        messages.push(user);
+    }
     messages_prompt(format, &messages)
 }
 
@@ -514,6 +525,22 @@ mod tests {
         assert_eq!(
             render(&messages_prompt(ChatFormat::MistralV1, &messages)),
             "<s> [INST] be brief\n\nhi [/INST]  hello </s> [INST] again [/INST]"
+        );
+    }
+
+    #[test]
+    fn a_mistral_tool_loop_alternates_instruction_and_answer() {
+        let history = [
+            (Role::Assistant, String::from("call one")),
+            (Role::User, String::from("result one")),
+            (Role::Assistant, String::from("call two")),
+            (Role::User, String::from("result two")),
+        ];
+        let prompt = tool_prompt(ChatFormat::MistralV3, "sys", "task", &[], &history);
+        assert_eq!(
+            render(&prompt),
+            "<s>[INST] sys\n\ntask[/INST] call one</s>[INST] result one[/INST] call two</s>\
+             [INST] result two[/INST]"
         );
     }
 

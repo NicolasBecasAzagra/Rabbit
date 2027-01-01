@@ -1445,8 +1445,10 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
         // not fit in the budget are dropped from the oldest end.
         history.push((Role::Assistant, written));
         history.push((Role::User, result));
+        // A call and its result leave together: a history that starts with a
+        // result is no conversation for a model that alternates turns.
         while history.len() > 2 && history_chars(&history) > MAX_HISTORY_CHARS {
-            history.remove(0);
+            history.drain(..2);
         }
 
         if answer.is_some() {
