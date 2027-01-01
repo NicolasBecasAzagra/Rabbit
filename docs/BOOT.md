@@ -218,15 +218,19 @@ and boots it on firmware that has no PVH loader. It reaches the same 32-bit
 entry as the QEMU handover:
 
 - It validates the embedded ELF (header, `PT_LOAD` segments, the `Xen` note),
-  reserves `0x100000` up to the end of the image and the AP trampoline page at
-  `0x8000` with exact allocations, copies the segments to their physical
-  addresses and zeroes the rest.
+  reserves `0x100000` up to the end of the image, copies the segments to their
+  physical addresses and zeroes the rest. When the firmware holds part of that
+  range, the image is laid out in other pages below 4 GiB and the thunk moves it
+  down.
 - It finds the ACPI RSDP in the firmware configuration table and builds the
   same `hvm_start_info` below 1 MiB, with a memory map converted from the UEFI
   one (version 1). It reads `\initramfs.cpio` and `\cmdline.txt` from the
   volume it was started from, when they exist, and hands them over as the module
   and the command line, the way QEMU does with `-initrd` and `-append`; a missing
   file is not an error. It checks the result with the parser the kernel uses.
+- From the final memory map it takes a page of RAM below 640 KiB for the
+  other processors, `0x8000` if it is free, and names it in the command line
+  (`rabbit.ap=`). Without such a page the kernel runs on one processor.
 - It leaves boot services and jumps to a small thunk, copied to a page below
   1 MiB (`EfiLoaderCode`, so a no-execute policy cannot fault the jump). The
   thunk disables interrupts, clears `EFLAGS`, leaves long mode and paging, and
@@ -238,8 +242,10 @@ entry as the QEMU handover:
 
 Limits of this first stage:
 
-- `0x100000..0x500000` and the page at `0x8000` must be free in the firmware
-  memory map; otherwise the loader reports the error on COM1 and halts.
+- `0x100000` up to the end of the image must be free once boot services have
+  ended; otherwise the loader reports the error on COM1 and the screen and halts.
+  `make run-uefi-occupied` boots with part of that range and the page at `0x8000`
+  held.
 - The loader itself prints on COM1 (`0x3F8`) only; the kernel also writes on the screen
   of the firmware ([The screen](#the-screen)).
 - The initramfs and the command line come from files on the boot volume; there

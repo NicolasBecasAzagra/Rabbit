@@ -436,8 +436,11 @@ QEMU with OVMF, and the CI does the same with one and four processors. That is
 all it is tested on: an emulated firmware. It reads `\initramfs.cpio` and
 `\cmdline.txt` from the disk it was started from and hands them over as the
 module and the command line (`make run-uefi-user` boots the user program that
-way, and the CI checks its arguments and the exit status). It needs `0x100000`
-and the page at `0x8000` to be free. The loader reports its progress and errors on
+way, and the CI checks its arguments and the exit status). The kernel runs at
+`0x100000`: when the firmware holds part of that range while it runs, the loader
+moves the kernel there after boot services, and stops only if the range is not
+free even then. The other processors start in any free page below 640 KiB
+(`make run-uefi-occupied`). The loader reports its progress and errors on
 the screen and on COM1; the kernel writes on the framebuffer of the
 firmware too ([the screen](docs/BOOT.md#the-screen)). No physical machine has
 booted it.

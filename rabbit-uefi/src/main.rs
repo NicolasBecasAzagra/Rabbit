@@ -10,6 +10,11 @@
 //! small thunk, copied below 1 MiB before boot services end, drops the
 //! processor from long mode to flat 32-bit protected mode with paging off.
 //!
+//! The kernel is linked to run at 0x100000. When the firmware holds some of
+//! that range, the image is built somewhere else and the thunk moves it down
+//! once paging is off: by then boot services have ended, the last memory map
+//! shows that the range is free, and nothing of the firmware is in use.
+//!
 //! The firmware structures are declared by hand with the layout of the UEFI
 //! specification, and every offset this program relies on is asserted at
 //! compile time. Each line goes to COM1, with direct port access, and to the
@@ -33,9 +38,12 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use rabbit_bootinfo::screen::Screen;
-use rabbit_bootinfo::uefi::{memmap_kind_from_uefi, merge_adjacent, Range, StartInfoWriter};
+use rabbit_bootinfo::uefi::{
+    covered_by_ram, low_page, memmap_kind_from_uefi, merge_adjacent, Range, StartInfoWriter,
+};
 use rabbit_bootinfo::{
-    write_tsc_word, BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo, MemmapKind,
+    write_ap_word, write_tsc_word, BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo, MemmapKind,
+    AP_PAGE_DEFAULT,
 };
 use rabbit_drivers::text::{Cell, TextScreen};
 use rabbit_uefi::elf;
@@ -51,6 +59,32 @@ type Status = usize;
 
 const EFI_SUCCESS: Status = 0;
 const EFI_BUFFER_TOO_SMALL: Status = 0x8000_0000_0000_0005;
+
+/// A firmware that is in the way, for `make run-uefi-occupied`: it holds the
+/// places the loader and the kernel would rather use.
+#[cfg(feature = "test-firmware")]
+mod test_firmware {
+    use super::{alloc_type, allocate_pages, fail_status, BootServices};
+
+    /// `EfiBootServicesData`: free once boot services end.
+    const BOOT_SERVICES_DATA: u32 = 4;
+    /// `EfiRuntimeServicesData`: never free.
+    const RUNTIME_SERVICES_DATA: u32 = 6;
+
+    /// Hold some of the range of the kernel, which has to be staged, and the
+    /// page at 0x8000, which the other processors then cannot start in.
+    pub fn occupy(bs: &BootServices) {
+        for (address, pages, kind) in [
+            (0x10_0000, 16, BOOT_SERVICES_DATA),
+            (0x20_0000, 16, BOOT_SERVICES_DATA),
+            (0x8000, 1, RUNTIME_SERVICES_DATA),
+        ] {
+            if let Err(status) = allocate_pages(bs, alloc_type::ADDRESS, kind, address, pages) {
+                fail_status("test: cannot hold a range", status);
+            }
+        }
+    }
+}
 
 /// `EFI_ALLOCATE_TYPE`.
 #[allow(dead_code)]
@@ -85,8 +119,6 @@ const MAP_SIZE_ATTEMPTS: usize = 4;
 const EXIT_ATTEMPTS: usize = 8;
 
 const PAGE_SIZE: usize = elf::PAGE_SIZE as usize;
-/// Physical address of the AP trampoline page (`rabbit-kernel/src/smp.rs`).
-const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
 /// Highest byte the start info area may use: it lives below 1 MiB, where a
 /// kernel that follows the PVH contract expects to find it.
 const START_INFO_LIMIT: u64 = 0xF_FFFF;
@@ -103,7 +135,7 @@ const CMDLINE_BYTES: usize = 512;
 const READ_CHUNK_BYTES: usize = 4 << 20;
 /// Room for the words of the loader, about the screen and the time stamp
 /// counter, in front of the command line of the file.
-const LOADER_WORD_BYTES: usize = 96;
+const LOADER_WORD_BYTES: usize = 128;
 /// One wait of the measure of the time stamp counter, in microseconds.
 const TSC_STALL_US: usize = 20_000;
 /// The file of the ESP that holds the initramfs, and the one that holds the
@@ -127,8 +159,10 @@ const MODLIST_OFFSET: usize = size_of::<HvmStartInfo>();
 const MEMMAP_OFFSET: usize = MODLIST_OFFSET + MODULE_SLOTS * size_of::<HvmModule>();
 
 // The handover thunk: position independent, so it runs from any copy of it.
-// It is entered in 64-bit mode with RDI = physical address of the start info
-// and RSI = physical address of the 32-bit entry, and it never returns.
+// It is entered in 64-bit mode with RDI = physical address of the start info,
+// RSI = physical address of the 32-bit entry, RDX = physical address of a
+// kernel image to move to 0x100000 and RCX = its length in bytes (zero when it
+// is already there), and it never returns.
 //
 // Long mode part: interrupts off, EFLAGS = 2 (IF = 0, DF = 0), CR4.PCIDE
 // cleared (the processor refuses to leave paging with it set), then the GDT
@@ -137,9 +171,11 @@ const MEMMAP_OFFSET: usize = MODLIST_OFFSET + MODULE_SLOTS * size_of::<HvmModule
 //
 // Compatibility mode part: flat data selectors, paging off, EFER = 0, CR4 = 0,
 // CR0 = PE | ET, and a jump through ESI. The code runs from memory the
-// firmware identity maps, so EIP stays valid when paging goes off. The stack
-// is not used once paging is gone. With long mode off the descriptors are
-// 8 bytes again, so the thunk then loads the 32-bit TSS the PVH entry state
+// firmware identity maps, so EIP stays valid when paging goes off. The move of
+// the kernel happens right then: it may overwrite the page tables, the stack
+// and the image of the loader, none of which is used after that. The stack is
+// not used once paging is gone, and ESP keeps the entry during the move.
+// With long mode off the descriptors are 8 bytes again, so the thunk then loads the 32-bit TSS the PVH entry state
 // names (base 0, limit 0x67, selector 0x18) and a null IDT: a gate the
 // firmware left would be a 64-bit gate, which must not be taken with paging
 // off. The kernel loads its own GDT, TSS and IDT before it can take an
@@ -178,6 +214,12 @@ core::arch::global_asm!(
     "movl %cr0, %eax",
     "andl $0x7fffffff, %eax",
     "movl %eax, %cr0",
+    "movl %esi, %esp",
+    "movl %edx, %esi",
+    "movl $0x100000, %edi",
+    "shrl $2, %ecx",
+    "rep movsl",
+    "movl %esp, %esi",
     "movl $0xC0000080, %ecx",
     "xorl %eax, %eax",
     "xorl %edx, %edx",
@@ -940,17 +982,18 @@ fn allocate_pages(
     }
 }
 
-/// Copy the segments of the kernel to their physical addresses and zero the
-/// rest of the range, so `.bss` and the pages between segments are clean.
+/// Lay out the kernel at `base` as it has to be at 0x100000: the segments at
+/// their offsets from it and zeros in the rest of the range, so `.bss` and the
+/// pages between segments are clean.
 ///
 /// # Safety
 ///
-/// `[LOAD_MIN, kernel.physical_end)` must be owned by the caller: allocated
-/// with `AllocatePages` and not used by anything else.
-unsafe fn load_kernel(kernel: &elf::Image) {
+/// `kernel.physical_end - LOAD_MIN` bytes at `base` must be owned by the
+/// caller: allocated with `AllocatePages` and not used by anything else.
+unsafe fn load_kernel(kernel: &elf::Image, base: u64) {
     let length = (kernel.physical_end - elf::LOAD_MIN) as usize;
     // SAFETY: the caller owns the range, and boot services identity map it.
-    unsafe { ptr::write_bytes(elf::LOAD_MIN as *mut u8, 0, length) };
+    unsafe { ptr::write_bytes(base as *mut u8, 0, length) };
     for segment in kernel.segments() {
         // `parse` checked that the file bytes lie inside the image and that the
         // segment lies inside the range, so both slices are in bounds.
@@ -958,9 +1001,69 @@ unsafe fn load_kernel(kernel: &elf::Image) {
         // SAFETY: the destination is inside the owned range, which no source
         // byte of the embedded image overlaps.
         unsafe {
-            ptr::copy_nonoverlapping(source.as_ptr(), segment.paddr as *mut u8, source.len())
+            ptr::copy_nonoverlapping(
+                source.as_ptr(),
+                (base + (segment.paddr - elf::LOAD_MIN)) as *mut u8,
+                source.len(),
+            )
         };
     }
+}
+
+/// `true` when `pages` pages at `address` reach into the place of the kernel,
+/// which ends at `kernel_end`.
+fn in_kernel_range(address: u64, pages: usize, kernel_end: u64) -> bool {
+    address < kernel_end && address + pages as u64 * elf::PAGE_SIZE > elf::LOAD_MIN
+}
+
+/// Where the kernel image waits until the handover.
+struct Staged {
+    /// Physical address and length of an image to be moved to 0x100000; the
+    /// length is zero when the kernel was loaded in place.
+    source: u64,
+    length: u64,
+}
+
+/// Load the kernel at 0x100000, or elsewhere when the firmware holds some of
+/// that range.
+fn place_kernel(bs: &BootServices, kernel: &elf::Image) -> Staged {
+    let length = kernel.physical_end - elf::LOAD_MIN;
+    let pages = (length / elf::PAGE_SIZE) as usize;
+    if allocate_pages(bs, alloc_type::ADDRESS, LOADER_DATA, elf::LOAD_MIN, pages).is_ok() {
+        // SAFETY: the kernel range was just allocated.
+        unsafe { load_kernel(kernel, elf::LOAD_MIN) };
+        return Staged {
+            source: elf::LOAD_MIN,
+            length: 0,
+        };
+    }
+    say(format_args!(
+        "rabbit-uefi: the firmware holds part of 0x100000..0x{:x}, the kernel is moved there later",
+        kernel.physical_end
+    ));
+    // Take the pages of the range that are free, so that nothing allocated from
+    // here on lands where the kernel will be written. The others fail, which is
+    // what they are for.
+    for page in 0..pages as u64 {
+        let _ = allocate_pages(
+            bs,
+            alloc_type::ADDRESS,
+            LOADER_DATA,
+            elf::LOAD_MIN + page * elf::PAGE_SIZE,
+            1,
+        );
+    }
+    let source = match allocate_pages(bs, alloc_type::MAX_ADDRESS, LOADER_DATA, 0xffff_ffff, pages)
+    {
+        Ok(source) => source,
+        Err(status) => fail_status("cannot allocate pages to stage the kernel", status),
+    };
+    if in_kernel_range(source, pages, kernel.physical_end) {
+        fail("the only free memory to stage the kernel is where it goes");
+    }
+    // SAFETY: the pages were just allocated.
+    unsafe { load_kernel(kernel, source) };
+    Staged { source, length }
 }
 
 /// Zero `pages` pages at `paddr`.
@@ -1081,6 +1184,8 @@ fn collect_ranges(map: &MemoryMap, ranges: &mut [Range]) -> Result<usize, &'stat
 struct Buffers {
     /// Physical address of the start info area.
     area: u64,
+    /// Pages of that area.
+    area_pages: usize,
     /// Physical address of the copy of the handover thunk, below 1 MiB.
     handover: u64,
     /// Capacity, in entries, of the memory map in the area and of both range
@@ -1090,10 +1195,8 @@ struct Buffers {
     merged: &'static mut [Range],
 }
 
-/// Copy the handover thunk into a page below 1 MiB. The AP trampoline page at
-/// 0x8000 is already reserved by `efi_main`, with an exact `AllocatePages`,
-/// before this runs, so the firmware cannot hand it out here; the start info
-/// area is allocated after this page. Returns the address of the copy.
+/// Copy the handover thunk into a page below 1 MiB and return the address of
+/// the copy.
 fn install_handover(bs: &BootServices) -> u64 {
     // The only buffer that is code: firmware that applies a no-execute policy
     // to `EfiLoaderData` (EDK2 can) would fault on the jump into the copy, so
@@ -1129,9 +1232,11 @@ fn install_handover(bs: &BootServices) -> u64 {
 /// # Safety
 ///
 /// `thunk` must be the address `install_handover` returned, `start_info` the
-/// physical address of a valid start info, `entry` the PVH entry of a loaded
-/// kernel, and boot services must have exited.
-unsafe fn enter_handover(thunk: u64, start_info: u64, entry: u64) -> ! {
+/// physical address of a valid start info, `entry` the PVH entry of the kernel
+/// `staged` holds, and boot services must have exited. When the kernel has to be
+/// moved, the final memory map must show that its range is free, and neither
+/// the start info nor the initramfs may lie in it.
+unsafe fn enter_handover(thunk: u64, start_info: u64, entry: u64, staged: &Staged) -> ! {
     // SAFETY: the thunk is entered in 64-bit mode with the registers it
     // expects, and it never returns.
     unsafe {
@@ -1140,6 +1245,8 @@ unsafe fn enter_handover(thunk: u64, start_info: u64, entry: u64) -> ! {
             in("rax") thunk,
             in("rdi") start_info,
             in("rsi") entry,
+            in("rdx") staged.source,
+            in("rcx") staged.length,
             options(noreturn)
         )
     }
@@ -1173,6 +1280,7 @@ fn allocate_buffers(bs: &BootServices) -> Buffers {
     };
     Buffers {
         area,
+        area_pages: pages,
         handover,
         entries,
         sorted,
@@ -1252,6 +1360,8 @@ fn read_once(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
 
 /// Read `length` bytes of an open file into `buffer` in pieces, showing how far
 /// it got.
+///
+/// The test build fails after the first piece, to go through the other way.
 fn read_in_chunks(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
     let mut done = 0;
     let mut shown = usize::MAX;
@@ -1264,6 +1374,9 @@ fn read_in_chunks(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bo
             return false;
         }
         done += count;
+        if cfg!(feature = "test-firmware") {
+            return false;
+        }
         let percent = (done as u64 * 100 / length as u64) as usize;
         if percent != shown {
             shown = percent;
@@ -1304,7 +1417,7 @@ fn read_file(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
 /// started from, as a boot manager reads what it boots. A file that is not there
 /// is not an error: the kernel then boots without it, as it does through PVH
 /// when no module is given.
-fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
+fn load_boot_files(bs: &BootServices, image: Handle, kernel_end: u64) -> BootFiles {
     let mut files = BootFiles {
         initramfs: None,
         cmdline: [0; CMDLINE_BYTES],
@@ -1322,6 +1435,9 @@ fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
         // much memory that is past what the kernel maps.
         match allocate_pages(bs, alloc_type::MAX_ADDRESS, LOADER_DATA, 0xffff_ffff, pages) {
             Ok(address) => {
+                if in_kernel_range(address, pages, kernel_end) {
+                    fail("the only free memory for the initramfs is where the kernel goes");
+                }
                 if read_large_file(file, address as *mut u8, length) {
                     say(format_args!(
                         "rabbit-uefi: initramfs {length} bytes at 0x{address:x}"
@@ -1362,12 +1478,15 @@ fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
 /// `&'static mut` tables once: `Buffers` is only made by `allocate_buffers`.
 ///
 /// The map is written as the firmware reports it. The areas the loader itself
-/// holds (the start info area below 1 MiB, the page at 0x8000 and the kernel
-/// image) are loader data, so they come out as RAM. That is deliberate: the
-/// kernel reserves `[0, 1 MiB)` and its whole image before it frees any frame,
-/// so nothing it hands out can overlap them, and the map does not need to hide
-/// them. The start info area never relies on the map for that: it lives below
-/// 1 MiB, which the kernel reserves.
+/// holds (the start info area below 1 MiB and the kernel image) are loader
+/// data, so they come out as RAM. That is deliberate: the kernel reserves
+/// `[0, 1 MiB)` and its whole image before it frees any frame, so nothing it
+/// hands out can overlap them, and the map does not need to hide them. The
+/// start info area never relies on the map for that: it lives below 1 MiB,
+/// which the kernel reserves.
+///
+/// The map is also what says that `[0x100000, kernel_end)` is free for the
+/// kernel and which page below 640 KiB the other processors can start in.
 fn build_start_info(
     map: &MemoryMap,
     rsdp: u64,
@@ -1375,10 +1494,28 @@ fn build_start_info(
     files: &BootFiles,
     screen: Option<Screen>,
     tsc_khz: Option<u64>,
+    kernel_end: u64,
 ) -> Result<BootInfo<'static>, &'static str> {
     let count = collect_ranges(map, buffers.sorted)?;
     let merged = merge_adjacent(&buffers.sorted[..count], buffers.merged)
         .map_err(|_| "memory map cannot be merged")?;
+    let ranges = &buffers.merged[..merged];
+    if !covered_by_ram(ranges, elf::LOAD_MIN, kernel_end) {
+        return Err("the firmware keeps memory where the kernel goes, at 0x100000");
+    }
+    // Zero when there is no page: the kernel then runs on one processor.
+    let ap_page = low_page(
+        ranges,
+        AP_PAGE_DEFAULT,
+        &[
+            (buffers.handover, elf::PAGE_SIZE),
+            (buffers.area, buffers.area_pages as u64 * elf::PAGE_SIZE),
+        ],
+    )
+    .unwrap_or(0);
+    say(format_args!(
+        "rabbit-uefi: AP trampoline page at 0x{ap_page:x}"
+    ));
     // SAFETY: `allocate_buffers` allocated and zeroed the area with room for
     // `entries` memory map entries, `buffers` is consumed so this runs once per
     // area, nothing else references it, and it is never freed.
@@ -1407,6 +1544,8 @@ fn build_start_info(
     word_length += tsc_khz
         .and_then(|khz| write_tsc_word(khz, &mut word[word_length..]))
         .unwrap_or(0);
+    word_length +=
+        write_ap_word(ap_page, &mut word[word_length..]).ok_or("no room for the loader words")?;
     if files.cmdline_length != 0 || word_length != 0 {
         // The command line lives at the end of the area, below 1 MiB with the
         // rest of the start info, where the kernel reads it: the words of the
@@ -1452,28 +1591,15 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     let rsdp = find_rsdp(st);
     let kernel = elf::parse(KERNEL_ELF).unwrap_or_else(|reason| fail(reason));
 
-    // Reserve the kernel and the AP trampoline page before anything else asks
-    // for memory, then load. If the firmware keeps either, nothing is touched.
-    let kernel_pages = ((kernel.physical_end - elf::LOAD_MIN) / elf::PAGE_SIZE) as usize;
-    if let Err(status) = allocate_pages(
-        bs,
-        alloc_type::ADDRESS,
-        LOADER_DATA,
-        elf::LOAD_MIN,
-        kernel_pages,
-    ) {
-        fail_status("cannot reserve the kernel range at 0x100000", status);
-    }
-    if let Err(status) = allocate_pages(bs, alloc_type::ADDRESS, LOADER_DATA, AP_TRAMPOLINE_PHYS, 1)
-    {
-        fail_status("cannot reserve the trampoline page at 0x8000", status);
-    }
-    // SAFETY: the kernel range was just allocated and nothing else uses it.
-    unsafe { load_kernel(&kernel) };
+    #[cfg(feature = "test-firmware")]
+    test_firmware::occupy(bs);
 
+    // Before anything else asks for memory. If the firmware holds the range,
+    // the image waits elsewhere.
+    let staged = place_kernel(bs, &kernel);
     // The files of the volume are read before the buffers of the map, because
     // each allocation changes the map that `ExitBootServices` is given.
-    let files = load_boot_files(bs, image);
+    let files = load_boot_files(bs, image, kernel.physical_end);
     let tsc_khz = measure_tsc_khz(bs);
     // The last line of the firmware console: printing can change the memory
     // map, and after a first call to `ExitBootServices` no console is safe.
@@ -1488,8 +1614,16 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
         "rabbit-uefi: boot services exited, rsdp=0x{rsdp:x}"
     ));
 
-    let info = build_start_info(&map, rsdp, buffers, &files, screen, tsc_khz)
-        .unwrap_or_else(|reason| fail(reason));
+    let info = build_start_info(
+        &map,
+        rsdp,
+        buffers,
+        &files,
+        screen,
+        tsc_khz,
+        kernel.physical_end,
+    )
+    .unwrap_or_else(|reason| fail(reason));
     say(format_args!(
         "rabbit-uefi: start info ok, memmap={} entries, ram={} MiB, rsdp=0x{:x}, kernel=0x{:x}..0x{:x}",
         info.memmap().len(),
@@ -1505,6 +1639,8 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> usize {
     serial_flush();
     // SAFETY: the thunk was installed by `allocate_buffers`, the start info at
     // `area` passed `BootInfo::parse`, `kernel.entry` was validated against
-    // the loaded segments, and boot services have exited.
-    unsafe { enter_handover(handover, area, kernel.entry) }
+    // the loaded segments, and boot services have exited. `build_start_info`
+    // checked the range of the kernel, `load_boot_files` kept the initramfs out
+    // of it, and the start info is in the area, below 1 MiB.
+    unsafe { enter_handover(handover, area, kernel.entry, &staged) }
 }
