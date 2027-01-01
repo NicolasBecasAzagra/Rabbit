@@ -222,7 +222,12 @@ fn spm_tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
         })?;
     let vocab = Vocab::from_spm(strings, &normal)?;
     let add_space_prefix = gguf.get("tokenizer.ggml.add_space_prefix") != Some(&Value::Bool(false));
-    let stop = stop_ids(gguf, &vocab);
+    let mut stop = stop_ids(gguf, &vocab);
+    // Without the key `llama.cpp` takes the id of `</s>` of SentencePiece, which
+    // is no text of [`STOP_TEXTS`] since a byte level vocabulary may use it.
+    if gguf.get("tokenizer.ggml.eos_token_id").is_none() {
+        stop.extend(vocab.find_token("</s>").filter(|id| !stop.contains(id)));
+    }
     Ok(GgufTokenizer {
         vocab,
         merges: Vec::new(),
@@ -434,6 +439,43 @@ mod tests {
         ] {
             assert!(refuse_template(Some(other), smollm).is_some(), "{other}");
         }
+    }
+
+    #[test]
+    fn a_sentencepiece_file_without_an_eos_key_stops_at_its_end_token() {
+        let tokens = ["<unk>", "<s>", "</s>", "a"];
+        let list = |kind: u32, words: [[u8; 4]; 4]| {
+            let mut value = kind.to_le_bytes().to_vec();
+            value.extend_from_slice(&4u64.to_le_bytes());
+            value.extend(words.concat());
+            value
+        };
+        let spm = [
+            ("tokenizer.ggml.model", 8, text("llama")),
+            ("tokenizer.ggml.tokens", 9, strings(&tokens)),
+            (
+                "tokenizer.ggml.token_type",
+                9,
+                list(5, [2i32, 3, 3, 1].map(i32::to_le_bytes)),
+            ),
+            (
+                "tokenizer.ggml.scores",
+                9,
+                list(6, [0.0f32; 4].map(f32::to_le_bytes)),
+            ),
+            (
+                "tokenizer.ggml.eos_token_id",
+                4,
+                3u32.to_le_bytes().to_vec(),
+            ),
+        ];
+        assert_eq!(parse(&file(&spm)).unwrap().stop, [3]);
+        // The same file with no key: the builder keeps its own, which is dropped.
+        let mut bytes = file(&spm[..4]);
+        let key = b"tokenizer.ggml.eos_token_id";
+        let at = bytes.windows(key.len()).position(|w| w == key).unwrap();
+        bytes[at..at + key.len()].copy_from_slice(b"tokenizer.ggml.unused_token");
+        assert_eq!(parse(&bytes).unwrap().stop, [2]);
     }
 
     #[test]
