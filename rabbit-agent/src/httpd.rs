@@ -2,12 +2,13 @@
 //! The server side of HTTP for the agent: read one request, route it, write the
 //! answer (issue 18, the streamable HTTP transport of the Model Context Protocol).
 //!
-//! It serves one connection at a time and one request on each: every answer says
-//! `Connection: close`. That is the smallest server that a client of the protocol
-//! can use, and it is what the kernel's stream sockets carry today. Every read of
-//! a client has a deadline ([`Timed`]), so one that sends nothing or stops in the
-//! middle of a request is dropped instead of holding the server. The server is
-//! still for a trusted client on a private address.
+//! It takes one request on each connection: every answer says `Connection: close`.
+//! [`accept_all`] reads several clients at once, each on a thread of its own, and
+//! hands their requests over one at a time, so that one generation runs at a time
+//! and a slow client holds nobody. At most [`MAX_CLIENTS`] connections are open;
+//! the next one is told `503`. Every read of a client has a deadline ([`Timed`]),
+//! so one that sends nothing or stops in the middle of a request is dropped. The
+//! server is still for a trusted client on a private address.
 //!
 //! [`read_request`] reads with the incremental reader of `rabbit-http`, which
 //! checks every length before it reads. [`route_mcp`] is a pure function of a
@@ -33,10 +34,12 @@
 //! A message of an older revision (`initialize`, no `_meta` version) is accepted
 //! without the headers of the new one, and no session id is ever minted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Shutdown, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rabbit_http::{Error, MessageReader, Method, Progress};
@@ -58,6 +61,20 @@ const REQUEST_TIME: Duration = Duration::from_secs(30);
 pub const WRITE_IDLE_TIME: Duration = Duration::from_secs(10);
 /// How long the rest of a refused request is read.
 const DRAIN_TIME: Duration = Duration::from_secs(5);
+
+/// Connections that are being read, wait for their turn or are being answered.
+pub const MAX_CLIENTS: usize = 16;
+/// Bytes one connection may hold while it is read or waits: the buffer of the
+/// reader, the decoded body, the request and the stack of its thread.
+pub const CLIENT_BYTES: usize = 3 * 1024 * 1024;
+/// How long the request of a client over the limit is read after its `503`. It
+/// holds the next `accept`, so it is short.
+const REFUSAL_DRAIN_TIME: Duration = Duration::from_millis(200);
+/// The stack of a thread that reads one request: its buffers are on the heap.
+const READER_STACK: usize = 256 * 1024;
+
+/// `POLLIN`: data, or the end of it, may be read.
+const POLLIN: i16 = 1;
 
 /// `struct pollfd`.
 #[repr(C)]
@@ -109,8 +126,6 @@ impl<'a> Timed<'a> {
 
 impl Read for Timed<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        /// `POLLIN`: data, or the end of it, may be read.
-        const POLLIN: i16 = 1;
         let deadline = self.first.unwrap_or(self.end);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -249,13 +264,195 @@ pub fn bound_writes(stream: &TcpStream, idle: Duration) {
     }
 }
 
+/// `true` when the client closed its side of `stream`, or the connection failed.
+///
+/// For a connection whose request was read whole: what a client sends after it is
+/// not part of any request, and is read and dropped here. A client that only
+/// shuts its sending side is taken to be gone too.
+pub fn client_gone(stream: &TcpStream) -> bool {
+    let mut entry = PollFd {
+        descriptor: stream.as_raw_fd(),
+        events: POLLIN,
+        returned: 0,
+    };
+    // SAFETY: `entry` is one valid `struct pollfd`, and the count is one.
+    if unsafe { poll(&mut entry, 1, 0) } <= 0 {
+        return false;
+    }
+    let mut stream = stream;
+    match stream.read(&mut [0u8; 512]) {
+        Ok(count) => count == 0,
+        Err(error) => !matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock),
+    }
+}
+
+/// A place among the [`MAX_CLIENTS`], given back when it is dropped.
+pub struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What came of one connection.
+pub struct Incoming {
+    /// The connection, to write the answer to.
+    pub stream: TcpStream,
+    /// The request. One that could not be read has had its answer already.
+    pub request: Result<Req, ReadError>,
+    /// The place of this connection, until it is dropped.
+    pub place: Place,
+}
+
+/// The connections that were read and wait for their turn.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<VecDeque<Incoming>>,
+    ready: Condvar,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Incoming>> {
+        // The programs end at a panic, so no guard is ever left poisoned.
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, client: Incoming) {
+        self.lock().push_back(client);
+        self.ready.notify_one();
+    }
+
+    /// Drop what holds a place for nothing: the waiting clients that left, and
+    /// the requests that could not be read, whose answer is already written.
+    fn prune(&self) {
+        self.lock().retain(|client| match client.request {
+            Ok(_) => {
+                let left = client_gone(&client.stream);
+                if left {
+                    println!("SERVE waiting client went away");
+                }
+                !left
+            }
+            Err(error) => {
+                if let Some(reply) = read_failure(error) {
+                    println!("SERVE request unreadable status={}", reply.status);
+                }
+                false
+            }
+        });
+    }
+}
+
+/// The clients of [`accept_all`], in the order their requests were whole.
+pub struct Clients(Arc<Queue>);
+
+impl Clients {
+    /// The next client, waiting for one until `time` passes.
+    #[cfg(test)]
+    fn recv_timeout(&self, time: Duration) -> Option<Incoming> {
+        let waiting = self.0.lock();
+        let (mut waiting, _) = self
+            .0
+            .ready
+            .wait_timeout_while(waiting, time, |waiting| waiting.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        waiting.pop_front()
+    }
+}
+
+impl Iterator for Clients {
+    type Item = Incoming;
+
+    fn next(&mut self) -> Option<Incoming> {
+        let waiting = self.0.lock();
+        let mut waiting = self
+            .0
+            .ready
+            .wait_while(waiting, |waiting| waiting.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        waiting.pop_front()
+    }
+}
+
+/// Accept the clients of `listener` on a thread, read each on a thread of its
+/// own, and hand over what they sent in the order the requests were whole. At
+/// most `limit` connections at a time; when they are all taken, those that
+/// waited and left are dropped first.
+pub fn accept_all(listener: TcpListener, limit: usize) -> Clients {
+    let queue = Arc::new(Queue::default());
+    let clients = Clients(Arc::clone(&queue));
+    let open = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        let mut failures = 0u32;
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                // One failure, a client that left early or a full table, does not
+                // end the server.
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    println!("SERVE accept failed: {error}");
+                    std::thread::sleep(accept_backoff(failures));
+                    continue;
+                }
+            };
+            failures = 0;
+            bound_writes(&stream, WRITE_IDLE_TIME);
+            // This thread alone adds, so the check and the addition agree.
+            if open.load(Ordering::Acquire) >= limit {
+                queue.prune();
+            }
+            if open.load(Ordering::Acquire) >= limit {
+                refuse(&mut stream);
+                continue;
+            }
+            open.fetch_add(1, Ordering::AcqRel);
+            let place = Place(Arc::clone(&open));
+            let queue = Arc::clone(&queue);
+            let reader = std::thread::Builder::new().stack_size(READER_STACK);
+            if let Err(error) = reader.spawn(move || {
+                let request = read_request(&mut Timed::request(&stream));
+                if let Err(error) = request {
+                    if let Some(reply) = read_failure(error) {
+                        let _ = write_reply(&mut stream, &reply);
+                        linger(&mut stream);
+                    }
+                }
+                queue.push(Incoming {
+                    stream,
+                    request,
+                    place,
+                });
+            }) {
+                println!("SERVE cannot start a thread: {error}");
+            }
+        }
+    });
+    clients
+}
+
+/// Tell a client over the limit to come back.
+fn refuse(stream: &mut TcpStream) {
+    let reply =
+        Reply::rpc_error(503, -32000, "The server is busy, try again").with("Retry-After", "5");
+    let _ = write_reply(stream, &reply);
+    linger_for(stream, REFUSAL_DRAIN_TIME);
+    println!("SERVE refused busy");
+}
+
 /// Before the close of a connection whose request was not read to its end: say
 /// that the answer is over, then read and drop what the client still sends. A
 /// close with bytes still to read resets the connection, and the client loses the
 /// answer.
 pub fn linger(stream: &mut TcpStream) {
+    linger_for(stream, DRAIN_TIME);
+}
+
+/// [`linger`] for at most `time`.
+fn linger_for(stream: &mut TcpStream, time: Duration) {
     let _ = stream.shutdown(Shutdown::Write);
-    let mut rest = Timed::new(stream, DRAIN_TIME, DRAIN_TIME).take(DRAIN_BYTES as u64);
+    let mut rest = Timed::new(stream, time, time).take(DRAIN_BYTES as u64);
     let _ = std::io::copy(&mut rest, &mut std::io::sink());
 }
 
@@ -323,11 +520,13 @@ fn reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Status",
     }
 }
 
-/// Write an answer: the head, then the body.
+/// Write an answer, the head and the body in one write, so that they leave
+/// together: a refused client may get no second segment before the close.
 pub fn write_reply<W: Write>(stream: &mut W, reply: &Reply) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status));
     if !reply.content_type.is_empty() {
@@ -339,8 +538,9 @@ pub fn write_reply<W: Write>(stream: &mut W, reply: &Reply) -> std::io::Result<(
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&reply.body)?;
+    let mut answer = head.into_bytes();
+    answer.extend_from_slice(&reply.body);
+    stream.write_all(&answer)?;
     stream.flush()
 }
 
@@ -781,5 +981,112 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(text.contains("Content-Length: 2\r\n"));
         assert!(text.ends_with("\r\n\r\n{}"));
+    }
+
+    fn connect(address: std::net::SocketAddr, bytes: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client.write_all(bytes).unwrap();
+        client
+    }
+
+    const WHOLE: &[u8] = b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    #[test]
+    fn a_slow_client_does_not_hold_the_one_after_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let clients = accept_all(listener, 4);
+        let _slow = connect(address, b"GET /v1/mo");
+        let _quick = connect(address, WHOLE);
+        // Long before the deadline of the slow one.
+        let first = clients.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.request.unwrap().path(), "/v1/models");
+    }
+
+    #[test]
+    fn a_client_over_the_limit_is_told_to_come_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let clients = accept_all(listener, 1);
+        let _first = connect(address, WHOLE);
+        let held = clients.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut refused = connect(address, WHOLE);
+        let mut answer = String::new();
+        refused.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(answer.contains("Retry-After:"), "{answer}");
+        // The place is free again once the first one is done.
+        drop(held);
+        let _next = connect(address, WHOLE);
+        assert!(clients.recv_timeout(Duration::from_secs(2)).is_some());
+    }
+
+    #[test]
+    fn a_waiting_client_that_left_gives_its_place_to_the_next() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let clients = accept_all(listener, 1);
+        let gone = connect(address, WHOLE);
+        // Read and waiting for its turn when it leaves.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(gone);
+        std::thread::sleep(Duration::from_millis(100));
+        let _next = connect(address, b"GET /next HTTP/1.1\r\nHost: x\r\n\r\n");
+        std::thread::sleep(Duration::from_millis(300));
+        let first = clients.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.request.unwrap().path(), "/next");
+    }
+
+    #[test]
+    fn a_request_that_could_not_be_read_gives_its_place_to_the_next() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let clients = accept_all(listener, 1);
+        let mut bad = connect(address, b"nonsense\r\n\r\n");
+        // Answered by its reader, and waiting only to be counted.
+        let mut answer = String::new();
+        bad.read_to_string(&mut answer).unwrap();
+        drop(bad);
+        std::thread::sleep(Duration::from_millis(300));
+        let _next = connect(address, WHOLE);
+        std::thread::sleep(Duration::from_millis(300));
+        let first = clients.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.request.unwrap().path(), "/v1/models");
+    }
+
+    #[test]
+    fn an_answer_is_one_write() {
+        struct Writes(usize);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writes = Writes(0);
+        let reply = Reply::rpc_error(503, -32000, "busy").with("Retry-After", "5");
+        write_reply(&mut writes, &reply).unwrap();
+        assert_eq!(writes.0, 1);
+    }
+
+    #[test]
+    fn a_client_that_closed_is_seen_and_one_that_waits_is_not() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = connect(listener.local_addr().unwrap(), b"x");
+        let (mut server, _) = listener.accept().unwrap();
+        server.read_exact(&mut [0u8; 1]).unwrap();
+        assert!(!client_gone(&server));
+        drop(client);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !client_gone(&server) {
+            assert!(Instant::now() < until, "the close was not seen");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

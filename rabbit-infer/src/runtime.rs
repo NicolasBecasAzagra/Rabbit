@@ -65,8 +65,10 @@ use crate::gguf_vocab::{self, GgufTokenizer, Splitter};
 use crate::grammar::{Grammar, State};
 use crate::mapping::{open_readonly_optional, Mapping};
 use crate::matvec;
+use crate::memory::Meter;
 use crate::model::{Dims, Model, ModelFile};
 use crate::paths::{choose_model, parse_path_request, resolve, ModelChoice, Paths};
+use crate::q8int;
 use crate::reference;
 use crate::vocab::Vocab;
 
@@ -273,6 +275,25 @@ pub struct Files {
     config: Option<Vec<u8>>,
     generation_config: Option<Vec<u8>>,
     words: Words,
+    meter: Meter,
+}
+
+/// A model that has no room for a session of this many tokens is refused when it
+/// is loaded, not at its first request.
+const SMALLEST_CONTEXT: usize = 256;
+
+/// Refuse a session of `capacity` tokens that the free memory cannot hold.
+fn room_for(model: &Model<'_>, meter: &Meter, capacity: usize) -> Result<()> {
+    meter.fits(
+        model.session_bytes(capacity),
+        &format!("a context of {capacity} tokens"),
+    )
+}
+
+/// The context a model has to have room for.
+fn smallest_context(config: &Config) -> usize {
+    let trained = config.context_length.unwrap_or(SMALLEST_CONTEXT);
+    trained.min(SMALLEST_CONTEXT)
 }
 
 impl Files {
@@ -317,6 +338,8 @@ impl Files {
             config,
             generation_config,
             words,
+            // Opened here, before the caller gives up its right to open files.
+            meter: Meter::open(),
         })
     }
 
@@ -362,6 +385,7 @@ impl Files {
             config,
             tokenizer,
             words: self.words,
+            meter: self.meter,
         })
     }
 }
@@ -373,6 +397,7 @@ struct Parsed {
     config: Config,
     tokenizer: Option<GgufTokenizer>,
     words: Words,
+    meter: Meter,
 }
 
 /// Tokens of the prompt that go through a layer together when the config turns the
@@ -382,6 +407,12 @@ struct Parsed {
 /// with 128 than with 64 tokens, and a prompt of 59 tokens does not change. 256 was
 /// better on the small models and worse on the 1.7B. The bits do not depend on it.
 const DEFAULT_INT_BATCH: usize = 128;
+
+/// Whether the integer activations a config asks for are used: on `x86_64` they
+/// need the vector kernel; elsewhere there is only the scalar one to compare.
+fn int8_runs(vector_kernel: bool) -> bool {
+    vector_kernel || !cfg!(target_arch = "x86_64")
+}
 
 /// Load the vocabulary and the model over an open file, then log what was
 /// loaded.
@@ -405,18 +436,26 @@ fn load_model<'a>(
         println!("INFER threads={threads}");
         model.set_threads(threads);
     }
-    if config.int8 == Some(true) {
+    let integer = config.int8 == Some(true);
+    if integer && !int8_runs(q8int::vector_kernel()) {
+        // The integer products would run one value at a time there, many times
+        // slower than the `f32` path with its four wide SSE2 kernel.
+        println!(
+            "INFER int8=false reason=no-avx2 path={}",
+            matvec::detected().name()
+        );
+    } else if integer {
         let batch = config.batch.unwrap_or(DEFAULT_INT_BATCH);
         println!("INFER int8=true batch={batch}");
         model.set_integer(true);
         model.set_batch(batch);
         model.set_profile(config.profile == Some(true));
         if let Some(shape) = config.q8_shape {
-            crate::q8int::set_batch_shape(shape)?;
+            q8int::set_batch_shape(shape)?;
             println!("INFER q8_shape={shape}");
         }
         if config.avx512 == Some(true) {
-            let used = crate::q8int::set_avx512(true);
+            let used = q8int::set_avx512(true);
             println!("INFER q8_avx512={used}");
         }
     }
@@ -539,6 +578,7 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
         config,
         tokenizer,
         words,
+        meter,
     } = Files::open()?.parse()?;
     let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
     // As in [`Server`], the weights stay mapped until the process leaves, so the
@@ -558,7 +598,7 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
         file,
         &paths,
         grammar,
-        (entered, open_ms, tokenizer, words),
+        (entered, open_ms, tokenizer, words, meter),
     )
 }
 
@@ -606,6 +646,7 @@ pub struct Server {
     pinned: core::result::Result<usize, i64>,
     pin_seconds: f64,
     pin_reported: bool,
+    meter: Meter,
 }
 
 impl Server {
@@ -677,6 +718,19 @@ impl Server {
         &self.vocab
     }
 
+    /// Keep `bytes` free beside the sessions from now on, for what the caller
+    /// allocates while a generation runs. An error when the model then has no
+    /// room for a short one.
+    pub fn keep_free(&mut self, bytes: u64) -> Result<()> {
+        self.meter.keep(bytes);
+        room_for(&self.model, &self.meter, smallest_context(&self.config))
+    }
+
+    /// The positions the model was trained for, when it says.
+    pub fn context_length(&self) -> Option<usize> {
+        self.config.context_length
+    }
+
     /// The architecture of the model, which decides how a prompt is encoded.
     pub fn architecture(&self) -> Architecture {
         self.config.architecture
@@ -702,6 +756,7 @@ impl Server {
             config,
             tokenizer,
             mut words,
+            meter,
         } = files.parse()?;
         let file = Box::leak(Box::new(file));
         let splitter = match (words.merges.take(), &tokenizer) {
@@ -722,6 +777,8 @@ impl Server {
         let start = Instant::now();
         let pinned = file.pin();
         let pin_seconds = start.elapsed().as_secs_f64();
+        // After the pin, so that what the weights took is not counted as free.
+        room_for(&model, &meter, smallest_context(&config))?;
         let mut server = Self {
             file,
             config,
@@ -731,6 +788,7 @@ impl Server {
             pinned,
             pin_seconds,
             pin_reported: false,
+            meter,
         };
         if report_pin {
             server.report_pin();
@@ -785,6 +843,7 @@ impl Server {
             &self.config,
             &self.vocab,
             &self.model,
+            &self.meter,
             start,
             on_token,
         )?;
@@ -806,7 +865,13 @@ fn generate_with_prompt(
     file: &ModelFile,
     paths: &Paths,
     grammar: Option<&Grammar>,
-    (entered, open_ms, tokenizer, words): (Instant, f64, Option<GgufTokenizer>, Words),
+    (entered, open_ms, tokenizer, words, meter): (
+        Instant,
+        f64,
+        Option<GgufTokenizer>,
+        Words,
+        Meter,
+    ),
 ) -> Result<Generation> {
     if prompt.is_empty() {
         return Err(Error::new("runtime: the prompt is empty"));
@@ -844,6 +909,7 @@ fn generate_with_prompt(
         config,
         &vocab,
         &model,
+        &meter,
         start,
         &mut |_, _| ControlFlow::Continue(()),
     )
@@ -890,13 +956,16 @@ fn generate_session(
     config: &Config,
     vocab: &Vocab,
     model: &Model<'_>,
+    meter: &Meter,
     start: Instant,
     on_token: &mut dyn FnMut(u32, &[u8]) -> ControlFlow<()>,
 ) -> Result<Generation> {
+    let count = config.room(prompt.len(), count)?;
     let capacity = prompt
         .len()
         .checked_add(count)
         .ok_or_else(|| Error::new("runtime: context length overflow"))?;
+    room_for(model, meter, capacity)?;
     let mut session = model.session(capacity)?;
     let dims = model.dims();
     session.prefill_unless(prompt, &STOP)?;
@@ -1180,7 +1249,9 @@ pub fn run(requested: Option<usize>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate, kernel_label, kernel_lines, limit_line, path_request, step_summary};
+    use super::{
+        generate, int8_runs, kernel_label, kernel_lines, limit_line, path_request, step_summary,
+    };
     use crate::matvec::{self, Path};
 
     #[test]
@@ -1196,6 +1267,12 @@ mod tests {
     #[test]
     fn refuses_a_zero_token_run_without_touching_the_files() {
         assert!(generate(0).is_err());
+    }
+
+    #[test]
+    fn int8_on_x86_needs_the_vector_kernel() {
+        assert!(int8_runs(true));
+        assert_eq!(int8_runs(false), !cfg!(target_arch = "x86_64"));
     }
 
     #[test]
