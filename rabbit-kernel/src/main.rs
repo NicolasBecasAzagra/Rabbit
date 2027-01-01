@@ -487,8 +487,10 @@ unsafe extern "C" fn _start(
     // The configuration space is reached through two ports and needs no
     // interrupt, so the bus is enumerated before the interrupt controller is
     // reprogrammed.
+    console::progress(format_args!("  pci"));
     pci::enumerate();
 
+    console::progress(format_args!("  iommu"));
     // Find the IOMMU the firmware describes, if any. It only reads its registers for now.
     if rabbit_bootinfo::iommu_off(&command_line) {
         kprintln!("[iommu] left alone: rabbit.iommu=off");
@@ -496,13 +498,14 @@ unsafe extern "C" fn _start(
         let _iommu = iommu::init(start.rsdp_paddr);
     }
 
+    console::progress(format_args!("  disk"));
     // The disk is polled like the network card, so it comes up before the
     // interrupt controller too. A machine without one boots as before.
     if rabbit_bootinfo::nvme_off(&command_line) {
         kprintln!("[nvme] left alone: rabbit.nvme=off");
     } else if nvme::init() {
         let bytes = nvme::capacity().unwrap_or(0);
-        console::progress(format_args!("  disk         {} MiB", bytes / (1024 * 1024)));
+        console::progress(format_args!("  disk found   {} MiB", bytes / (1024 * 1024)));
     }
 
     // A device that no driver has claimed gets nothing from the IOMMU: the entries still left as
@@ -514,6 +517,7 @@ unsafe extern "C" fn _start(
         }
     }
 
+    console::progress(format_args!("  network"));
     // Take the network card when the machine carries one. The legacy window
     // is polled, so this stays before the interrupt controller is programmed
     // too; a card that does not answer leaves the rest of the boot alone.
@@ -527,6 +531,7 @@ unsafe extern "C" fn _start(
         Err(error) => kwarn!("[virtio] net: {:?}", error),
     }
 
+    console::progress(format_args!("  interrupts"));
     user::init_cpu();
     pic::init();
     kprintln!("[irq] PIC remapped, IRQ0 unmasked");
@@ -536,6 +541,7 @@ unsafe extern "C" fn _start(
         pit::IRQ_HZ,
         pit::TICK_HZ
     );
+    console::progress(format_args!("  clock"));
     let loader_hz = rabbit_bootinfo::tsc_khz(&command_line).map(|khz| khz * 1_000);
     let (tsc_hz, source) = clock::init(loader_hz);
     kprintln!("[time] TSC {} MHz", tsc_hz / 1_000_000);
@@ -552,6 +558,7 @@ unsafe extern "C" fn _start(
     // A machine can have a keyboard on USB only. Its setup waits on the clock,
     // and comes after the IOMMU is there.
     if user::tty::enabled() {
+        console::progress(format_args!("  usb"));
         usb::init();
     }
 
@@ -588,6 +595,7 @@ unsafe extern "C" fn _start(
         kprintln!("[apic] x2APIC mode");
     }
 
+    console::progress(format_args!("  smp"));
     // Discover the processors and start them before the workloads exist. The
     // boot processor keeps the loaded thread as its current context; every
     // other one enters an idle loop on its own stack.
