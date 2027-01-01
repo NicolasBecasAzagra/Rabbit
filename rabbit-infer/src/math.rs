@@ -82,6 +82,17 @@ pub fn argmax(values: &[f32]) -> Option<usize> {
 /// supported because the pair layout is a property of the checkpoint, not of
 /// the architecture.
 pub fn rope(vector: &mut [f32], position: usize, theta: f32, interleaved: bool) -> Result<()> {
+    rope_scaled(vector, position, theta, interleaved, &[])
+}
+
+/// [`rope`] with the frequency factors of [`rope_angles_scaled`].
+pub fn rope_scaled(
+    vector: &mut [f32],
+    position: usize,
+    theta: f32,
+    interleaved: bool,
+    factors: &[f32],
+) -> Result<()> {
     let dimension = vector.len();
     if dimension == 0 || dimension % 2 != 0 {
         return Err(Error::new(
@@ -97,7 +108,8 @@ pub fn rope(vector: &mut [f32], position: usize, theta: f32, interleaved: bool) 
         } else {
             (index, index + half)
         };
-        let (sin, cos) = (sinf(angle), cosf(angle));
+        let scaled = angle / factors.get(index).copied().unwrap_or(1.0);
+        let (sin, cos) = (sinf(scaled), cosf(scaled));
         angle *= scale;
         let a = vector[first];
         let b = vector[second];
@@ -127,10 +139,25 @@ pub fn rope_angles(
     sin: &mut [f32],
     cos: &mut [f32],
 ) {
+    rope_angles_scaled(position, theta, dimension, &[], sin, cos);
+}
+
+/// [`rope_angles`] with the frequency factors of a `rope_freqs` tensor (the
+/// `llama3` scaling): the angle of pair `i` is divided by `factors[i]`, as
+/// `ggml_rope_cache_init` does. Without factors every one is one.
+pub fn rope_angles_scaled(
+    position: usize,
+    theta: f32,
+    dimension: usize,
+    factors: &[f32],
+    sin: &mut [f32],
+    cos: &mut [f32],
+) {
     let scale = rope_scale(theta, dimension);
     let mut angle = position as f32;
-    for (sin, cos) in sin.iter_mut().zip(cos.iter_mut()) {
-        (*sin, *cos) = (sinf(angle), cosf(angle));
+    for (index, (sin, cos)) in sin.iter_mut().zip(cos.iter_mut()).enumerate() {
+        let scaled = angle / factors.get(index).copied().unwrap_or(1.0);
+        (*sin, *cos) = (sinf(scaled), cosf(scaled));
         angle *= scale;
     }
 }
@@ -266,7 +293,10 @@ pub fn rope_with_scalar(vector: &mut [f32], sin: &[f32], cos: &[f32], interleave
 
 #[cfg(test)]
 mod tests {
-    use super::{argmax, rms_norm, rope, rope_angles, rope_with, rope_with_scalar, silu, softmax};
+    use super::{
+        argmax, rms_norm, rope, rope_angles, rope_angles_scaled, rope_scaled, rope_with,
+        rope_with_scalar, silu, softmax,
+    };
 
     #[test]
     fn the_rotation_by_eights_has_the_bits_of_the_scalar_one() {
@@ -326,6 +356,20 @@ mod tests {
         let scale = 1.0 / (12.5f32).sqrt();
         assert!((out[0] - 3.0 * scale).abs() < 1e-6);
         assert!((out[1] - 8.0 * scale).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_rope_factor_divides_the_angle_of_its_pair() {
+        let (mut sin, mut cos) = ([0.0f32; 2], [0.0f32; 2]);
+        rope_angles_scaled(6, 100.0, 4, &[2.0, 4.0], &mut sin, &mut cos);
+        assert_eq!([sin[0], cos[0]], [3.0f32.sin(), 3.0f32.cos()]);
+        let angle = 6.0f32 * 100.0f32.powf(-0.5) / 4.0;
+        assert!((sin[1] - angle.sin()).abs() < 1e-6);
+        let mut scaled = [1.0f32, 2.0, 3.0, 4.0];
+        rope_scaled(&mut scaled, 6, 100.0, false, &[2.0, 4.0]).unwrap();
+        let mut tabled = [1.0f32, 2.0, 3.0, 4.0];
+        rope_with(&mut tabled, &sin, &cos, false);
+        assert_eq!(scaled, tabled);
     }
 
     #[test]

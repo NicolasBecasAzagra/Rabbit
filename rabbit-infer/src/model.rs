@@ -73,7 +73,7 @@ use crate::gguf::{Gguf, GgufError};
 use crate::gguf_model::{self, GgufModel, GgufModelError};
 use crate::llama_emulation::{self, Activation};
 use crate::mapping::Mapping;
-use crate::math::{argmax, rms_norm, rope, silu, softmax};
+use crate::math::{argmax, rms_norm, rope_scaled, silu, softmax};
 use crate::matvec;
 use crate::memory::zeros;
 use crate::pool::Pool;
@@ -682,6 +682,9 @@ struct Layer<'a> {
     q_norm: Option<Tensor<'a>>,
     /// The weight of the RMSNorm over every key head, which a Qwen3 layer has.
     k_norm: Option<Tensor<'a>>,
+    /// The bias of the query, key and value projections, which a Qwen2 layer
+    /// has, as `f32`.
+    bias: Option<[Vec<f32>; 3]>,
 }
 
 /// The decoder weights and the dimensions they imply.
@@ -691,6 +694,9 @@ pub struct Model<'a> {
     layers: Vec<Layer<'a>>,
     final_norm: Tensor<'a>,
     output: Tensor<'a>,
+    /// The divisor of the angle of every RoPE pair, of a `llama3` scaling;
+    /// empty without one.
+    rope_factors: Vec<f32>,
     tensor_count: usize,
     emulate_llama: bool,
     /// Threads of the sessions started from now on.
@@ -766,6 +772,8 @@ impl<'a> Model<'a> {
                 head_dim,
             )?;
 
+            let bias = qkv_bias(file, config.architecture, index, [q_width, kv_dim, kv_dim])?;
+
             require_matrix(&q_proj, q_width, hidden, "q_proj")?;
             require_matrix(&k_proj, kv_dim, hidden, "k_proj")?;
             require_matrix(&v_proj, kv_dim, hidden, "v_proj")?;
@@ -788,6 +796,7 @@ impl<'a> Model<'a> {
                 down_proj,
                 q_norm,
                 k_norm,
+                bias,
             });
         }
 
@@ -805,7 +814,10 @@ impl<'a> Model<'a> {
             head
         };
 
+        let rope_factors = rope_factors(file, config.architecture, head_dim)?;
+
         Ok(Self {
+            rope_factors,
             dims: Dims {
                 hidden,
                 layers: layer_count,
@@ -1144,6 +1156,11 @@ impl Session<'_> {
                 )
             })?;
 
+            if let Some([q, k, v]) = &layer.bias {
+                add_bias(&mut self.q, q);
+                add_bias(&mut self.k, k);
+                add_bias(&mut self.v, v);
+            }
             if let Some(weight) = &layer.q_norm {
                 norm_heads(
                     weight,
@@ -1165,20 +1182,22 @@ impl Session<'_> {
 
             for head in 0..dims.q_heads {
                 let start = head * dims.head_dim;
-                rope(
+                rope_scaled(
                     &mut self.q[start..start + dims.head_dim],
                     self.position,
                     dims.rope_theta,
                     dims.rope_interleaved,
+                    &self.model.rope_factors,
                 )?;
             }
             for head in 0..dims.kv_heads {
                 let start = head * dims.head_dim;
-                rope(
+                rope_scaled(
                     &mut self.k[start..start + dims.head_dim],
                     self.position,
                     dims.rope_theta,
                     dims.rope_interleaved,
+                    &self.model.rope_factors,
                 )?;
             }
 
@@ -1685,7 +1704,7 @@ fn head_norm_tensor<'a>(
             require_vector(&tensor, head_dim, &name)?;
             Ok(Some(tensor))
         }
-        Architecture::Llama => {
+        Architecture::Llama | Architecture::Qwen2 => {
             if file.header.find(&name).is_some() {
                 return Err(Error::new(format!(
                     "model: tensor {name} is in the file but the config architecture is {}, \
@@ -1694,6 +1713,67 @@ fn head_norm_tensor<'a>(
                 )));
             }
             Ok(None)
+        }
+    }
+}
+
+/// The frequency factors of a GGUF file with a `rope_freqs` tensor, which only
+/// a Llama has.
+fn rope_factors(file: &ModelFile, architecture: Architecture, head_dim: usize) -> Result<Vec<f32>> {
+    const NAME: &str = "model.rope_freqs.weight";
+    if file.header.find(NAME).is_none() {
+        return Ok(Vec::new());
+    }
+    let tensor = file.tensor(NAME)?;
+    require_vector(&tensor, head_dim / 2, NAME)?;
+    let mut factors = vec![0.0; head_dim / 2];
+    tensor.read_vector(&mut factors)?;
+    let valid = factors.iter().all(|f| f.is_finite() && *f > 0.0);
+    if architecture != Architecture::Llama || !valid {
+        return Err(Error::new(format!(
+            "model: {NAME} is only for a llama, with positive factors"
+        )));
+    }
+    Ok(factors)
+}
+
+/// The bias vectors of the query, key and value projections of one layer.
+///
+/// A Qwen2 layer has the three, `widths` long; the other architectures have
+/// none, and a file that carries one for them would run without it, so it is
+/// refused.
+fn qkv_bias(
+    file: &ModelFile,
+    architecture: Architecture,
+    index: usize,
+    widths: [usize; 3],
+) -> Result<Option<[Vec<f32>; 3]>> {
+    let names =
+        ["q_proj", "k_proj", "v_proj"].map(|p| format!("model.layers.{index}.self_attn.{p}.bias"));
+    if architecture != Architecture::Qwen2 {
+        if let Some(name) = names.iter().find(|name| file.header.find(name).is_some()) {
+            return Err(Error::new(format!(
+                "model: tensor {name} is in the file but a {} layer has no bias",
+                architecture.name()
+            )));
+        }
+        return Ok(None);
+    }
+    let mut bias: [Vec<f32>; 3] = Default::default();
+    for ((values, name), width) in bias.iter_mut().zip(&names).zip(widths) {
+        let tensor = file.tensor(name)?;
+        require_vector(&tensor, width, name)?;
+        values.resize(width, 0.0);
+        tensor.read_vector(values)?;
+    }
+    Ok(Some(bias))
+}
+
+/// Add `bias` to every vector of `values`, which are `bias.len()` long.
+fn add_bias(values: &mut [f32], bias: &[f32]) {
+    for vector in values.chunks_exact_mut(bias.len()) {
+        for (value, &add) in vector.iter_mut().zip(bias) {
+            *value += add;
         }
     }
 }
@@ -2740,6 +2820,49 @@ mod tests {
             let (small_q, small_k) = reference(2, 1, Order::NormThenRope, EPS);
             assert!(distance(&q, &small_q) > 0.1);
             assert!(distance(&k, &small_k) > 0.1);
+        }
+
+        #[test]
+        fn a_qwen2_layer_adds_its_bias_before_rope() {
+            const BIAS: [f32; HEAD_DIM] = [0.5, -1.0, 2.0, 0.25];
+            let names = ["q", "k", "v"].map(|p| format!("model.layers.0.self_attn.{p}_proj.bias"));
+            let widths = [HIDDEN, KV_DIM, KV_DIM];
+            let mut parts = tensors(None, None);
+            for (name, width) in names.iter().zip(widths) {
+                let values: Vec<f32> = BIAS.iter().copied().cycle().take(width).collect();
+                parts.push(vector(name, &values));
+            }
+            let (q, k, _) = run(&file(&parts), &config("qwen2"));
+            let (plain_q, plain_k) = reference(2, 1, Order::NoNorm, EPS);
+            // The rotation is linear, so the bias is rotated on its own.
+            let shift = |values: &mut [f64]| {
+                for head in values.as_chunks_mut::<HEAD_DIM>().0 {
+                    for i in 0..HEAD_DIM / 2 {
+                        let angle = THETA.powf(-2.0 * i as f64 / HEAD_DIM as f64);
+                        let (a, b) = (f64::from(BIAS[i]), f64::from(BIAS[i + HEAD_DIM / 2]));
+                        head[i] += a * angle.cos() - b * angle.sin();
+                        head[i + HEAD_DIM / 2] += a * angle.sin() + b * angle.cos();
+                    }
+                }
+            };
+            let (mut expected_q, mut expected_k) = (plain_q.clone(), plain_k);
+            shift(&mut expected_q);
+            shift(&mut expected_k);
+            assert!(distance(&q, &expected_q) < 1e-4, "{q:?} {expected_q:?}");
+            assert!(distance(&k, &expected_k) < 1e-4, "{k:?} {expected_k:?}");
+            assert!(distance(&q, &plain_q) > 0.1);
+
+            // A file of one architecture is not run as another.
+            for (kind, parts, named) in [
+                ("llama", parts, "q_proj.bias"),
+                ("qwen2", tensors(None, None), "q_proj.bias"),
+            ] {
+                let message = Model::new(&file(&parts), &config(kind))
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(message.contains(named), "{message}");
+            }
         }
 
         #[test]

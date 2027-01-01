@@ -70,6 +70,28 @@ pub fn merge_adjacent(input: &[Range], out: &mut [Range]) -> Result<usize, Error
     Ok(count)
 }
 
+/// Whether one range of RAM of a merged map holds all of `[start, end)`.
+pub fn covered_by_ram(merged: &[Range], start: u64, end: u64) -> bool {
+    merged.iter().any(|&(at, length, kind)| {
+        kind == MemmapKind::Ram && at <= start && end <= at.saturating_add(length)
+    })
+}
+
+/// A page of RAM below 640 KiB that overlaps none of the `taken`
+/// `(start, length)` ranges: `preferred` if it will do, else the lowest. Page
+/// zero is never answered.
+pub fn low_page(merged: &[Range], preferred: u64, taken: &[(u64, u64)]) -> Option<u64> {
+    let usable = |page: u64| {
+        covered_by_ram(merged, page, page + 0x1000)
+            && taken
+                .iter()
+                .all(|&(at, length)| page + 0x1000 <= at || page >= at.saturating_add(length))
+    };
+    core::iter::once(preferred)
+        .chain((0x1000..0xA_0000).step_by(0x1000))
+        .find(|&page| usable(page))
+}
+
 /// Fills an [`HvmStartInfo`], its memory map and its module list.
 ///
 /// The writer does not know where its buffers live. The caller must keep the
@@ -249,6 +271,32 @@ mod tests {
         assert_eq!(merge_adjacent(&input, &mut big), Ok(2));
         let mut small = [(0, 0, MemmapKind::Reserved); 1];
         assert_eq!(merge_adjacent(&input, &mut small), Err(Error::BufferFull));
+    }
+
+    #[test]
+    fn a_range_is_free_when_one_run_of_ram_holds_it() {
+        let map = [
+            (0x0, 0x10_0000, MemmapKind::Reserved),
+            (0x10_0000, 0x30_0000, MemmapKind::Ram),
+            (0x40_0000, 0x1000, MemmapKind::Nvs),
+        ];
+        assert!(covered_by_ram(&map, 0x10_0000, 0x40_0000));
+        assert!(!covered_by_ram(&map, 0x10_0000, 0x40_1000));
+        assert!(!covered_by_ram(&map, 0xf_f000, 0x11_0000));
+    }
+
+    #[test]
+    fn a_low_page_is_the_preferred_one_or_the_lowest_free() {
+        let map = [
+            (0x0, 0x8000, MemmapKind::Ram),
+            (0x8000, 0x1000, MemmapKind::Reserved),
+            (0x9000, 0x9_7000, MemmapKind::Ram),
+        ];
+        assert_eq!(low_page(&map, 0x9000, &[]), Some(0x9000));
+        assert_eq!(low_page(&map, 0x8000, &[]), Some(0x1000));
+        assert_eq!(low_page(&map, 0x8000, &[(0x1000, 0x2000)]), Some(0x3000));
+        let high = [(0xA_0000, 0x10_0000, MemmapKind::Ram)];
+        assert_eq!(low_page(&high, 0x8000, &[]), None);
     }
 
     #[test]

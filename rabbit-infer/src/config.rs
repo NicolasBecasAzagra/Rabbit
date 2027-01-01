@@ -32,8 +32,8 @@
 //! the first entry of `architectures`; the two have to agree when both are
 //! present, an unknown name is refused, and a config that names neither is a
 //! Llama. A config also has to leave out what the runtime does not implement:
-//! `attention_bias` and a `rope_scaling` other than the plain one, and for a Qwen3 a sliding
-//! window and interleaved RoPE, are refused instead of skipped, because
+//! `attention_bias` (a Qwen2 always has it) and a `rope_scaling` other than the plain one,
+//! and for a Qwen2 or a Qwen3 a sliding window and interleaved RoPE, are refused instead of skipped, because
 //! skipping them would run a different model than the one the file describes.
 
 use crate::error::{Error, Result};
@@ -64,6 +64,9 @@ pub enum Architecture {
     /// The Llama layout: no norm on the query and key heads.
     #[default]
     Llama,
+    /// The Qwen2 and Qwen2.5 layout: a bias on the query, key and value
+    /// projections, and RoPE of the two halves.
+    Qwen2,
     /// The Qwen3 layout: an RMSNorm over every query and key head, before RoPE.
     Qwen3,
 }
@@ -73,6 +76,7 @@ impl Architecture {
     pub fn name(self) -> &'static str {
         match self {
             Self::Llama => "llama",
+            Self::Qwen2 => "qwen2",
             Self::Qwen3 => "qwen3",
         }
     }
@@ -81,6 +85,7 @@ impl Architecture {
     fn from_model_type(value: &str) -> Result<Self> {
         match value {
             "llama" => Ok(Self::Llama),
+            "qwen2" => Ok(Self::Qwen2),
             "qwen3" => Ok(Self::Qwen3),
             _ => Err(Error::new(format!(
                 "config: unsupported model_type \"{value}\""
@@ -92,6 +97,7 @@ impl Architecture {
     fn from_class_name(value: &str) -> Result<Self> {
         match value {
             "LlamaForCausalLM" => Ok(Self::Llama),
+            "Qwen2ForCausalLM" => Ok(Self::Qwen2),
             "Qwen3ForCausalLM" => Ok(Self::Qwen3),
             _ => Err(Error::new(format!(
                 "config: unsupported architectures entry \"{value}\""
@@ -496,7 +502,9 @@ impl Config {
             }
         }
         let name = self.architecture.name();
-        if declared.attention_bias == Some(true) {
+        // A Qwen2 always has the bias of `q_proj`, `k_proj` and `v_proj`, whether
+        // its config says so or not.
+        if declared.attention_bias == Some(true) && self.architecture != Architecture::Qwen2 {
             return Err(Error::new(format!(
                 "config: {name} attention_bias is not supported"
             )));
@@ -506,21 +514,21 @@ impl Config {
                 "config: {name} rope_scaling is not supported"
             )));
         }
-        if self.architecture == Architecture::Qwen3 {
+        if self.architecture != Architecture::Llama {
             if declared.other_layer_types {
-                return Err(Error::new(
-                    "config: qwen3 layer_types other than full_attention are not supported",
-                ));
+                return Err(Error::new(format!(
+                    "config: {name} layer_types other than full_attention are not supported"
+                )));
             }
             if declared.use_sliding_window == Some(true) {
-                return Err(Error::new(
-                    "config: qwen3 use_sliding_window is not supported",
-                ));
+                return Err(Error::new(format!(
+                    "config: {name} use_sliding_window is not supported"
+                )));
             }
             if self.rope_interleaved {
-                return Err(Error::new(
-                    "config: qwen3 rope_interleaved is not supported",
-                ));
+                return Err(Error::new(format!(
+                    "config: {name} rope_interleaved is not supported"
+                )));
             }
         }
         Ok(self)
@@ -984,6 +992,30 @@ mod tests {
         ] {
             let error = Config::parse(text.as_bytes()).unwrap_err().to_string();
             assert!(error.contains(field), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_qwen2_config_loads_with_its_bias() {
+        for text in [
+            r#"{"architectures":["Qwen2ForCausalLM"],"model_type":"qwen2","use_sliding_window":false}"#,
+            r#"{"model_type":"qwen2","attention_bias":true}"#,
+        ] {
+            let config = Config::parse(text.as_bytes()).unwrap();
+            assert_eq!(config.architecture, Architecture::Qwen2);
+        }
+        for (text, named) in [
+            (
+                r#"{"model_type":"qwen2","use_sliding_window":true}"#,
+                "use_sliding_window",
+            ),
+            (
+                r#"{"model_type":"qwen2","rope_interleaved":true}"#,
+                "rope_interleaved",
+            ),
+        ] {
+            let error = Config::parse(text.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains(named), "{error}");
         }
     }
 

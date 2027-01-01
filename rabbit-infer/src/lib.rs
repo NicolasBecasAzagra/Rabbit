@@ -125,6 +125,7 @@ pub mod quantize;
 pub mod reference;
 pub mod safetensors;
 pub mod sha256;
+pub mod spm;
 pub mod synthetic;
 pub mod tensor_verify;
 pub mod vexp;
