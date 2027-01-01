@@ -113,6 +113,7 @@ pub mod llama_emulation;
 pub mod mapping;
 pub mod math;
 pub mod matvec;
+pub mod memory;
 pub mod model;
 pub mod paths;
 pub mod pool;

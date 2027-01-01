@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::matvec::Path;
+use crate::memory::zeros;
 use crate::quant::{f32_to_half, half_to_f32, BLOCK, Q8_BLOCK_BYTES, SCALE_BYTES};
 
 /// Tokens from which the AVX2 kernel takes several rows and tokens at a time.
@@ -135,7 +136,7 @@ impl core::fmt::Debug for Activation {
 impl Clone for Activation {
     fn clone(&self) -> Self {
         // A copy of the vector would have another alignment: copy the bytes.
-        let mut copy = Self::alloc(self.columns);
+        let mut copy = Self::alloc(self.columns).expect("q8int: no memory for a copy");
         copy.bytes_mut().copy_from_slice(self.bytes());
         copy.scales.copy_from_slice(&self.scales);
         copy
@@ -150,18 +151,18 @@ impl Activation {
                 "q8int: {columns} columns is not a multiple of the {BLOCK} weight block"
             )));
         }
-        Ok(Self::alloc(columns))
+        Self::alloc(columns)
     }
 
-    fn alloc(columns: usize) -> Self {
-        let quants = vec![0i8; columns + ACTIVATION_ALIGN];
+    fn alloc(columns: usize) -> Result<Self> {
+        let quants = zeros::<i8>(columns + ACTIVATION_ALIGN)?;
         let start = quants.as_ptr().align_offset(ACTIVATION_ALIGN);
-        Self {
+        Ok(Self {
             quants,
             start,
             columns,
-            scales: vec![0.0; columns / BLOCK],
-        }
+            scales: zeros(columns / BLOCK)?,
+        })
     }
 
     /// The quantized bytes.

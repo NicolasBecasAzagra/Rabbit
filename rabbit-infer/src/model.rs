@@ -75,6 +75,7 @@ use crate::llama_emulation::{self, Activation};
 use crate::mapping::Mapping;
 use crate::math::{argmax, rms_norm, rope, silu, softmax};
 use crate::matvec;
+use crate::memory::zeros;
 use crate::pool::Pool;
 
 mod integer;
@@ -912,6 +913,30 @@ impl<'a> Model<'a> {
             .any(|tensor| tensor.dtype().is_quantized())
     }
 
+    /// About the bytes a session of `capacity` positions allocates: the key
+    /// value cache, and the buffers the size of the model or of a batch. `None`
+    /// when the number does not fit.
+    pub fn session_bytes(&self, capacity: usize) -> Option<u64> {
+        let d = self.dims;
+        let (capacity, layers) = (capacity as u64, d.layers as u64);
+        let kv = (d.kv_heads as u64).checked_mul(d.head_dim as u64)?;
+        let q = (d.q_heads as u64).checked_mul(d.head_dim as u64)?;
+        // A key and a value for each position of each layer, and one score.
+        let cache = capacity
+            .checked_mul(layers)?
+            .checked_mul(kv)?
+            .checked_mul(8)?
+            .checked_add(capacity.checked_mul(4)?)?;
+        // Each token of a batch has about this many values in flight.
+        let row = (d.hidden as u64 * 3 + q * 2 + kv * 2 + d.ffn as u64 * 2) * 4
+            + (d.hidden + d.ffn) as u64
+            + q;
+        let batch = if self.integer { self.batch as u64 } else { 1 };
+        cache
+            .checked_add(row.checked_mul(batch)?)?
+            .checked_add(d.vocab as u64 * 8)
+    }
+
     /// Start a generation session with room for `capacity` positions.
     ///
     /// The key value cache is one flat allocation per tensor instead of one
@@ -936,28 +961,25 @@ impl<'a> Model<'a> {
             model: self,
             capacity,
             position: 0,
-            keys: vec![0.0f32; cache_len],
-            values: vec![0.0f32; cache_len],
-            x: vec![0.0f32; dims.hidden],
-            norm: vec![0.0f32; dims.hidden],
-            norm_weight: vec![0.0f32; dims.hidden],
-            q: vec![0.0f32; dims.q_heads * dims.head_dim],
-            k: vec![0.0f32; kv_dim],
-            v: vec![0.0f32; kv_dim],
-            attn: vec![0.0f32; dims.q_heads * dims.head_dim],
-            projected: vec![0.0f32; dims.hidden],
-            gate: vec![0.0f32; dims.ffn],
-            up: vec![0.0f32; dims.ffn],
-            scores: vec![0.0f32; capacity],
-            logits: vec![0.0f32; dims.vocab],
-            emulated: vec![
-                0.0f32;
-                if self.emulate_llama {
-                    dims.hidden.max(dims.ffn)
-                } else {
-                    0
-                }
-            ],
+            keys: zeros(cache_len)?,
+            values: zeros(cache_len)?,
+            x: zeros(dims.hidden)?,
+            norm: zeros(dims.hidden)?,
+            norm_weight: zeros(dims.hidden)?,
+            q: zeros(dims.q_heads * dims.head_dim)?,
+            k: zeros(kv_dim)?,
+            v: zeros(kv_dim)?,
+            attn: zeros(dims.q_heads * dims.head_dim)?,
+            projected: zeros(dims.hidden)?,
+            gate: zeros(dims.ffn)?,
+            up: zeros(dims.ffn)?,
+            scores: zeros(capacity)?,
+            logits: zeros(dims.vocab)?,
+            emulated: zeros(if self.emulate_llama {
+                dims.hidden.max(dims.ffn)
+            } else {
+                0
+            })?,
             emulate_llama: self.emulate_llama,
             pool: match self.threads {
                 1 => None,
@@ -1743,6 +1765,20 @@ mod tests {
             eps: 1e-5,
             theta: 10_000.0,
         }
+    }
+
+    #[test]
+    fn a_context_that_does_not_fit_is_an_error_and_not_an_abort() {
+        let spec = spec();
+        let config = crate::synthetic::config(&spec, false).unwrap();
+        let bytes = crate::synthetic::safetensors_bytes(&weights(&spec));
+        let file = ModelFile::from_bytes(bytes).unwrap();
+        let model = Model::new(&file, &config).unwrap();
+        let error = model.session(1 << 50).err().unwrap();
+        assert!(error.to_string().contains("memory"), "{error}");
+        assert!(model.session_bytes(usize::MAX).is_none());
+        let (one, two) = (model.session_bytes(100), model.session_bytes(200));
+        assert!(one.unwrap() < two.unwrap());
     }
 
     #[test]

@@ -64,9 +64,10 @@ use crate::gguf_vocab::{self, GgufTokenizer, Splitter};
 use crate::grammar::{Grammar, State};
 use crate::mapping::{open_readonly_optional, Mapping};
 use crate::matvec;
-use crate::q8int;
+use crate::memory::{self, Meter};
 use crate::model::{Dims, Model, ModelFile};
 use crate::paths::{choose_model, parse_path_request, resolve, ModelChoice, Paths};
+use crate::q8int;
 use crate::reference;
 use crate::vocab::Vocab;
 
@@ -273,6 +274,20 @@ pub struct Files {
     config: Option<Vec<u8>>,
     generation_config: Option<Vec<u8>>,
     words: Words,
+    meter: Meter,
+}
+
+/// A model that has no room for a session of this many tokens is refused when it
+/// is loaded, not at its first request.
+const SMALLEST_CONTEXT: usize = 256;
+
+/// Refuse a session of `capacity` tokens that the free memory cannot hold.
+fn room_for(model: &Model<'_>, meter: &Meter, capacity: usize) -> Result<()> {
+    memory::fits(
+        model.session_bytes(capacity),
+        meter.available(),
+        &format!("a context of {capacity} tokens"),
+    )
 }
 
 impl Files {
@@ -317,6 +332,8 @@ impl Files {
             config,
             generation_config,
             words,
+            // Opened here, before the caller gives up its right to open files.
+            meter: Meter::open(),
         })
     }
 
@@ -362,6 +379,7 @@ impl Files {
             config,
             tokenizer,
             words: self.words,
+            meter: self.meter,
         })
     }
 }
@@ -373,6 +391,7 @@ struct Parsed {
     config: Config,
     tokenizer: Option<GgufTokenizer>,
     words: Words,
+    meter: Meter,
 }
 
 /// Tokens of the prompt that go through a layer together when the config turns the
@@ -415,7 +434,10 @@ fn load_model<'a>(
     if integer && !int8_runs(q8int::vector_kernel()) {
         // The integer products would run one value at a time there, many times
         // slower than the `f32` path with its four wide SSE2 kernel.
-        println!("INFER int8=false reason=no-avx2 path={}", matvec::detected().name());
+        println!(
+            "INFER int8=false reason=no-avx2 path={}",
+            matvec::detected().name()
+        );
     } else if integer {
         let batch = config.batch.unwrap_or(DEFAULT_INT_BATCH);
         println!("INFER int8=true batch={batch}");
@@ -550,6 +572,7 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
         config,
         tokenizer,
         words,
+        meter,
     } = Files::open()?.parse()?;
     let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
     // As in [`Server`], the weights stay mapped until the process leaves, so the
@@ -569,7 +592,7 @@ fn one_shot(requested: Option<usize>, grammar: Option<&Grammar>) -> Result<Gener
         file,
         &paths,
         grammar,
-        (entered, open_ms, tokenizer, words),
+        (entered, open_ms, tokenizer, words, meter),
     )
 }
 
@@ -617,6 +640,7 @@ pub struct Server {
     pinned: core::result::Result<usize, i64>,
     pin_seconds: f64,
     pin_reported: bool,
+    meter: Meter,
 }
 
 impl Server {
@@ -703,6 +727,7 @@ impl Server {
             config,
             tokenizer,
             mut words,
+            meter,
         } = files.parse()?;
         let file = Box::leak(Box::new(file));
         let splitter = match (words.merges.take(), &tokenizer) {
@@ -718,6 +743,8 @@ impl Server {
         let start = Instant::now();
         let pinned = file.pin();
         let pin_seconds = start.elapsed().as_secs_f64();
+        // After the pin, so that what the weights took is not counted as free.
+        room_for(&model, &meter, SMALLEST_CONTEXT)?;
         let mut server = Self {
             file,
             config,
@@ -727,6 +754,7 @@ impl Server {
             pinned,
             pin_seconds,
             pin_reported: false,
+            meter,
         };
         if report_pin {
             server.report_pin();
@@ -781,6 +809,7 @@ impl Server {
             &self.config,
             &self.vocab,
             &self.model,
+            &self.meter,
             start,
             on_token,
         )?;
@@ -802,7 +831,13 @@ fn generate_with_prompt(
     file: &ModelFile,
     paths: &Paths,
     grammar: Option<&Grammar>,
-    (entered, open_ms, tokenizer, words): (Instant, f64, Option<GgufTokenizer>, Words),
+    (entered, open_ms, tokenizer, words, meter): (
+        Instant,
+        f64,
+        Option<GgufTokenizer>,
+        Words,
+        Meter,
+    ),
 ) -> Result<Generation> {
     if prompt.is_empty() {
         return Err(Error::new("runtime: the prompt is empty"));
@@ -840,6 +875,7 @@ fn generate_with_prompt(
         config,
         &vocab,
         &model,
+        &meter,
         start,
         &mut |_, _| ControlFlow::Continue(()),
     )
@@ -886,6 +922,7 @@ fn generate_session(
     config: &Config,
     vocab: &Vocab,
     model: &Model<'_>,
+    meter: &Meter,
     start: Instant,
     on_token: &mut dyn FnMut(u32, &[u8]) -> ControlFlow<()>,
 ) -> Result<Generation> {
@@ -893,6 +930,7 @@ fn generate_session(
         .len()
         .checked_add(count)
         .ok_or_else(|| Error::new("runtime: context length overflow"))?;
+    room_for(model, meter, capacity)?;
     let mut session = model.session(capacity)?;
     let dims = model.dims();
     session.prefill_unless(prompt, &STOP)?;
@@ -1169,7 +1207,9 @@ pub fn run(requested: Option<usize>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate, int8_runs, kernel_label, kernel_lines, limit_line, path_request, step_summary};
+    use super::{
+        generate, int8_runs, kernel_label, kernel_lines, limit_line, path_request, step_summary,
+    };
     use crate::matvec::{self, Path};
 
     #[test]
