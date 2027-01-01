@@ -141,7 +141,9 @@ PC holds something you cannot lose, back it up first.
 | `ask What is the capital of France?` | the model |
 | `reboot`, then `poweroff` | ACPI |
 
-**If something fails**, photograph the screen: the last lines of the boot say how far it got.
+**If something fails**, photograph the screen. A boot into the shell lists each step before it
+runs it (`memory`, `pci`, `iommu`, `interrupts`, `clock`, `disk`, `network`, `usb`, `smp`,
+`self tests`), so the last one on the screen is where it stopped.
 A black screen means the loader or the firmware picture; no keys from a USB keyboard: the boot
 has a `[usb]` line that says which controller has it or why none was found. The published
 image reads a keyboard only when it is plugged straight into a port of the PC before turning it
@@ -158,8 +160,10 @@ QEMU only, and if they fail, try a port of the PC. A stop before the prompt is i
 | the stick is not in the boot menu, or the firmware refuses it | Secure Boot is off, the boot mode is UEFI (not "legacy" or CSM), and the stick was written from the unpacked `.img` to the disk, not to a partition |
 | black screen or the logo of the PC, for minutes | try another USB port, and report it |
 | `rabbit-uefi: error: ...` | the loader cannot go on: photograph the line and report it |
-| on an AMD machine, the screen or a device stops after the `IOMMU` lines | add `rabbit.iommu=off` before `--` in `cmdline.txt` on the stick, and report it (v0.3.0 and earlier ignore it) |
-| lines of the boot, then nothing, or `boot FAILED` | photograph the whole screen and report it |
+| the screen shows only a short list and you need what happened | add `rabbit.log=full` before `--` in `cmdline.txt`; the serial line always has the whole log |
+| on an AMD machine, the boot stops at `iommu`, or a device stops working | add `rabbit.iommu=off` before `--` in `cmdline.txt` on the stick, and report it (v0.3.0 and earlier ignore it) |
+| the boot stops at `disk`, or the disk misbehaves | add `rabbit.nvme=off` before `--` in `cmdline.txt`, and report it |
+| a short list, then nothing, or `boot FAILED` | photograph the whole screen and report it |
 
 **Report every first boot, good or bad**, with the
 [boot report form](https://github.com/NicolasBecasAzagra/Rabbit/issues/new?template=boot-report.yml).

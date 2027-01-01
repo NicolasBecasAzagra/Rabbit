@@ -72,7 +72,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rabbit_arch::cpu;
 use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo};
 use rabbit_drivers::debug_exit;
-use rabbit_mm::{phys_to_virt, DIRECT_MAP_BASE, DIRECT_MAP_SPAN};
+use rabbit_mm::{phys_to_virt, DIRECT_MAP_BASE, DIRECT_MAP_LIMIT, DIRECT_MAP_SPAN};
 
 use crate::console::console;
 
@@ -115,20 +115,23 @@ fn show_screen(screen: rabbit_bootinfo::screen::Screen, memmap: &[HvmMemmapEntry
         .iter()
         .any(|region| region.is_ram() && region.addr < end && screen.base < region.end());
     if over_ram || end > memory::MMIO_SPAN {
-        kprintln!("[screen] refused: 0x{:x} to 0x{end:x}", screen.base);
+        kwarn!("[screen] refused: 0x{:x} to 0x{end:x}", screen.base);
         return;
     }
     let window = 2 << 20;
     let mut at = screen.base & !(window - 1);
     while at < end {
         if !memory::map_mmio_write_combining(at) {
-            kprintln!("[screen] cannot map 0x{at:x}");
+            kwarn!("[screen] cannot map 0x{at:x}");
             return;
         }
         at += window;
     }
     // SAFETY: mapped just above, not RAM, and only the console writes it.
     if let Some((columns, lines)) = unsafe { console::show_on(screen) } {
+        console::progress(format_args!(
+            "Rabbit is starting. rabbit.log=full shows the whole log here."
+        ));
         kprintln!(
             "[screen] {}x{} at 0x{:x}: {columns} columns, {lines} lines",
             screen.width,
@@ -194,14 +197,13 @@ unsafe extern "C" fn _start(
     );
     kprintln!("[mm] direct map: 0x{:016x}", DIRECT_MAP_BASE);
 
-    // The trampoline maps the physical memory the boot information reports, up
-    // to the page directories it reserved. What is past them is never handed
-    // out, so a machine with more memory boots and uses the part below.
-    if highest_ram > DIRECT_MAP_SPAN {
-        kprintln!(
+    // What is past the direct map is never handed out, so a machine with more
+    // memory boots and uses the part below.
+    if highest_ram > DIRECT_MAP_LIMIT {
+        kwarn!(
             "[mm] memory reaches {} MiB, only the first {} MiB are used",
             highest_ram / (1024 * 1024),
-            DIRECT_MAP_SPAN / (1024 * 1024)
+            DIRECT_MAP_LIMIT / (1024 * 1024)
         );
     }
 
@@ -266,6 +268,12 @@ unsafe extern "C" fn _start(
     // memory manager, so its failures can be read. A picture above the direct
     // map needs page tables from the manager and waits for it.
     let screen = rabbit_bootinfo::screen::Screen::from_command_line(&command_line);
+    // Someone at a shell reads a short boot; the serial line has all of it.
+    if rabbit_bootinfo::asks_for_terminal(&command_line)
+        && !rabbit_bootinfo::full_log(&command_line)
+    {
+        console::quiet_screen();
+    }
     let early = screen.filter(|screen| screen.base + screen.bytes() <= DIRECT_MAP_SPAN);
     if let Some(screen) = early {
         show_screen(screen, memmap);
@@ -337,7 +345,7 @@ unsafe extern "C" fn _start(
     let free_frames = memory::with(|manager| manager.free_frames()).unwrap_or(0);
     kprintln!(
         "MEM describable: {} MiB ({} frames)",
-        DIRECT_MAP_SPAN / (1024 * 1024),
+        DIRECT_MAP_LIMIT / (1024 * 1024),
         memory::MAX_FRAMES
     );
     kprintln!(
@@ -355,12 +363,17 @@ unsafe extern "C" fn _start(
     }
     kprintln!("MEM OK");
     kprintln!("HEAP OK {}", memory::SELF_TEST_BLOCKS);
+    let ram = memory::with(|manager| manager.ram_frames()).unwrap_or(0) as u64;
+    console::progress(format_args!(
+        "  memory       {} MiB",
+        ram * rabbit_mm::FRAME_SIZE as u64 / (1024 * 1024)
+    ));
     // The tables that let a device region above 512 GiB be mapped later: they must exist before the
     // first address space copies the top level table.
     if memory::reserve_mmio_tables() {
         kprintln!("[mm] device windows: up to {} GiB", memory::MMIO_SPAN >> 30);
     } else {
-        kprintln!("[mm] device windows: no memory for the tables, nothing above 512 GiB");
+        kwarn!("[mm] device windows: no memory for the tables, nothing above 512 GiB");
     }
 
     if let (Some(screen), None) = (screen, early) {
@@ -474,8 +487,10 @@ unsafe extern "C" fn _start(
     // The configuration space is reached through two ports and needs no
     // interrupt, so the bus is enumerated before the interrupt controller is
     // reprogrammed.
+    console::progress(format_args!("  pci"));
     pci::enumerate();
 
+    console::progress(format_args!("  iommu"));
     // Find the IOMMU the firmware describes, if any. It only reads its registers for now.
     if rabbit_bootinfo::iommu_off(&command_line) {
         kprintln!("[iommu] left alone: rabbit.iommu=off");
@@ -483,32 +498,7 @@ unsafe extern "C" fn _start(
         let _iommu = iommu::init(start.rsdp_paddr);
     }
 
-    // The disk is polled like the network card, so it comes up before the
-    // interrupt controller too. A machine without one boots as before.
-    nvme::init();
-
-    // A device that no driver has claimed gets nothing from the IOMMU: the entries still left as
-    // pass-through become blocked ones. The network card below attaches from that state.
-    if iommu::enabled() {
-        match iommu::deny_unattached() {
-            Ok(count) => kprintln!("IOMMU default deny devices={}", count),
-            Err(reason) => kprintln!("[iommu] default deny failed: {}", reason),
-        }
-    }
-
-    // Take the network card when the machine carries one. The legacy window
-    // is polled, so this stays before the interrupt controller is programmed
-    // too; a card that does not answer leaves the rest of the boot alone.
-    match virtio::probe() {
-        Ok(Some(device)) => {
-            if let Err(error) = net::run(device) {
-                kprintln!("[net] {:?}", error);
-            }
-        }
-        Ok(None) => {}
-        Err(error) => kprintln!("[virtio] net: {:?}", error),
-    }
-
+    console::progress(format_args!("  interrupts"));
     user::init_cpu();
     pic::init();
     kprintln!("[irq] PIC remapped, IRQ0 unmasked");
@@ -518,6 +508,7 @@ unsafe extern "C" fn _start(
         pit::IRQ_HZ,
         pit::TICK_HZ
     );
+    console::progress(format_args!("  clock"));
     let loader_hz = rabbit_bootinfo::tsc_khz(&command_line).map(|khz| khz * 1_000);
     let (tsc_hz, source) = clock::init(loader_hz);
     kprintln!("[time] TSC {} MHz", tsc_hz / 1_000_000);
@@ -531,9 +522,43 @@ unsafe extern "C" fn _start(
         }
         None => kprintln!("[time] RTC has no date: CLOCK_REALTIME counts from boot"),
     }
+    console::progress(format_args!("  disk"));
+    // The disk and the network card are polled, with interrupts still off. They
+    // come after the clock, which bounds the wait for a controller to be ready.
+    // A machine without a disk boots as before.
+    if rabbit_bootinfo::nvme_off(&command_line) {
+        kprintln!("[nvme] left alone: rabbit.nvme=off");
+    } else if nvme::init() {
+        let bytes = nvme::capacity().unwrap_or(0);
+        console::progress(format_args!("  disk found   {} MiB", bytes / (1024 * 1024)));
+    }
+
+    // A device that no driver has claimed gets nothing from the IOMMU: the entries still left as
+    // pass-through become blocked ones. The network card below attaches from that state.
+    if iommu::enabled() {
+        match iommu::deny_unattached() {
+            Ok(count) => kprintln!("IOMMU default deny devices={}", count),
+            Err(reason) => kwarn!("[iommu] default deny failed: {}", reason),
+        }
+    }
+
+    console::progress(format_args!("  network"));
+    // Take the network card when the machine carries one; a card that does not
+    // answer leaves the rest of the boot alone.
+    match virtio::probe() {
+        Ok(Some(device)) => {
+            if let Err(error) = net::run(device) {
+                kwarn!("[net] {:?}", error);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => kwarn!("[virtio] net: {:?}", error),
+    }
+
     // A machine can have a keyboard on USB only. Its setup waits on the clock,
     // and comes after the IOMMU is there.
     if user::tty::enabled() {
+        console::progress(format_args!("  usb"));
         usb::init();
     }
 
@@ -570,10 +595,17 @@ unsafe extern "C" fn _start(
         kprintln!("[apic] x2APIC mode");
     }
 
+    console::progress(format_args!("  smp"));
     // Discover the processors and start them before the workloads exist. The
     // boot processor keeps the loaded thread as its current context; every
     // other one enters an idle loop on its own stack.
     let online = smp::init(start.rsdp_paddr);
+    match smp::described_count() {
+        found if found > online => {
+            console::progress(format_args!("  processors   {online} of {found} used"))
+        }
+        _ => console::progress(format_args!("  processors   {online}")),
+    }
     power::init(start.rsdp_paddr);
     // Without a tick the first wait below would never end.
     if !clock::pit_answers() && !pit::apic_timer_counts() {
@@ -651,6 +683,7 @@ unsafe extern "C" fn _start(
         cpu::hlt();
     }
 
+    console::progress(format_args!("  self tests   running"));
     // Measure the scheduler on the target before the program takes over: a
     // wakeup that waits for the tick would show up here as a tail of a full
     // slice, and the test stops the boot instead of reporting a healthy run.
@@ -665,6 +698,7 @@ unsafe extern "C" fn _start(
         debug_exit::exit(debug_exit::EXIT_SCHEDULER_FAILED);
     }
 
+    console::progress(format_args!("  self tests   passed"));
     // Run the user program. It prints through the write system call and leaves
     // through exit_group; the kernel prints the status it received.
     let status = user::run(&program);

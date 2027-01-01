@@ -24,19 +24,18 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo};
 use rabbit_mm::buddy::BuddyAllocator;
 use rabbit_mm::heap::{HeapError, SizeClassHeap, Slab, MIN_ALIGN, SIZE_CLASSES};
-use rabbit_mm::paging::LARGE_PAGE_SIZE;
+use rabbit_mm::paging::{DIRECTORY_SPAN, LARGE_PAGE_SIZE};
 use rabbit_mm::store::SliceStore;
-use rabbit_mm::{phys_to_virt, FrameError, DIRECT_MAP_SPAN, FRAME_SIZE};
+use rabbit_mm::{phys_to_virt, FrameError, DIRECT_MAP_LIMIT, DIRECT_MAP_SPAN, FRAME_SIZE};
 
 use crate::percpu;
 use crate::sync::{self, IrqSpinLock};
 
 /// Largest number of frames the kernel can describe.
 ///
-/// One metadata byte per 4 KiB frame, so the direct map reservation is also the
-/// metadata capacity. The boot code maps [`DIRECT_MAP_SPAN`] bytes of physical
-/// memory and refuses a guest above it.
-pub const MAX_FRAMES: usize = (DIRECT_MAP_SPAN / FRAME_SIZE as u64) as usize;
+/// One metadata byte per 4 KiB frame. What a machine has above
+/// [`DIRECT_MAP_LIMIT`] is left alone.
+pub const MAX_FRAMES: usize = (DIRECT_MAP_LIMIT / FRAME_SIZE as u64) as usize;
 
 /// Number of blocks the boot self test allocates and frees.
 pub const SELF_TEST_BLOCKS: usize = 10_000;
@@ -54,8 +53,9 @@ const KERNEL_PHYSICAL_BASE: u64 = 0x10_0000;
 /// it is building itself.
 pub const MAX_MODULES: usize = 8;
 
-/// Reserved ranges: low memory, the kernel image, the modules and the metadata.
-const MAX_RESERVED: usize = 3 + MAX_MODULES;
+/// Reserved ranges: low memory, the kernel image, the modules, the tables of the
+/// direct map above what the boot code mapped, and the metadata.
+const MAX_RESERVED: usize = 4 + MAX_MODULES;
 
 /// First and one past the last byte of the frames of each module, written by
 /// [`init`]. An unused slot is an empty range.
@@ -171,6 +171,17 @@ impl MemoryManager {
             .allocate(0)
             .ok()
             .map(|frame| frame as u64 * FRAME_SIZE as u64)
+    }
+
+    /// [`MemoryManager::alloc_zeroed_frame`] below physical address `end`, for a
+    /// device that cannot reach higher.
+    pub fn alloc_zeroed_frame_below(&mut self, end: u64) -> Option<u64> {
+        let end = usize::try_from(end / FRAME_SIZE as u64).unwrap_or(usize::MAX);
+        let frame = self.frames.allocate_below(0, end).ok()?;
+        let physical = frame as u64 * FRAME_SIZE as u64;
+        // SAFETY: as in `alloc_zeroed_frame`.
+        unsafe { core::ptr::write_bytes(phys_to_virt(physical) as *mut u8, 0, FRAME_SIZE) };
+        Some(physical)
     }
 
     /// Take `1 << order` frames at once, owned one by one, and return the first.
@@ -424,11 +435,6 @@ pub fn init(boot_info: &BootInfo<'_>) -> Result<(), MemoryError> {
         return Err(MemoryError::NoUsableRam);
     }
 
-    // The direct map covers a fixed span and the metadata describes one byte
-    // per frame. What a machine has above it is left alone, so that a machine
-    // with more memory boots and uses the part below.
-    let managed = div_ceil(highest.min(DIRECT_MAP_SPAN), FRAME_SIZE as u64) as usize;
-
     let layout = KernelLayout::read();
 
     let modules = boot_info.modules();
@@ -474,23 +480,38 @@ pub fn init(boot_info: &BootInfo<'_>) -> Result<(), MemoryError> {
     }
     reserved[..reserved_count].sort_unstable_by_key(|range| range.start);
 
+    // The boot code mapped the first `DIRECT_MAP_SPAN` bytes. The rest is
+    // mapped now, before anything is put there. Without room for the page
+    // directories below the span, the memory above it is left alone.
+    let mut limit = highest.min(DIRECT_MAP_LIMIT);
+    if limit > DIRECT_MAP_SPAN {
+        match extend_direct_map(boot_info, &reserved[..reserved_count], limit) {
+            Some(tables) => {
+                reserved[reserved_count] = tables;
+                reserved_count += 1;
+                reserved[..reserved_count].sort_unstable_by_key(|range| range.start);
+            }
+            None => limit = DIRECT_MAP_SPAN,
+        }
+    }
+    let managed = div_ceil(limit, FRAME_SIZE as u64) as usize;
+
     // One metadata byte per frame, rounded up to whole pages. The region comes
     // from the top of the highest RAM region that can hold it and never
     // overlaps low memory, the image or a module.
     let metadata_size = managed;
-    let metadata = place_metadata(boot_info, &reserved[..reserved_count], metadata_size).ok_or(
-        MemoryError::MetadataRegionUnavailable {
+    let metadata = place_below(boot_info, &reserved[..reserved_count], metadata_size, limit)
+        .ok_or(MemoryError::MetadataRegionUnavailable {
             size: metadata_size,
             highest,
-        },
-    )?;
+        })?;
     reserved[reserved_count] = metadata;
     reserved_count += 1;
     reserved[..reserved_count].sort_unstable_by_key(|range| range.start);
 
     /*
      * SAFETY: `metadata` lies inside a RAM region that the boot information
-     * reports and below `DIRECT_MAP_SPAN`, so the direct map translates every
+     * reports and below `limit`, so the direct map translates every
      * page of it. The region is recorded in `reserved` and therefore never
      * released to the buddy allocator, no other code takes a reference to it,
      * and this is the only slice built over it. The allocator keeps that slice
@@ -505,7 +526,7 @@ pub fn init(boot_info: &BootInfo<'_>) -> Result<(), MemoryError> {
     let mut frames = BuddyAllocator::new(store, managed).map_err(MemoryError::Frames)?;
 
     for region in boot_info.ram_regions() {
-        release_usable(&mut frames, region, &reserved[..reserved_count])?;
+        release_usable(&mut frames, region, &reserved[..reserved_count], limit)?;
     }
 
     // SAFETY: the heap cell is aliased here for the first and only time, and
@@ -529,10 +550,7 @@ pub fn init(boot_info: &BootInfo<'_>) -> Result<(), MemoryError> {
     let ram = boot_info
         .ram_regions()
         .map(|region| {
-            let size = region
-                .end()
-                .min(DIRECT_MAP_SPAN)
-                .saturating_sub(region.addr);
+            let size = region.end().min(limit).saturating_sub(region.addr);
             (size / FRAME_SIZE as u64) as usize
         })
         .sum();
@@ -896,27 +914,78 @@ struct Range {
     end: u64,
 }
 
-/// Carve the metadata region from the top of the highest RAM region that can
-/// hold it, page aligned and clear of every reserved range.
+/// Map the RAM between [`DIRECT_MAP_SPAN`] and `limit` into the direct map,
+/// with 2 MiB pages.
+///
+/// The page directories, one for each GiB that holds RAM, are carved from the
+/// RAM the boot code mapped, and the range they take is returned. Windows with
+/// no RAM stay unmapped, for [`map_mmio`] and its kind to fill. Returns `None`,
+/// with nothing changed, when there is no room for the directories.
+fn extend_direct_map(boot_info: &BootInfo<'_>, reserved: &[Range], limit: u64) -> Option<Range> {
+    let holds_ram = |start: u64, length: u64| {
+        boot_info
+            .ram_regions()
+            .any(|region| region.addr < start + length && region.end() > start)
+    };
+    let gib = DIRECT_MAP_SPAN / DIRECTORY_SPAN..div_ceil(limit, DIRECTORY_SPAN);
+    let count = gib
+        .clone()
+        .filter(|&gib| holds_ram(gib * DIRECTORY_SPAN, DIRECTORY_SPAN))
+        .count();
+    let tables = place_below(boot_info, reserved, count * FRAME_SIZE, DIRECT_MAP_SPAN)?;
+    let pdpt = core::ptr::addr_of!(mm_pdpt_direct) as *mut u64;
+    let flags = 0x83 | crate::wx::data_bits();
+    let mut table = tables.start;
+    for gib in gib {
+        let base = gib * DIRECTORY_SPAN;
+        if !holds_ram(base, DIRECTORY_SPAN) {
+            continue;
+        }
+        let directory = phys_to_virt(table) as *mut u64;
+        for index in 0..FRAME_SIZE / 8 {
+            let window = base + index as u64 * LARGE_PAGE_SIZE;
+            let entry = match holds_ram(window, LARGE_PAGE_SIZE) {
+                true => window | flags,
+                false => 0,
+            };
+            // SAFETY: the page is RAM the boot code mapped, which nothing else
+            // uses, and it holds 512 entries.
+            unsafe { directory.add(index).write(entry) };
+        }
+        // SAFETY: `gib` is below 512, and one processor runs. The entry was not
+        // present, so no translation of it is cached.
+        unsafe { pdpt.add(gib as usize).write_volatile(table | 0x3) };
+        table += FRAME_SIZE as u64;
+    }
+    Some(tables)
+}
+
+/// Carve `size` bytes from the top of the highest RAM region that can hold them
+/// below `limit`, page aligned and clear of every reserved range.
 ///
 /// Trying every region keeps the kernel working when the highest region is too
-/// small for the metadata, for example when the loader puts a tiny RAM entry
-/// above the bulk of memory.
-fn place_metadata(boot_info: &BootInfo<'_>, reserved: &[Range], size: usize) -> Option<Range> {
+/// small, for example when the loader puts a tiny RAM entry above the bulk of
+/// memory.
+fn place_below(
+    boot_info: &BootInfo<'_>,
+    reserved: &[Range],
+    size: usize,
+    limit: u64,
+) -> Option<Range> {
     boot_info
         .ram_regions()
-        .filter_map(|region| carve_top(region, size as u64, reserved))
+        .filter_map(|region| carve_top(region, size as u64, reserved, limit))
         .max_by_key(|range| range.start)
 }
 
 /// Highest `size` bytes of `region` that overlap no reserved range.
 ///
 /// Returns `None` when the region cannot hold the region at all.
-fn carve_top(region: &HvmMemmapEntry, size: u64, reserved: &[Range]) -> Option<Range> {
+fn carve_top(region: &HvmMemmapEntry, size: u64, reserved: &[Range], limit: u64) -> Option<Range> {
     let page = FRAME_SIZE as u64;
     let size = size.next_multiple_of(page);
     let floor = div_ceil(region.addr, page) * page;
-    let mut end = region.end().min(DIRECT_MAP_SPAN) / page * page;
+    let mut end = region.end().min(limit) / page * page;
 
     loop {
         if end < floor.saturating_add(size) {
@@ -940,10 +1009,11 @@ fn release_usable(
     frames: &mut BuddyAllocator<SliceStore>,
     region: &HvmMemmapEntry,
     reserved: &[Range],
+    limit: u64,
 ) -> Result<(), MemoryError> {
     let page = FRAME_SIZE as u64;
     let first = div_ceil(region.addr, page);
-    let end = region.end().min(DIRECT_MAP_SPAN) / page;
+    let end = region.end().min(limit) / page;
     if end <= first {
         return Ok(());
     }

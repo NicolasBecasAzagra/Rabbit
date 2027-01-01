@@ -27,7 +27,7 @@
 //! sitting silently in the idle loop.
 
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_mm::phys_to_virt;
@@ -54,10 +54,18 @@ const KERNEL_PHYSICAL_BASE: u64 = 0x100_000;
 const INIT_DELAY_US: u64 = 10_000;
 /// Delay between the two SIPIs, in microseconds.
 const SIPI_DELAY_US: u64 = 200;
-/// Time to wait for one processor to report itself online, in milliseconds.
-const ONLINE_TIMEOUT_MS: u64 = 500;
+/// Time to wait for one processor to report itself online, in milliseconds. It
+/// prints on the way, which on a slow screen takes most of a second, and an
+/// emulator can leave it without host time: only a processor that is broken
+/// makes the boot wait this long.
+const ONLINE_TIMEOUT_MS: u64 = 5000;
+/// Time to wait for a processor that has not reached the kernel, once
+/// [`DEAD_BEFORE_SHORT`] in a row never did: a table that names processors that
+/// are not there would else hold the boot for seconds each.
+const ABSENT_TIMEOUT_MS: u64 = 500;
+const DEAD_BEFORE_SHORT: usize = 2;
 /// Time to wait for the first timer interrupt of an online processor.
-const HEARTBEAT_TIMEOUT_MS: u64 = 100;
+const HEARTBEAT_TIMEOUT_MS: u64 = 1000;
 
 extern "C" {
     static ap_trampoline_start: u8;
@@ -75,6 +83,57 @@ extern "C" {
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 /// Kernel stack top of every processor, for the startup sequence.
 static STACKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Logical processors the firmware described.
+static DESCRIBED: AtomicUsize = AtomicUsize::new(1);
+
+/// Number of logical processors the firmware described, started or not.
+pub fn described_count() -> usize {
+    DESCRIBED.load(Ordering::Acquire)
+}
+
+/// Where a starting processor is. It moves itself from `PENDING` to `ENTERED`
+/// when it reaches [`ap_main`] and on to `JOINED` when it is ready; the boot
+/// processor moves one it stops waiting for to `ABANDONED`.
+static STARTUP: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(PENDING) }; MAX_CPUS];
+const PENDING: u8 = 0;
+const ENTERED: u8 = 1;
+const JOINED: u8 = 2;
+const ABANDONED: u8 = 3;
+/// Processors in a row that never left `PENDING`.
+static DEAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Move processor `index` from one state of [`STARTUP`] to the next. `false`
+/// when it is not in `from`.
+fn advance(index: usize, from: u8, to: u8) -> bool {
+    STARTUP.get(index).is_some_and(|state| {
+        state
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    })
+}
+
+/// Stop for good: the processor that was too late to be counted.
+fn park() -> ! {
+    loop {
+        cpu::disable_interrupts();
+        cpu::hlt();
+    }
+}
+
+/// Stop waiting for a processor that did not report itself online, so that it
+/// cannot run on later: on a trampoline patched for the next one, or on tables
+/// that are gone. `false` when it turned out to be ready after all.
+fn abandon(index: usize, apic_id: u32) -> bool {
+    if advance(index, PENDING, ABANDONED) {
+        DEAD.fetch_add(1, Ordering::Relaxed);
+        // It has run no kernel code, so it holds no lock: back to the state in
+        // which it waits for a start up interrupt.
+        lapic::send_init(apic_id);
+        return true;
+    }
+    // Inside the kernel it may hold the console lock: it parks itself.
+    advance(index, ENTERED, ABANDONED)
+}
 
 /// Number of processors that are running.
 pub fn online_count() -> usize {
@@ -100,7 +159,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     let info = match acpi::discover(rsdp_paddr) {
         Ok(info) => info,
         Err(error) => {
-            crate::kprintln!(
+            crate::kwarn!(
                 "SMP processors=1 boot=0: no usable ACPI tables ({:?})",
                 error
             );
@@ -108,39 +167,37 @@ pub fn init(rsdp_paddr: u64) -> usize {
         }
     };
     let Some(ioapic_info) = info.ioapic else {
-        crate::kprintln!("SMP processors=1 boot=0: the MADT names no input output APIC");
+        crate::kwarn!("SMP processors=1 boot=0: the MADT names no input output APIC");
         return 1;
     };
     if info.processor_count == 0 || !contains(&info, boot_apic) {
-        crate::kprintln!(
+        crate::kwarn!(
             "SMP processors=1 boot=0: the MADT does not describe the boot processor (APIC {})",
             boot_apic
         );
         return 1;
     }
 
-    // The boot processor is index zero; the other enabled APICS follow in
-    // table order. A table that lists the boot processor later is reordered so
-    // that every index in the kernel has one meaning.
+    DESCRIBED.store(info.processor_count, Ordering::Release);
+
+    // The boot processor is index zero, the others follow in table order,
+    // unless there are more than the kernel starts.
     let mut apic_ids = [0u32; MAX_CPUS];
-    apic_ids[0] = boot_apic;
-    let mut count = 1;
-    for apic_id in info.processors[..info.processor_count].iter().copied() {
-        if apic_id == boot_apic || count >= MAX_CPUS {
-            continue;
-        }
-        apic_ids[count] = apic_id;
-        count += 1;
-    }
-    if info.described_processors > MAX_CPUS {
+    let described = &info.processors[..info.processor_count];
+    let count = rabbit_sched::select_processors(described, boot_apic, smt_shift(), &mut apic_ids);
+    if info.processor_count > count {
         crate::kprintln!(
-            "SMP: {} processors described, the kernel starts at most {}",
-            info.described_processors,
-            MAX_CPUS
+            "SMP: {} logical processors, {} used, one thread of each core first",
+            info.processor_count,
+            count
         );
     }
 
     for index in 1..count {
+        if !gdt::prepare(index) {
+            crate::kprintln!("SMP cpu {}: cannot allocate its interrupt stacks", index);
+            return online_count();
+        }
         let Some(block) = percpu::allocate(index) else {
             crate::kprintln!("SMP cpu {}: cannot allocate its per processor block", index);
             return online_count();
@@ -169,7 +226,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     // The IOAPIC window (0xfec00000) is the same 2 MiB page as the registers of an AMD
     // IOMMU (0xfed80000 on QEMU), so it is mapped uncached like every device register.
     if !memory::map_mmio(lapic_address) || !memory::map_mmio_uncached(ioapic_info.address) {
-        crate::kprintln!("SMP processors=1 boot=0: the APIC windows are outside the direct map");
+        crate::kwarn!("SMP processors=1 boot=0: the APIC windows are outside the direct map");
         return 1;
     }
 
@@ -186,7 +243,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     percpu::this().heartbeat.store(0, Ordering::Release);
 
     if !ioapic::init(ioapic_info.address) {
-        crate::kprintln!(
+        crate::kwarn!(
             "SMP processors=1 boot=0: the input output APIC at 0x{:x} is unusable",
             ioapic_info.address
         );
@@ -199,7 +256,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     crate::kprintln!(
         "[acpi] MADT: {} processors ({} described), local APIC 0x{:x}, input output APIC 0x{:x}, timer GSI {}",
         count,
-        info.described_processors,
+        info.processor_count,
         info.lapic_address,
         ioapic_info.address,
         info.timer_gsi
@@ -212,7 +269,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     }
     if TRAMPOLINE.load(Ordering::Relaxed) == 0 {
         ONLINE.store(1, Ordering::Release);
-        crate::kprintln!("SMP processors=1 boot=0: no free page below 640 KiB to start the others");
+        crate::kwarn!("SMP processors=1 boot=0: no free page below 640 KiB to start the others");
         return 1;
     }
 
@@ -248,6 +305,22 @@ fn boot_apic_id() -> u32 {
         return 0;
     }
     lapic::id()
+}
+
+/// Low bits of an APIC identifier that name the thread within its core.
+///
+/// `CPUID.0BH`, subleaf 0: `EAX[4:0]` is the shift to the identifier of the
+/// next level and `ECX[15:8]` is 1 for the SMT level. Zero, every identifier a
+/// core of its own, on a processor without the leaf.
+fn smt_shift() -> u32 {
+    if cpu::cpuid(0).eax < 0x0b {
+        return 0;
+    }
+    let leaf = cpu::cpuid_subleaf(0x0b, 0);
+    if leaf.ebx & 0xffff == 0 || (leaf.ecx >> 8) & 0xff != 1 {
+        return 0;
+    }
+    leaf.eax & 0x1f
 }
 
 /// `true` when the firmware listed `apic_id`.
@@ -348,9 +421,12 @@ fn start_one(index: usize, apic_id: u32) -> bool {
     delay_us(SIPI_DELAY_US);
     lapic::send_startup(apic_id, vector);
 
-    if !wait_online(index, ONLINE_TIMEOUT_MS) {
+    if !wait_online(index, ONLINE_TIMEOUT_MS)
+        && (abandon(index, apic_id) || !wait_online(index, ONLINE_TIMEOUT_MS))
+    {
         return false;
     }
+    DEAD.store(0, Ordering::Relaxed);
     if wait_heartbeat(index, HEARTBEAT_TIMEOUT_MS) {
         true
     } else {
@@ -358,6 +434,8 @@ fn start_one(index: usize, apic_id: u32) -> bool {
         // it. Take it out of the scheduler targets instead of leaving a CPU
         // that cannot be preempted.
         processor.online.store(false, Ordering::Release);
+        // It sits halted in its idle loop and holds nothing.
+        lapic::send_init(apic_id);
         false
     }
 }
@@ -383,13 +461,21 @@ fn physical(address: u64) -> u64 {
     address - memory::kernel_virtual_base() + KERNEL_PHYSICAL_BASE
 }
 
-/// Wait until a processor reports itself online.
+/// Wait until a processor reports itself online, for less while it has not
+/// reached the kernel and the ones before it never did.
 fn wait_online(index: usize, milliseconds: u64) -> bool {
     let deadline = milliseconds.saturating_mul(1000);
+    let absent = DEAD.load(Ordering::Relaxed) >= DEAD_BEFORE_SHORT;
     let mut waited = 0;
     while waited < deadline {
         if percpu::get(index).is_some_and(|processor| processor.online.load(Ordering::Acquire)) {
             return true;
+        }
+        let pending = STARTUP
+            .get(index)
+            .is_some_and(|state| state.load(Ordering::Acquire) == PENDING);
+        if absent && pending && waited >= ABSENT_TIMEOUT_MS * 1000 {
+            return false;
         }
         delay_us(100);
         waited += 100;
@@ -454,10 +540,11 @@ pub fn wake_test() -> Option<usize> {
     wait_finished(before).then_some(target)
 }
 
-/// Wait up to half a second for one more thread to retire than `before`.
+/// Wait up to [`ONLINE_TIMEOUT_MS`] for one more thread to retire than
+/// `before`. The thread prints, so the bound is that of a starting processor.
 fn wait_finished(before: usize) -> bool {
     let hertz = clock::tsc_hz();
-    let deadline = hertz / 2;
+    let deadline = hertz.saturating_mul(ONLINE_TIMEOUT_MS / 1000);
     let start = cpu::read_tsc();
     let mut spins = 0u64;
     loop {
@@ -537,6 +624,9 @@ pub fn report_heartbeats() {
 #[no_mangle]
 pub extern "C" fn ap_main(index: u64) -> ! {
     let index = usize::try_from(index).unwrap_or(0);
+    if !advance(index, PENDING, ENTERED) {
+        park();
+    }
     percpu::load_base(index);
     gdt::install(index);
     idt::load();
@@ -565,5 +655,8 @@ pub extern "C" fn ap_main(index: u64) -> ! {
         u8::from(smap)
     );
     crate::kprintln!("SMP cpu {} up APIC {}", index, lapic::id());
+    if !advance(index, ENTERED, JOINED) {
+        park();
+    }
     sched::ap_start(index)
 }

@@ -30,7 +30,10 @@ pub enum File {
 }
 
 /// The longest contents of a file.
-pub const CAPACITY: usize = 1024;
+pub const CAPACITY: usize = 5120;
+
+// A line of `/proc/stat` takes less than 64 bytes.
+const _: () = assert!((MAX_CPUS + 2) * 64 <= CAPACITY);
 
 /// Bytes of a name, its NUL not counted, as on Linux.
 const NAME: usize = 15;
@@ -271,16 +274,16 @@ fn processors(mut each: impl FnMut(usize, [u64; 3])) -> (u64, [u64; 3]) {
 /// `/proc/stat`: a line of all the processors, one of each, and when the machine
 /// started. What is not counted is left out.
 fn processor_stat(text: &mut Text<'_>) {
-    let line = |text: &mut Text<'_>, name: &[u8], [user, system, idle]: [u64; 3]| {
-        text.bytes(name);
+    let line = |text: &mut Text<'_>, index: usize, [user, system, idle]: [u64; 3]| {
+        let _ = write!(text, "cpu{index}");
         let _ = writeln!(text, " {user} 0 {system} {idle} 0 0 0 0 0 0");
     };
     let (_, sum) = processors(|_, _| {});
-    line(text, b"cpu ", sum);
-    processors(|index, times| {
-        let name = [b'c', b'p', b'u', b'0' + index as u8];
-        line(text, &name, times);
-    });
+    // Two spaces after the name of the sum, as Linux writes it.
+    text.bytes(b"cpu ");
+    let [user, system, idle] = sum;
+    let _ = writeln!(text, " {user} 0 {system} {idle} 0 0 0 0 0 0");
+    processors(|index, times| line(text, index, times));
     let (seconds, _) = crate::clock::wall_now();
     let up = crate::clock::uptime_nanoseconds() / 1_000_000_000;
     let _ = writeln!(text, "btime {}", seconds.saturating_sub(up));

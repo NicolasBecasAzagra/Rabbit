@@ -963,7 +963,7 @@ run-nvme-bridge: run-nvme
 
 # The same disk through the UEFI loader: the firmware enumerates the NVMe
 # controller and assigns its registers an address of its own (above 4 GiB with
-# OVMF), and the kernel has to move them into the window it can map.
+# OVMF), where the kernel maps them.
 UEFI_NVME_DIR := $(TARGET_DIR)/nvme-uefi
 
 run-uefi-nvme: build
@@ -1108,8 +1108,8 @@ run-smp-user: build
 
 comma := ,
 
-# A guest with more memory than the direct map covers boots and uses what is
-# below. The memory is not reserved on a Linux host, which may have less than
+# A guest with more memory than the boot code maps uses all of it: the frame
+# metadata lands at the top. The memory is not reserved on a Linux host, which may have less than
 # the guest is told it has: the guest touches very little of it.
 BIG_MEMORY := 40G
 BIG_RESERVE := $(if $(filter Linux,$(shell uname)),$(comma)reserve=off)
@@ -1123,8 +1123,8 @@ run-big-memory: build
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
 	cat $(TARGET_DIR)/big-memory.log; \
 	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
-	grep -aF "[mm] memory reaches 43008 MiB, only the first 32768 MiB are used" $(TARGET_DIR)/big-memory.log >/dev/null \
-		|| { echo "no line of the memory left alone"; exit 1; }
+	grep -aF "MEM managed: 43008 MiB" $(TARGET_DIR)/big-memory.log >/dev/null \
+		|| { echo "the memory above 32 GiB is not managed"; exit 1; }
 
 run: build
 	@$(QEMU) $(QEMU_FLAGS); status=$$?; \
@@ -1190,10 +1190,10 @@ DEVICE_ID ?= 0x28
 
 DEVICE_DIR := $(TARGET_DIR)/device
 
-# The same call on a device whose region sits above the 32 GiB of the direct map. QEMU is given room
+# The same call on a device whose region sits above the 32 GiB the boot code maps. QEMU is given room
 # for memory that is not there (maxmem), so the firmware places the 64-bit regions above it.
 # The same through UEFI: OVMF places the 64-bit regions of a device in a window of its own, which
-# can be above the 32 GiB of the direct map.
+# can be above those 32 GiB.
 UEFI_DEVICE_DIR := $(TARGET_DIR)/device-uefi
 
 run-uefi-device-memory: build

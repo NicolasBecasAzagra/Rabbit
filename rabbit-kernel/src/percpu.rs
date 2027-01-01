@@ -48,16 +48,19 @@ use crate::sync::{IrqLockGuard, IrqSpinLock};
 ///
 /// The thread table reserves one idle slot per processor and the GDT one TSS
 /// descriptor per processor, so the bound is part of both layouts.
-pub const MAX_CPUS: usize = 8;
+pub const MAX_CPUS: usize = 64;
+
+// Sets of processors are one bit each in a `u64`.
+const _: () = assert!(MAX_CPUS <= u64::BITS as usize);
 
 /// Sentinel stored in [`PerCpu::current`] when no thread is installed.
 pub const NO_THREAD: usize = usize::MAX;
 
 /// Size of one per processor block.
 ///
-/// The block is far smaller than a page, but a page aligned allocation keeps
-/// the `GS` base aligned and makes the layout easy to read in a debugger.
-pub const PER_CPU_SIZE: usize = 4096;
+/// Two pages, for the run queue. A page aligned allocation keeps the `GS` base
+/// aligned and makes the layout easy to read in a debugger.
+pub const PER_CPU_SIZE: usize = 8192;
 
 /// `IA32_GS_BASE`: the active `GS` base.
 const MSR_GS_BASE: u32 = 0xc000_0101;

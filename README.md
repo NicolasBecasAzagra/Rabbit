@@ -155,7 +155,7 @@ than on Linux as measured ([the report](REPORT.md#results-the-agent-finishes-a-t
 | M1 | GDT, TSS with an IST stack, IDT, recoverable exceptions, 8259 PIC, PIT | done |
 | M2 | Buddy allocator, size class heap, higher half kernel, direct map | done |
 | M2b | The kernel reaches physical memory only through the direct map | done |
-| M2c | Frame metadata carved out of the memory it describes, 32 GiB of guests | done |
+| M2c | Frame metadata carved out of the memory it describes, up to 512 GiB of RAM | done |
 | M3 | Kernel threads, preemptive round robin scheduler, interrupt safe locks | done |
 | M4 | Ring 3, `SYSCALL`/`SYSRET`, ELF64 loader, 60 Linux system calls | done |
 | M4b | A real userland: a standard library program running unmodified | done |

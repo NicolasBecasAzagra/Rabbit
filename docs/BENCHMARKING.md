@@ -44,8 +44,8 @@ decide.
 - Host metadata (kernel, CPU, memory, QEMU version) stored next to the raw
   data.
 - The guest size is capped by the kernel itself: the frame metadata is carved
-  out of the memory it describes, so the kernel refuses a guest with more than
-  32 GiB of RAM. Both kernels must run with a guest size the kernel supports,
+  out of the memory it describes, and the kernel leaves what is past 512 GiB
+  alone. Both kernels must run with a guest size the kernel supports,
   and with the same size for both.
 
 ### What a host without KVM means
@@ -148,7 +148,7 @@ The QEMU configuration is identical for both kernels:
 ```
 
 One processor and 512 MiB, because every published dataset uses them. The
-kernel can describe up to 32 GiB of guest memory, and it starts more processors
+kernel can describe up to 512 GiB of guest memory, and it starts more processors
 since M9, so a larger guest is possible, but a run with more processors is a
 different experiment and is not published. The CPU model is fixed on purpose: `-cpu host` changes between
 machines and invalidates the comparison. Mainline needs `console=ttyS0` so

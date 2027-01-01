@@ -127,10 +127,10 @@ jobs:
           grep -q 'Xen' note.txt
           grep -q '0x00000012' note.txt
 
-      - name: A guest with more memory than the kernel maps boots
+      - name: A guest with more memory than the boot code maps uses all of it
         run: |
-          # 40 GiB, past the 32 GiB of the direct map: the kernel uses what is
-          # below, and places nothing above it.
+          # 40 GiB, past the 32 GiB the boot code maps: the kernel maps the
+          # rest and puts its frame metadata up there.
           timeout 300 make run-big-memory
 
       - name: Boot kernel in QEMU
@@ -733,7 +733,7 @@ jobs:
         run: |
           # A device with a 64-bit region (virtio, modern mode). Booted by SeaBIOS the region is
           # below 4 GiB; booted by OVMF it is in the window the firmware keeps above the RAM,
-          # which can be above the 32 GiB of the direct map. The kernel maps both ends of every
+          # which can be above the 32 GiB the boot code maps. The kernel maps both ends of every
           # region and the program reads them (issue 34: a graphics card has its registers
           # and its memory there).
           make run-device-memory | tee device-memory.log

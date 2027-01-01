@@ -10,7 +10,7 @@ use crate::paging::{
 };
 use crate::store::{SliceStore, VecStore};
 use crate::{
-    phys_to_virt, virt_to_phys, FrameError, DIRECT_MAP_BASE, DIRECT_MAP_SPAN, FRAME_SIZE,
+    phys_to_virt, virt_to_phys, FrameError, DIRECT_MAP_BASE, DIRECT_MAP_LIMIT, FRAME_SIZE,
     LARGE_PAGE_ORDER, MAX_ORDER,
 };
 
@@ -492,7 +492,7 @@ fn virt_to_phys_round_trips_within_the_direct_map() {
         FRAME_SIZE as u64,
         0xff00_0000,
         0x1ffd_f000,
-        DIRECT_MAP_SPAN - 1,
+        DIRECT_MAP_LIMIT - 1,
     ] {
         assert_eq!(virt_to_phys(phys_to_virt(physical)), Some(physical));
     }
@@ -503,11 +503,11 @@ fn virt_to_phys_rejects_addresses_outside_the_direct_map() {
     assert_eq!(virt_to_phys(DIRECT_MAP_BASE - 1), None);
     assert_eq!(virt_to_phys(0), None);
     assert_eq!(virt_to_phys(KERNEL_VIRTUAL_BASE), None);
-    // The reservation stops at 32 GiB of physical memory.
-    assert_eq!(virt_to_phys(DIRECT_MAP_BASE + DIRECT_MAP_SPAN), None);
+    // The direct map stops at 512 GiB of physical memory.
+    assert_eq!(virt_to_phys(DIRECT_MAP_BASE + DIRECT_MAP_LIMIT), None);
     assert_eq!(
-        virt_to_phys(DIRECT_MAP_BASE + DIRECT_MAP_SPAN - 1),
-        Some(DIRECT_MAP_SPAN - 1)
+        virt_to_phys(DIRECT_MAP_BASE + DIRECT_MAP_LIMIT - 1),
+        Some(DIRECT_MAP_LIMIT - 1)
     );
 }
 
@@ -745,4 +745,51 @@ fn the_first_fit_is_the_lowest_room() {
     assert_eq!(fit(0x10_4800, 0x1000), 0x10_6000);
     let aligned = table.first_fit(0x10_0000, 0x1000, |at| at.next_multiple_of(0x8000));
     assert_eq!(aligned, 0x11_0000);
+}
+
+#[test]
+fn a_search_finds_blocks_chunks_apart() {
+    const CHUNK: usize = 1 << 18;
+    let frames = 4 * CHUNK;
+    let mut allocator = BuddyAllocator::new(VecStore::new(frames), frames).expect("a store");
+    // One frame far above and one low, then the high one is the only one left.
+    allocator.release_range(3 * CHUNK + 5, 1).expect("release");
+    allocator.release_range(7, 1).expect("release");
+    assert_eq!(allocator.allocate(0), Ok(7));
+    assert_eq!(allocator.allocate(0), Ok(3 * CHUNK + 5));
+    assert_eq!(allocator.allocate(0), Err(FrameError::OutOfMemory));
+    // A chunk a search gave up on is searched again once a frame returns.
+    allocator.deallocate(3 * CHUNK + 5, 0).expect("free");
+    allocator.deallocate(7, 0).expect("free");
+    assert_eq!(allocator.allocate(0), Ok(7));
+    assert_eq!(allocator.allocate(0), Ok(3 * CHUNK + 5));
+    // A block larger than a chunk.
+    allocator.release_range(2 * CHUNK, CHUNK).expect("release");
+    allocator.release_range(0, 7).expect("release");
+    assert_eq!(allocator.allocate(18), Ok(2 * CHUNK));
+}
+
+#[test]
+fn a_block_below_a_limit_comes_from_below_it() {
+    let mut allocator = BuddyAllocator::new(VecStore::new(64), 64).expect("a store");
+    allocator.release_range(32, 32).expect("release");
+    assert_eq!(
+        allocator.allocate_below(0, 32),
+        Err(FrameError::OutOfMemory)
+    );
+    allocator.release_range(8, 8).expect("release");
+    // The larger block above is left alone, the one below is split.
+    assert_eq!(allocator.allocate_below(0, 32), Ok(8));
+    // A block that would cross the limit is passed over.
+    assert_eq!(
+        allocator.allocate_below(2, 14),
+        Err(FrameError::OutOfMemory)
+    );
+    assert_eq!(allocator.allocate_below(1, 14), Ok(10));
+    assert_eq!(allocator.free_frames(), 32 + 8 - 1 - 2);
+    assert_eq!(
+        allocator.allocate_below(3, 32),
+        Err(FrameError::OutOfMemory)
+    );
+    assert_eq!(allocator.allocate(5), Ok(32));
 }

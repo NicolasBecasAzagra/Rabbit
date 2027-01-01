@@ -12,8 +12,6 @@
 
 use rabbit_mm::{phys_to_virt, DIRECT_MAP_SPAN};
 
-use crate::percpu::MAX_CPUS;
-
 /// Size of one standard ACPI table header.
 const HEADER_SIZE: usize = 36;
 /// Offset of the local APIC address inside the MADT.
@@ -42,16 +40,16 @@ pub struct IoApic {
     pub gsi_base: u32,
 }
 
+/// Identifiers the xAPIC destination field can name: `0` to `0xFE`.
+pub const MAX_APIC_IDS: usize = 0xFF;
+
 /// What the firmware says about the interrupt hardware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Info {
     /// Enabled local APICs, in table order.
-    pub processors: [u32; MAX_CPUS],
+    pub processors: [u32; MAX_APIC_IDS],
     /// Number of entries in [`Info::processors`].
     pub processor_count: usize,
-    /// Enabled processors the table described, including ones beyond the
-    /// kernel bound.
-    pub described_processors: usize,
     /// Physical address of the local APIC register window.
     pub lapic_address: u64,
     /// The input output APIC, when the table describes one.
@@ -414,9 +412,8 @@ fn madt(physical: u64) -> Result<Info, Error> {
     let table = bytes(physical, length)?;
     let lapic_address = u64::from(u32_at(table, MADT_LAPIC_ADDRESS).ok_or(Error::BadMadt)?);
     let mut info = Info {
-        processors: [0; MAX_CPUS],
+        processors: [0; MAX_APIC_IDS],
         processor_count: 0,
-        described_processors: 0,
         lapic_address,
         ioapic: None,
         timer_gsi: 0,
@@ -471,7 +468,7 @@ fn madt(physical: u64) -> Result<Info, Error> {
         offset += entry_length;
     }
 
-    if info.described_processors == 0 {
+    if info.processor_count == 0 {
         return Err(Error::BadMadt);
     }
     Ok(info)
@@ -491,11 +488,9 @@ fn accept(info: &mut Info, apic_id: u32, flags: u32) {
     if info.processors[..info.processor_count].contains(&apic_id) {
         return;
     }
-    info.described_processors += 1;
-    if info.processor_count < MAX_CPUS {
-        info.processors[info.processor_count] = apic_id;
-        info.processor_count += 1;
-    }
+    // Every identifier accepted is distinct and below the bound.
+    info.processors[info.processor_count] = apic_id;
+    info.processor_count += 1;
 }
 
 /// Find the RSDP of the machine.

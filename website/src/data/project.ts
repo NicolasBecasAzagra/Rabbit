@@ -134,7 +134,7 @@ export const milestones: Milestone[] = [
   {
     id: 'M2c',
     name: 'Metadata in its own memory',
-    delivers: 'Frame metadata carved out of the memory it describes, guests of 32 GiB.',
+    delivers: 'Frame metadata carved out of the memory it describes, up to 512 GiB of RAM.',
     state: 'done',
     exit: 'A guest of 4 GiB boots, manages its memory and runs the workload.',
     verification: 'QEMU with -m 4G.',

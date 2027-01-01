@@ -6,6 +6,8 @@
 //! reserved region of RAM, while the host tests use a heap-allocated [`Vec`].
 //! The algorithm itself is generic over the trait and shared by both.
 
+use core::ops::Range;
+
 /// One byte of metadata per minimum-size block.
 pub trait BlockStore {
     /// Number of bytes available for metadata.
@@ -25,6 +27,13 @@ pub trait BlockStore {
 
     /// Write the metadata byte at `index`, ignoring out-of-range writes.
     fn set(&mut self, index: usize, value: u8);
+
+    /// Write `value` at every index of `range` that is in the store.
+    fn fill(&mut self, range: Range<usize>, value: u8) {
+        for index in range {
+            self.set(index, value);
+        }
+    }
 }
 
 /// Metadata store backed by a slice owned by the caller.
@@ -56,6 +65,15 @@ impl BlockStore for SliceStore {
     fn set(&mut self, index: usize, value: u8) {
         if let Some(slot) = self.data.get_mut(index) {
             *slot = value;
+        }
+    }
+
+    // One write of the whole range: the metadata of a large machine is over a
+    // hundred million bytes, filled while it boots.
+    fn fill(&mut self, range: Range<usize>, value: u8) {
+        let end = range.end.min(self.data.len());
+        if let Some(slots) = self.data.get_mut(range.start..end) {
+            slots.fill(value);
         }
     }
 }

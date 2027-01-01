@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use rabbit_arch::port;
 
-use crate::{acpi, kprintln};
+use crate::acpi;
 
 /// Where the ACPI tables start, as the boot was told.
 static RSDP: AtomicU64 = AtomicU64::new(0);
@@ -44,7 +44,7 @@ fn settle() {
 }
 
 fn stop(message: &str) -> ! {
-    kprintln!("Rabbit: {message}");
+    crate::kwarn!("Rabbit: {message}");
     loop {
         // SAFETY: nothing else is to happen on this processor.
         unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
@@ -64,7 +64,7 @@ fn quiesce() {
 
 /// The state off of ACPI, S5.
 pub fn off() -> ! {
-    kprintln!("Rabbit: power off");
+    crate::kwarn!("Rabbit: power off");
     quiesce();
     if let Some(power) = tables() {
         if let Some((command, value)) = power.enable {
@@ -85,7 +85,7 @@ pub fn off() -> ! {
 
 /// The reset register of ACPI, then the line of the keyboard controller.
 pub fn restart() -> ! {
-    kprintln!("Rabbit: restart");
+    crate::kwarn!("Rabbit: restart");
     quiesce();
     if let Some((register, value)) = tables().and_then(|power| power.reset) {
         port::outb(register, value);
