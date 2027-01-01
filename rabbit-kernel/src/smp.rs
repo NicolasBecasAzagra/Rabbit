@@ -115,28 +115,24 @@ pub fn init(rsdp_paddr: u64) -> usize {
         return 1;
     }
 
-    // The boot processor is index zero; the other enabled APICS follow in
-    // table order. A table that lists the boot processor later is reordered so
-    // that every index in the kernel has one meaning.
+    // The boot processor is index zero, the others follow in table order,
+    // unless there are more than the kernel starts.
     let mut apic_ids = [0u32; MAX_CPUS];
-    apic_ids[0] = boot_apic;
-    let mut count = 1;
-    for apic_id in info.processors[..info.processor_count].iter().copied() {
-        if apic_id == boot_apic || count >= MAX_CPUS {
-            continue;
-        }
-        apic_ids[count] = apic_id;
-        count += 1;
-    }
-    if info.described_processors > MAX_CPUS {
+    let described = &info.processors[..info.processor_count];
+    let count = rabbit_sched::select_processors(described, boot_apic, smt_shift(), &mut apic_ids);
+    if info.processor_count > count {
         crate::kprintln!(
-            "SMP: {} processors described, the kernel starts at most {}",
-            info.described_processors,
-            MAX_CPUS
+            "SMP: {} logical processors, {} used, one thread of each core first",
+            info.processor_count,
+            count
         );
     }
 
     for index in 1..count {
+        if !gdt::prepare(index) {
+            crate::kprintln!("SMP cpu {}: cannot allocate its interrupt stacks", index);
+            return online_count();
+        }
         let Some(block) = percpu::allocate(index) else {
             crate::kprintln!("SMP cpu {}: cannot allocate its per processor block", index);
             return online_count();
@@ -195,7 +191,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     crate::kprintln!(
         "[acpi] MADT: {} processors ({} described), local APIC 0x{:x}, input output APIC 0x{:x}, timer GSI {}",
         count,
-        info.described_processors,
+        info.processor_count,
         info.lapic_address,
         ioapic_info.address,
         info.timer_gsi
@@ -239,6 +235,22 @@ fn boot_apic_id() -> u32 {
         return 0;
     }
     lapic::id()
+}
+
+/// Low bits of an APIC identifier that name the thread within its core.
+///
+/// `CPUID.0BH`, subleaf 0: `EAX[4:0]` is the shift to the identifier of the
+/// next level and `ECX[15:8]` is 1 for the SMT level. Zero, every identifier a
+/// core of its own, on a processor without the leaf.
+fn smt_shift() -> u32 {
+    if cpu::cpuid(0).eax < 0x0b {
+        return 0;
+    }
+    let leaf = cpu::cpuid_subleaf(0x0b, 0);
+    if leaf.ebx & 0xffff == 0 || (leaf.ecx >> 8) & 0xff != 1 {
+        return 0;
+    }
+    leaf.eax & 0x1f
 }
 
 /// `true` when the firmware listed `apic_id`.

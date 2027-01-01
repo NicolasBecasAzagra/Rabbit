@@ -28,7 +28,7 @@
 ///
 /// The kernel reserves one idle slot per processor, so the bound leaves room
 /// for the boot thread, the idle threads of every processor and the workloads.
-pub const MAX_THREADS: usize = 128;
+pub const MAX_THREADS: usize = 256;
 
 /// Scheduling priority of one thread.
 ///
@@ -355,9 +355,59 @@ impl RunQueue {
     }
 }
 
+/// Choose the processors to start when a machine has more than `out` holds.
+///
+/// `ids` are the APIC identifiers of the firmware's table, `boot` the one that
+/// runs, and `smt_shift` the number of low bits that name the thread within its
+/// core (`CPUID` leaf `0BH`). The boot processor comes first. A machine that
+/// fits is taken whole, in table order; a larger one gives one thread of every
+/// core before the second of any. Returns how many entries of `out` are set.
+pub fn select_processors(ids: &[u32], boot: u32, smt_shift: u32, out: &mut [u32]) -> usize {
+    let Some(first) = out.first_mut() else {
+        return 0;
+    };
+    *first = boot;
+    let mut count = 1;
+    let core = |id: u32| id.checked_shr(smt_shift).unwrap_or(0);
+    let others = ids.iter().filter(|&&id| id != boot).count();
+    let spread = others + 1 > out.len();
+    // First the threads whose core has none yet, then all that are left.
+    for one_per_core in [spread, false] {
+        for &id in ids {
+            let taken = &out[..count];
+            if count == out.len()
+                || taken.contains(&id)
+                || (one_per_core && taken.iter().any(|&other| core(other) == core(id)))
+            {
+                continue;
+            }
+            out[count] = id;
+            count += 1;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_that_fits_keeps_the_table_order() {
+        let mut out = [0; 4];
+        assert_eq!(select_processors(&[0, 1, 2, 3], 2, 1, &mut out), 4);
+        assert_eq!(out, [2, 0, 1, 3]);
+    }
+
+    #[test]
+    fn a_larger_machine_gives_one_thread_of_every_core_first() {
+        let mut out = [0; 3];
+        assert_eq!(select_processors(&[0, 1, 2, 3, 4, 5], 0, 1, &mut out), 3);
+        assert_eq!(out, [0, 2, 4]);
+        let mut out = [0; 5];
+        assert_eq!(select_processors(&[0, 1, 2, 3, 4, 5], 1, 1, &mut out), 5);
+        assert_eq!(out, [1, 2, 4, 0, 3]);
+    }
 
     #[test]
     fn context_layout_matches_the_assembly() {

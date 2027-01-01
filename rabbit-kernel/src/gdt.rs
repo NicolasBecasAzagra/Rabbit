@@ -33,9 +33,12 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::mem::size_of;
-use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::Ordering;
+use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use rabbit_mm::{phys_to_virt, FRAME_SIZE};
+
+use crate::memory;
 use crate::percpu::{self, MAX_CPUS};
 
 /// Selector of the 64-bit ring 0 code descriptor.
@@ -144,31 +147,34 @@ const FAULT_STACK_RESERVED: u64 = 16;
 #[repr(C, align(16))]
 struct FaultStack([u8; FAULT_STACK_SIZE]);
 
-struct FaultStackCell(UnsafeCell<FaultStack>);
-
-// SAFETY: a stack is only used by its processor, when the vector of its IST
-// index is delivered. The reserved word is written once, before the task
-// register names the stack.
-unsafe impl Sync for FaultStackCell {}
-
-static FAULT_STACK: [[FaultStackCell; FAULT_STACKS]; MAX_CPUS] = [const {
-    [const { FaultStackCell(UnsafeCell::new(FaultStack([0; FAULT_STACK_SIZE]))) }; FAULT_STACKS]
-}; MAX_CPUS];
-
 const INTERRUPT_STACK_SIZE: usize = 16 * 1024;
 
 #[repr(C, align(16))]
 struct InterruptStack([u8; INTERRUPT_STACK_SIZE]);
 
-struct InterruptStackCell(UnsafeCell<InterruptStack>);
+/// The stacks the task state segment of one processor names.
+#[repr(C)]
+struct CpuStacks {
+    fault: [FaultStack; FAULT_STACKS],
+    /// The `rsp0` target, used after a transition from ring 3.
+    interrupt: InterruptStack,
+}
 
-// SAFETY: the stack is the `rsp0` target of one processor, so only the CPU
-// touches it, and only after a transition from ring 3.
-unsafe impl Sync for InterruptStackCell {}
+struct BspStacks(UnsafeCell<CpuStacks>);
 
-static INTERRUPT_STACK: [InterruptStackCell; MAX_CPUS] =
-    [const { InterruptStackCell(UnsafeCell::new(InterruptStack([0; INTERRUPT_STACK_SIZE]))) };
-        MAX_CPUS];
+// SAFETY: only the processor uses the stacks. The reserved words are written
+// once, before the task register names them.
+unsafe impl Sync for BspStacks {}
+
+/// The stacks of the boot processor, which needs them before there is memory.
+static BSP_STACKS: BspStacks = BspStacks(UnsafeCell::new(CpuStacks {
+    fault: [const { FaultStack([0; FAULT_STACK_SIZE]) }; FAULT_STACKS],
+    interrupt: InterruptStack([0; INTERRUPT_STACK_SIZE]),
+}));
+
+/// Address of the [`CpuStacks`] of every processor, zero before [`init`] or
+/// [`prepare`] set it.
+static STACKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 #[repr(C, packed)]
 struct GdtPointer {
@@ -192,20 +198,30 @@ fn tss_descriptor(base: u64) -> (u64, u64) {
     (low, high)
 }
 
-/// Address one past the last byte of the static ring 0 stack of `cpu`.
+/// The stacks of `cpu`, if they exist.
+fn stacks(cpu: usize) -> Option<*mut CpuStacks> {
+    let address = STACKS.get(cpu)?.load(Ordering::Acquire);
+    (address != 0).then_some(address as *mut CpuStacks)
+}
+
+/// Address one past the last byte of the ring 0 stack of `cpu`, zero while it
+/// has none.
 pub fn interrupt_stack_top(cpu: usize) -> u64 {
-    let Some(cell) = INTERRUPT_STACK.get(cpu) else {
+    let Some(stacks) = stacks(cpu) else {
         return 0;
     };
-    addr_of!(*cell.0.get()) as u64 + size_of::<InterruptStack>() as u64
+    // The interrupt stack is the last field.
+    stacks as u64 + size_of::<CpuStacks>() as u64
 }
 
 /// The IST pointer of stack `stack` of `cpu`: IST index `stack + 1`.
 fn fault_stack_top(cpu: usize, stack: usize) -> u64 {
-    let Some(cell) = FAULT_STACK.get(cpu).and_then(|stacks| stacks.get(stack)) else {
-        return 0;
-    };
-    cell.0.get() as u64 + size_of::<FaultStack>() as u64 - FAULT_STACK_RESERVED
+    match stacks(cpu) {
+        Some(stacks) if stack < FAULT_STACKS => {
+            stacks as u64 + ((stack + 1) * size_of::<FaultStack>()) as u64 - FAULT_STACK_RESERVED
+        }
+        _ => 0,
+    }
 }
 
 /// Selector of the TSS descriptor of `cpu`.
@@ -236,42 +252,62 @@ fn tss_address(cpu: usize) -> u64 {
     TSS.get(cpu).map(|cell| cell.0.get() as u64).unwrap_or(0)
 }
 
-/// Install the GDT, initialise every TSS and load the task register.
-///
-/// Called on the boot processor. Application processors call [`install`] with
-/// their own index; the table itself is shared and immutable after this call.
-pub fn init() {
+/// Fill the task state segment of `cpu`, which has its stacks, and its
+/// descriptor in the table.
+fn describe(cpu: usize) {
     let gdt = GDT.0.get();
-    for cpu in 0..MAX_CPUS {
-        let Some(cell) = TSS.get(cpu) else {
-            continue;
-        };
-        let tss = cell.0.get();
-        let rsp0 = interrupt_stack_top(cpu);
-        // SAFETY: `tss` points at static storage owned by this module and
-        // nothing else accesses it during boot. The TSS starts zeroed, so only
-        // the non-zero fields need an unaligned store.
-        unsafe {
-            core::ptr::write_unaligned(addr_of_mut!((*tss).rsp0), rsp0);
-            for stack in 0..FAULT_STACKS {
-                core::ptr::write_unaligned(
-                    addr_of_mut!((*tss).ist[stack]),
-                    fault_stack_top(cpu, stack),
-                );
-            }
-            core::ptr::write_unaligned(addr_of_mut!((*tss).iomap_base), size_of::<Tss>() as u16);
+    let Some(cell) = TSS.get(cpu) else {
+        return;
+    };
+    let tss = cell.0.get();
+    // SAFETY: `tss` points at static storage owned by this module and `cpu` has
+    // not loaded its task register. The TSS starts zeroed, so only the non-zero
+    // fields need an unaligned store.
+    unsafe {
+        core::ptr::write_unaligned(addr_of_mut!((*tss).rsp0), interrupt_stack_top(cpu));
+        for stack in 0..FAULT_STACKS {
+            core::ptr::write_unaligned(
+                addr_of_mut!((*tss).ist[stack]),
+                fault_stack_top(cpu, stack),
+            );
         }
-        let (low, high) = tss_descriptor(tss as u64);
-        // SAFETY: `gdt` points at the static table; the two slots of processor
-        // `cpu` are not read while they are written.
-        unsafe {
-            (*gdt).entries[6 + cpu * 2] = low;
-            (*gdt).entries[6 + cpu * 2 + 1] = high;
-        }
+        core::ptr::write_unaligned(addr_of_mut!((*tss).iomap_base), size_of::<Tss>() as u16);
     }
+    let (low, high) = tss_descriptor(tss as u64);
+    // SAFETY: `gdt` points at the static table; the two slots of processor
+    // `cpu` are not read while they are written.
+    unsafe {
+        (*gdt).entries[6 + cpu * 2] = low;
+        (*gdt).entries[6 + cpu * 2 + 1] = high;
+    }
+}
 
+/// Install the GDT and the TSS of the boot processor and load its task
+/// register.
+///
+/// Called on the boot processor. Application processors need [`prepare`] and
+/// then call [`install`] with their own index.
+pub fn init() {
+    STACKS[0].store(BSP_STACKS.0.get() as u64, Ordering::Release);
+    describe(0);
     load_gdt();
     load(0);
+}
+
+/// Give processor `cpu` its stacks and its TSS, before it is started. Returns
+/// `false` when there is no memory for them.
+pub fn prepare(cpu: usize) -> bool {
+    const ORDER: u8 = (size_of::<CpuStacks>() / FRAME_SIZE).trailing_zeros() as u8;
+    const _: () = assert!(size_of::<CpuStacks>() == FRAME_SIZE << ORDER);
+    let Some(slot) = STACKS.get(cpu) else {
+        return false;
+    };
+    let Some(physical) = memory::with(|manager| manager.alloc_zeroed_block(ORDER)).flatten() else {
+        return false;
+    };
+    slot.store(phys_to_virt(physical), Ordering::Release);
+    describe(cpu);
+    true
 }
 
 /// Load the shared table on the calling processor and select its own TSS.

@@ -9,8 +9,8 @@
 //! A thread is identified by its slot index. The identifier is stable for the
 //! whole life of the thread and is what the run queue stores.
 
-use core::cell::UnsafeCell;
 use core::ptr::{addr_of, NonNull};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use rabbit_sched::{Context, Priority, ThreadState, MAX_THREADS};
 
@@ -194,16 +194,9 @@ pub struct Thread {
     on_cpu: Option<usize>,
 }
 
-const EMPTY: Option<Thread> = None;
-
-struct Table(UnsafeCell<[Option<Thread>; MAX_THREADS]>);
-
-// SAFETY: the table is only reached through the helpers below. Every caller
-// runs either during single-threaded boot or with interrupts disabled, and no
-// borrow is held across a context switch.
-unsafe impl Sync for Table {}
-
-static TABLE: Table = Table(UnsafeCell::new([EMPTY; MAX_THREADS]));
+/// The table: `MAX_THREADS` slots that [`install_boot`] takes from the heap.
+/// They would fill a good part of the room the kernel image has.
+static TABLE: AtomicPtr<Option<Thread>> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Serialises the thread table between processors.
 ///
@@ -219,9 +212,30 @@ static TABLE_LOCK: IrqSpinLock = IrqSpinLock::new("thread table");
 /// The caller must guarantee that interrupts are disabled or that the kernel
 /// is still single threaded, and must not keep the borrow across a context
 /// switch.
-unsafe fn table() -> &'static mut [Option<Thread>; MAX_THREADS] {
-    // SAFETY: the caller upholds the exclusivity rule stated above.
-    unsafe { &mut *TABLE.0.get() }
+unsafe fn table() -> &'static mut [Option<Thread>] {
+    let slots = TABLE.load(Ordering::Acquire);
+    if slots.is_null() {
+        return &mut [];
+    }
+    // SAFETY: the block holds `MAX_THREADS` initialised slots for the rest of
+    // the boot, and the caller upholds the exclusivity rule stated above.
+    unsafe { core::slice::from_raw_parts_mut(slots, MAX_THREADS) }
+}
+
+/// Take the table from the heap and leave every slot empty.
+fn allocate_table() {
+    let bytes = MAX_THREADS * core::mem::size_of::<Option<Thread>>();
+    let block = memory::with(|manager| manager.alloc(bytes)).flatten();
+    let Some(slots) = block.map(|block| block.as_ptr().cast::<Option<Thread>>()) else {
+        panic!("no memory for the {bytes} bytes of the thread table");
+    };
+    assert!(slots.is_aligned());
+    for index in 0..MAX_THREADS {
+        // SAFETY: the block has room for `MAX_THREADS` slots and nothing else
+        // refers to it.
+        unsafe { slots.add(index).write(None) };
+    }
+    TABLE.store(slots, Ordering::Release);
 }
 
 /// Register the currently running boot context as thread 0.
@@ -229,6 +243,7 @@ unsafe fn table() -> &'static mut [Option<Thread>; MAX_THREADS] {
 /// The boot thread owns no heap stack: it keeps running on the stack the
 /// trampoline built, and its context is filled in on the first switch away.
 pub(crate) fn install_boot() {
+    allocate_table();
     // The stack its system calls and interrupts from ring 3 arrive on. Without
     // memory for it the caller keeps the interrupt stack.
     let stack = Stack::allocate().ok();
