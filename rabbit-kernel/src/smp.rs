@@ -55,10 +55,13 @@ const KERNEL_PHYSICAL_BASE: u64 = 0x100_000;
 const INIT_DELAY_US: u64 = 10_000;
 /// Delay between the two SIPIs, in microseconds.
 const SIPI_DELAY_US: u64 = 200;
-/// Time to wait for one processor to report itself online, in milliseconds.
-const ONLINE_TIMEOUT_MS: u64 = 500;
+/// Time to wait for one processor to report itself online, in milliseconds. It
+/// prints on the way, which on a slow screen takes most of a second, and an
+/// emulator can leave it without host time: only a processor that is broken
+/// makes the boot wait this long.
+const ONLINE_TIMEOUT_MS: u64 = 5000;
 /// Time to wait for the first timer interrupt of an online processor.
-const HEARTBEAT_TIMEOUT_MS: u64 = 100;
+const HEARTBEAT_TIMEOUT_MS: u64 = 1000;
 
 extern "C" {
     static ap_trampoline_start: u8;
@@ -453,10 +456,11 @@ pub fn wake_test() -> Option<usize> {
     wait_finished(before).then_some(target)
 }
 
-/// Wait up to half a second for one more thread to retire than `before`.
+/// Wait up to [`ONLINE_TIMEOUT_MS`] for one more thread to retire than
+/// `before`. The thread prints, so the bound is that of a starting processor.
 fn wait_finished(before: usize) -> bool {
     let hertz = clock::tsc_hz();
-    let deadline = hertz / 2;
+    let deadline = hertz.saturating_mul(ONLINE_TIMEOUT_MS / 1000);
     let start = cpu::read_tsc();
     let mut spins = 0u64;
     loop {
