@@ -148,12 +148,16 @@ enum Step {
     Clearing(u64),
     /// The controller is told where to go on in the ring.
     Moving(u64),
-    /// Given up after errors.
+    /// Given up after errors. It keeps its slot until it is unplugged.
     Dead,
 }
 
 struct Keyboard {
     place: Place,
+    /// The frames of its slot, free again once it is unplugged.
+    work: Workspace,
+    /// Unplugged: the tick lets go of its keys and forgets it.
+    gone: bool,
     step: Step,
     /// Errors since the last report.
     errors: u8,
@@ -245,6 +249,8 @@ static DRIVEN: Cell = Cell(UnsafeCell::new([const { None }; CONTROLLERS]));
 static LOCK: IrqSpinLock = IrqSpinLock::new("usb");
 /// The keyboards are read at the tick.
 static READY: AtomicBool = AtomicBool::new(false);
+/// The controllers were halted: nothing more is asked of them.
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Reach the shared state of a controller. `None` when it is not driven.
 fn with<R>(index: usize, body: impl FnOnce(&mut Controller) -> R) -> Option<R> {
@@ -326,7 +332,16 @@ impl Controller {
     /// Give what the keyboards of this controller typed to `take`.
     fn read(&mut self, now: u64, take: &mut impl FnMut(u8)) {
         self.drain(now, take);
-        for keyboard in self.keyboards.iter_mut().flatten() {
+        for slot in self.keyboards.iter_mut() {
+            let Some(keyboard) = slot else {
+                continue;
+            };
+            if keyboard.gone {
+                // No key stays down.
+                hid::changes(&keyboard.last, &[0; 8], &mut *take);
+                *slot = None;
+                continue;
+            }
             let Some((usage, at)) = keyboard.held else {
                 continue;
             };
@@ -465,6 +480,7 @@ fn read_bytes<const N: usize>(physical: u64) -> [u8; N] {
 /// Halt every controller: one that runs keeps reading its schedules and writing
 /// events to memory, which the firmware of the next boot takes for its own.
 pub fn stop() {
+    STOPPED.store(true, Ordering::Release);
     READY.store(false, Ordering::Release);
     let _guard = LOCK.lock();
     // SAFETY: the lock is held.
@@ -484,7 +500,7 @@ pub fn stop() {
     }
 }
 
-pub use bus::init;
+pub use bus::{init, watch};
 
 /// Give the scan codes of what was typed since the last time to `take`.
 pub fn poll(mut take: impl FnMut(u8)) {

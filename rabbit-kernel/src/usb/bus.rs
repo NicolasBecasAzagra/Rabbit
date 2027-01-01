@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Finding the controllers and setting up what is plugged into them: on their
-//! own ports and behind hubs, at boot. The tick only reads keyboards.
+//! own ports and behind hubs, at boot and then by a thread of its own, which
+//! sees what is plugged or unplugged later. The tick only reads keyboards: it
+//! never waits for a device.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use rabbit_arch::pci as pci_arch;
 use rabbit_drivers::usb_hub::{self as hub, Place, PortStatus};
@@ -11,7 +13,7 @@ use rabbit_mm::{phys_to_virt, FRAME_SIZE};
 
 use super::*;
 use crate::pci::{self, read_register, write_register, Function};
-use crate::{iommu, memory};
+use crate::{iommu, memory, sched, sync};
 
 const CLASS_XHCI: u32 = 0x0c_03_30;
 const COMMAND_REGISTER: u8 = 0x04;
@@ -25,9 +27,20 @@ const HUBS: usize = 16;
 /// Workspaces kept for the next device: as many as are ever in use, so none is
 /// lost however often something is plugged in.
 const SPARES: usize = HUBS + KEYBOARDS + 1;
+/// Tries at a device that does not answer, once the boot is over, until it is
+/// unplugged.
+const ATTEMPTS: u8 = 3;
+/// Between two looks at the ports after the boot, in milliseconds.
+const LOOK: u64 = 250;
 /// A connection has to last this long before the port is reset (USB 2.0,
 /// 7.1.7.3), in milliseconds.
 const DEBOUNCE: u64 = 100;
+/// The change bit of a port that says something was plugged or unplugged.
+const PORT_CONNECT_CHANGE: u32 = 1 << 17;
+
+/// The thread that looks at the ports runs: waits hand over the processor, and
+/// the tick takes the events.
+static THREADED: AtomicBool = AtomicBool::new(false);
 
 /// What a device that answered turned out to be.
 enum Device {
@@ -45,6 +58,7 @@ struct Hub {
     ports: u8,
     /// The ports whose device needs nothing more, a bit each.
     done: u16,
+    tries: [u8; hub::PORTS as usize + 1],
 }
 
 /// What only the setup of devices uses of a controller.
@@ -57,6 +71,7 @@ struct Bus {
     ports: u32,
     /// The root ports whose device needs nothing more, a bit each.
     done: [u64; 4],
+    tries: [u8; 256],
     hubs: [Option<Hub>; HUBS],
     /// SuperSpeed hubs, which are left alone: see [`Bus::describe`].
     super_speed_hubs: u32,
@@ -73,10 +88,22 @@ struct Bus {
 /// Static, and filled in place: the tables are too large for the boot stack.
 struct Buses(UnsafeCell<[Bus; CONTROLLERS]>);
 
-// SAFETY: only reached by the boot processor in `init`.
+// SAFETY: reached by the boot processor in `init`, and after `watch` only by
+// the thread it starts.
 unsafe impl Sync for Buses {}
 
 static BUSES: Buses = Buses(UnsafeCell::new([Bus::NONE; CONTROLLERS]));
+
+/// Let something else happen while a wait looks again.
+fn relax() {
+    if THREADED.load(Ordering::Relaxed) {
+        let flags = sync::interrupt_save_disable();
+        sched::wait_turn(|| true);
+        sync::interrupt_restore(flags);
+    } else {
+        core::hint::spin_loop();
+    }
+}
 
 /// Wait up to `milliseconds` for `done`.
 fn wait(milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
@@ -88,7 +115,7 @@ fn wait(milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
         if crate::clock::uptime_nanoseconds() >= until {
             return false;
         }
-        core::hint::spin_loop();
+        relax();
     }
 }
 
@@ -107,6 +134,7 @@ impl Bus {
         operational: 0,
         ports: 0,
         done: [0; 4],
+        tries: [0; 256],
         hubs: [None; HUBS],
         super_speed_hubs: 0,
         dcbaa: 0,
@@ -169,14 +197,16 @@ impl Bus {
         let mut answer = None;
         wait(1000, || {
             answer = with(self.index, |controller| {
-                // No tick takes the events yet, and no keyboard has been asked
-                // for a report.
-                let now = crate::clock::uptime_nanoseconds();
-                controller.drain(now, &mut |_| {});
+                // Until the thread runs, no tick takes the events, and no
+                // keyboard has been asked for a report.
+                if !THREADED.load(Ordering::Relaxed) {
+                    let now = crate::clock::uptime_nanoseconds();
+                    controller.drain(now, &mut |_| {});
+                }
                 controller.answer.take()
             })
             .flatten();
-            answer.is_some()
+            answer.is_some() || STOPPED.load(Ordering::Acquire)
         });
         if answer.is_none() {
             with(self.index, |controller| controller.awaited = None);
@@ -297,6 +327,12 @@ impl Bus {
             let Some(index) = controller.keyboards.iter().position(Option::is_none) else {
                 return false;
             };
+            let mut keyboard = keyboard;
+            // Before the thread runs, reports are asked for when every device
+            // is set up: until then no tick reads them.
+            if THREADED.load(Ordering::Relaxed) {
+                controller.ask(&mut keyboard);
+            }
             controller.keyboards[index] = Some(keyboard);
             true
         })
@@ -431,6 +467,8 @@ impl Bus {
 
         Some(Device::Keyboard(Keyboard {
             place,
+            work,
+            gone: false,
             step: Step::Typing,
             errors: 0,
             control,
@@ -471,6 +509,7 @@ impl Bus {
             control,
             ports,
             done: 0,
+            tries: [0; hub::PORTS as usize + 1],
         }))
     }
 
@@ -528,24 +567,90 @@ impl Bus {
                 // The hub may be gone: its own port says so.
                 return false;
             };
+            // Gone by now, or replaced by a hub that was found in the round.
+            let Some(mut this) = self.hubs[index].filter(|hub| hub.slot == found.slot) else {
+                return false;
+            };
             let bit = 1u16 << port;
-            if !status.connected() || found.done & bit != 0 {
+            let Some(place) = this.place.child(this.slot as u8, port, hub::FULL_SPEED) else {
+                continue;
+            };
+            if status.connection_changed() {
+                let clear = hub::clear_port_feature(hub::C_PORT_CONNECTION, port);
+                let _ = self.ask_hub(index, clear, 0);
+            }
+            if status.connection_changed() || !status.connected() {
+                if this.done & bit != 0 {
+                    self.remove(place);
+                }
+                if let Some(hub) = self.hubs[index].as_mut() {
+                    hub.done &= !bit;
+                    hub.tries[usize::from(port)] = 0;
+                    this = *hub;
+                }
+            }
+            if !status.connected() || this.done & bit != 0 {
                 continue;
             }
+            if THREADED.load(Ordering::Relaxed) {
+                pause(DEBOUNCE);
+            }
             let attached = self.reset_hub_port(index, port).is_some_and(|status| {
-                found
-                    .place
-                    .child(found.slot as u8, port, status.speed())
+                this.place
+                    .child(this.slot as u8, port, status.speed())
                     .is_some_and(|place| self.attach(place))
             });
             if let Some(hub) = self.hubs[index].as_mut() {
-                if attached {
+                let tries = &mut hub.tries[usize::from(port)];
+                *tries = tries.saturating_add(1);
+                if attached || THREADED.load(Ordering::Relaxed) && *tries >= ATTEMPTS {
+                    if !attached {
+                        crate::kprintln!(
+                            "[usb] port {}.{port}: the device does not answer",
+                            hub.place
+                        );
+                    }
                     hub.done |= bit;
                 }
                 settled &= attached;
             }
         }
         settled
+    }
+
+    /// Forget the device at `place` and everything behind it.
+    fn remove(&mut self, place: Place) {
+        for index in 0..KEYBOARDS {
+            let gone = with(self.index, |controller| {
+                let keyboard = controller.keyboards[index].as_mut()?;
+                place.holds(keyboard.place).then(|| {
+                    keyboard.gone = true;
+                    (keyboard.slot, keyboard.work, keyboard.place)
+                })
+            })
+            .flatten();
+            let Some((slot, work, at)) = gone else {
+                continue;
+            };
+            // The next tick lets go of its keys. Without one, it is dropped.
+            let dropped = THREADED.load(Ordering::Relaxed)
+                && wait(100, || {
+                    with(self.index, |c| c.keyboards[index].is_none()) == Some(true)
+                });
+            if !dropped {
+                with(self.index, |controller| controller.keyboards[index] = None);
+            }
+            crate::kprintln!("[usb] keyboard on port {at} unplugged");
+            self.release(slot, work);
+        }
+        for index in 0..HUBS {
+            let Some(found) = self.hubs[index].filter(|hub| place.holds(hub.place)) else {
+                continue;
+            };
+            self.hubs[index] = None;
+            crate::kprintln!("[usb] hub on port {} unplugged", found.place);
+            self.release(found.slot, found.work);
+        }
     }
 
     fn port(&self, port: u32) -> u64 {
@@ -575,12 +680,22 @@ impl Bus {
                 return true;
             }
             let at = self.port(port);
-            if read32(at) & PORT_CONNECTED == 0 {
+            let changed = read32(at) & PORT_CONNECT_CHANGE != 0;
+            if changed {
+                write32(at, PORT_POWER | PORT_CONNECT_CHANGE);
+            }
+            if changed || read32(at) & PORT_CONNECTED == 0 {
+                if self.is_done(port) {
+                    self.remove(Place::root(port as u8, 0));
+                }
                 self.set_done(port, false);
+                self.tries[port as usize] = 0;
+            }
+            if read32(at) & PORT_CONNECTED == 0 || self.is_done(port) {
                 continue;
             }
-            if self.is_done(port) {
-                continue;
+            if THREADED.load(Ordering::Relaxed) {
+                pause(DEBOUNCE);
             }
             write32(at, PORT_POWER | PORT_RESET);
             let enabled = wait(500, || {
@@ -592,8 +707,13 @@ impl Bus {
                 let speed = (read32(at) >> 10 & 0xf) as u8;
                 self.attach(Place::root(port as u8, speed))
             };
+            let tries = &mut self.tries[port as usize];
+            *tries = tries.saturating_add(1);
             // Not ready, perhaps: it is tried again.
-            if attached {
+            if attached || THREADED.load(Ordering::Relaxed) && *tries >= ATTEMPTS {
+                if !attached {
+                    crate::kprintln!("[usb] port {port}: the device does not answer");
+                }
                 self.set_done(port, true);
             }
             settled &= attached;
@@ -945,4 +1065,26 @@ pub fn init() {
         });
     }
     READY.store(true, Ordering::Release);
+}
+
+/// Start the thread that sees what is plugged or unplugged from now on.
+pub fn watch() {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    if sched::spawn("usb", watcher).is_err() {
+        crate::kprintln!("[usb] no thread: what is plugged in from now on is not seen");
+    }
+}
+
+fn watcher(_: &'static str) {
+    THREADED.store(true, Ordering::Relaxed);
+    // SAFETY: only this thread reaches them from now on.
+    let buses = unsafe { &mut *BUSES.0.get() };
+    while !STOPPED.load(Ordering::Acquire) {
+        pause(LOOK);
+        for bus in buses.iter_mut().filter(|bus| bus.driven()) {
+            bus.scan();
+        }
+    }
 }

@@ -323,6 +323,8 @@ pub fn run(program: &Program) -> u64 {
         crate::kprintln!("[user] no frame for a private page table root; keeping the boot one");
     }
     crate::tlb::enter_user();
+    // The keyboards plugged in from now on are seen by a thread of their own.
+    crate::usb::watch();
 
     // SAFETY: `load` mapped the entry point and the stack in the user half, the
     // IDT is installed, and the boot path enabled the system call model. The program
