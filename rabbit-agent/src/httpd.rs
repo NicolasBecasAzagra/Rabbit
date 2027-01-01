@@ -516,7 +516,8 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Write an answer: the head, then the body.
+/// Write an answer, the head and the body in one write, so that they leave
+/// together: a refused client may get no second segment before the close.
 pub fn write_reply<W: Write>(stream: &mut W, reply: &Reply) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status));
     if !reply.content_type.is_empty() {
@@ -528,8 +529,9 @@ pub fn write_reply<W: Write>(stream: &mut W, reply: &Reply) -> std::io::Result<(
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&reply.body)?;
+    let mut answer = head.into_bytes();
+    answer.extend_from_slice(&reply.body);
+    stream.write_all(&answer)?;
     stream.flush()
 }
 
@@ -1027,6 +1029,24 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let first = clients.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(first.request.unwrap().path(), "/next");
+    }
+
+    #[test]
+    fn an_answer_is_one_write() {
+        struct Writes(usize);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writes = Writes(0);
+        let reply = Reply::rpc_error(503, -32000, "busy").with("Retry-After", "5");
+        write_reply(&mut writes, &reply).unwrap();
+        assert_eq!(writes.0, 1);
     }
 
     #[test]
