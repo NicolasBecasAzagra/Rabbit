@@ -64,6 +64,7 @@ use crate::gguf_vocab::{self, GgufTokenizer, Splitter};
 use crate::grammar::{Grammar, State};
 use crate::mapping::{open_readonly_optional, Mapping};
 use crate::matvec;
+use crate::q8int;
 use crate::model::{Dims, Model, ModelFile};
 use crate::paths::{choose_model, parse_path_request, resolve, ModelChoice, Paths};
 use crate::reference;
@@ -382,6 +383,12 @@ struct Parsed {
 /// better on the small models and worse on the 1.7B. The bits do not depend on it.
 const DEFAULT_INT_BATCH: usize = 128;
 
+/// Whether the integer activations a config asks for are used: on `x86_64` they
+/// need the vector kernel; elsewhere there is only the scalar one to compare.
+fn int8_runs(vector_kernel: bool) -> bool {
+    vector_kernel || !cfg!(target_arch = "x86_64")
+}
+
 /// Load the vocabulary and the model over an open file, then log what was
 /// loaded.
 fn load_model<'a>(
@@ -404,18 +411,23 @@ fn load_model<'a>(
         println!("INFER threads={threads}");
         model.set_threads(threads);
     }
-    if config.int8 == Some(true) {
+    let integer = config.int8 == Some(true);
+    if integer && !int8_runs(q8int::vector_kernel()) {
+        // The integer products would run one value at a time there, many times
+        // slower than the `f32` path with its four wide SSE2 kernel.
+        println!("INFER int8=false reason=no-avx2 path={}", matvec::detected().name());
+    } else if integer {
         let batch = config.batch.unwrap_or(DEFAULT_INT_BATCH);
         println!("INFER int8=true batch={batch}");
         model.set_integer(true);
         model.set_batch(batch);
         model.set_profile(config.profile == Some(true));
         if let Some(shape) = config.q8_shape {
-            crate::q8int::set_batch_shape(shape)?;
+            q8int::set_batch_shape(shape)?;
             println!("INFER q8_shape={shape}");
         }
         if config.avx512 == Some(true) {
-            let used = crate::q8int::set_avx512(true);
+            let used = q8int::set_avx512(true);
             println!("INFER q8_avx512={used}");
         }
     }
@@ -1157,7 +1169,7 @@ pub fn run(requested: Option<usize>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate, kernel_label, kernel_lines, limit_line, path_request, step_summary};
+    use super::{generate, int8_runs, kernel_label, kernel_lines, limit_line, path_request, step_summary};
     use crate::matvec::{self, Path};
 
     #[test]
@@ -1173,6 +1185,12 @@ mod tests {
     #[test]
     fn refuses_a_zero_token_run_without_touching_the_files() {
         assert!(generate(0).is_err());
+    }
+
+    #[test]
+    fn int8_on_x86_needs_the_vector_kernel() {
+        assert!(int8_runs(true));
+        assert_eq!(int8_runs(false), !cfg!(target_arch = "x86_64"));
     }
 
     #[test]

@@ -225,6 +225,15 @@ impl Activation {
     }
 }
 
+/// Whether the processor has the vector kernel of [`matmul`] (AVX2, FMA and
+/// F16C). Without it the product is the scalar one.
+pub fn vector_kernel() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return crate::matvec::detected() == Path::Avx2 && std::is_x86_feature_detected!("f16c");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// Whether [`matmul_with`] runs its AVX-512 kernel on the AVX2 path: the processor has the
 /// foundation and the byte and word instructions, and the operating system keeps the state.
 #[cfg(target_arch = "x86_64")]

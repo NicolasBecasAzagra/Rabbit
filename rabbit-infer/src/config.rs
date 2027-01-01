@@ -239,6 +239,7 @@ pub struct Config {
     /// Threads that share each matrix product. One when the file says nothing.
     pub threads: Option<usize>,
     /// Integer activations for the `Q8B32` matrices. Off when the file says nothing.
+    /// On `x86_64` without AVX2 it is ignored, and the `f32` path runs.
     pub int8: Option<bool>,
     /// Tokens of the prompt that go through a layer together, with `int8`.
     pub batch: Option<usize>,
