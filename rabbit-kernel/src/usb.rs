@@ -222,6 +222,8 @@ struct Controller {
     /// The identifier the IOMMU knows the controller by, when it limits it.
     device: Option<u16>,
     context: usize,
+    /// `HCCPARAMS1.AC64`: it takes addresses above 4 GiB.
+    wide: bool,
 }
 
 /// Static: the boot stack is not to carry the table.
@@ -272,6 +274,11 @@ impl Controller {
     /// A zeroed frame the controller can reach.
     fn frame(&self) -> Option<u64> {
         let physical = memory::with(|manager| manager.alloc_zeroed_frame()).flatten()?;
+        // Without `AC64` the controller ignores the upper half of an address.
+        if !self.wide && physical >> 32 != 0 {
+            memory::with(|manager| manager.free_frame(physical));
+            return None;
+        }
         if let Some(device) = self.device {
             iommu::map(device, physical, FRAME_SIZE).ok()?;
         }
@@ -990,6 +997,7 @@ fn start(at: Function) -> Result<Controller, &'static str> {
         dead: false,
         device: limited.then_some(identifier),
         context: if capabilities & 1 << 2 != 0 { 64 } else { 32 },
+        wide: capabilities & 1 != 0,
     };
 
     // Every slot the controller has: a device keeps one only if it is a keyboard,
