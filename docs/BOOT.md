@@ -256,8 +256,9 @@ Limits of this first stage:
   has booted it.
 
 The kernel maps the first 32 GiB of physical memory and leaves what is past them alone, so a
-machine with more boots and uses those. The loader puts the initramfs below 4 GiB, since
-firmware hands out memory from the top. Both were run in QEMU with 40 GiB.
+machine with more boots and uses those. The loader puts the initramfs below 4 GiB when it
+fits there, and else anywhere below 32 GiB; when it fits in neither it says how large it
+is and how much memory is free. `make run-uefi-occupied` boots with it above 4 GiB.
 
 ## The screen
 

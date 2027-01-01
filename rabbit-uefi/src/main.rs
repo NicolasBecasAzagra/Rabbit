@@ -133,6 +133,11 @@ const CMDLINE_BYTES: usize = 512;
 /// Bytes asked for in one `Read` of the initramfs, so that a large one shows
 /// how far it got.
 const READ_CHUNK_BYTES: usize = 4 << 20;
+/// Highest byte of memory the kernel reaches: it maps the first 32 GiB
+/// (`DIRECT_MAP_SPAN` of `rabbit-mm`).
+const KERNEL_LIMIT: u64 = (32 << 30) - 1;
+/// `EfiConventionalMemory`: free to allocate.
+const CONVENTIONAL_MEMORY: u32 = 7;
 /// Room for the words of the loader, about the screen and the time stamp
 /// counter, in front of the command line of the file.
 const LOADER_WORD_BYTES: usize = 128;
@@ -1413,6 +1418,60 @@ fn read_file(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
     read
 }
 
+/// The largest and the total free memory below [`KERNEL_LIMIT`], in bytes, as
+/// the map of the firmware has it now. Zeros when the map cannot be read.
+fn free_memory(bs: &BootServices) -> (u64, u64) {
+    let Ok(map) = first_memory_map(bs) else {
+        return (0, 0);
+    };
+    let (mut largest, mut total) = (0, 0);
+    for index in 0..map.size / map.descriptor_size {
+        // SAFETY: `first_memory_map` filled `size` bytes with descriptors of
+        // `descriptor_size` bytes, at least the size of the structure.
+        let descriptor = unsafe {
+            ptr::read_unaligned(
+                map.buffer.add(index * map.descriptor_size) as *const MemoryDescriptor
+            )
+        };
+        if descriptor.kind == CONVENTIONAL_MEMORY && descriptor.physical_start < KERNEL_LIMIT {
+            let bytes = descriptor
+                .number_of_pages
+                .saturating_mul(PAGE_SIZE as u64)
+                .min(KERNEL_LIMIT + 1 - descriptor.physical_start);
+            largest = largest.max(bytes);
+            total += bytes;
+        }
+    }
+    (largest, total)
+}
+
+/// Pages for an initramfs of `length` bytes: below 4 GiB when they fit there,
+/// where every firmware can read a file to, else anywhere the kernel reaches.
+/// Stops, saying how much memory is missing, when they fit in neither.
+fn allocate_initramfs(bs: &BootServices, length: usize) -> u64 {
+    let pages = length.div_ceil(PAGE_SIZE).max(1);
+    let below = |limit| allocate_pages(bs, alloc_type::MAX_ADDRESS, LOADER_DATA, limit, pages);
+    // OVMF hands out low memory even when asked for the highest below 32 GiB,
+    // so the test build names an address above 4 GiB itself.
+    #[cfg(feature = "test-firmware")]
+    if let Ok(address) = allocate_pages(bs, alloc_type::ADDRESS, LOADER_DATA, 1 << 32, pages) {
+        return address;
+    }
+    if let Ok(address) = below(0xffff_ffff) {
+        return address;
+    }
+    below(KERNEL_LIMIT).unwrap_or_else(|status| {
+        let (largest, total) = free_memory(bs);
+        stop(format_args!(
+            "rabbit-uefi: error: initramfs needs {} MiB of free RAM in one piece; \
+             largest {} MiB, {} MiB in all (status 0x{status:x})",
+            length.div_ceil(1 << 20),
+            largest >> 20,
+            total >> 20
+        ))
+    })
+}
+
 /// Read `\initramfs.cpio` and `\cmdline.txt` from the volume the loader was
 /// started from, as a boot manager reads what it boots. A file that is not there
 /// is not an error: the kernel then boots without it, as it does through PVH
@@ -1430,25 +1489,18 @@ fn load_boot_files(bs: &BootServices, image: Handle, kernel_end: u64) -> BootFil
         return files;
     };
     if let Some((file, length)) = open_file(root, &INITRAMFS_PATH) {
+        let address = allocate_initramfs(bs, length);
         let pages = length.div_ceil(PAGE_SIZE).max(1);
-        // Below 4 GiB: firmware hands out from the top, and on a machine with
-        // much memory that is past what the kernel maps.
-        match allocate_pages(bs, alloc_type::MAX_ADDRESS, LOADER_DATA, 0xffff_ffff, pages) {
-            Ok(address) => {
-                if in_kernel_range(address, pages, kernel_end) {
-                    fail("the only free memory for the initramfs is where the kernel goes");
-                }
-                if read_large_file(file, address as *mut u8, length) {
-                    say(format_args!(
-                        "rabbit-uefi: initramfs {length} bytes at 0x{address:x}"
-                    ));
-                    files.initramfs = Some((address, length as u64));
-                } else {
-                    fail("cannot read \\initramfs.cpio");
-                }
-            }
-            Err(status) => fail_status("cannot allocate pages for the initramfs", status),
+        if in_kernel_range(address, pages, kernel_end) {
+            fail("the only free memory for the initramfs is where the kernel goes");
         }
+        if !read_large_file(file, address as *mut u8, length) {
+            fail("cannot read \\initramfs.cpio");
+        }
+        say(format_args!(
+            "rabbit-uefi: initramfs {length} bytes at 0x{address:x}"
+        ));
+        files.initramfs = Some((address, length as u64));
     }
     if let Some((file, length)) = open_file(root, &CMDLINE_PATH) {
         if length >= CMDLINE_BYTES {

@@ -846,8 +846,21 @@ run-uefi: uefi
 # A firmware that is in the way: a loader built for the test holds part of the
 # range of the kernel, which then has to be moved after boot services, and the
 # page at 0x8000, so the processors start in another. It also fails the first
-# piece of the initramfs, which is then read in one call.
+# piece of the initramfs, which is then read in one call. A second boot, with
+# memory above 4 GiB, puts the initramfs there.
 UEFI_OCCUPIED_DIR := $(TARGET_DIR)/uefi-occupied
+
+define boot-occupied
+	@$(MAKE) --no-print-directory -o musl-std -o uefi run-uefi \
+		UEFI_EFI=$(UEFI_OCCUPIED_DIR)/build/$(UEFI_TARGET)/release/rabbit-uefi.efi \
+		UEFI_INITRAMFS=$(UEFI_OCCUPIED_DIR)/initramfs.cpio UEFI_CMDLINE='-- one two' UEFI_MEM=$(1) \
+		UEFI_QEMU_EXTRA='-smp 4' > $(UEFI_OCCUPIED_DIR)/out.log; status=$$?; \
+	cat $(UEFI_OCCUPIED_DIR)/out.log; \
+	[ $$status -eq 0 ] || exit $$status; \
+	for line in $(2); do \
+		grep -q "$$line" $(UEFI_OCCUPIED_DIR)/out.log || { echo "no line: $$line"; exit 1; }; \
+	done
+endef
 
 run-uefi-occupied: build
 	RABBIT_KERNEL_ELF=$(abspath $(KERNEL)) $(CARGO) build -p rabbit-uefi --release \
@@ -856,16 +869,9 @@ run-uefi-occupied: build
 		-Z build-std-features=compiler-builtins-mem
 	@mkdir -p $(UEFI_OCCUPIED_DIR)
 	@TMPDIR=$(UEFI_OCCUPIED_DIR) sh bench/mkinitramfs.sh $(UEFI_OCCUPIED_DIR)/initramfs.cpio $(USERLAND_ELF)
-	@$(MAKE) --no-print-directory -o musl-std -o uefi run-uefi \
-		UEFI_EFI=$(UEFI_OCCUPIED_DIR)/build/$(UEFI_TARGET)/release/rabbit-uefi.efi \
-		UEFI_INITRAMFS=$(UEFI_OCCUPIED_DIR)/initramfs.cpio UEFI_CMDLINE='-- one two' UEFI_MEM=1G \
-		UEFI_QEMU_EXTRA='-smp 4' > $(UEFI_OCCUPIED_DIR)/out.log; status=$$?; \
-	cat $(UEFI_OCCUPIED_DIR)/out.log; \
-	[ $$status -eq 0 ] || exit $$status; \
-	for line in 'the kernel is moved there later' 'reading in one call' 'ARGS OK one two' \
-		'SMP processors=4 boot=0 online=4' 'AP trampoline page at 0x1000'; do \
-		grep -q "$$line" $(UEFI_OCCUPIED_DIR)/out.log || { echo "no line: $$line"; exit 1; }; \
-	done
+	$(call boot-occupied,1G,'the kernel is moved there later' 'reading in one call' \
+		'AP trampoline page at 0x1000' 'SMP processors=4 boot=0 online=4' 'ARGS OK one two')
+	$(call boot-occupied,6G,'initramfs [0-9]* bytes at 0x100000000' 'ARGS OK one two')
 
 # The console on the screen (issue 26): a UEFI boot whose picture is read back,
 # once for each size in SCREEN_SIZES, which the firmware takes from the display.
