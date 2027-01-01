@@ -59,6 +59,11 @@ const SIPI_DELAY_US: u64 = 200;
 /// emulator can leave it without host time: only a processor that is broken
 /// makes the boot wait this long.
 const ONLINE_TIMEOUT_MS: u64 = 5000;
+/// Time to wait for a processor that has not reached the kernel, once
+/// [`DEAD_BEFORE_SHORT`] in a row never did: a table that names processors that
+/// are not there would else hold the boot for seconds each.
+const ABSENT_TIMEOUT_MS: u64 = 500;
+const DEAD_BEFORE_SHORT: usize = 2;
 /// Time to wait for the first timer interrupt of an online processor.
 const HEARTBEAT_TIMEOUT_MS: u64 = 1000;
 
@@ -94,6 +99,8 @@ const PENDING: u8 = 0;
 const ENTERED: u8 = 1;
 const JOINED: u8 = 2;
 const ABANDONED: u8 = 3;
+/// Processors in a row that never left `PENDING`.
+static DEAD: AtomicUsize = AtomicUsize::new(0);
 
 /// Move processor `index` from one state of [`STARTUP`] to the next. `false`
 /// when it is not in `from`.
@@ -118,6 +125,7 @@ fn park() -> ! {
 /// that are gone. `false` when it turned out to be ready after all.
 fn abandon(index: usize, apic_id: u32) -> bool {
     if advance(index, PENDING, ABANDONED) {
+        DEAD.fetch_add(1, Ordering::Relaxed);
         // It has run no kernel code, so it holds no lock: back to the state in
         // which it waits for a start up interrupt.
         lapic::send_init(apic_id);
@@ -418,6 +426,7 @@ fn start_one(index: usize, apic_id: u32) -> bool {
     {
         return false;
     }
+    DEAD.store(0, Ordering::Relaxed);
     if wait_heartbeat(index, HEARTBEAT_TIMEOUT_MS) {
         true
     } else {
@@ -452,13 +461,21 @@ fn physical(address: u64) -> u64 {
     address - memory::kernel_virtual_base() + KERNEL_PHYSICAL_BASE
 }
 
-/// Wait until a processor reports itself online.
+/// Wait until a processor reports itself online, for less while it has not
+/// reached the kernel and the ones before it never did.
 fn wait_online(index: usize, milliseconds: u64) -> bool {
     let deadline = milliseconds.saturating_mul(1000);
+    let absent = DEAD.load(Ordering::Relaxed) >= DEAD_BEFORE_SHORT;
     let mut waited = 0;
     while waited < deadline {
         if percpu::get(index).is_some_and(|processor| processor.online.load(Ordering::Acquire)) {
             return true;
+        }
+        let pending = STARTUP
+            .get(index)
+            .is_some_and(|state| state.load(Ordering::Acquire) == PENDING);
+        if absent && pending && waited >= ABSENT_TIMEOUT_MS * 1000 {
+            return false;
         }
         delay_us(100);
         waited += 100;
