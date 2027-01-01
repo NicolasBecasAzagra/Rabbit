@@ -27,7 +27,7 @@
 //! sitting silently in the idle loop.
 
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use rabbit_arch::cpu;
 use rabbit_mm::phys_to_virt;
@@ -85,6 +85,47 @@ static DESCRIBED: AtomicUsize = AtomicUsize::new(1);
 /// Number of logical processors the firmware described, started or not.
 pub fn described_count() -> usize {
     DESCRIBED.load(Ordering::Acquire)
+}
+
+/// Where a starting processor is. It moves itself from `PENDING` to `ENTERED`
+/// when it reaches [`ap_main`] and on to `JOINED` when it is ready; the boot
+/// processor moves one it stops waiting for to `ABANDONED`.
+static STARTUP: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(PENDING) }; MAX_CPUS];
+const PENDING: u8 = 0;
+const ENTERED: u8 = 1;
+const JOINED: u8 = 2;
+const ABANDONED: u8 = 3;
+
+/// Move processor `index` from one state of [`STARTUP`] to the next. `false`
+/// when it is not in `from`.
+fn advance(index: usize, from: u8, to: u8) -> bool {
+    STARTUP.get(index).is_some_and(|state| {
+        state
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    })
+}
+
+/// Stop for good: the processor that was too late to be counted.
+fn park() -> ! {
+    loop {
+        cpu::disable_interrupts();
+        cpu::hlt();
+    }
+}
+
+/// Stop waiting for a processor that did not report itself online, so that it
+/// cannot run on later: on a trampoline patched for the next one, or on tables
+/// that are gone. `false` when it turned out to be ready after all.
+fn abandon(index: usize, apic_id: u32) -> bool {
+    if advance(index, PENDING, ABANDONED) {
+        // It has run no kernel code, so it holds no lock: back to the state in
+        // which it waits for a start up interrupt.
+        lapic::send_init(apic_id);
+        return true;
+    }
+    // Inside the kernel it may hold the console lock: it parks itself.
+    advance(index, ENTERED, ABANDONED)
 }
 
 /// Number of processors that are running.
@@ -360,7 +401,9 @@ fn start_one(index: usize, apic_id: u32) -> bool {
     delay_us(SIPI_DELAY_US);
     lapic::send_startup(apic_id, AP_TRAMPOLINE_PAGE);
 
-    if !wait_online(index, ONLINE_TIMEOUT_MS) {
+    if !wait_online(index, ONLINE_TIMEOUT_MS)
+        && (abandon(index, apic_id) || !wait_online(index, ONLINE_TIMEOUT_MS))
+    {
         return false;
     }
     if wait_heartbeat(index, HEARTBEAT_TIMEOUT_MS) {
@@ -370,6 +413,8 @@ fn start_one(index: usize, apic_id: u32) -> bool {
         // it. Take it out of the scheduler targets instead of leaving a CPU
         // that cannot be preempted.
         processor.online.store(false, Ordering::Release);
+        // It sits halted in its idle loop and holds nothing.
+        lapic::send_init(apic_id);
         false
     }
 }
@@ -549,6 +594,9 @@ pub fn report_heartbeats() {
 #[no_mangle]
 pub extern "C" fn ap_main(index: u64) -> ! {
     let index = usize::try_from(index).unwrap_or(0);
+    if !advance(index, PENDING, ENTERED) {
+        park();
+    }
     percpu::load_base(index);
     gdt::install(index);
     idt::load();
@@ -577,5 +625,8 @@ pub extern "C" fn ap_main(index: u64) -> ! {
         u8::from(smap)
     );
     crate::kprintln!("SMP cpu {} up APIC {}", index, lapic::id());
+    if !advance(index, ENTERED, JOINED) {
+        park();
+    }
     sched::ap_start(index)
 }
