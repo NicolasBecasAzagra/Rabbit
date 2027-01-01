@@ -31,7 +31,11 @@ def main() -> int:
         "-device", "usb-hub,id=outer,bus=xhci.0,port=1",
         "-device", "usb-hub,id=inner,bus=xhci.0,port=1.3",
         "-device", "usb-kbd,id=first,bus=xhci.0,port=1.3.2",
+        # Something that is not kept, whose port has to be disabled again.
+        "-device", "usb-mouse,bus=xhci.0,port=1.4",
     ]
+    trace_path = monitor_path + ".trace"
+    at_boot += ["-trace", "usb_hub_clear_port_feature", "-D", trace_path]
     guest = subprocess.Popen(
         sys.argv[2:] + at_boot, stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
@@ -122,6 +126,10 @@ def main() -> int:
     finally:
         if guest.poll() is None:
             guest.kill()
+    with open(trace_path, encoding="utf-8", errors="replace") as trace:
+        if not re.search(r"port 4, feature enable", trace.read()):
+            print("the port of the mouse was left enabled")
+            return 1
     if status != 0:
         print(f"unexpected QEMU exit status {status}")
         return 1

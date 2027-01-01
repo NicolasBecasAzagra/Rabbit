@@ -20,6 +20,7 @@ pub const DEPTH: u8 = 5;
 pub const PORTS: u8 = 15;
 
 /// Port features (USB 2.0, table 11-17).
+pub const PORT_ENABLE: u8 = 1;
 pub const PORT_RESET: u8 = 4;
 pub const PORT_POWER: u8 = 8;
 pub const C_PORT_CONNECTION: u8 = 16;

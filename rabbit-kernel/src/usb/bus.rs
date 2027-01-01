@@ -42,6 +42,17 @@ const PORT_CONNECT_CHANGE: u32 = 1 << 17;
 /// the tick takes the events.
 static THREADED: AtomicBool = AtomicBool::new(false);
 
+/// How setting up a device ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attached {
+    /// A keyboard or a hub, which has its slot now.
+    Kept,
+    /// It answered and nothing is to be done with it.
+    Left,
+    /// It did not answer as it should.
+    Silent,
+}
+
 /// What a device that answered turned out to be.
 enum Device {
     Keyboard(Keyboard),
@@ -286,23 +297,26 @@ impl Bus {
     }
 
     /// Set up the device at `place`, and keep its slot only if it is a keyboard
-    /// or a hub: there are few slots. `false` when it did not answer as it
-    /// should.
-    fn attach(&mut self, place: Place) -> bool {
+    /// or a hub: there are few slots.
+    fn attach(&mut self, place: Place) -> Attached {
         let Some(work) = self.workspace() else {
-            return false;
+            return Attached::Silent;
         };
         let Some(slot) = self.execute(0, ENABLE_SLOT << 10) else {
             self.keep(work);
-            return false;
+            return Attached::Silent;
         };
         write64(phys_to_virt(self.dcbaa) + u64::from(slot) * 8, work.output);
         let device = self.describe(slot, place, work);
-        let answered = device.is_some();
+        let left = if device.is_some() {
+            Attached::Left
+        } else {
+            Attached::Silent
+        };
         match device {
             Some(Device::Keyboard(keyboard)) => {
                 if self.add(keyboard) {
-                    return true;
+                    return Attached::Kept;
                 }
                 crate::kprintln!("[usb] port {place}: one keyboard too many, left alone");
             }
@@ -310,14 +324,14 @@ impl Bus {
                 if let Some(free) = self.hubs.iter_mut().find(|hub| hub.is_none()) {
                     *free = Some(found);
                     crate::kprintln!("[usb] hub on port {place} with {} ports", found.ports);
-                    return true;
+                    return Attached::Kept;
                 }
                 crate::kprintln!("[usb] port {place}: one hub too many, left alone");
             }
             Some(Device::Other) | None => {}
         }
         self.release(slot, work);
-        answered
+        left
     }
 
     /// Give a keyboard to the tick. `false` when there is no room.
@@ -595,11 +609,20 @@ impl Bus {
             if THREADED.load(Ordering::Relaxed) {
                 pause(DEBOUNCE);
             }
-            let attached = self.reset_hub_port(index, port).is_some_and(|status| {
-                this.place
+            let attached = match self.reset_hub_port(index, port) {
+                Some(status) => this
+                    .place
                     .child(this.slot as u8, port, status.speed())
-                    .is_some_and(|place| self.attach(place))
-            });
+                    .map_or(Attached::Silent, |place| self.attach(place)),
+                None => Attached::Silent,
+            };
+            // A device without a slot still answers at the address it was
+            // given, which the next one on this hub may be given too.
+            if attached != Attached::Kept {
+                let disable = hub::clear_port_feature(hub::PORT_ENABLE, port);
+                let _ = self.ask_hub(index, disable, 0);
+            }
+            let attached = attached != Attached::Silent;
             if let Some(hub) = self.hubs[index].as_mut() {
                 let tries = &mut hub.tries[usize::from(port)];
                 *tries = tries.saturating_add(1);
@@ -705,7 +728,7 @@ impl Bus {
             let attached = enabled && {
                 pause(20);
                 let speed = (read32(at) >> 10 & 0xf) as u8;
-                self.attach(Place::root(port as u8, speed))
+                self.attach(Place::root(port as u8, speed)) != Attached::Silent
             };
             let tries = &mut self.tries[port as usize];
             *tries = tries.saturating_add(1);
