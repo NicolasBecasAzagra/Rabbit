@@ -30,6 +30,8 @@ const SPARES: usize = HUBS + KEYBOARDS + 1;
 /// Tries at a device that does not answer, once the boot is over, until it is
 /// unplugged.
 const ATTEMPTS: u8 = 3;
+/// Looks in a row at a hub that gets no answer, before it is set up again.
+const HUB_FAILURES: u8 = 3;
 /// Between two looks at the ports after the boot, in milliseconds.
 const LOOK: u64 = 250;
 /// A connection has to last this long before the port is reset (USB 2.0,
@@ -75,6 +77,8 @@ struct Hub {
     /// The ports whose device needs nothing more, a bit each.
     done: u16,
     tries: [u8; hub::PORTS as usize + 1],
+    /// Looks in a row that got no answer.
+    failures: u8,
 }
 
 /// What only the setup of devices uses of a controller.
@@ -568,6 +572,7 @@ impl Bus {
             ports,
             done: 0,
             tries: [0; hub::PORTS as usize + 1],
+            failures: 0,
         }))
     }
 
@@ -622,9 +627,20 @@ impl Bus {
                 return true;
             }
             let Some(status) = self.port_status(index, port) else {
-                // The hub may be gone: its own port says so.
+                // The hub may be gone: its own port says so. One that is still
+                // there is stuck, its endpoint with a request it never ends.
+                if let Some(hub) = self.hubs[index].as_mut() {
+                    hub.failures += 1;
+                    if hub.failures >= HUB_FAILURES && THREADED.load(Ordering::Relaxed) {
+                        let place = hub.place;
+                        self.set_up_again(place);
+                    }
+                }
                 return false;
             };
+            if let Some(hub) = self.hubs[index].as_mut() {
+                hub.failures = 0;
+            }
             // Gone by now, or replaced by a hub that was found in the round.
             let Some(mut this) = self.hubs[index].filter(|hub| hub.slot == found.slot) else {
                 return false;
@@ -717,6 +733,27 @@ impl Bus {
             self.hubs[index] = None;
             crate::kprintln!("[usb] hub on port {} unplugged", found.place);
             self.release(found.slot, found.work);
+        }
+    }
+
+    /// Forget the hub at `place` and what is behind it, and have its port
+    /// reset and read as for a new device, in the next look.
+    fn set_up_again(&mut self, place: Place) {
+        crate::kprintln!("[usb] hub on port {place} does not answer: setting it up again");
+        self.remove(place);
+        if place.depth == 0 {
+            let port = u32::from(place.root_port);
+            self.set_done(port, false);
+            self.tries[port as usize] = 0;
+            return;
+        }
+        let above = 4 * (u32::from(place.depth) - 1);
+        let port = (place.route >> above & 0xf) as u16;
+        for hub in self.hubs.iter_mut().flatten() {
+            if hub.place.depth + 1 == place.depth && hub.place.holds(place) {
+                hub.done &= !(1 << port);
+                hub.tries[usize::from(port)] = 0;
+            }
         }
     }
 
