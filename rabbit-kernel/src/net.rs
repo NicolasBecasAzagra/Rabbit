@@ -312,6 +312,10 @@ struct Stream {
     parent: Option<usize>,
     /// The order in which waiting connections arrived.
     arrival: u64,
+    /// For a connection the other end opened, the hardware address its first
+    /// segment came from, where every segment of it goes: nothing is asked of
+    /// the link. `None` for one this side opens, which resolves the address.
+    remote_hardware: Option<[u8; ethernet::ADDRESS_SIZE]>,
 }
 
 impl Stream {
@@ -330,6 +334,7 @@ impl Stream {
             last_tick: 0,
             parent: None,
             arrival: 0,
+            remote_hardware: None,
         }
     }
 
@@ -481,6 +486,8 @@ struct Outgoing {
     source_address: [u8; 4],
     /// Address of the other side.
     destination_address: [u8; 4],
+    /// Hardware address of the other side, when the connection knows it.
+    hardware: Option<[u8; ethernet::ADDRESS_SIZE]>,
     /// The header to send; the segments a received packet answers with carry
     /// no payload.
     segment: Segment<'static>,
@@ -503,6 +510,8 @@ enum Packet<'a> {
     },
     /// One segment of TCP.
     Segment {
+        /// Hardware address the frame came from.
+        source_hardware: [u8; ethernet::ADDRESS_SIZE],
         /// Address the segment came from.
         source_address: [u8; 4],
         /// Address the segment was sent to.
@@ -758,11 +767,15 @@ impl Interface {
     /// zero and the caller wrote it from the addresses of the connection.
     fn send_tcp(
         &mut self,
+        hardware: Option<[u8; ethernet::ADDRESS_SIZE]>,
         source_address: [u8; 4],
         destination_address: [u8; 4],
         segment: &Segment<'_>,
     ) -> Result<(), Error> {
-        let hardware = self.hardware(destination_address)?;
+        let hardware = match hardware {
+            Some(hardware) => hardware,
+            None => self.hardware(destination_address)?,
+        };
         let identification = self.identification;
         self.identification = self.identification.wrapping_add(1);
         let local_hardware = self.device.mac();
@@ -830,7 +843,7 @@ fn inspect(
                 crate::kprintln!("[net] drop type=0x0806: not a reply for the guest");
             }
         }
-        ethernet::TYPE_IPV4 => receive(frame.payload, deliver),
+        ethernet::TYPE_IPV4 => receive(frame.header.source, frame.payload, deliver),
         other => crate::kprintln!("[net] drop type=0x{:04x}: not an IPv4 frame", other),
     }
 }
@@ -859,7 +872,11 @@ fn learn(payload: &[u8], neighbour: &mut Option<([u8; 4], [u8; ethernet::ADDRESS
 }
 
 /// Take an IPv4 datagram apart and deliver it when it carries UDP or TCP.
-fn receive(payload: &[u8], deliver: &mut impl FnMut(Packet<'_>)) {
+fn receive(
+    source_hardware: [u8; ethernet::ADDRESS_SIZE],
+    payload: &[u8],
+    deliver: &mut impl FnMut(Packet<'_>),
+) {
     let packet = match ipv4::parse(payload) {
         Ok(packet) => packet,
         Err(reason) => {
@@ -913,6 +930,7 @@ fn receive(payload: &[u8], deliver: &mut impl FnMut(Packet<'_>)) {
                 return;
             }
             deliver(Packet::Segment {
+                source_hardware,
                 source_address: packet.header.source,
                 destination_address: packet.header.destination,
                 segment,
@@ -1918,6 +1936,7 @@ fn pump(network: &mut Network) -> Result<usize, SocketError> {
                 payload,
             ),
             Packet::Segment {
+                source_hardware,
                 source_address,
                 destination_address,
                 segment,
@@ -1926,6 +1945,7 @@ fn pump(network: &mut Network) -> Result<usize, SocketError> {
                 streams,
                 &mut outgoing,
                 &mut queued,
+                source_hardware,
                 source_address,
                 destination_address,
                 segment,
@@ -1937,6 +1957,7 @@ fn pump(network: &mut Network) -> Result<usize, SocketError> {
         let mut segment = item.segment;
         let _ = transmit(
             interface,
+            item.hardware,
             item.source_address,
             item.destination_address,
             &mut segment,
@@ -2006,11 +2027,13 @@ fn deliver(
 
 /// Hand one segment to the connection that owns its endpoints, or open one that
 /// waits at the listener the segment asks for.
+#[allow(clippy::too_many_arguments)]
 fn deliver_segment(
     sockets: &[Socket; MAX_SOCKETS],
     streams: &mut [Option<Stream>; MAX_SOCKETS],
     outgoing: &mut [Option<Outgoing>; OUTGOING_DEPTH],
     queued: &mut usize,
+    source_hardware: [u8; ethernet::ADDRESS_SIZE],
     source_address: [u8; 4],
     destination_address: [u8; 4],
     segment: Segment<'_>,
@@ -2028,7 +2051,13 @@ fn deliver_segment(
                 && stream.remote_port == header.source_port
         })
     });
-    if found.is_none() && header.flags.contains(Flags::SYN) && !header.flags.contains(Flags::ACK) {
+    // A first segment is taken from the link of the guest alone: this side has
+    // no route to another subnet.
+    if found.is_none()
+        && header.flags.contains(Flags::SYN)
+        && !header.flags.contains(Flags::ACK)
+        && on_link(source_address)
+    {
         let listener = streams.iter().position(|slot| {
             slot.as_ref()
                 .is_some_and(|stream| ours(stream) && stream.listening)
@@ -2050,6 +2079,7 @@ fn deliver_segment(
                 stream.local_port = listening.local_port;
                 stream.remote_address = source_address;
                 stream.remote_port = header.source_port;
+                stream.remote_hardware = Some(source_hardware);
                 stream.last_tick = pit::ticks();
                 stream.parent = Some(listener);
                 stream.arrival = ARRIVALS.fetch_add(1, Ordering::Relaxed);
@@ -2101,6 +2131,7 @@ fn enqueue(
             stream.local_address
         },
         destination_address,
+        hardware: stream.remote_hardware,
         // A segment that answers a packet carries no payload, so the bytes of
         // the received frame do not have to outlive the poll.
         segment: Segment {
@@ -2137,7 +2168,13 @@ fn emit(interface: &mut Interface, stream: &Stream, action: Action) -> Result<()
                 ),
                 payload: &stream.sent[..length],
             };
-            transmit(interface, source_address, destination_address, &mut segment)
+            transmit(
+                interface,
+                stream.remote_hardware,
+                source_address,
+                destination_address,
+                &mut segment,
+            )
         }
         Action::Retransmit(again) => {
             let offset = usize::try_from(again.sequence.wrapping_sub(stream.sent_sequence))
@@ -2163,7 +2200,13 @@ fn emit(interface: &mut Interface, stream: &Stream, action: Action) -> Result<()
                 ),
                 payload,
             };
-            transmit(interface, source_address, destination_address, &mut segment)
+            transmit(
+                interface,
+                stream.remote_hardware,
+                source_address,
+                destination_address,
+                &mut segment,
+            )
         }
         Action::Aborted => Err(SocketError::TimedOut),
     }
@@ -2172,6 +2215,7 @@ fn emit(interface: &mut Interface, stream: &Stream, action: Action) -> Result<()
 /// Compute the checksum of a segment, put it on the wire and report it.
 fn transmit(
     interface: &mut Interface,
+    hardware: Option<[u8; ethernet::ADDRESS_SIZE]>,
     source_address: [u8; 4],
     destination_address: [u8; 4],
     segment: &mut Segment<'_>,
@@ -2180,7 +2224,7 @@ fn transmit(
         .fill_checksum(source_address, destination_address)
         .map_err(|_| SocketError::Invalid)?;
     interface
-        .send_tcp(source_address, destination_address, segment)
+        .send_tcp(hardware, source_address, destination_address, segment)
         .map_err(socket_error)?;
     log_segment("send", source_address, destination_address, segment);
     Ok(())
