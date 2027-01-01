@@ -26,6 +26,7 @@
 
 use core::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
 use crate::json::Scanner;
@@ -40,6 +41,12 @@ pub struct Vocab {
     text: String,
     tokens: Vec<Option<(usize, usize)>>,
     added: Vec<u32>,
+    /// For a SentencePiece vocabulary, `true` for a token that stands for text:
+    /// empty for a byte level BPE one.
+    spm: Vec<bool>,
+    /// The ids in the order of their strings, made by the first
+    /// [`Vocab::find_token`]: four bytes a token, with no second copy of one.
+    sorted: OnceLock<Vec<u32>>,
 }
 
 impl Vocab {
@@ -59,6 +66,8 @@ impl Vocab {
                 text,
                 tokens,
                 added: Vec::new(),
+                spm: Vec::new(),
+                sorted: OnceLock::new(),
             });
         }
 
@@ -97,7 +106,21 @@ impl Vocab {
             text,
             tokens,
             added: Vec::new(),
+            spm: Vec::new(),
+            sorted: OnceLock::new(),
         })
+    }
+
+    /// The map of a SentencePiece vocabulary, whose tokens write a space as
+    /// U+2581 and a single byte as `<0xNN>`. `normal` is `false` for a control
+    /// or unknown token, which stands for no text.
+    pub fn from_spm<'a>(strings: impl Iterator<Item = &'a str>, normal: &[bool]) -> Result<Self> {
+        let mut vocab = Self::from_tokens(strings, Vec::new())?;
+        if normal.len() != vocab.tokens.len() {
+            return Err(Error::new("vocab: one type per token"));
+        }
+        vocab.spm = normal.to_vec();
+        Ok(vocab)
     }
 
     /// Build the map of a list of token strings, each at its own index, the form
@@ -174,6 +197,7 @@ impl Vocab {
                 return Err(Error::new(format!("vocab: duplicate token {content:?}")));
             }
         }
+        self.sorted = OnceLock::new();
         for (id, content) in added {
             let index = id as usize;
             if self.tokens.len() <= index {
@@ -210,21 +234,25 @@ impl Vocab {
         self.tokens.len()
     }
 
-    /// The id of an exact token string, if the map holds it.
+    /// The id of an exact token string, if the map holds it: the lowest one
+    /// when two ids have it.
     ///
-    /// The vocabulary is stored in the other direction, so this is a linear
-    /// scan. It exists for the chat markers, which are a few fixed strings and
-    /// are checked once per run.
+    /// The encoders ask for every new piece of a text, found or not, so this is
+    /// a binary search over the ids in the order of their strings.
     pub fn find_token(&self, token: &str) -> Option<u32> {
-        for (id, slot) in self.tokens.iter().enumerate() {
-            let Some((start, end)) = *slot else {
-                continue;
-            };
-            if self.text.get(start..end) == Some(token) {
-                return u32::try_from(id).ok();
-            }
-        }
-        None
+        let sorted = self.sorted.get_or_init(|| {
+            let mut ids: Vec<u32> = (0..self.tokens.len() as u32)
+                .filter(|&id| self.token(id).is_some())
+                .collect();
+            // Stable, so equal strings stay in the order of their ids.
+            ids.sort_by_key(|&id| self.token(id));
+            ids
+        });
+        let at = sorted.partition_point(|&id| self.token(id) < Some(token));
+        sorted
+            .get(at)
+            .copied()
+            .filter(|&id| self.token(id) == Some(token))
     }
 
     /// A fingerprint of the vocabulary.
@@ -257,6 +285,15 @@ impl Vocab {
         self.text.get(start..end)
     }
 
+    /// Drop the space SentencePiece writes before the first word of a text, as
+    /// `llama_vocab::impl::detokenize` does: `text` is the start of an answer.
+    /// A byte level vocabulary keeps it.
+    pub fn trim_answer_start(&self, text: &mut Vec<u8>) {
+        if !self.spm.is_empty() && text.first() == Some(&b' ') {
+            text.remove(0);
+        }
+    }
+
     /// Decode token ids into the original bytes.
     ///
     /// A character in the byte-to-unicode table contributes its byte. A
@@ -267,6 +304,15 @@ impl Vocab {
         let mut bytes = Vec::new();
         let mut outside_alphabet = 0usize;
         for &id in ids {
+            if !self.spm.is_empty() {
+                let mut one = Vec::new();
+                if self.token_bytes_into(id, &mut one) {
+                    bytes.append(&mut one);
+                } else {
+                    outside_alphabet += 1;
+                }
+                continue;
+            }
             let token = self
                 .token(id)
                 .ok_or_else(|| Error::new(format!("vocab: unknown token id {id}")))?;
@@ -310,6 +356,21 @@ impl Vocab {
         let Some(token) = self.token(id) else {
             return false;
         };
+        if !self.spm.is_empty() {
+            if self.spm.get(id as usize) != Some(&true) {
+                return false;
+            }
+            let byte = token
+                .strip_prefix("<0x")
+                .and_then(|rest| rest.strip_suffix('>'))
+                .filter(|hex| hex.len() == 2)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            match byte {
+                Some(byte) => out.push(byte),
+                None => out.extend_from_slice(token.replace('\u{2581}', " ").as_bytes()),
+            }
+            return true;
+        }
         for character in token.chars() {
             match character_to_byte(character) {
                 Some(byte) => out.push(byte),
@@ -418,6 +479,34 @@ pub fn character_to_byte(character: char) -> Option<u8> {
 mod tests {
     use super::{byte_to_character, character_to_byte, token_for_byte, Vocab};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn an_answer_of_sentencepiece_starts_without_its_space() {
+        let spm = Vocab::from_spm(["\u{2581}a"].into_iter(), &[true]).unwrap();
+        let mut text = spm.token_bytes(0).unwrap();
+        spm.trim_answer_start(&mut text);
+        assert_eq!(text, b"a");
+        let mut two = b"  a".to_vec();
+        spm.trim_answer_start(&mut two);
+        assert_eq!(two, b" a");
+        let bpe = Vocab::from_tokens(["a"].into_iter(), Vec::new()).unwrap();
+        let mut kept = b" a".to_vec();
+        bpe.trim_answer_start(&mut kept);
+        assert_eq!(kept, b" a");
+    }
+
+    #[test]
+    fn a_token_is_found_by_its_string_and_the_lowest_id_wins() {
+        let mut vocab = Vocab::from_tokens(["b", "a", "c", "a"].into_iter(), Vec::new()).unwrap();
+        assert_eq!(vocab.find_token("a"), Some(1));
+        assert_eq!(vocab.find_token("c"), Some(2));
+        assert_eq!(vocab.find_token("d"), None);
+        // The index is made again after an edit.
+        vocab
+            .add_tokens(br#"{"added_tokens_decoder":{"5":{"content":"d"}}}"#, 6)
+            .unwrap();
+        assert_eq!(vocab.find_token("d"), Some(5));
+    }
 
     #[test]
     fn the_inverse_table_round_trips_every_byte() {

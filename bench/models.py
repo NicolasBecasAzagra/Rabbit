@@ -10,11 +10,12 @@ Usage:
 A NAME is one of `models.json`, which pins the repository, the revision and the
 digest of every file. A DIR is a model of your own: config.json, vocab.json,
 merges.txt and safetensors weights in F32, BF16 or F16, of the Llama family
-(SmolLM2) or Qwen3, which also needs tokenizer_config.json. The folder is checked
+(SmolLM2), Qwen2, Qwen2.5 or Qwen3; a Qwen also needs tokenizer_config.json. The folder is checked
 before anything is quantized; the converter checks the values of the weights.
 A FILE.gguf is a whole model, weights and tokenizer, named as the file. It goes
-in as it is. It takes the llama and qwen3 architectures, F32, F16, Q8_0, Q5_0,
-Q4_K and Q6_K tensors, a byte level BPE tokenizer and a ChatML chat template.
+in as it is. It takes the llama, qwen2 and qwen3 architectures, F32, F16, Q8_0, Q5_0,
+Q4_K and Q6_K tensors, a byte level BPE tokenizer and a ChatML or Llama 3 chat template, or a Mistral
+SentencePiece tokenizer with the template of Mistral 1 or 3.
 `stage` writes OUTPUT/models/<name>/ with the weights in eight bits, and
 OUTPUT/models/default with the first name. The weights are kept under CACHE.
 """
@@ -33,12 +34,14 @@ CATALOGUE = json.loads((HERE / "models.json").read_text())
 HUB = "https://huggingface.co"
 
 # What rabbit-infer/src/config.rs takes.
-MODEL_TYPES = ("llama", "qwen3")
-CLASSES = {"LlamaForCausalLM": "llama", "Qwen3ForCausalLM": "qwen3"}
+MODEL_TYPES = ("llama", "qwen2", "qwen3")
+CLASSES = {"LlamaForCausalLM": "llama", "Qwen2ForCausalLM": "qwen2", "Qwen3ForCausalLM": "qwen3"}
 # What the converter reads.
 DTYPES = {"F32": 4, "BF16": 2, "F16": 2}
 # The markers the agent asks a Qwen3 vocabulary for.
 QWEN3_MARKERS = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+# The markers of a Llama 3 prompt.
+LLAMA3_MARKERS = ("<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>")
 # What make or the shell of its recipe would read as more than a character.
 UNSAFE = "$`\"\\\n"
 # The bytes a text can hold: new line, printable ASCII and what UTF-8 is made of
@@ -56,7 +59,7 @@ GGUF_STRING, GGUF_ARRAY = 8, 9
 # The ggml types gguf_model.rs binds: F32, F16, Q5_0, Q8_0, Q4_K and Q6_K.
 GGUF_TENSORS = (0, 1, 6, 8, 12, 14)
 # The pre-tokenizers gguf_vocab.rs splits with.
-GGUF_PRE = ("gpt-2", "qwen2", "smollm")
+GGUF_PRE = ("gpt-2", "qwen2", "smollm", "llama-bpe")
 
 
 class Refused(Exception):
@@ -179,9 +182,9 @@ def check_config(folder):
     config = read_object(folder, "config.json")
     kind = config.get("model_type")
     classes = config.get("architectures") or [None]
-    need(kind is None or kind in MODEL_TYPES, f"model_type {kind!r} is not supported (llama or qwen3)")
+    need(kind is None or kind in MODEL_TYPES, f"model_type {kind!r} is not supported (llama, qwen2 or qwen3)")
     need(classes[0] is None or classes[0] in CLASSES,
-         f"architecture {classes[0]!r} is not supported (llama or qwen3)")
+         f"architecture {classes[0]!r} is not supported (llama, qwen2 or qwen3)")
     need(kind or classes[0], "config.json names no model_type")
     need(not (kind and classes[0]) or CLASSES[classes[0]] == kind, "model_type and architectures disagree")
     kind = kind or CLASSES[classes[0]]
@@ -204,8 +207,10 @@ def check_config(folder):
     plain = scaling is None or (isinstance(scaling, dict) and is_plain_rope(scaling)
                                 and "default" in (scaling.get("rope_type"), scaling.get("type")))
     need(plain and is_plain_rope(rope), "rope_scaling is not supported")
+    # A Qwen2 always has the bias of its query, key and value projections.
     for bias in ("attention_bias", "mlp_bias"):
-        need(config.get(bias) is not True, f"{bias} is not supported")
+        need(config.get(bias) is not True or (bias, kind) == ("attention_bias", "qwen2"),
+             f"{bias} is not supported")
     need(config.get("hidden_act") in (None, "silu", "swish"),
          f"hidden_act {config.get('hidden_act')!r} is not supported (silu)")
 
@@ -216,7 +221,7 @@ def check_config(folder):
     width = derived if config.get("head_dim") is None else config["head_dim"]
     need(kind == "qwen3" or width == derived, f"head_dim {width} is not hidden_size / num_attention_heads")
     need(is_id(width) and width > 0 and width % 2 == 0, "head_dim is not a positive even number")
-    if kind == "qwen3":
+    if kind != "llama":
         need(config.get("use_sliding_window") is not True, "use_sliding_window is not supported")
         need(all(layer == "full_attention" for layer in config.get("layer_types") or []),
              "layer_types other than full_attention are not supported")
@@ -265,6 +270,7 @@ def check_tokenizer(folder, model):
             merges.add(line)
 
     size = model["vocab_size"]
+    markers = QWEN3_MARKERS if model["kind"] == "qwen3" else QWEN3_MARKERS[:2]
     if model["kind"] == "llama":
         need(len(tokens) == size and all(number < size for number in tokens),
              f"vocab.json does not cover the {size} ids of the model")
@@ -282,7 +288,7 @@ def check_tokenizer(folder, model):
         tokens[number], ids[text] = text, number
     need(sorted(tokens) == list(range(len(tokens))) and len(tokens) <= size,
          f"vocab.json and its added tokens leave gaps or exceed the {size} ids of the model")
-    for marker in QWEN3_MARKERS:
+    for marker in markers:
         need(marker in ids, f"the vocabulary has no {marker} token")
 
 
@@ -323,8 +329,10 @@ def check_weights(folder, model):
     for shard in shards:
         tensors.update(read_header(folder / shard))
 
+    biases = {f"model.layers.{layer}.self_attn.{part}_proj.bias"
+              for layer in range(model["num_hidden_layers"]) for part in "qkv"} if model["kind"] == "qwen2" else set()
     for name, info in tensors.items():
-        need(not name.endswith(".bias"), f"{name}: bias weights are not supported")
+        need(not name.endswith(".bias") or name in biases, f"{name}: bias weights are not supported")
         need(len(info["shape"]) == 1 or info["shape"][1] % BLOCK == 0,
              f"{name}: a row of {info['shape'][-1]} weights is not a multiple of {BLOCK}")
 
@@ -348,6 +356,9 @@ def check_weights(folder, model):
                             ("mlp.down_proj", (hidden, inner)), ("input_layernorm", (hidden,)),
                             ("post_attention_layernorm", (hidden,))):
             expect(f"{start}{name}.weight", *shape)
+        if model["kind"] == "qwen2":
+            for name, width in (("q", query), ("k", key), ("v", key)):
+                expect(f"{start}self_attn.{name}_proj.bias", width)
         for name in ("self_attn.q_norm", "self_attn.k_norm"):
             if model["kind"] == "qwen3":
                 expect(f"{start}{name}.weight", model["head_dim"])
@@ -426,28 +437,66 @@ def check_gguf(path):
     shards = metadata.get("split.count", 0)
     need(shards <= 1, f"it is one of {shards} shards of a split model, merge them into one file first")
     architecture = metadata.get("general.architecture")
-    need(architecture in MODEL_TYPES, f"architecture {architecture!r} is not supported (llama or qwen3)")
+    need(architecture in MODEL_TYPES, f"architecture {architecture!r} is not supported (llama, qwen2 or qwen3)")
     for name, kind in types:
         need(kind in GGUF_TENSORS,
              f"tensor {name} has ggml type {kind}, only F32, F16, Q8_0, Q5_0, Q4_K and Q6_K are read")
     model = metadata.get("tokenizer.ggml.model")
-    need(model == "gpt2", f"tokenizer {model!r} is not supported, only byte-level BPE ('gpt2')")
+    need(model in ("gpt2", "llama"),
+         f"tokenizer {model!r} is not supported, only byte-level BPE ('gpt2') and SentencePiece ('llama')")
+    if model == "llama":
+        check_spm(metadata, architecture)
+        return
     pre = metadata.get("tokenizer.ggml.pre")
     need(pre in GGUF_PRE, f"pre-tokenizer {pre!r} is not supported ({', '.join(GGUF_PRE)})")
+    # Only a Llama 3 prompt starts with the beginning of text token.
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
-        need(not metadata.get(key), f"{key} is not supported")
+        need(not metadata.get(key) or (key, pre) == ("tokenizer.ggml.add_bos_token", "llama-bpe"),
+             f"{key} is not supported")
     tokens, merges = metadata.get("tokenizer.ggml.tokens"), metadata.get("tokenizer.ggml.merges")
     need(isinstance(tokens, list) and isinstance(merges, list)
          and "tokenizer.ggml.token_type" in metadata, "it has no tokens, token types or merges")
-    markers = QWEN3_MARKERS if architecture == "qwen3" else QWEN3_MARKERS[:2]
-    known = set(tokens)
-    for marker in markers:
-        need(marker in known, f"not a ChatML chat model: it has no {marker} token")
     template = metadata.get("tokenizer.chat_template")
     need(template is not None, "it has no chat template (a base model cannot be asked questions)")
-    need("<|im_start|>" in template and "<|im_end|>" in template
-         and "<|im_sep|>" not in template and "<end_of_utterance>" not in template,
-         "its chat template is not ChatML")
+    # The formats of chat.rs, found as llama.cpp finds them.
+    if "<|im_start|>" in template:
+        need("<|im_end|>" in template and "<|im_sep|>" not in template and "<end_of_utterance>" not in template,
+             "its chat template is not ChatML")
+        family, markers = "ChatML", QWEN3_MARKERS if architecture == "qwen3" else QWEN3_MARKERS[:2]
+    else:
+        need("<|start_header_id|>" in template and "<|end_header_id|>" in template,
+             "its chat template is neither ChatML nor that of Llama 3")
+        family, markers = "Llama 3", LLAMA3_MARKERS
+    need((family == "Llama 3") == (pre == "llama-bpe"),
+         "its chat template and its pre-tokenizer are of different families")
+    known = set(tokens)
+    for marker in markers:
+        need(marker in known, f"not a {family} chat model: it has no {marker} token")
+
+
+def mistral_template(template):
+    """Whether chat.rs names the template Mistral 1 or 3, as llama.cpp does."""
+    official = "' [INST] ' + system_message" in template or "[AVAILABLE_TOOLS]" in template
+    return ("<|im_start|>" not in template and "[SYSTEM_PROMPT]" not in template and official
+            and (" [INST]" in template or '"[INST]"' not in template))
+
+
+def check_spm(metadata, architecture):
+    """A SentencePiece tokenizer, which only a Mistral prompt is written for."""
+    need(architecture == "llama", "SentencePiece is only read for the llama architecture")
+    for key in ("tokenizer.ggml.add_eos_token", "tokenizer.ggml.remove_extra_whitespaces"):
+        need(not metadata.get(key), f"{key} is not supported")
+    tokens, types = metadata.get("tokenizer.ggml.tokens"), metadata.get("tokenizer.ggml.token_type")
+    need(isinstance(tokens, list) and isinstance(types, bytes) and "tokenizer.ggml.scores" in metadata,
+         "it has no tokens, token types or scores")
+    # Normal, unknown, control and byte: a user defined token is not read.
+    need({int.from_bytes(types[at:at + 4], "little") for at in range(0, len(types), 4)} <= {1, 2, 3, 6},
+         "it has a token type that is not read")
+    template = metadata.get("tokenizer.chat_template")
+    need(template is not None, "it has no chat template (a base model cannot be asked questions)")
+    need(mistral_template(template), "its chat template is not that of Mistral 1 or 3")
+    for marker in ("<s>", "</s>"):
+        need(marker in tokens, f"not a Mistral chat model: it has no {marker} token")
 
 
 def preflight_gguf(path):

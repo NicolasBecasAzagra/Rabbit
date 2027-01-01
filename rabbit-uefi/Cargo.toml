@@ -10,6 +10,11 @@ publish = false
 rabbit-bootinfo = { path = "../rabbit-bootinfo" }
 rabbit-drivers = { path = "../rabbit-drivers" }
 
+[features]
+# A loader that finds the memory it wants taken and a firmware read that fails,
+# for `make run-uefi-occupied`. Never in an image.
+test-firmware = []
+
 [lib]
 name = "rabbit_uefi"
 path = "src/lib.rs"

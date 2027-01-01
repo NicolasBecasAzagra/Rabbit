@@ -27,15 +27,16 @@
 //! token per marker; the development run pays a few bytes and the log explains
 //! why.
 //!
-//! Neither fallback applies to a Qwen3 model: a missing marker or a missing
+//! Neither fallback applies to a Qwen model: a missing marker or a missing
 //! `merges.txt` is an error.
 
 use rabbit_infer::bpe::{Bpe, PreTokenizer};
-use rabbit_infer::chat::{self, Part};
+use rabbit_infer::chat::{ChatFormat, Part};
 use rabbit_infer::config::Architecture;
 use rabbit_infer::error::{Error, Result};
 use rabbit_infer::gguf_vocab::{self, Splitter};
 use rabbit_infer::prompt::ByteTokens;
+use rabbit_infer::spm::{Spm, Table};
 use rabbit_infer::vocab::Vocab;
 
 /// The encoder for one vocabulary.
@@ -47,6 +48,8 @@ pub struct Encoder {
 enum Text {
     /// The merges of the checkpoint, the path a real model takes.
     Merge(Bpe),
+    /// The SentencePiece tokenizer of a GGUF file.
+    Spm(Box<Spm>),
     /// One token per byte, the path of a model without a merges file. The
     /// table is boxed because the 256 token ids would otherwise be the size of
     /// the whole enum, and the merge table is the small variant.
@@ -66,8 +69,14 @@ impl Encoder {
     ) -> Result<Self> {
         match splitter {
             Some(Splitter {
+                gguf: Some((_, chat_template)),
+                spm: Some(table),
+                ..
+            }) => Self::from_spm(vocab, architecture, table, chat_template.as_deref()),
+            Some(Splitter {
                 merges,
                 gguf: Some((pre_tokenizer, chat_template)),
+                ..
             }) => Self::from_gguf(
                 vocab,
                 architecture,
@@ -93,14 +102,44 @@ impl Encoder {
         pre_tokenizer: PreTokenizer,
         chat_template: Option<&str>,
     ) -> Result<Self> {
-        if let Some(why) = gguf_vocab::refuse_template(chat_template) {
+        if let Some(why) = gguf_vocab::refuse_template(chat_template, Some(pre_tokenizer)) {
             return Err(Error::new(why));
         }
-        let mut encoder = Self::from_merges(vocab, architecture, Some(merges))?;
+        let format = ChatFormat::of(architecture, chat_template);
+        let mut encoder = Self::build(vocab, architecture, format, Some(merges))?;
         if let Text::Merge(bpe) = encoder.text {
             encoder.text = Text::Merge(bpe.with_pre_tokenizer(pre_tokenizer));
         }
         Ok(encoder)
+    }
+
+    /// The encoder of the SentencePiece tokenizer of a GGUF file.
+    fn from_spm(
+        vocab: &Vocab,
+        architecture: Architecture,
+        table: &Table,
+        chat_template: Option<&str>,
+    ) -> Result<Self> {
+        if let Some(why) = gguf_vocab::refuse_template(chat_template, None) {
+            return Err(Error::new(why));
+        }
+        if architecture != Architecture::Llama {
+            return Err(Error::new("encoder: SentencePiece goes with a llama"));
+        }
+        let format = ChatFormat::of(architecture, chat_template);
+        if let Some(missing) = format
+            .markers()
+            .iter()
+            .find(|marker| vocab.find_token(marker).is_none())
+        {
+            return Err(Error::new(format!(
+                "encoder: the vocabulary has no token for {missing}"
+            )));
+        }
+        println!("AGENT encoder mode=spm source=gguf");
+        Ok(Self {
+            text: Text::Spm(Box::new(Spm::new(vocab, table)?)),
+        })
     }
 
     /// The two modes that the merges of the model select.
@@ -109,14 +148,22 @@ impl Encoder {
         architecture: Architecture,
         merges: Option<&[u8]>,
     ) -> Result<Self> {
-        let mut missing = chat::missing_markers(vocab);
-        if architecture == Architecture::Qwen3 {
-            missing.extend(
-                chat::THINK_MARKERS
-                    .into_iter()
-                    .filter(|marker| vocab.find_token(marker).is_none()),
-            );
-        }
+        Self::build(vocab, architecture, architecture.into(), merges)
+    }
+
+    /// [`Encoder::from_merges`] for the chat format of the model.
+    fn build(
+        vocab: &Vocab,
+        architecture: Architecture,
+        format: ChatFormat,
+        merges: Option<&[u8]>,
+    ) -> Result<Self> {
+        let missing: Vec<&str> = format
+            .markers()
+            .iter()
+            .copied()
+            .filter(|marker| vocab.find_token(marker).is_none())
+            .collect();
         if !missing.is_empty() {
             // Only the synthetic development model, which has no merges, may
             // write a marker as its bytes: a real checkpoint without them was
@@ -127,7 +174,7 @@ impl Encoder {
                     missing.join(", ")
                 )));
             }
-            if architecture == Architecture::Qwen3 {
+            if format != ChatFormat::ChatMl || architecture != Architecture::Llama {
                 return Err(Error::new(format!(
                     "encoder: the vocabulary has no token for {}",
                     missing.join(", ")
@@ -143,8 +190,11 @@ impl Encoder {
                 println!("AGENT encoder mode=merge source=merges.txt");
                 Text::Merge(Bpe::new(bytes)?.with_pre_tokenizer(architecture.into()))
             }
-            None if architecture == Architecture::Qwen3 => {
-                return Err(Error::new("encoder: a qwen3 model needs merges.txt"));
+            None if architecture != Architecture::Llama => {
+                return Err(Error::new(format!(
+                    "encoder: a {} model needs merges.txt",
+                    architecture.name()
+                )));
             }
             None => {
                 println!("AGENT encoder mode=bytes reason=no merges.txt");
@@ -160,6 +210,11 @@ impl Encoder {
     /// holds it inside the runtime, which borrows it mutably again to generate
     /// right after the prompt is encoded.
     pub fn encode(&self, vocab: &Vocab, prompt: &[Part]) -> Result<Vec<u32>> {
+        // SentencePiece reads a prompt as a whole: what is not a token joins
+        // the text around it.
+        if let Text::Spm(spm) = &self.text {
+            return spm.encode(vocab, prompt);
+        }
         let mut ids = Vec::new();
         for part in prompt {
             match part {
@@ -178,6 +233,11 @@ impl Encoder {
         match &self.text {
             Text::Merge(bpe) => bpe.encode_literal(vocab, text),
             Text::Byte(bytes) => bytes.encode(text.as_bytes()),
+            Text::Spm(spm) => {
+                let mut ids = Vec::new();
+                spm.encode_text(text, &mut ids);
+                Ok(ids)
+            }
         }
     }
 }
@@ -267,6 +327,7 @@ mod tests {
         let splitter = Splitter {
             merges: MERGES.to_vec(),
             gguf: Some((Architecture::Llama.into(), None)),
+            spm: None,
         };
         assert!(Encoder::new(&vocab, Architecture::Llama, Some(&splitter)).is_err());
     }
