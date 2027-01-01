@@ -959,9 +959,7 @@ impl openai::Backend for ModelBackend {
             .server
             .generate_stream(&prompt, count, None, &mut |_, bytes| {
                 let piece = joined.push(bytes);
-                if piece.is_empty() {
-                    return ControlFlow::Continue(());
-                }
+                // An empty piece is told too: the caller looks for its client.
                 text.push_str(&piece);
                 on_text(&piece)
             })
@@ -1043,12 +1041,14 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
                 let created = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs());
+                // Written and watched through the same shared stream.
                 let handled = openai::handle(
-                    &mut stream,
+                    &mut &stream,
                     &request,
                     &mut backend,
                     created,
                     served as u64 + 1,
+                    &|| httpd::client_gone(&stream),
                 );
                 let status = match handled {
                     Ok(Some(status)) => Some(status),

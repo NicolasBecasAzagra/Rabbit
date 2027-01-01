@@ -570,17 +570,24 @@ fn failure_reply(failure: &Failure) -> Reply {
     }
 }
 
+fn client_left() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the client went away")
+}
+
 /// Answer a request of the API, writing to `stream`.
 ///
 /// Returns the status written, or `None` when the path is not one of the API (the
 /// caller then tries the other routes). `created` and `counter` make the `id` and
 /// the `created` of the answer: the caller owns the clock, so the tests own it too.
+/// `gone` says that the client left: nothing is generated for it, or the
+/// generation stops, and the answer is an error of kind `BrokenPipe`.
 pub fn handle<W: Write>(
     stream: &mut W,
     request: &Req,
     backend: &mut dyn Backend,
     created: u64,
     counter: u64,
+    gone: &dyn Fn() -> bool,
 ) -> io::Result<Option<u16>> {
     let reply = |stream: &mut W, reply: Reply| -> io::Result<Option<u16>> {
         let status = reply.status;
@@ -667,8 +674,24 @@ pub fn handle<W: Write>(
             } else {
                 chat.model.clone()
             };
+            // It may have left while it waited for its turn.
+            let mut left = gone();
+            if left {
+                return Err(client_left());
+            }
             if !chat.stream {
-                return match backend.complete(&chat, &mut |_| ControlFlow::Continue(())) {
+                let result = backend.complete(&chat, &mut |_| {
+                    left = left || gone();
+                    if left {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                if left {
+                    return Err(client_left());
+                }
+                return match result {
                     Ok(done) => reply(
                         stream,
                         Reply::json(200, completion_json(&id, created, &model, &done)),
@@ -697,6 +720,9 @@ pub fn handle<W: Write>(
             )?;
             let mut broken = None;
             let result = backend.complete(&chat, &mut |text| {
+                if broken.is_none() && gone() {
+                    broken = Some(client_left());
+                }
                 if broken.is_none() && !text.is_empty() {
                     let delta = format!("{{\"content\":{}}}", quote(text));
                     if let Err(error) =
@@ -812,7 +838,7 @@ mod tests {
 
     fn run(req: &Req, backend: &mut Fake) -> (Option<u16>, String) {
         let mut out = Vec::new();
-        let status = handle(&mut out, req, backend, 1_700_000_000, 1).unwrap();
+        let status = handle(&mut out, req, backend, 1_700_000_000, 1, &|| false).unwrap();
         (status, String::from_utf8(out).unwrap())
     }
 
@@ -1006,10 +1032,30 @@ mod tests {
                 &mut backend,
                 1,
                 1,
+                &|| false,
             );
             assert!(result.is_err());
             assert!(backend.told <= room, "{} pieces after {room}", backend.told);
         }
+    }
+
+    #[test]
+    fn a_client_that_leaves_without_a_stream_stops_the_answer() {
+        // Gone before its turn: the model is not asked.
+        let mut backend = fake(&["a", "b", "c"]);
+        let chat = request("POST", "/v1/chat/completions", BASIC);
+        let mut out = Vec::new();
+        assert!(handle(&mut out, &chat, &mut backend, 1, 1, &|| true).is_err());
+        assert!(backend.seen.is_none() && out.is_empty());
+        // Gone during the answer: it stops at the next token.
+        let looks = std::cell::Cell::new(0);
+        let gone = || {
+            looks.set(looks.get() + 1);
+            looks.get() > 2
+        };
+        assert!(handle(&mut out, &chat, &mut backend, 1, 1, &gone).is_err());
+        assert_eq!(backend.told, 2);
+        assert!(out.is_empty());
     }
 
     #[test]

@@ -31,8 +31,10 @@ curl http://HOST:8080/v1/chat/completions -H 'Content-Type: application/json' -d
 ```
 
 * The answer without `stream` is a `chat.completion` object, with `usage`.
-* A client that goes away stops the generation of a streamed answer only; one
-  without `stream` is generated to its end.
+* A client that goes away stops the generation at the next token, with or without
+  `stream`, and one that left while it waited for its turn is not generated for. A
+  client that shuts its sending side after the request counts as gone. A prompt that
+  is being read is finished first.
 * With `"stream": true` it is server sent events: a chunk with the role, a chunk
   for each piece of text, a chunk with the `finish_reason` (`stop` or `length`) and
   `data: [DONE]`. The tokens are joined into characters before they are written, so

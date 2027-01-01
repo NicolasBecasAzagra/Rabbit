@@ -262,6 +262,28 @@ pub fn bound_writes(stream: &TcpStream, idle: Duration) {
     }
 }
 
+/// `true` when the client closed its side of `stream`, or the connection failed.
+///
+/// For a connection whose request was read whole: what a client sends after it is
+/// not part of any request, and is read and dropped here. A client that only
+/// shuts its sending side is taken to be gone too.
+pub fn client_gone(stream: &TcpStream) -> bool {
+    let mut entry = PollFd {
+        descriptor: stream.as_raw_fd(),
+        events: POLLIN,
+        returned: 0,
+    };
+    // SAFETY: `entry` is one valid `struct pollfd`, and the count is one.
+    if unsafe { poll(&mut entry, 1, 0) } <= 0 {
+        return false;
+    }
+    let mut stream = stream;
+    match stream.read(&mut [0u8; 512]) {
+        Ok(count) => count == 0,
+        Err(error) => !matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock),
+    }
+}
+
 /// A place among the [`MAX_CLIENTS`], given back when it is dropped.
 pub struct Place(Arc<AtomicUsize>);
 
@@ -922,5 +944,20 @@ mod tests {
         drop(held);
         let _next = connect(address, WHOLE);
         assert!(clients.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn a_client_that_closed_is_seen_and_one_that_waits_is_not() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = connect(listener.local_addr().unwrap(), b"x");
+        let (mut server, _) = listener.accept().unwrap();
+        server.read_exact(&mut [0u8; 1]).unwrap();
+        assert!(!client_gone(&server));
+        drop(client);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !client_gone(&server) {
+            assert!(Instant::now() < until, "the close was not seen");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
