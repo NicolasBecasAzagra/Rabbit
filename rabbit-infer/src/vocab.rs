@@ -26,6 +26,7 @@
 
 use core::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
 use crate::json::Scanner;
@@ -43,6 +44,9 @@ pub struct Vocab {
     /// For a SentencePiece vocabulary, `true` for a token that stands for text:
     /// empty for a byte level BPE one.
     spm: Vec<bool>,
+    /// The ids in the order of their strings, made by the first
+    /// [`Vocab::find_token`]: four bytes a token, with no second copy of one.
+    sorted: OnceLock<Vec<u32>>,
 }
 
 impl Vocab {
@@ -63,6 +67,7 @@ impl Vocab {
                 tokens,
                 added: Vec::new(),
                 spm: Vec::new(),
+                sorted: OnceLock::new(),
             });
         }
 
@@ -102,6 +107,7 @@ impl Vocab {
             tokens,
             added: Vec::new(),
             spm: Vec::new(),
+            sorted: OnceLock::new(),
         })
     }
 
@@ -191,6 +197,7 @@ impl Vocab {
                 return Err(Error::new(format!("vocab: duplicate token {content:?}")));
             }
         }
+        self.sorted = OnceLock::new();
         for (id, content) in added {
             let index = id as usize;
             if self.tokens.len() <= index {
@@ -227,21 +234,25 @@ impl Vocab {
         self.tokens.len()
     }
 
-    /// The id of an exact token string, if the map holds it.
+    /// The id of an exact token string, if the map holds it: the lowest one
+    /// when two ids have it.
     ///
-    /// The vocabulary is stored in the other direction, so this is a linear
-    /// scan. It exists for the chat markers, which are a few fixed strings and
-    /// are checked once per run.
+    /// The encoders ask for every new piece of a text, found or not, so this is
+    /// a binary search over the ids in the order of their strings.
     pub fn find_token(&self, token: &str) -> Option<u32> {
-        for (id, slot) in self.tokens.iter().enumerate() {
-            let Some((start, end)) = *slot else {
-                continue;
-            };
-            if self.text.get(start..end) == Some(token) {
-                return u32::try_from(id).ok();
-            }
-        }
-        None
+        let sorted = self.sorted.get_or_init(|| {
+            let mut ids: Vec<u32> = (0..self.tokens.len() as u32)
+                .filter(|&id| self.token(id).is_some())
+                .collect();
+            // Stable, so equal strings stay in the order of their ids.
+            ids.sort_by_key(|&id| self.token(id));
+            ids
+        });
+        let at = sorted.partition_point(|&id| self.token(id) < Some(token));
+        sorted
+            .get(at)
+            .copied()
+            .filter(|&id| self.token(id) == Some(token))
     }
 
     /// A fingerprint of the vocabulary.
@@ -459,6 +470,19 @@ pub fn character_to_byte(character: char) -> Option<u8> {
 mod tests {
     use super::{byte_to_character, character_to_byte, token_for_byte, Vocab};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_token_is_found_by_its_string_and_the_lowest_id_wins() {
+        let mut vocab = Vocab::from_tokens(["b", "a", "c", "a"].into_iter(), Vec::new()).unwrap();
+        assert_eq!(vocab.find_token("a"), Some(1));
+        assert_eq!(vocab.find_token("c"), Some(2));
+        assert_eq!(vocab.find_token("d"), None);
+        // The index is made again after an edit.
+        vocab
+            .add_tokens(br#"{"added_tokens_decoder":{"5":{"content":"d"}}}"#, 6)
+            .unwrap();
+        assert_eq!(vocab.find_token("d"), Some(5));
+    }
 
     #[test]
     fn the_inverse_table_round_trips_every_byte() {

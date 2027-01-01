@@ -212,8 +212,7 @@ impl Bpe {
         let alphabet: [char; 256] = core::array::from_fn(|byte| byte_to_character(byte as u8));
         let mut piece = String::new();
         let mut symbols = Vec::new();
-        // [`Vocab::find_token`] reads the whole vocabulary, and a long text asks
-        // for the same symbols again and again.
+        // A long text asks for the same symbols again and again.
         let mut known: BTreeMap<String, u32> = BTreeMap::new();
 
         for (start, end) in pieces(text, self.pre_tokenizer) {
