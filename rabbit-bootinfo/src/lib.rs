@@ -164,6 +164,48 @@ pub fn nvme_off(cmdline: &[u8]) -> bool {
         .any(|word| word == b"rabbit.nvme=off")
 }
 
+/// Whether the command line has `rabbit.log=full` before the arguments of the
+/// program: the screen then shows the whole log of a boot into a shell too.
+pub fn full_log(cmdline: &[u8]) -> bool {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .take_while(|word| *word != b"--")
+        .any(|word| word == b"rabbit.log=full")
+}
+
+/// What a screen that shows a short boot does with a line of the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLine {
+    /// Detail for the serial line only.
+    Detail,
+    /// A problem or a word about the keyboard: shown.
+    Notice,
+    /// The boot failed: this line and all that follows is shown.
+    Failure,
+}
+
+/// Classify one line of the log by the words the kernel writes problems with.
+pub fn log_line(line: &[u8]) -> LogLine {
+    let has = |word: &[u8]| line.windows(word.len()).any(|part| part == word);
+    if [&b"FAILED"[..], b"KERNEL BUG", b"PANIC"]
+        .iter()
+        .any(|word| has(word))
+    {
+        return LogLine::Failure;
+    }
+    let notice = line.starts_with(b"[usb]")
+        || line.starts_with(b"[tty]")
+        || [&b"WARNING"[..], b"did not", b"does not", b"cannot"]
+            .iter()
+            .any(|word| has(word));
+    if notice {
+        LogLine::Notice
+    } else {
+        LogLine::Detail
+    }
+}
+
 /// Whether the command line has `rabbit.x2apic=on` before the arguments of the
 /// program. A switch for tests: the kernel then enters x2APIC mode itself, as
 /// some firmware does before it hands over.
@@ -319,6 +361,16 @@ mod tests {
         assert!(iommu_off(b"rabbit.tty rabbit.iommu=off -- shell\0"));
         assert!(!iommu_off(b"rabbit.iommu=offx"));
         assert!(!iommu_off(b"-- rabbit.iommu=off"));
+        assert!(full_log(b"rabbit.tty rabbit.log=full -- shell\0"));
+        assert!(!full_log(b"rabbit.tty -- rabbit.log=full"));
+        assert_eq!(log_line(b"SCHED wakeup FAILED: x"), LogLine::Failure);
+        assert_eq!(
+            log_line(b"SMP cpu 3 (APIC 3) did not start"),
+            LogLine::Notice
+        );
+        assert_eq!(log_line(b"[usb] keyboard on port 1"), LogLine::Notice);
+        assert_eq!(log_line(b"open failed: number=2"), LogLine::Detail);
+        assert_eq!(log_line(b"T1 4"), LogLine::Detail);
         assert!(nvme_off(b"rabbit.tty rabbit.nvme=off -- shell\0"));
         assert!(!nvme_off(b"rabbit.nvme=offx -- rabbit.nvme=off"));
     }

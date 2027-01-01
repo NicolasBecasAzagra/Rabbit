@@ -13,6 +13,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rabbit_bootinfo::screen::Screen;
+use rabbit_bootinfo::LogLine;
 use rabbit_drivers::ps2::{self, Scroll};
 use rabbit_drivers::scrollback::{Line, Scrollback};
 use rabbit_drivers::text::{Cell, TextScreen};
@@ -270,10 +271,84 @@ pub const fn console() -> Uart16550 {
     Uart16550::new(COM1)
 }
 
-/// Format and write `args` to the serial console.
+/// The screen shows progress and problems, not the log.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Keep the detail of the log off the screen from here on. The serial line
+/// still carries all of it, and so does the screen again after a failure.
+pub fn quiet_screen() {
+    QUIET.store(true, Ordering::Relaxed);
+}
+
+/// The start of a line of the log, to classify it by.
+struct Head {
+    bytes: [u8; 192],
+    length: usize,
+}
+
+impl Write for Head {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let count = text.len().min(self.bytes.len() - self.length);
+        self.bytes[self.length..self.length + count].copy_from_slice(&text.as_bytes()[..count]);
+        self.length += count;
+        Ok(())
+    }
+}
+
+/// Whether the screen shows `args` while it is quiet. A failure ends the quiet.
+fn shown(args: fmt::Arguments<'_>) -> bool {
+    let mut head = Head {
+        bytes: [0; 192],
+        length: 0,
+    };
+    let _ = head.write_fmt(args);
+    match rabbit_bootinfo::log_line(&head.bytes[..head.length]) {
+        LogLine::Detail => false,
+        LogLine::Notice => true,
+        LogLine::Failure => {
+            QUIET.store(false, Ordering::Relaxed);
+            true
+        }
+    }
+}
+
+/// Format and write `args` to the serial console, and to the screen unless it
+/// is quiet and they are detail.
 pub fn print_args(args: fmt::Arguments<'_>) {
     let _guard = CONSOLE_LOCK.lock();
+    if QUIET.load(Ordering::Relaxed) && !shown(args) {
+        let _ = console().write_fmt(args);
+    } else {
+        let _ = Both(console()).write_fmt(args);
+    }
+}
+
+/// A problem the screen shows even while it is quiet.
+pub fn warn_args(args: fmt::Arguments<'_>) {
+    let _guard = CONSOLE_LOCK.lock();
     let _ = Both(console()).write_fmt(args);
+}
+
+/// One line of the short boot, on a quiet screen only: the serial log already
+/// says the same in detail.
+pub fn progress(args: fmt::Arguments<'_>) {
+    let _guard = CONSOLE_LOCK.lock();
+    if !QUIET.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(screen) = live_screen() {
+        let mut screen = OnScreen(screen);
+        let _ = screen.write_fmt(args);
+        let _ = screen.write_str("\r\n");
+    }
+}
+
+/// [`kprintln`] for a problem: a quiet screen shows it too.
+#[macro_export]
+macro_rules! kwarn {
+    ($($arg:tt)*) => {
+        $crate::console::warn_args(core::format_args!("{}\r\n", core::format_args!($($arg)*)))
+    };
 }
 
 /// Print to the serial console without a trailing newline.

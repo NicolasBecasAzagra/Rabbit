@@ -306,7 +306,7 @@ pub fn init() -> bool {
             true
         }
         Err(error) => {
-            crate::kprintln!("[nvme] {:?}", error);
+            crate::kwarn!("[nvme] {:?}", error);
             false
         }
     }

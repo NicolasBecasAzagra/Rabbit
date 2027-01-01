@@ -79,6 +79,13 @@ extern "C" {
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 /// Kernel stack top of every processor, for the startup sequence.
 static STACKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Logical processors the firmware described.
+static DESCRIBED: AtomicUsize = AtomicUsize::new(1);
+
+/// Number of logical processors the firmware described, started or not.
+pub fn described_count() -> usize {
+    DESCRIBED.load(Ordering::Acquire)
+}
 
 /// Number of processors that are running.
 pub fn online_count() -> usize {
@@ -99,7 +106,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     let info = match acpi::discover(rsdp_paddr) {
         Ok(info) => info,
         Err(error) => {
-            crate::kprintln!(
+            crate::kwarn!(
                 "SMP processors=1 boot=0: no usable ACPI tables ({:?})",
                 error
             );
@@ -107,16 +114,18 @@ pub fn init(rsdp_paddr: u64) -> usize {
         }
     };
     let Some(ioapic_info) = info.ioapic else {
-        crate::kprintln!("SMP processors=1 boot=0: the MADT names no input output APIC");
+        crate::kwarn!("SMP processors=1 boot=0: the MADT names no input output APIC");
         return 1;
     };
     if info.processor_count == 0 || !contains(&info, boot_apic) {
-        crate::kprintln!(
+        crate::kwarn!(
             "SMP processors=1 boot=0: the MADT does not describe the boot processor (APIC {})",
             boot_apic
         );
         return 1;
     }
+
+    DESCRIBED.store(info.processor_count, Ordering::Release);
 
     // The boot processor is index zero, the others follow in table order,
     // unless there are more than the kernel starts.
@@ -164,7 +173,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     // The IOAPIC window (0xfec00000) is the same 2 MiB page as the registers of an AMD
     // IOMMU (0xfed80000 on QEMU), so it is mapped uncached like every device register.
     if !memory::map_mmio(lapic_address) || !memory::map_mmio_uncached(ioapic_info.address) {
-        crate::kprintln!("SMP processors=1 boot=0: the APIC windows are outside the direct map");
+        crate::kwarn!("SMP processors=1 boot=0: the APIC windows are outside the direct map");
         return 1;
     }
 
@@ -181,7 +190,7 @@ pub fn init(rsdp_paddr: u64) -> usize {
     percpu::this().heartbeat.store(0, Ordering::Release);
 
     if !ioapic::init(ioapic_info.address) {
-        crate::kprintln!(
+        crate::kwarn!(
             "SMP processors=1 boot=0: the input output APIC at 0x{:x} is unusable",
             ioapic_info.address
         );
