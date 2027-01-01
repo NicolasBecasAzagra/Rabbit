@@ -40,6 +40,9 @@ pub struct Vocab {
     text: String,
     tokens: Vec<Option<(usize, usize)>>,
     added: Vec<u32>,
+    /// For a SentencePiece vocabulary, `true` for a token that stands for text:
+    /// empty for a byte level BPE one.
+    spm: Vec<bool>,
 }
 
 impl Vocab {
@@ -59,6 +62,7 @@ impl Vocab {
                 text,
                 tokens,
                 added: Vec::new(),
+                spm: Vec::new(),
             });
         }
 
@@ -97,7 +101,20 @@ impl Vocab {
             text,
             tokens,
             added: Vec::new(),
+            spm: Vec::new(),
         })
+    }
+
+    /// The map of a SentencePiece vocabulary, whose tokens write a space as
+    /// U+2581 and a single byte as `<0xNN>`. `normal` is `false` for a control
+    /// or unknown token, which stands for no text.
+    pub fn from_spm<'a>(strings: impl Iterator<Item = &'a str>, normal: &[bool]) -> Result<Self> {
+        let mut vocab = Self::from_tokens(strings, Vec::new())?;
+        if normal.len() != vocab.tokens.len() {
+            return Err(Error::new("vocab: one type per token"));
+        }
+        vocab.spm = normal.to_vec();
+        Ok(vocab)
     }
 
     /// Build the map of a list of token strings, each at its own index, the form
@@ -267,6 +284,15 @@ impl Vocab {
         let mut bytes = Vec::new();
         let mut outside_alphabet = 0usize;
         for &id in ids {
+            if !self.spm.is_empty() {
+                let mut one = Vec::new();
+                if self.token_bytes_into(id, &mut one) {
+                    bytes.append(&mut one);
+                } else {
+                    outside_alphabet += 1;
+                }
+                continue;
+            }
             let token = self
                 .token(id)
                 .ok_or_else(|| Error::new(format!("vocab: unknown token id {id}")))?;
@@ -310,6 +336,21 @@ impl Vocab {
         let Some(token) = self.token(id) else {
             return false;
         };
+        if !self.spm.is_empty() {
+            if self.spm.get(id as usize) != Some(&true) {
+                return false;
+            }
+            let byte = token
+                .strip_prefix("<0x")
+                .and_then(|rest| rest.strip_suffix('>'))
+                .filter(|hex| hex.len() == 2)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            match byte {
+                Some(byte) => out.push(byte),
+                None => out.extend_from_slice(token.replace('\u{2581}', " ").as_bytes()),
+            }
+            return true;
+        }
         for character in token.chars() {
             match character_to_byte(character) {
                 Some(byte) => out.push(byte),

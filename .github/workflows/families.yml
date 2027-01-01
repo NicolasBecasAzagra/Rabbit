@@ -18,6 +18,9 @@ on:
       - rabbit-infer/src/config.rs
       - rabbit-infer/src/gguf_model.rs
       - rabbit-infer/src/gguf_vocab.rs
+      - rabbit-infer/src/math.rs
+      - rabbit-infer/src/spm.rs
+      - rabbit-infer/src/vocab.rs
 
 permissions:
   contents: read
@@ -75,21 +78,24 @@ jobs:
       - name: Tokenizers of llama.cpp's own tests
         run: |
           models="$RUNNER_TEMP/llama.cpp/models"
-          for vocab in qwen2 llama-bpe; do
+          for vocab in qwen2 llama-bpe llama-spm; do
             python3 bench/families/compare.py vocab "$RUNNER_TEMP/oracle" "$RABBIT" \
               "$models/ggml-vocab-$vocab.gguf"
           done
 
-      # Llama's weights are gated: a random model with the tokenizer that
-      # llama.cpp tests with and the RoPE scaling of Llama 3.
-      - name: Llama 3, synthetic weights
+      # The weights of Llama 3 are gated and those of Mistral too large to
+      # download here: random models with the tokenizers that llama.cpp tests
+      # with, their chat templates and, for Llama 3, its RoPE scaling.
+      - name: Llama 3 and Mistral, synthetic weights
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy==2.2.6
-          for type in F32 Q8_0; do
-            model="$RUNNER_TEMP/llama3-$type.gguf"
-            "$RUNNER_TEMP/venv/bin/python" bench/families/synthetic.py \
-              "$RUNNER_TEMP/llama.cpp/models/ggml-vocab-llama-bpe.gguf" "$model" "$type"
+          vocabularies="$RUNNER_TEMP/llama.cpp/models"
+          for case in llama3:llama-bpe mistral-v1:llama-spm mistral-v3:llama-spm; do
+            family="${case%:*}"
+            model="$RUNNER_TEMP/$family.gguf"
+            "$RUNNER_TEMP/venv/bin/python" bench/families/synthetic.py "$family" \
+              "$vocabularies/ggml-vocab-${case#*:}.gguf" "$model"
             python3 bench/families/compare.py tokens "$RUNNER_TEMP/oracle" "$RABBIT" "$model"
             python3 bench/families/compare.py synthetic "$RUNNER_TEMP/llama_golden" "$RABBIT" "$model" 32
           done

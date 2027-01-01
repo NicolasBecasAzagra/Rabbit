@@ -14,7 +14,8 @@ merges.txt and safetensors weights in F32, BF16 or F16, of the Llama family
 before anything is quantized; the converter checks the values of the weights.
 A FILE.gguf is a whole model, weights and tokenizer, named as the file. It goes
 in as it is. It takes the llama, qwen2 and qwen3 architectures, F32, F16, Q8_0, Q5_0,
-Q4_K and Q6_K tensors, a byte level BPE tokenizer and a ChatML or Llama 3 chat template.
+Q4_K and Q6_K tensors, a byte level BPE tokenizer and a ChatML or Llama 3 chat template, or a Mistral
+SentencePiece tokenizer with the template of Mistral 1 or 3.
 `stage` writes OUTPUT/models/<name>/ with the weights in eight bits, and
 OUTPUT/models/default with the first name. The weights are kept under CACHE.
 """
@@ -441,7 +442,11 @@ def check_gguf(path):
         need(kind in GGUF_TENSORS,
              f"tensor {name} has ggml type {kind}, only F32, F16, Q8_0, Q5_0, Q4_K and Q6_K are read")
     model = metadata.get("tokenizer.ggml.model")
-    need(model == "gpt2", f"tokenizer {model!r} is not supported, only byte-level BPE ('gpt2')")
+    need(model in ("gpt2", "llama"),
+         f"tokenizer {model!r} is not supported, only byte-level BPE ('gpt2') and SentencePiece ('llama')")
+    if model == "llama":
+        check_spm(metadata, architecture)
+        return
     pre = metadata.get("tokenizer.ggml.pre")
     need(pre in GGUF_PRE, f"pre-tokenizer {pre!r} is not supported ({', '.join(GGUF_PRE)})")
     # Only a Llama 3 prompt starts with the beginning of text token.
@@ -467,6 +472,31 @@ def check_gguf(path):
     known = set(tokens)
     for marker in markers:
         need(marker in known, f"not a {family} chat model: it has no {marker} token")
+
+
+def mistral_template(template):
+    """Whether chat.rs names the template Mistral 1 or 3, as llama.cpp does."""
+    official = "' [INST] ' + system_message" in template or "[AVAILABLE_TOOLS]" in template
+    return ("<|im_start|>" not in template and "[SYSTEM_PROMPT]" not in template and official
+            and (" [INST]" in template or '"[INST]"' not in template))
+
+
+def check_spm(metadata, architecture):
+    """A SentencePiece tokenizer, which only a Mistral prompt is written for."""
+    need(architecture == "llama", "SentencePiece is only read for the llama architecture")
+    for key in ("tokenizer.ggml.add_eos_token", "tokenizer.ggml.remove_extra_whitespaces"):
+        need(not metadata.get(key), f"{key} is not supported")
+    tokens, types = metadata.get("tokenizer.ggml.tokens"), metadata.get("tokenizer.ggml.token_type")
+    need(isinstance(tokens, list) and isinstance(types, bytes) and "tokenizer.ggml.scores" in metadata,
+         "it has no tokens, token types or scores")
+    # Normal, unknown, control and byte: a user defined token is not read.
+    need({int.from_bytes(types[at:at + 4], "little") for at in range(0, len(types), 4)} <= {1, 2, 3, 6},
+         "it has a token type that is not read")
+    template = metadata.get("tokenizer.chat_template")
+    need(template is not None, "it has no chat template (a base model cannot be asked questions)")
+    need(mistral_template(template), "its chat template is not that of Mistral 1 or 3")
+    for marker in ("<s>", "</s>"):
+        need(marker in tokens, f"not a Mistral chat model: it has no {marker} token")
 
 
 def preflight_gguf(path):

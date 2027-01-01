@@ -16,11 +16,10 @@ against the pinned llama.cpp; RABBIT is `rabbit-infer-golden`.
 tokenizer tests of llama.cpp, to be the same; it needs no weights. `tokens` wants the ids of `texts.txt` and of the chat prompts of `chats.txt` to be
 the same. `greedy` decodes those prompts with both on one GGUF file and lets
 `rabbit-infer-golden` judge (equal, or a near tie), plain and with integer
-activations. `synthetic` is `greedy` with integer activations alone, the
-arithmetic of llama.cpp that the random weights of `synthetic.py` need: their
-logits are too close together for the plain one. `folder` compares the safetensors folder of the same weights as the
-GGUF file: a token may differ only where llama.cpp's two best logits are closer
-than TIE.
+activations. `synthetic` decodes a model of `synthetic.py` with integer
+activations, and `folder` the safetensors folder of the same weights as the GGUF
+file: in both a token may differ only where llama.cpp's two best logits are
+closer than TIE.
 """
 import json
 import pathlib
@@ -95,11 +94,11 @@ def golden(llama_golden, model, steps, directory):
     return path, document
 
 
-def greedy(llama_golden, rabbit, model, steps, ways=([], ["--int8-batch", "64"])):
+def greedy(llama_golden, rabbit, model, steps):
     with tempfile.TemporaryDirectory() as directory:
         path, document = golden(llama_golden, model, steps, directory)
         failed = 0
-        for extra in ways:
+        for extra in ([], ["--int8-batch", "64"]):
             status = subprocess.run([rabbit, *extra, model, steps, str(path), str(document)],
                                     stdout=subprocess.DEVNULL).returncode
             failed += status != 0
@@ -107,30 +106,40 @@ def greedy(llama_golden, rabbit, model, steps, ways=([], ["--int8-batch", "64"])
             raise SystemExit("GREEDY failed")
 
 
+def same_tokens(label, got_runs, wanted_runs):
+    """A token may differ only where llama.cpp's two best logits are closer than TIE."""
+    if len(got_runs) != len(wanted_runs):
+        raise SystemExit(f"{label}: {len(got_runs)} runs for {len(wanted_runs)} prompts")
+    failed = 0
+    for index, (got, want) in enumerate(zip(got_runs, wanted_runs)):
+        first = next((at for at, pair in enumerate(zip(got, want["tokens"])) if pair[0] != pair[1]), None)
+        if first is None:
+            print(f"{label} prompt={index} equal={len(got)}")
+            continue
+        margin = want["top"][first] - want["second"][first]
+        failed += margin >= TIE
+        print(f"{label} prompt={index} equal={first} then differs, llama.cpp margin {margin:.4f}")
+    if failed:
+        raise SystemExit(f"{label} failed: {failed}")
+
+
 def synthetic(llama_golden, rabbit, model, steps):
-    greedy(llama_golden, rabbit, model, steps, ways=(["--int8-batch", "64"],))
+    with tempfile.TemporaryDirectory() as directory:
+        path, document = golden(llama_golden, model, steps, directory)
+        # No third argument: the noise rule of rabbit-infer-golden was measured
+        # on other files.
+        ran = json.loads(run(rabbit, "--int8-batch", "64", model, steps, path))["prompts"]
+        same_tokens("SYNTHETIC", [prompt["tokens"] for prompt in ran],
+                    json.loads(document.read_text())["prompts"])
 
 
 def folder(llama_golden, rabbit, model, model_dir, steps):
     with tempfile.TemporaryDirectory() as directory:
         path, document = golden(llama_golden, model, steps, directory)
-        wanted = json.loads(document.read_text())["prompts"]
-        lines = [line for line in run(rabbit, "--root", model_dir, steps, "--prompts", path).splitlines()
-                 if line.startswith("ROOT ")]
-        if len(lines) != len(wanted):
-            raise SystemExit(f"FOLDER: {len(lines)} runs for {len(wanted)} prompts")
-        failed = 0
-        for index, (line, want) in enumerate(zip(lines, wanted)):
-            got = [int(word) for word in line.split("tokens=")[1].split(",")]
-            first = next((at for at, pair in enumerate(zip(got, want["tokens"])) if pair[0] != pair[1]), None)
-            if first is None:
-                print(f"FOLDER prompt={index} equal={len(got)}")
-                continue
-            margin = want["top"][first] - want["second"][first]
-            failed += margin >= TIE
-            print(f"FOLDER prompt={index} equal={first} then differs, llama.cpp margin {margin:.4f}")
-        if failed:
-            raise SystemExit(f"FOLDER failed: {failed}")
+        runs = [[int(word) for word in line.split("tokens=")[1].split(",")]
+                for line in run(rabbit, "--root", model_dir, steps, "--prompts", path).splitlines()
+                if line.startswith("ROOT ")]
+        same_tokens("FOLDER", runs, json.loads(document.read_text())["prompts"])
 
 
 def main():

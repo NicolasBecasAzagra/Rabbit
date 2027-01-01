@@ -29,9 +29,13 @@ use crate::chat::ChatFormat;
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, GgufError, Value, ValueType};
 use crate::mapping::Mapping;
+use crate::spm::Table;
 use crate::vocab::Vocab;
 
 /// The `token_type` values a text is split on.
+const NORMAL: i32 = 1;
+const UNKNOWN: i32 = 2;
+const BYTE: i32 = 6;
 const CONTROL: i32 = 3;
 const USER_DEFINED: i32 = 4;
 
@@ -62,6 +66,9 @@ pub struct GgufTokenizer {
     pub stop: Vec<u32>,
     /// The chat template, when the file has one.
     pub chat_template: Option<String>,
+    /// The scores of a SentencePiece file, which has no merges and no
+    /// pre-tokenizer.
+    pub spm: Option<Table>,
 }
 
 /// Read the tokenizer out of a parsed file.
@@ -70,11 +77,15 @@ pub fn tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
         gguf.get_str(key)
             .map_err(|error| Error::new(format!("gguf: tokenizer: {error}")))
     };
-    let model = text("tokenizer.ggml.model")?;
-    if model != "gpt2" {
-        return Err(Error::new(format!(
-            "gguf: tokenizer `{model}` is not supported, only byte level BPE (`gpt2`)"
-        )));
+    match text("tokenizer.ggml.model")? {
+        "gpt2" => {}
+        "llama" => return spm_tokenizer(gguf),
+        model => {
+            return Err(Error::new(format!(
+                "gguf: tokenizer `{model}` is not supported, only byte level BPE (`gpt2`) \
+                 and SentencePiece (`llama`)"
+            )))
+        }
     }
     let pre_tokenizer = match text("tokenizer.ggml.pre")? {
         "gpt-2" => PreTokenizer::Gpt2,
@@ -147,6 +158,90 @@ pub fn tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
         merges.push(b'\n');
     }
 
+    let stop = stop_ids(gguf, &vocab);
+
+    Ok(GgufTokenizer {
+        vocab,
+        merges,
+        pre_tokenizer,
+        stop,
+        chat_template: gguf
+            .get_str("tokenizer.chat_template")
+            .ok()
+            .map(str::to_string),
+        spm: None,
+    })
+}
+
+/// The tokenizer of a SentencePiece file.
+fn spm_tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
+    // The prompts here write the first token themselves, and what changes a
+    // text otherwise was not compared.
+    for key in [
+        "tokenizer.ggml.add_eos_token",
+        "tokenizer.ggml.remove_extra_whitespaces",
+    ] {
+        if gguf.get(key) == Some(&Value::Bool(true)) {
+            return Err(Error::new(format!("gguf: `{key}` is not supported")));
+        }
+    }
+    let words = |key: &str, element: ValueType| match gguf.get(key) {
+        Some(Value::Array {
+            element: found,
+            bytes,
+            ..
+        }) if *found == element => Ok(bytes.as_chunks::<4>().0),
+        _ => Err(Error::new(format!(
+            "gguf: tokenizer: `{key}` is not a list of {element:?}"
+        ))),
+    };
+    let types = words("tokenizer.ggml.token_type", ValueType::I32)?;
+    let scores: Vec<f32> = words("tokenizer.ggml.scores", ValueType::F32)?
+        .iter()
+        .map(|four| f32::from_le_bytes(*four))
+        .collect();
+    let mut normal = Vec::with_capacity(types.len());
+    for four in types {
+        match i32::from_le_bytes(*four) {
+            NORMAL | BYTE => normal.push(true),
+            UNKNOWN | CONTROL => normal.push(false),
+            // A user defined token is split out of any text, which is not done
+            // here.
+            other => {
+                return Err(Error::new(format!(
+                    "gguf: tokenizer: token type {other} is not supported"
+                )))
+            }
+        }
+    }
+    let strings = gguf
+        .get("tokenizer.ggml.tokens")
+        .and_then(Value::strings)
+        .ok_or_else(|| {
+            Error::new("gguf: tokenizer: `tokenizer.ggml.tokens` is not a list of strings")
+        })?;
+    let vocab = Vocab::from_spm(strings, &normal)?;
+    let add_space_prefix = gguf.get("tokenizer.ggml.add_space_prefix") != Some(&Value::Bool(false));
+    let stop = stop_ids(gguf, &vocab);
+    Ok(GgufTokenizer {
+        vocab,
+        merges: Vec::new(),
+        pre_tokenizer: PreTokenizer::default(),
+        stop,
+        chat_template: gguf
+            .get_str("tokenizer.chat_template")
+            .ok()
+            .map(str::to_string),
+        spm: Some(Table {
+            scores,
+            normal,
+            add_space_prefix,
+        }),
+    })
+}
+
+/// The ids that end an answer.
+fn stop_ids(gguf: &Gguf<'_>, vocab: &Vocab) -> Vec<u32> {
     let mut stop: Vec<u32> = STOP_TEXTS
         .iter()
         .filter_map(|token| vocab.find_token(token))
@@ -158,17 +253,7 @@ pub fn tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
             }
         }
     }
-
-    Ok(GgufTokenizer {
-        vocab,
-        merges,
-        pre_tokenizer,
-        stop,
-        chat_template: gguf
-            .get_str("tokenizer.chat_template")
-            .ok()
-            .map(str::to_string),
-    })
+    stop
 }
 
 /// Why the prompts of [`crate::chat`] are not those of a chat template; `None`
@@ -178,16 +263,22 @@ pub fn tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
 /// was compared with `llama.cpp`.
 pub fn refuse_template(
     template: Option<&str>,
-    pre_tokenizer: PreTokenizer,
+    pre_tokenizer: Option<PreTokenizer>,
 ) -> Option<&'static str> {
     let Some(template) = template else {
         return Some("gguf: no chat template, a base model cannot be asked questions");
     };
     let Some(format) = ChatFormat::detect(template) else {
-        return Some("gguf: the chat template is neither ChatML nor that of Llama 3");
+        return Some("gguf: the chat template is none of ChatML, Llama 3 and Mistral 1 or 3");
     };
-    ((format == ChatFormat::Llama3) != (pre_tokenizer == PreTokenizer::Llama3))
-        .then_some("gguf: the chat template and the pre-tokenizer are of different families")
+    let fits = match format {
+        ChatFormat::ChatMl | ChatFormat::Qwen3 => {
+            pre_tokenizer.is_some_and(|pre| pre != PreTokenizer::Llama3)
+        }
+        ChatFormat::Llama3 => pre_tokenizer == Some(PreTokenizer::Llama3),
+        ChatFormat::MistralV1 | ChatFormat::MistralV3 => pre_tokenizer.is_none(),
+    };
+    (!fits).then_some("gguf: the chat template and the tokenizer are of different families")
 }
 
 /// What a prompt encoder needs besides the vocabulary.
@@ -197,6 +288,8 @@ pub struct Splitter {
     /// The pre-tokenizer and the chat template of the tokenizer of a GGUF file,
     /// when the merges are its.
     pub gguf: Option<(PreTokenizer, Option<String>)>,
+    /// Set for a SentencePiece tokenizer, which has no merges.
+    pub spm: Option<Table>,
 }
 
 /// The tokenizer of a run that takes it from its GGUF file. `gguf` is that file
@@ -309,7 +402,7 @@ mod tests {
     #[test]
     fn what_is_not_read_is_named() {
         for (change, named) in [
-            (("tokenizer.ggml.model", 8, text("llama")), "`llama`"),
+            (("tokenizer.ggml.model", 8, text("bert")), "`bert`"),
             (("tokenizer.ggml.pre", 8, text("falcon3")), "`falcon3`"),
             (
                 ("tokenizer.ggml.add_bos_token", 7, vec![1]),
@@ -325,13 +418,14 @@ mod tests {
 
     #[test]
     fn only_the_written_templates_are_accepted() {
-        let smollm = PreTokenizer::Smollm;
+        let smollm = Some(PreTokenizer::Smollm);
+        let llama_bpe = Some(PreTokenizer::Llama3);
         let chatml = "{{'<|im_start|>' + role + '<|im_end|>'}}";
         let llama3 = "<|start_header_id|><|end_header_id|>";
         assert!(refuse_template(Some(chatml), smollm).is_none());
-        assert!(refuse_template(Some(llama3), PreTokenizer::Llama3).is_none());
+        assert!(refuse_template(Some(llama3), llama_bpe).is_none());
         assert!(refuse_template(Some(llama3), smollm).is_some());
-        assert!(refuse_template(Some(chatml), PreTokenizer::Llama3).is_some());
+        assert!(refuse_template(Some(chatml), llama_bpe).is_some());
         assert!(refuse_template(None, smollm).is_some());
         for other in [
             "[INST] {{ content }} [/INST]",

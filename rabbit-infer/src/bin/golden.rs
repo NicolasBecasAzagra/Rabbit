@@ -81,6 +81,7 @@ use rabbit_infer::gguf::Gguf;
 use rabbit_infer::golden_compare::{self, Document, Report, Weights};
 use rabbit_infer::model::{Model, ModelFile};
 use rabbit_infer::paths::Paths;
+use rabbit_infer::spm::Spm;
 use rabbit_infer::tensor_verify;
 use rabbit_infer::vocab::Vocab;
 use rabbit_infer::{gguf_model, gguf_vocab};
@@ -211,6 +212,19 @@ fn print_ids(model_path: &str, path: &str, chat: bool) -> Result<()> {
         .map_err(|error| Error::new(format!("{model_path}: {error}")))?;
     let tokenizer = gguf_vocab::tokenizer(&gguf)?;
     let bpe = Bpe::new(&tokenizer.merges)?.with_pre_tokenizer(tokenizer.pre_tokenizer);
+    let spm = tokenizer
+        .spm
+        .as_ref()
+        .map(|table| Spm::new(&tokenizer.vocab, table))
+        .transpose()?;
+    let literal = |text: &str| match &spm {
+        Some(spm) => {
+            let mut ids = Vec::new();
+            spm.encode_text(text, &mut ids);
+            Ok(ids)
+        }
+        None => bpe.encode_literal(&tokenizer.vocab, text),
+    };
     let line_ids = |ids: &[u32]| {
         let words: Vec<String> = ids.iter().map(u32::to_string).collect();
         println!("{}", words.join(" "));
@@ -219,7 +233,7 @@ fn print_ids(model_path: &str, path: &str, chat: bool) -> Result<()> {
     let lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
     if !chat {
         for line in lines {
-            line_ids(&bpe.encode_literal(&tokenizer.vocab, &unescape(line))?);
+            line_ids(&literal(&unescape(line))?);
         }
         return Ok(());
     }
@@ -243,8 +257,14 @@ fn print_ids(model_path: &str, path: &str, chat: bool) -> Result<()> {
         if messages.is_empty() {
             continue;
         }
+        let prompt = chat::messages_prompt(format, &messages);
+        if let Some(spm) = &spm {
+            line_ids(&spm.encode(&tokenizer.vocab, &prompt)?);
+            messages.clear();
+            continue;
+        }
         let mut ids = Vec::new();
-        for part in chat::messages_prompt(format, &messages) {
+        for part in prompt {
             match part {
                 Part::Marker(marker) => ids.push(
                     tokenizer
@@ -252,7 +272,7 @@ fn print_ids(model_path: &str, path: &str, chat: bool) -> Result<()> {
                         .find_token(marker)
                         .ok_or_else(|| Error::new(format!("no token {marker}")))?,
                 ),
-                Part::Text(text) => ids.extend(bpe.encode_literal(&tokenizer.vocab, &text)?),
+                Part::Text(text) => ids.extend(literal(&text)?),
             }
         }
         line_ids(&ids);

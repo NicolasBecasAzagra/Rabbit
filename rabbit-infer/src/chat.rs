@@ -54,6 +54,18 @@ pub const END_HEADER: &str = "<|end_header_id|>";
 /// Closing marker of one Llama 3 turn.
 pub const EOT: &str = "<|eot_id|>";
 
+/// The first token of a SentencePiece prompt.
+pub const BOS: &str = "<s>";
+
+/// The token that ends an answer of Mistral.
+pub const EOS: &str = "</s>";
+
+/// What opens the instruction of Mistral: a token from 0.3 on, text before.
+pub const INST: &str = "[INST]";
+
+/// What closes it.
+pub const END_INST: &str = "[/INST]";
+
 /// How a conversation is written for a model.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChatFormat {
@@ -64,6 +76,10 @@ pub enum ChatFormat {
     /// The headers of Llama 3, as `LLM_CHAT_TEMPLATE_LLAMA_3` of
     /// `llama-chat.cpp` writes them, after the beginning of text token.
     Llama3,
+    /// `LLM_CHAT_TEMPLATE_MISTRAL_V1` of `llama-chat.cpp`.
+    MistralV1,
+    /// `LLM_CHAT_TEMPLATE_MISTRAL_V3` of `llama-chat.cpp`.
+    MistralV3,
 }
 
 impl From<Architecture> for ChatFormat {
@@ -94,6 +110,18 @@ impl ChatFormat {
             let chatml = has(IM_END) && !has("<|im_sep|>") && !has("<end_of_utterance>");
             return chatml.then_some(Self::ChatMl);
         }
+        if template.starts_with("mistral") || has(INST) {
+            // Only the official templates that `llama.cpp` names v1 and v3: not
+            // v7, not Tekken, and not the Llama 2 ones.
+            let official = has("' [INST] ' + system_message") || has("[AVAILABLE_TOOLS]");
+            if has("[SYSTEM_PROMPT]") || !official {
+                return None;
+            }
+            if has(" [INST]") {
+                return Some(Self::MistralV1);
+            }
+            return (!has("\"[INST]\"")).then_some(Self::MistralV3);
+        }
         (has(START_HEADER) && has(END_HEADER)).then_some(Self::Llama3)
     }
 
@@ -103,6 +131,7 @@ impl ChatFormat {
             Self::ChatMl => &MARKERS,
             Self::Qwen3 => &[IM_START, IM_END, "<think>", "</think>"],
             Self::Llama3 => &[BEGIN_OF_TEXT, START_HEADER, END_HEADER, EOT],
+            Self::MistralV1 | Self::MistralV3 => &[BOS, EOS],
         }
     }
 }
@@ -158,16 +187,11 @@ pub fn tool_prompt(
     tools: &[&str],
     history: &[(Role, String)],
 ) -> Vec<Part> {
-    let format = format.into();
-    let mut prompt = start(format);
     let system = system_text(system, tools);
-    push_block(&mut prompt, format, Role::System, &system);
-    for (role, text) in history {
-        push_block(&mut prompt, format, *role, text);
-    }
-    push_block(&mut prompt, format, Role::User, user);
-    push_answer(&mut prompt, format);
-    prompt
+    let mut messages = vec![(Role::System, system)];
+    messages.extend_from_slice(history);
+    messages.push((Role::User, user.to_string()));
+    messages_prompt(format, &messages)
 }
 
 /// Build the prompt of a conversation of any shape, the one of a chat API.
@@ -178,12 +202,55 @@ pub fn tool_prompt(
 /// to be told. A Qwen3 prompt gets its empty reasoning block, as in [`tool_prompt`].
 pub fn messages_prompt(format: impl Into<ChatFormat>, messages: &[(Role, String)]) -> Vec<Part> {
     let format = format.into();
+    if matches!(format, ChatFormat::MistralV1 | ChatFormat::MistralV3) {
+        return mistral_prompt(format == ChatFormat::MistralV1, messages);
+    }
     let mut prompt = start(format);
     for (role, text) in messages {
         push_block(&mut prompt, format, *role, text);
     }
     push_answer(&mut prompt, format);
     prompt
+}
+
+/// The prompt of Mistral: one instruction holds the system text and the turn of
+/// the user, and an answer follows it and ends in `</s>`. Version 1 puts a space
+/// before each `[INST]` and `[/INST]`, version 3 trims an answer.
+fn mistral_prompt(v1: bool, messages: &[(Role, String)]) -> Vec<Part> {
+    let mut prompt = vec![Part::Marker(BOS)];
+    let leading = if v1 { " " } else { "" };
+    let mut inside = false;
+    for (role, text) in messages {
+        if !inside {
+            push_text(&mut prompt, leading);
+            prompt.push(Part::Marker(INST));
+            push_text(&mut prompt, " ");
+            inside = true;
+        }
+        match role {
+            Role::System => {
+                push_text(&mut prompt, text);
+                push_text(&mut prompt, "\n\n");
+            }
+            Role::User => {
+                push_text(&mut prompt, text);
+                push_text(&mut prompt, leading);
+                prompt.push(Part::Marker(END_INST));
+            }
+            Role::Assistant => {
+                push_text(&mut prompt, " ");
+                push_text(&mut prompt, if v1 { text } else { trim(text) });
+                prompt.push(Part::Marker(EOS));
+                inside = false;
+            }
+        }
+    }
+    prompt
+}
+
+/// `trim` of `llama-chat.cpp`, which takes the white space of `isspace`.
+fn trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
 }
 
 /// The names of the markers the vocabulary does not carry.
@@ -202,7 +269,7 @@ pub fn missing_markers(vocab: &Vocab) -> Vec<&'static str> {
 fn start(format: ChatFormat) -> Vec<Part> {
     match format {
         ChatFormat::Llama3 => vec![Part::Marker(BEGIN_OF_TEXT)],
-        ChatFormat::ChatMl | ChatFormat::Qwen3 => Vec::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -235,11 +302,7 @@ fn push_header(prompt: &mut Vec<Part>, role: Role) {
 fn push_block(prompt: &mut Vec<Part>, format: ChatFormat, role: Role, text: &str) {
     if format == ChatFormat::Llama3 {
         push_header(prompt, role);
-        // `trim` of `llama-chat.cpp` takes the white space of `isspace`.
-        push_text(
-            prompt,
-            text.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']),
-        );
+        push_text(prompt, trim(text));
         prompt.push(Part::Marker(EOT));
         return;
     }
@@ -422,6 +485,36 @@ mod tests {
             ChatFormat::ChatMl
         );
         assert_eq!(ChatFormat::detect("[INST] {{ content }} [/INST]"), None);
+        assert_eq!(
+            ChatFormat::detect("[AVAILABLE_TOOLS] {{- \"[INST] \" }}"),
+            Some(ChatFormat::MistralV3)
+        );
+        assert_eq!(
+            ChatFormat::detect("{{ ' [INST] ' + system_message }}"),
+            Some(ChatFormat::MistralV1)
+        );
+        assert_eq!(
+            ChatFormat::detect("[SYSTEM_PROMPT][INST][AVAILABLE_TOOLS]"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mistral_prompt_is_that_of_llama_cpp() {
+        let messages = [
+            (Role::System, String::from("be brief")),
+            (Role::User, String::from("hi")),
+            (Role::Assistant, String::from(" hello ")),
+            (Role::User, String::from("again")),
+        ];
+        assert_eq!(
+            render(&messages_prompt(ChatFormat::MistralV3, &messages)),
+            "<s>[INST] be brief\n\nhi[/INST] hello</s>[INST] again[/INST]"
+        );
+        assert_eq!(
+            render(&messages_prompt(ChatFormat::MistralV1, &messages)),
+            "<s> [INST] be brief\n\nhi [/INST]  hello </s> [INST] again [/INST]"
+        );
     }
 
     #[test]

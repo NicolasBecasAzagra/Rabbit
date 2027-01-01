@@ -705,10 +705,15 @@ impl Server {
         } = files.parse()?;
         let file = Box::leak(Box::new(file));
         let splitter = match (words.merges.take(), &tokenizer) {
-            (Some(merges), _) => Some(Splitter { merges, gguf: None }),
+            (Some(merges), _) => Some(Splitter {
+                merges,
+                gguf: None,
+                spm: None,
+            }),
             (None, Some(tokenizer)) => Some(Splitter {
                 merges: tokenizer.merges.clone(),
                 gguf: Some((tokenizer.pre_tokenizer, tokenizer.chat_template.clone())),
+                spm: tokenizer.spm.clone(),
             }),
             (None, None) => None,
         };

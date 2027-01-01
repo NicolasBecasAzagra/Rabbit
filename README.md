@@ -277,14 +277,16 @@ model, `ask` says how to build one with it.
 They are small models and are often wrong. `make menu` asks which ones go into an image
 (`bench/models.py list` says which there are), and `make image MODELS="qwen3 /path/to/yours"`
 takes a model of your own, of the Llama family (SmolLM2), Qwen2, Qwen2.5 or Qwen3. A Llama 3.x
-model goes in as a GGUF file. No other family is supported. It can be one downloaded file, `make image MODELS=/path/to/model.gguf`: the model is
+model goes in as a GGUF file, and so does a Mistral with its SentencePiece tokenizer. No other
+family is supported. It can be one downloaded file, `make image MODELS=/path/to/model.gguf`: the model is
 named after the file and goes in as it is, with the tokenizer the file carries. Such a file has:
 
 - the `llama`, `qwen2` or `qwen3` architecture, with `F32`, `F16`, `Q8_0`, `Q5_0`, `Q4_K` or `Q6_K` tensors;
 - a byte-level BPE tokenizer (`gpt2`) with the `gpt-2`, `smollm`, `qwen2` or `llama-bpe`
-  pre-tokenizer, not SentencePiece;
-- a ChatML chat template, or that of Llama 3 with `llama-bpe`, and its markers, so a base model
-  is refused.
+  pre-tokenizer, or the SentencePiece tokenizer (`llama`) of Mistral;
+- a ChatML chat template, that of Llama 3 with `llama-bpe`, or with SentencePiece the official
+  one of Mistral 1 or 3 (not Mistral 7, Tekken or Llama 2), and its markers, so a base model is
+  refused.
 
 `models` also lists a `.gguf` file that lies loose in `/models` or `/disk/models` (tried in QEMU
 from `/models`, not from a disk). Or the model is a folder that holds:
@@ -302,8 +304,10 @@ workflow). Qwen2.5-0.5B-Instruct: the same ids, and the same tokens except at ne
 SmolLM2, no default system message is added to a question that has none. Llama 3.x: its weights
 are under a licence one has to accept, so none was run. The tokenizer gives the ids of llama.cpp
 on its own `llama-bpe` tests, and a model with random weights and the `llama3` RoPE scaling
-decodes the tokens of llama.cpp. Whether a published Llama 3 model loads, fits and answers well
-is not tried.
+decodes the tokens of llama.cpp. Mistral likewise: no published weights were run, the
+SentencePiece tokenizer gives the ids of llama.cpp on the Llama SentencePiece vocabulary of its
+tests, and random models with that vocabulary decode its tokens. Whether a published Llama 3 or
+Mistral model loads, fits and answers well is not tried.
 
 The file or folder is checked first, and most of what cannot run is refused there with the reason; the
 converter refuses the rest, such as a weight that is not finite or an `lm_head.weight` that

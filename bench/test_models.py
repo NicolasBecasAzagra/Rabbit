@@ -370,6 +370,15 @@ class Gguf(Case):
                     tokenizer__chat_template="<|start_header_id|><|end_header_id|>")
         models.preflight_gguf(self.file(data))
 
+    def test_a_mistral_file_passes_and_a_llama_2_one_does_not(self):
+        spm = {"tokenizer__ggml__model": "llama", "tokenizer__ggml__tokens": ["<s>", "</s>", "a"],
+               "tokenizer__ggml__token_type": struct.pack("<3i", 3, 3, 1),
+               "tokenizer__ggml__scores": bytes(12), "tokenizer__ggml__add_bos_token": True}
+        models.preflight_gguf(self.file(gguf(**spm, tokenizer__chat_template="[AVAILABLE_TOOLS][INST]")))
+        with self.assertRaises(SystemExit) as stopped:
+            models.preflight_gguf(self.file(gguf(**spm, tokenizer__chat_template="<<SYS>>[INST]")))
+        self.assertIn("Mistral 1 or 3", str(stopped.exception))
+
     def test_what_cannot_run_is_refused_in_one_line(self):
         for data, why in (
             (b"not a model", "not a GGUF file"),
@@ -377,7 +386,8 @@ class Gguf(Case):
             (gguf(general__architecture="mamba"), "architecture 'mamba'"),
             (gguf(split__count=2), "2 shards"),
             (gguf(tensors=(("blk.0.attn_q.weight", 2),)), "ggml type 2"),
-            (gguf(tokenizer__ggml__model="llama"), "tokenizer 'llama'"),
+            (gguf(tokenizer__ggml__model="bert"), "tokenizer 'bert'"),
+            (gguf(tokenizer__ggml__model="llama"), "no tokens, token types or scores"),
             (gguf(tokenizer__ggml__pre="falcon3"), "pre-tokenizer 'falcon3'"),
             (gguf(tokenizer__ggml__pre="llama-bpe"), "different families"),
             (gguf(tokenizer__chat_template="<|start_header_id|><|end_header_id|>"), "different families"),
