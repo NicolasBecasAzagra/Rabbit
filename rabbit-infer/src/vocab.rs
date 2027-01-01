@@ -285,6 +285,15 @@ impl Vocab {
         self.text.get(start..end)
     }
 
+    /// Drop the space SentencePiece writes before the first word of a text, as
+    /// `llama_vocab::impl::detokenize` does: `text` is the start of an answer.
+    /// A byte level vocabulary keeps it.
+    pub fn trim_answer_start(&self, text: &mut Vec<u8>) {
+        if !self.spm.is_empty() && text.first() == Some(&b' ') {
+            text.remove(0);
+        }
+    }
+
     /// Decode token ids into the original bytes.
     ///
     /// A character in the byte-to-unicode table contributes its byte. A
@@ -470,6 +479,21 @@ pub fn character_to_byte(character: char) -> Option<u8> {
 mod tests {
     use super::{byte_to_character, character_to_byte, token_for_byte, Vocab};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn an_answer_of_sentencepiece_starts_without_its_space() {
+        let spm = Vocab::from_spm(["\u{2581}a"].into_iter(), &[true]).unwrap();
+        let mut text = spm.token_bytes(0).unwrap();
+        spm.trim_answer_start(&mut text);
+        assert_eq!(text, b"a");
+        let mut two = b"  a".to_vec();
+        spm.trim_answer_start(&mut two);
+        assert_eq!(two, b" a");
+        let bpe = Vocab::from_tokens(["a"].into_iter(), Vec::new()).unwrap();
+        let mut kept = b" a".to_vec();
+        bpe.trim_answer_start(&mut kept);
+        assert_eq!(kept, b" a");
+    }
 
     #[test]
     fn a_token_is_found_by_its_string_and_the_lowest_id_wins() {

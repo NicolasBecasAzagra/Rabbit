@@ -904,8 +904,13 @@ fn generate_session(
     let mut state = grammar.map(Grammar::start);
     let mut told = Vec::new();
     let mut cancelled = false;
+    let mut answering = false;
     let mut tell = |token: u32, eos: bool, told: &mut Vec<u8>| {
         if !eos && vocab.token_bytes_into(token, told) {
+            if !answering && !told.is_empty() {
+                answering = true;
+                vocab.trim_answer_start(told);
+            }
             on_token(token, told)
         } else {
             ControlFlow::Continue(())
@@ -1030,9 +1035,11 @@ fn generate_session(
             None
         }
     });
-    let decoded = vocab.decode(&tokens)?;
+    let mut decoded = vocab.decode(&tokens)?;
     let mut full_bytes = vocab.decode(prompt)?.bytes;
     full_bytes.extend_from_slice(&decoded.bytes);
+    // After `full_bytes`, where the answer follows the prompt.
+    vocab.trim_answer_start(&mut decoded.bytes);
 
     Ok(Generation {
         tokens,
