@@ -204,6 +204,51 @@ impl fmt::Display for Place {
     }
 }
 
+/// Arrivals on a port that are set up at once.
+const AT_ONCE: u8 = 4;
+/// The longest a device that keeps arriving is made to wait, in seconds.
+const LONGEST: u32 = 30;
+/// Seconds without an arrival after which a port is forgiven.
+const STABLE: u32 = 60;
+
+/// How long a port whose device keeps coming back is left before it is set up:
+/// a loose plug or a failing device would take all the time of the setup.
+#[derive(Clone, Copy, Debug)]
+pub struct Backoff {
+    arrivals: u8,
+    /// When the last one was, in seconds since the boot.
+    last: u32,
+}
+
+impl Backoff {
+    pub const NONE: Backoff = Backoff {
+        arrivals: 0,
+        last: 0,
+    };
+
+    /// Something arrived on the port at `now`.
+    pub fn arrived(&mut self, now: u32) {
+        if now.wrapping_sub(self.last) >= STABLE {
+            self.arrivals = 0;
+        }
+        self.arrivals = self.arrivals.saturating_add(1);
+        self.last = now;
+    }
+
+    /// Seconds from the last arrival until the port is to be set up: none for
+    /// the first ones, then 1, 2, 4 and so on.
+    pub fn delay(self) -> u32 {
+        match self.arrivals.checked_sub(AT_ONCE + 1) {
+            Some(over) => (1u32 << over.min(5)).min(LONGEST),
+            None => 0,
+        }
+    }
+
+    pub fn ready(self, now: u32) -> bool {
+        now.wrapping_sub(self.last) >= self.delay()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +309,25 @@ mod tests {
         assert!(!hub.holds(Place::root(2, HIGH_SPEED)));
         assert!(!hub.holds(Place::root(3, HIGH_SPEED)));
         assert!(Place::root(2, HIGH_SPEED).holds(below));
+    }
+
+    #[test]
+    fn a_device_that_keeps_arriving_waits_longer() {
+        let mut port = Backoff::NONE;
+        for now in 0..4 {
+            port.arrived(now);
+            assert!(port.ready(now));
+        }
+        let mut delays = [0; 7];
+        for delay in &mut delays {
+            port.arrived(10);
+            *delay = port.delay();
+        }
+        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30]);
+        assert!(!port.ready(39) && port.ready(40));
+        // Left alone long enough, it starts over.
+        port.arrived(10 + STABLE);
+        assert_eq!(port.delay(), 0);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use rabbit_arch::pci as pci_arch;
-use rabbit_drivers::usb_hub::{self as hub, Place, PortStatus};
+use rabbit_drivers::usb_hub::{self as hub, Backoff, Place, PortStatus};
 use rabbit_mm::{phys_to_virt, FRAME_SIZE};
 
 use super::*;
@@ -77,6 +77,7 @@ struct Hub {
     /// The ports whose device needs nothing more, a bit each.
     done: u16,
     tries: [u8; hub::PORTS as usize + 1],
+    backoff: [Backoff; hub::PORTS as usize + 1],
     /// Looks in a row that got no answer.
     failures: u8,
 }
@@ -92,6 +93,7 @@ struct Bus {
     /// The root ports whose device needs nothing more, a bit each.
     done: [u64; 4],
     tries: [u8; 256],
+    backoff: [Backoff; 256],
     hubs: [Option<Hub>; HUBS],
     /// SuperSpeed hubs, which are left alone: see [`Bus::describe`].
     super_speed_hubs: u32,
@@ -139,6 +141,21 @@ fn wait(milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
+fn seconds() -> u32 {
+    (crate::clock::uptime_nanoseconds() / 1_000_000_000) as u32
+}
+
+/// Count an arrival on a port, and say so when it now has to wait.
+fn arrived(backoff: &mut Backoff, port: core::fmt::Arguments<'_>) {
+    backoff.arrived(seconds());
+    if backoff.delay() != 0 {
+        crate::kprintln!(
+            "[usb] port {port}: plugged again and again, waiting {} s",
+            backoff.delay()
+        );
+    }
+}
+
 fn pause(milliseconds: u64) {
     wait(milliseconds, || false);
 }
@@ -155,6 +172,7 @@ impl Bus {
         ports: 0,
         done: [0; 4],
         tries: [0; 256],
+        backoff: [Backoff::NONE; 256],
         hubs: [None; HUBS],
         super_speed_hubs: 0,
         dcbaa: 0,
@@ -572,6 +590,7 @@ impl Bus {
             ports,
             done: 0,
             tries: [0; hub::PORTS as usize + 1],
+            backoff: [Backoff::NONE; hub::PORTS as usize + 1],
             failures: 0,
         }))
     }
@@ -660,10 +679,20 @@ impl Bus {
                 if let Some(hub) = self.hubs[index].as_mut() {
                     hub.done &= !bit;
                     hub.tries[usize::from(port)] = 0;
+                    if status.connection_changed() && status.connected() {
+                        arrived(
+                            &mut hub.backoff[usize::from(port)],
+                            format_args!("{}.{port}", hub.place),
+                        );
+                    }
                     this = *hub;
                 }
             }
             if !status.connected() || this.done & bit != 0 {
+                continue;
+            }
+            if !this.backoff[usize::from(port)].ready(seconds()) {
+                settled = false;
                 continue;
             }
             if THREADED.load(Ordering::Relaxed) {
@@ -795,7 +824,14 @@ impl Bus {
                 self.set_done(port, false);
                 self.tries[port as usize] = 0;
             }
+            if changed && read32(at) & PORT_CONNECTED != 0 {
+                arrived(&mut self.backoff[port as usize], format_args!("{port}"));
+            }
             if read32(at) & PORT_CONNECTED == 0 || self.is_done(port) {
+                continue;
+            }
+            if !self.backoff[port as usize].ready(seconds()) {
+                settled = false;
                 continue;
             }
             if THREADED.load(Ordering::Relaxed) {
