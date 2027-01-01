@@ -1146,10 +1146,10 @@ DEVICE_ID ?= 0x28
 
 DEVICE_DIR := $(TARGET_DIR)/device
 
-# The same call on a device whose region sits above the 32 GiB of the direct map. QEMU is given room
+# The same call on a device whose region sits above the 32 GiB the boot code maps. QEMU is given room
 # for memory that is not there (maxmem), so the firmware places the 64-bit regions above it.
 # The same through UEFI: OVMF places the 64-bit regions of a device in a window of its own, which
-# can be above the 32 GiB of the direct map.
+# can be above those 32 GiB.
 UEFI_DEVICE_DIR := $(TARGET_DIR)/device-uefi
 
 run-uefi-device-memory: build

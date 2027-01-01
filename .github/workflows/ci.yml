@@ -732,7 +732,7 @@ jobs:
         run: |
           # A device with a 64-bit region (virtio, modern mode). Booted by SeaBIOS the region is
           # below 4 GiB; booted by OVMF it is in the window the firmware keeps above the RAM,
-          # which can be above the 32 GiB of the direct map. The kernel maps both ends of every
+          # which can be above the 32 GiB the boot code maps. The kernel maps both ends of every
           # region and the program reads them (issue 34: a graphics card has its registers
           # and its memory there).
           make run-device-memory | tee device-memory.log
