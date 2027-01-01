@@ -98,6 +98,9 @@ const MODULE_SLOTS: usize = 1;
 /// Bytes of the command line the loader reads from the ESP and hands to the
 /// kernel, with the NUL.
 const CMDLINE_BYTES: usize = 512;
+/// Bytes asked for in one `Read` of the initramfs, so that a large one shows
+/// how far it got.
+const READ_CHUNK_BYTES: usize = 4 << 20;
 /// Room for the words of the loader, about the screen and the time stamp
 /// counter, in front of the command line of the file.
 const LOADER_WORD_BYTES: usize = 96;
@@ -402,7 +405,7 @@ struct FileProtocol {
     read: unsafe extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut u8) -> Status,
     write: usize,
     get_position: usize,
-    set_position: usize,
+    set_position: unsafe extern "efiapi" fn(*mut FileProtocol, u64) -> Status,
     get_info: unsafe extern "efiapi" fn(
         *mut FileProtocol,
         *const [u8; 16],
@@ -471,6 +474,7 @@ const _: () = {
     assert!(offset_of!(FileProtocol, open) == 8);
     assert!(offset_of!(FileProtocol, close) == 16);
     assert!(offset_of!(FileProtocol, read) == 32);
+    assert!(offset_of!(FileProtocol, set_position) == 56);
     assert!(offset_of!(FileProtocol, get_info) == 64);
     assert!(offset_of!(FileInfo, file_size) == 8);
     assert!(offset_of!(MemoryDescriptor, kind) == 0);
@@ -817,14 +821,14 @@ static FALLBACK: Fallback = Fallback {
 };
 
 /// Write `text` with the firmware console, if it is still there.
-fn console_write(text: &[u8]) -> bool {
+fn console_write(text: &[u8], ending: &[u8]) -> bool {
     let console = CONSOLE.load(Ordering::Relaxed);
     if console.is_null() {
         return false;
     }
-    // The line, a carriage return, a line feed and the NUL, in UCS-2.
+    // The line, its ending of at most two bytes and the NUL, in UCS-2.
     let mut wide = [0u16; LINE_BYTES + 3];
-    for (slot, &byte) in wide.iter_mut().zip(text.iter().chain(b"\r\n")) {
+    for (slot, &byte) in wide.iter_mut().zip(text.iter().chain(ending)) {
         *slot = u16::from(byte);
     }
     // SAFETY: the pointer is the console of the system table, which is valid
@@ -843,7 +847,21 @@ fn say(args: fmt::Arguments<'_>) {
     let text = &line.bytes[..line.length];
     text.iter().copied().for_each(serial_byte);
     serial_str("\n");
-    console_write(text);
+    console_write(text, b"\r\n");
+}
+
+/// Show how much of the initramfs is read, over the previous figure: a carriage
+/// return takes the cursor back to the start of the line, and there is no line
+/// feed.
+fn show_progress(percent: usize) {
+    let mut line = Line {
+        bytes: [0; LINE_BYTES],
+        length: 0,
+    };
+    let _ = write!(line, "\rrabbit-uefi: reading the initramfs {percent}%");
+    let text = &line.bytes[..line.length];
+    text.iter().copied().for_each(serial_byte);
+    console_write(text, b"");
 }
 
 /// Draw a line on the framebuffer itself, when the firmware console is gone.
@@ -1224,14 +1242,62 @@ fn open_file(root: *mut FileProtocol, path: &[u16]) -> Option<(*mut FileProtocol
     Some((file, usize::try_from(length).ok()?))
 }
 
-/// Read `length` bytes of an open file into `buffer`, and close it.
-fn read_file(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
+/// Read `length` bytes of an open file into `buffer` with one call.
+fn read_once(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
     let mut count = length;
     // SAFETY: `file` is open and `buffer` has room for `length` bytes.
     let status = unsafe { ((*file).read)(file, &mut count, buffer) };
+    status == EFI_SUCCESS && count == length
+}
+
+/// Read `length` bytes of an open file into `buffer` in pieces, showing how far
+/// it got.
+fn read_in_chunks(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
+    let mut done = 0;
+    let mut shown = usize::MAX;
+    while done < length {
+        let mut count = (length - done).min(READ_CHUNK_BYTES);
+        // SAFETY: `file` is open and `buffer` has room for `length` bytes, of
+        // which `count` remain from `done`.
+        let status = unsafe { ((*file).read)(file, &mut count, buffer.add(done)) };
+        if status != EFI_SUCCESS || count == 0 || count > length - done {
+            return false;
+        }
+        done += count;
+        let percent = (done as u64 * 100 / length as u64) as usize;
+        if percent != shown {
+            shown = percent;
+            show_progress(percent);
+        }
+    }
+    true
+}
+
+/// Read a large file: in pieces first, and if the firmware fails one, again from
+/// the start with a single call, since some get one of the two wrong. Closes the
+/// file.
+fn read_large_file(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
+    let mut read = read_in_chunks(file, buffer, length);
+    say(format_args!(""));
+    if !read {
+        say(format_args!(
+            "rabbit-uefi: reading in pieces failed, reading in one call"
+        ));
+        // SAFETY: `file` is open; zero is the start of the file.
+        let status = unsafe { ((*file).set_position)(file, 0) };
+        read = status == EFI_SUCCESS && read_once(file, buffer, length);
+    }
     // SAFETY: `file` is open.
     unsafe { ((*file).close)(file) };
-    status == EFI_SUCCESS && count == length
+    read
+}
+
+/// Read `length` bytes of an open file into `buffer`, and close it.
+fn read_file(file: *mut FileProtocol, buffer: *mut u8, length: usize) -> bool {
+    let read = read_once(file, buffer, length);
+    // SAFETY: `file` is open.
+    unsafe { ((*file).close)(file) };
+    read
 }
 
 /// Read `\initramfs.cpio` and `\cmdline.txt` from the volume the loader was
@@ -1256,7 +1322,7 @@ fn load_boot_files(bs: &BootServices, image: Handle) -> BootFiles {
         // much memory that is past what the kernel maps.
         match allocate_pages(bs, alloc_type::MAX_ADDRESS, LOADER_DATA, 0xffff_ffff, pages) {
             Ok(address) => {
-                if read_file(file, address as *mut u8, length) {
+                if read_large_file(file, address as *mut u8, length) {
                     say(format_args!(
                         "rabbit-uefi: initramfs {length} bytes at 0x{address:x}"
                     ));
