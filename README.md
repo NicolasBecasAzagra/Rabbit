@@ -315,7 +315,7 @@ differs from the embeddings it is tied to. The name of the folder is the name of
 must have no space, since `MODELS` is split on spaces, and no `$`, backtick, `"` or `\`. The check
 does not measure memory: whether a large model fits in the machine is not tested.
 
-The [v0.3.1 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.3.1) has that
+The [v0.3.2 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.3.2) has that
 image already built, with the Spanish keyboard layout.
 
 To try it on a machine with UEFI, follow

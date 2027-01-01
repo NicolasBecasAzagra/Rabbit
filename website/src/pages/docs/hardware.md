@@ -39,8 +39,8 @@ that boots Rabbit (it can be the same one).
 
 ### 1. Download the image and check it
 
-From the [v0.3.1 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.3.1)
-take `rabbit-0.3.1-es.img.gz` and `SHA256SUMS` into one folder. Then:
+From the [v0.3.2 pre-release](https://github.com/NicolasBecasAzagra/Rabbit/releases/tag/v0.3.2)
+take `rabbit-0.3.2-es.img.gz` and `SHA256SUMS` into one folder. Then:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS            # Linux
@@ -48,15 +48,15 @@ shasum -a 256 --ignore-missing -c SHA256SUMS        # macOS
 ```
 
 ```powershell
-Get-FileHash .\rabbit-0.3.1-es.img.gz                # Windows, PowerShell
+Get-FileHash .\rabbit-0.3.2-es.img.gz                # Windows, PowerShell
 ```
 
 The SHA-256 of the image is
-`2cedbe8adc382935bbbd0111963245c2900281c9d8f78a53c5f5ed6df22ae732`. If yours differs, do not
+`86bd36c5c0a6a5f88fafe3835795496a8186c95166be9d2abf039ea85d0134c2`. If yours differs, do not
 write it: download it again. The keyboard of this image starts in the Spanish layout.
 
-Then unpack it: `gunzip -k rabbit-0.3.1-es.img.gz` on Linux and macOS, or 7-Zip on Windows.
-The result is `rabbit-0.3.1-es.img`, 819 MiB.
+Then unpack it: `gunzip -k rabbit-0.3.2-es.img.gz` on Linux and macOS, or 7-Zip on Windows.
+The result is `rabbit-0.3.2-es.img`, 819 MiB.
 
 To build your own image instead, `make image KBD=es` (what it needs is in the
 [README](https://github.com/NicolasBecasAzagra/Rabbit/blob/main/README.md#build-and-run)); it says where the file is.
@@ -80,14 +80,14 @@ Replace `X` or `N` with what step 2 showed.
 ```sh
 # Linux
 sudo umount /dev/sdX?*            # "not mounted" is fine
-sudo dd if=rabbit-0.3.1-es.img of=/dev/sdX bs=4M conv=fsync status=progress
+sudo dd if=rabbit-0.3.2-es.img of=/dev/sdX bs=4M conv=fsync status=progress
 sync
 ```
 
 ```sh
 # macOS
 diskutil unmountDisk /dev/diskN
-sudo dd if=rabbit-0.3.1-es.img of=/dev/rdiskN bs=4m
+sudo dd if=rabbit-0.3.2-es.img of=/dev/rdiskN bs=4m
 sync
 diskutil eject /dev/diskN
 ```
