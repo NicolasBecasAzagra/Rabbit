@@ -1,6 +1,6 @@
 ---
-// The shell of the guest, as it looks: a capture of a boot in QEMU, and the two
-// commands that give it.
+// The shell of the guest, as it looks: a capture of the image booted in QEMU,
+// and the two commands that give a shell of your own.
 import { url } from '../lib/paths';
 import TerminalBlock from './TerminalBlock.astro';
 ---
@@ -18,13 +18,13 @@ import TerminalBlock from './TerminalBlock.astro';
     <figure class="shell-shot">
       <img
         src={url('/screens/shell-boot.png')}
-        width="1280"
-        height="540"
+        width="924"
+        height="812"
         loading="lazy"
         decoding="async"
-        alt="The first screen of Rabbit: the rabbit of its logo in blue dots beside the system, the kernel 6.1.0-rabbit, 4 cores and 1022 MiB of memory, a strip of sixteen colours, and a prompt of two lines that reads root@rabbit."
+        alt="The screen of Rabbit: its two rabbit ears in blue dots beside the system, 4 cores and 1017 MiB of memory; the command models lists qwen3 and smollm2; ask is asked for the capital of France and answers Paris."
       />
-      <figcaption>A boot in QEMU through UEFI, typed at on its keyboard.</figcaption>
+      <figcaption>The USB image booted in QEMU through UEFI, typed at on its keyboard.</figcaption>
     </figure>
 
     <div class="shell-commands">
@@ -43,6 +43,7 @@ import TerminalBlock from './TerminalBlock.astro';
 
   .shell-shot {
     margin: var(--space-xl) 0 0;
+    max-width: 924px;
   }
 
   .shell-shot img {
