@@ -212,9 +212,9 @@ them to their rules. It is a goal, not a result.
 
 ## Build and run
 
-![The first screen of Rabbit: the logo in dots beside what the machine says of itself, and a prompt](website/public/screens/shell-boot.png)
+![The screen of Rabbit: the logo in dots beside what the machine says of itself, the list of models, and a question answered by ask](website/public/screens/shell-boot.png)
 
-*`make shell` in QEMU. It has not been booted on a machine yet.*
+*The USB image booted in QEMU through UEFI. It has not been booted on a machine yet.*
 
 To only try Rabbit on a PC, nothing has to be built: follow
 [the first boot on a PC](docs/HARDWARE.md#the-first-boot-on-a-pc).
