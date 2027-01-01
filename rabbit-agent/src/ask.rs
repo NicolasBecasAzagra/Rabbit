@@ -511,7 +511,7 @@ fn fit(
     messages: &mut Vec<(Role, String)>,
 ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
     loop {
-        let parts = chat::messages_prompt(server.architecture(), messages);
+        let parts = chat::messages_prompt(server.chat_format(), messages);
         let prompt = encoder.encode(server.vocab(), &parts)?;
         if prompt.len() <= PROMPT {
             return Ok(prompt);

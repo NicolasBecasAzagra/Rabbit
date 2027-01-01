@@ -261,6 +261,7 @@ unsafe extern "C" fn _start(
     // Copied before the allocator owns the memory the loader left it in.
     let mut command_line = [0u8; COMMAND_LINE_LIMIT];
     let command_line_fits = copy_command_line(start.cmdline_paddr, &mut command_line);
+    smp::take_trampoline_page(&command_line);
 
     // The picture of the firmware, when the loader found one: a machine with no
     // serial port shows the boot on it (issue 26). It comes up here, before the

@@ -258,6 +258,49 @@ pub fn write_tsc_word(khz: u64, out: &mut [u8]) -> Option<usize> {
     Some(length)
 }
 
+/// The word that says in which page the other processors start.
+const AP_PAGE: &[u8] = b"rabbit.ap=";
+/// The page used when no loader says otherwise.
+pub const AP_PAGE_DEFAULT: u64 = 0x8000;
+
+/// The page the other processors start in, from the first `rabbit.ap=` word
+/// before the arguments of the program: hexadecimal, page aligned and below
+/// 640 KiB. Zero says there is no such page. [`AP_PAGE_DEFAULT`] without the
+/// word or with one that cannot be a page.
+pub fn ap_page(cmdline: &[u8]) -> u64 {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .take_while(|word| *word != b"--")
+        .find_map(|word| word.strip_prefix(AP_PAGE))
+        .and_then(|value| u64::from_str_radix(core::str::from_utf8(value).ok()?, 16).ok())
+        .filter(|page| page.is_multiple_of(0x1000) && *page < 0xA_0000)
+        .unwrap_or(AP_PAGE_DEFAULT)
+}
+
+/// Write the word [`ap_page`] reads, followed by a space, into `out`, and
+/// answer its length. `None` when it does not fit.
+pub fn write_ap_word(page: u64, out: &mut [u8]) -> Option<usize> {
+    let mut digits = [0u8; 16];
+    let mut first = digits.len();
+    let mut left = page;
+    loop {
+        first -= 1;
+        digits[first] = b"0123456789abcdef"[(left % 16) as usize];
+        left /= 16;
+        if left == 0 {
+            break;
+        }
+    }
+    let mut length = 0;
+    for part in [AP_PAGE, &digits[first..], b" "] {
+        out.get_mut(length..length + part.len())?
+            .copy_from_slice(part);
+        length += part.len();
+    }
+    Some(length)
+}
+
 /// Reasons why a start info block is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -391,6 +434,25 @@ mod tests {
             b"",
         ] {
             assert_eq!(tsc_khz(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_page_of_the_other_processors_is_written_and_read() {
+        for page in [0, 0x1000, 0x9_f000] {
+            let mut out = [0u8; 24];
+            let length = write_ap_word(page, &mut out).unwrap();
+            assert_eq!(ap_page(&out[..length]), page);
+        }
+        assert_eq!(write_ap_word(0x8000, &mut [0; 8]), None);
+        for line in [
+            &b""[..],
+            b"-- rabbit.ap=1000",
+            b"rabbit.ap=1001",
+            b"rabbit.ap=a0000",
+            b"rabbit.ap=low",
+        ] {
+            assert_eq!(ap_page(line), AP_PAGE_DEFAULT, "{line:?}");
         }
     }
 

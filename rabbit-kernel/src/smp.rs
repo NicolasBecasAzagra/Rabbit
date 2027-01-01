@@ -45,10 +45,9 @@ use crate::sched;
 use crate::thread;
 use crate::vectors::IPI_TLB_VECTOR;
 
-/// Physical address the trampoline is copied to.
-const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
-/// Real mode start page of the trampoline, the SIPI operand.
-const AP_TRAMPOLINE_PAGE: u8 = 0x08;
+/// Physical address of the page the trampoline is copied to, below 640 KiB;
+/// zero when there is none. The loader may name another than the default.
+static TRAMPOLINE: AtomicU64 = AtomicU64::new(rabbit_bootinfo::AP_PAGE_DEFAULT);
 /// Physical load address of the kernel image.
 const KERNEL_PHYSICAL_BASE: u64 = 0x100_000;
 /// Delay between INIT and the first SIPI, in microseconds.
@@ -131,6 +130,11 @@ fn abandon(index: usize, apic_id: u32) -> bool {
 /// Number of processors that are running.
 pub fn online_count() -> usize {
     ONLINE.load(Ordering::Acquire)
+}
+
+/// Take the page of the trampoline from the command line. Before [`init`].
+pub fn take_trampoline_page(command_line: &[u8]) {
+    TRAMPOLINE.store(rabbit_bootinfo::ap_page(command_line), Ordering::Relaxed);
 }
 
 /// Find and start the other processors.
@@ -255,6 +259,11 @@ pub fn init(rsdp_paddr: u64) -> usize {
         crate::kprintln!("SMP processors=1 boot=0 (one processor in the MADT)");
         return 1;
     }
+    if TRAMPOLINE.load(Ordering::Relaxed) == 0 {
+        ONLINE.store(1, Ordering::Release);
+        crate::kwarn!("SMP processors=1 boot=0: no free page below 640 KiB to start the others");
+        return 1;
+    }
 
     start_application_processors(&apic_ids[..count]);
     let online = online_count();
@@ -334,11 +343,12 @@ fn install_trampoline() {
     let start = addr_of!(ap_trampoline_start);
     let end = addr_of!(ap_trampoline_end);
     let size = end as usize - start as usize;
+    let page = TRAMPOLINE.load(Ordering::Relaxed);
     // SAFETY: both symbols bound one object in the kernel image and the
-    // destination is the low page reserved by the memory manager for real mode
-    // data. The copy is the only access to that page before an AP starts.
+    // destination is a page of low memory, which the memory manager never hands
+    // out. The copy is the only access to that page before an AP starts.
     unsafe {
-        core::ptr::copy_nonoverlapping(start, phys_to_virt(AP_TRAMPOLINE_PHYS) as *mut u8, size);
+        core::ptr::copy_nonoverlapping(start, phys_to_virt(page) as *mut u8, size);
     }
 }
 
@@ -395,11 +405,13 @@ fn start_one(index: usize, apic_id: u32) -> bool {
         ap_main as *const () as usize as u64,
     );
 
+    // The SIPI operand is the page number, below 0xA0 by construction.
+    let vector = (TRAMPOLINE.load(Ordering::Relaxed) >> 12) as u8;
     lapic::send_init(apic_id);
     delay_us(INIT_DELAY_US);
-    lapic::send_startup(apic_id, AP_TRAMPOLINE_PAGE);
+    lapic::send_startup(apic_id, vector);
     delay_us(SIPI_DELAY_US);
-    lapic::send_startup(apic_id, AP_TRAMPOLINE_PAGE);
+    lapic::send_startup(apic_id, vector);
 
     if !wait_online(index, ONLINE_TIMEOUT_MS)
         && (abandon(index, apic_id) || !wait_online(index, ONLINE_TIMEOUT_MS))
@@ -426,9 +438,10 @@ fn start_one(index: usize, apic_id: u32) -> bool {
 fn patch(symbol: *const u8, value: u64) {
     let start = addr_of!(ap_trampoline_start);
     let offset = symbol as usize - start as usize;
-    let destination = phys_to_virt(AP_TRAMPOLINE_PHYS + offset as u64) as *mut u64;
-    // SAFETY: `symbol` names a word inside the trampoline blob and the copy at
-    // `AP_TRAMPOLINE_PHYS` is writable low memory owned by the boot path.
+    let page = TRAMPOLINE.load(Ordering::Relaxed);
+    let destination = phys_to_virt(page + offset as u64) as *mut u64;
+    // SAFETY: `symbol` names a word inside the trampoline blob and the copy in
+    // the page is writable low memory owned by the boot path.
     unsafe {
         destination.write(value);
     }

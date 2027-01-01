@@ -276,24 +276,38 @@ model, `ask` says how to build one with it.
 
 They are small models and are often wrong. `make menu` asks which ones go into an image
 (`bench/models.py list` says which there are), and `make image MODELS="qwen3 /path/to/yours"`
-takes a model of your own, of the Llama family (SmolLM2) or Qwen3, with no other families
-supported. It can be one downloaded file, `make image MODELS=/path/to/model.gguf`: the model is
+takes a model of your own, of the Llama family (SmolLM2), Qwen2, Qwen2.5 or Qwen3. A Llama 3.x
+model goes in as a GGUF file, and so does a Mistral with its SentencePiece tokenizer. No other
+family is supported. It can be one downloaded file, `make image MODELS=/path/to/model.gguf`: the model is
 named after the file and goes in as it is, with the tokenizer the file carries. Such a file has:
 
-- the `llama` or `qwen3` architecture, with `F32`, `F16`, `Q8_0`, `Q5_0`, `Q4_K` or `Q6_K` tensors;
-- a byte-level BPE tokenizer (`gpt2`) with the `gpt-2`, `smollm` or `qwen2` pre-tokenizer, not
-  SentencePiece;
-- a ChatML chat template and the `<|im_start|>` and `<|im_end|>` markers, so a base model is
+- the `llama`, `qwen2` or `qwen3` architecture, with `F32`, `F16`, `Q8_0`, `Q5_0`, `Q4_K` or `Q6_K` tensors;
+- a byte-level BPE tokenizer (`gpt2`) with the `gpt-2`, `smollm`, `qwen2` or `llama-bpe`
+  pre-tokenizer, or the SentencePiece tokenizer (`llama`) of Mistral;
+- a ChatML chat template, that of Llama 3 with `llama-bpe`, or with SentencePiece the official
+  one of Mistral 1 or 3 (not Mistral 7, Tekken or Llama 2), and its markers, so a base model is
   refused.
 
 `models` also lists a `.gguf` file that lies loose in `/models` or `/disk/models` (tried in QEMU
 from `/models`, not from a disk). Or the model is a folder that holds:
 
-- `config.json`, without `rope_scaling` or bias weights, with its `eos_token_id`;
+- `config.json`, without `rope_scaling` or bias weights (Qwen2 and Qwen2.5 have their own bias
+  on the query, key and value projections), with its `eos_token_id`;
 - `vocab.json` and `merges.txt`, a byte-level BPE tokenizer, plus `tokenizer_config.json` for
-  Qwen3 (a folder with only `tokenizer.json` or `tokenizer.model` is not taken);
+  a Qwen (a folder with only `tokenizer.json` or `tokenizer.model` is not taken);
 - `model.safetensors`, or its shards and their index, in F32, BF16 or F16;
 - `generation_config.json`, if the model has one.
+
+Each family is compared with llama.cpp, token id by token id and greedy token by greedy token
+([`bench/families`](bench/families/compare.py), the [Model families](.github/workflows/families.yml)
+workflow). Qwen2.5-0.5B-Instruct: the same ids, and the same tokens except at near ties. As for
+SmolLM2, no default system message is added to a question that has none. Llama 3.x: its weights
+are under a licence one has to accept, so none was run. The tokenizer gives the ids of llama.cpp
+on its own `llama-bpe` tests, and a model with random weights and the `llama3` RoPE scaling
+decodes the tokens of llama.cpp. Mistral likewise: no published weights were run, the
+SentencePiece tokenizer gives the ids of llama.cpp on the Llama SentencePiece vocabulary of its
+tests, and random models with that vocabulary decode its tokens. Whether a published Llama 3 or
+Mistral model loads, fits and answers well is not tried.
 
 The file or folder is checked first, and most of what cannot run is refused there with the reason; the
 converter refuses the rest, such as a weight that is not finite or an `lm_head.weight` that
@@ -436,8 +450,11 @@ QEMU with OVMF, and the CI does the same with one and four processors. That is
 all it is tested on: an emulated firmware. It reads `\initramfs.cpio` and
 `\cmdline.txt` from the disk it was started from and hands them over as the
 module and the command line (`make run-uefi-user` boots the user program that
-way, and the CI checks its arguments and the exit status). It needs `0x100000`
-and the page at `0x8000` to be free. The loader reports its progress and errors on
+way, and the CI checks its arguments and the exit status). The kernel runs at
+`0x100000`: when the firmware holds part of that range while it runs, the loader
+moves the kernel there after boot services, and stops only if the range is not
+free even then. The other processors start in any free page below 640 KiB
+(`make run-uefi-occupied`). The loader reports its progress and errors on
 the screen and on COM1; the kernel writes on the framebuffer of the
 firmware too ([the screen](docs/BOOT.md#the-screen)). No physical machine has
 booted it.

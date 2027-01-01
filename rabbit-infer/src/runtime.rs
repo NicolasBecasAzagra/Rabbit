@@ -58,6 +58,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::chat::ChatFormat;
 use crate::config::{Architecture, Config};
 use crate::error::{Error, Result};
 use crate::gguf_vocab::{self, GgufTokenizer, Splitter};
@@ -426,14 +427,14 @@ fn load_model<'a>(
         Some(tokenizer) => tokenizer.vocab,
         None => {
             let mut vocab = Vocab::parse(present(&words.vocab, &paths.vocab)?)?;
-            if config.architecture == Architecture::Qwen3 {
+            if config.architecture != Architecture::Llama {
                 let added = present(&words.tokenizer_config, &paths.tokenizer_config)?;
                 vocab.add_tokens(added, dims.vocab)?;
             }
             vocab
         }
     };
-    // A Qwen3 model has more rows than its tokenizer has tokens.
+    // A Qwen model has more rows than its tokenizer has tokens.
     // So may the list of a GGUF file be shorter than the embedding.
     let covered = match config.architecture {
         Architecture::Llama if !from_gguf => vocab.covers(dims.vocab),
@@ -681,6 +682,16 @@ impl Server {
         self.config.architecture
     }
 
+    /// How a conversation is written for the model.
+    pub fn chat_format(&self) -> ChatFormat {
+        let template = self
+            .splitter
+            .as_ref()
+            .and_then(|splitter| splitter.gguf.as_ref())
+            .and_then(|(_, template)| template.as_deref());
+        ChatFormat::of(self.config.architecture, template)
+    }
+
     /// The shared open path. `report_pin` is false only for the one-shot
     /// wrapper in [`generate_from`], which keeps the historical order of the
     /// prompt and pin lines.
@@ -694,10 +705,15 @@ impl Server {
         } = files.parse()?;
         let file = Box::leak(Box::new(file));
         let splitter = match (words.merges.take(), &tokenizer) {
-            (Some(merges), _) => Some(Splitter { merges, gguf: None }),
+            (Some(merges), _) => Some(Splitter {
+                merges,
+                gguf: None,
+                spm: None,
+            }),
             (None, Some(tokenizer)) => Some(Splitter {
                 merges: tokenizer.merges.clone(),
                 gguf: Some((tokenizer.pre_tokenizer, tokenizer.chat_template.clone())),
+                spm: tokenizer.spm.clone(),
             }),
             (None, None) => None,
         };
@@ -888,8 +904,13 @@ fn generate_session(
     let mut state = grammar.map(Grammar::start);
     let mut told = Vec::new();
     let mut cancelled = false;
+    let mut answering = false;
     let mut tell = |token: u32, eos: bool, told: &mut Vec<u8>| {
         if !eos && vocab.token_bytes_into(token, told) {
+            if !answering && !told.is_empty() {
+                answering = true;
+                vocab.trim_answer_start(told);
+            }
             on_token(token, told)
         } else {
             ControlFlow::Continue(())
@@ -1014,9 +1035,11 @@ fn generate_session(
             None
         }
     });
-    let decoded = vocab.decode(&tokens)?;
+    let mut decoded = vocab.decode(&tokens)?;
     let mut full_bytes = vocab.decode(prompt)?.bytes;
     full_bytes.extend_from_slice(&decoded.bytes);
+    // After `full_bytes`, where the answer follows the prompt.
+    vocab.trim_answer_start(&mut decoded.bytes);
 
     Ok(Generation {
         tokens,
