@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The SmolLM2 and Qwen3 chat prompts, built from plain strings.
+//! The chat prompts of the models, built from plain strings.
 //!
 //! The runtime does not tokenize prompts; it receives token ids. This module
 //! covers the other half of a tool loop: it writes a chat turn with the markers
@@ -8,7 +8,7 @@
 //! template wrote may become a control token: a marker spelled inside a message
 //! is ordinary text.
 //!
-//! Every turn is one block:
+//! [`ChatFormat`] names the format of a model. In ChatML every turn is one block:
 //!
 //! ```text
 //! <|im_start|>role
@@ -41,6 +41,71 @@ pub const IM_END: &str = "<|im_end|>";
 
 /// The markers a SmolLM2 chat prompt needs in the vocabulary.
 pub const MARKERS: [&str; 2] = [IM_START, IM_END];
+
+/// The first token of a Llama 3 prompt.
+pub const BEGIN_OF_TEXT: &str = "<|begin_of_text|>";
+
+/// Opening marker of the role of a Llama 3 turn.
+pub const START_HEADER: &str = "<|start_header_id|>";
+
+/// Closing marker of the role of a Llama 3 turn.
+pub const END_HEADER: &str = "<|end_header_id|>";
+
+/// Closing marker of one Llama 3 turn.
+pub const EOT: &str = "<|eot_id|>";
+
+/// How a conversation is written for a model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChatFormat {
+    /// `<|im_start|>role`, the format of SmolLM2 and Qwen2.
+    ChatMl,
+    /// ChatML with the empty reasoning block of Qwen3.
+    Qwen3,
+    /// The headers of Llama 3, as `LLM_CHAT_TEMPLATE_LLAMA_3` of
+    /// `llama-chat.cpp` writes them, after the beginning of text token.
+    Llama3,
+}
+
+impl From<Architecture> for ChatFormat {
+    fn from(architecture: Architecture) -> Self {
+        match architecture {
+            Architecture::Qwen3 => Self::Qwen3,
+            Architecture::Llama | Architecture::Qwen2 => Self::ChatMl,
+        }
+    }
+}
+
+impl ChatFormat {
+    /// The format of a model: the one its chat template names, and without a
+    /// template the one of its architecture.
+    pub fn of(architecture: Architecture, template: Option<&str>) -> Self {
+        match template.and_then(Self::detect) {
+            Some(Self::ChatMl) | None => architecture.into(),
+            Some(format) => format,
+        }
+    }
+
+    /// The format a chat template writes, among those written here, found by
+    /// its markers in the order of `llm_chat_detect_template` of
+    /// `llama-chat.cpp`. `None` for any other template.
+    pub fn detect(template: &str) -> Option<Self> {
+        let has = |marker: &str| template.contains(marker);
+        if has(IM_START) {
+            let chatml = has(IM_END) && !has("<|im_sep|>") && !has("<end_of_utterance>");
+            return chatml.then_some(Self::ChatMl);
+        }
+        (has(START_HEADER) && has(END_HEADER)).then_some(Self::Llama3)
+    }
+
+    /// The markers that have to be single tokens of the vocabulary.
+    pub fn markers(self) -> &'static [&'static str] {
+        match self {
+            Self::ChatMl => &MARKERS,
+            Self::Qwen3 => &[IM_START, IM_END, "<think>", "</think>"],
+            Self::Llama3 => &[BEGIN_OF_TEXT, START_HEADER, END_HEADER, EOT],
+        }
+    }
+}
 
 /// The tokens around the reasoning of a Qwen3 turn.
 pub const THINK_MARKERS: [&str; 2] = ["<think>", "</think>"];
@@ -87,28 +152,21 @@ impl Role {
 /// Adjacent text is one [`Part::Text`], so the tokenizer reads a message
 /// together with the template text around it.
 pub fn tool_prompt(
-    architecture: Architecture,
+    format: impl Into<ChatFormat>,
     system: &str,
     user: &str,
     tools: &[&str],
     history: &[(Role, String)],
 ) -> Vec<Part> {
-    let mut prompt = Vec::new();
+    let format = format.into();
+    let mut prompt = start(format);
     let system = system_text(system, tools);
-    push_block(&mut prompt, Role::System, &system);
+    push_block(&mut prompt, format, Role::System, &system);
     for (role, text) in history {
-        push_block(&mut prompt, *role, text);
+        push_block(&mut prompt, format, *role, text);
     }
-    push_block(&mut prompt, Role::User, user);
-    prompt.push(Part::Marker(IM_START));
-    push_text(&mut prompt, Role::Assistant.name());
-    push_text(&mut prompt, "\n");
-    if architecture == Architecture::Qwen3 {
-        for marker in THINK_MARKERS {
-            prompt.push(Part::Marker(marker));
-            push_text(&mut prompt, "\n\n");
-        }
-    }
+    push_block(&mut prompt, format, Role::User, user);
+    push_answer(&mut prompt, format);
     prompt
 }
 
@@ -118,20 +176,13 @@ pub fn tool_prompt(
 /// the prompt ends with the assistant marker so the model answers. No system block
 /// is added when the conversation has none: the caller says what it wants the model
 /// to be told. A Qwen3 prompt gets its empty reasoning block, as in [`tool_prompt`].
-pub fn messages_prompt(architecture: Architecture, messages: &[(Role, String)]) -> Vec<Part> {
-    let mut prompt = Vec::new();
+pub fn messages_prompt(format: impl Into<ChatFormat>, messages: &[(Role, String)]) -> Vec<Part> {
+    let format = format.into();
+    let mut prompt = start(format);
     for (role, text) in messages {
-        push_block(&mut prompt, *role, text);
+        push_block(&mut prompt, format, *role, text);
     }
-    prompt.push(Part::Marker(IM_START));
-    push_text(&mut prompt, Role::Assistant.name());
-    push_text(&mut prompt, "\n");
-    if architecture == Architecture::Qwen3 {
-        for marker in THINK_MARKERS {
-            prompt.push(Part::Marker(marker));
-            push_text(&mut prompt, "\n\n");
-        }
-    }
+    push_answer(&mut prompt, format);
     prompt
 }
 
@@ -147,8 +198,51 @@ pub fn missing_markers(vocab: &Vocab) -> Vec<&'static str> {
         .collect()
 }
 
+/// What comes before the first block.
+fn start(format: ChatFormat) -> Vec<Part> {
+    match format {
+        ChatFormat::Llama3 => vec![Part::Marker(BEGIN_OF_TEXT)],
+        ChatFormat::ChatMl | ChatFormat::Qwen3 => Vec::new(),
+    }
+}
+
+/// Open the turn the model writes.
+fn push_answer(prompt: &mut Vec<Part>, format: ChatFormat) {
+    if format == ChatFormat::Llama3 {
+        push_header(prompt, Role::Assistant);
+        return;
+    }
+    prompt.push(Part::Marker(IM_START));
+    push_text(prompt, Role::Assistant.name());
+    push_text(prompt, "\n");
+    if format == ChatFormat::Qwen3 {
+        for marker in THINK_MARKERS {
+            prompt.push(Part::Marker(marker));
+            push_text(prompt, "\n\n");
+        }
+    }
+}
+
+/// The header of a Llama 3 turn.
+fn push_header(prompt: &mut Vec<Part>, role: Role) {
+    prompt.push(Part::Marker(START_HEADER));
+    push_text(prompt, role.name());
+    prompt.push(Part::Marker(END_HEADER));
+    push_text(prompt, "\n\n");
+}
+
 /// Append one `role` block, including its closing marker and newline.
-fn push_block(prompt: &mut Vec<Part>, role: Role, text: &str) {
+fn push_block(prompt: &mut Vec<Part>, format: ChatFormat, role: Role, text: &str) {
+    if format == ChatFormat::Llama3 {
+        push_header(prompt, role);
+        // `trim` of `llama-chat.cpp` takes the white space of `isspace`.
+        push_text(
+            prompt,
+            text.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']),
+        );
+        prompt.push(Part::Marker(EOT));
+        return;
+    }
     prompt.push(Part::Marker(IM_START));
     push_text(prompt, role.name());
     push_text(prompt, "\n");
@@ -182,7 +276,9 @@ fn system_text(system: &str, tools: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{messages_prompt, missing_markers, tool_prompt, Part, Role, IM_END, IM_START};
+    use super::{
+        messages_prompt, missing_markers, tool_prompt, ChatFormat, Part, Role, IM_END, IM_START,
+    };
     use crate::config::Architecture;
     use crate::vocab::Vocab;
 
@@ -294,6 +390,38 @@ mod tests {
             "<|im_start|>system\n<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n\
              <|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
+    }
+
+    #[test]
+    fn a_llama_3_prompt_has_the_headers_of_llama_cpp() {
+        let messages = [
+            (Role::System, String::from(" be brief \n")),
+            (Role::User, String::from("hi")),
+        ];
+        assert_eq!(
+            render(&messages_prompt(ChatFormat::Llama3, &messages)),
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nbe brief<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nhi<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+    }
+
+    #[test]
+    fn a_template_names_its_format() {
+        let llama3 = "<|start_header_id|>{{role}}<|end_header_id|>";
+        assert_eq!(
+            ChatFormat::of(Architecture::Llama, Some(llama3)),
+            ChatFormat::Llama3
+        );
+        assert_eq!(
+            ChatFormat::of(Architecture::Qwen3, Some("<|im_start|><|im_end|>")),
+            ChatFormat::Qwen3
+        );
+        assert_eq!(
+            ChatFormat::of(Architecture::Llama, None),
+            ChatFormat::ChatMl
+        );
+        assert_eq!(ChatFormat::detect("[INST] {{ content }} [/INST]"), None);
     }
 
     #[test]

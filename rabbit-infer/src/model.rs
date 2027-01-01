@@ -73,7 +73,7 @@ use crate::gguf::{Gguf, GgufError};
 use crate::gguf_model::{self, GgufModel, GgufModelError};
 use crate::llama_emulation::{self, Activation};
 use crate::mapping::Mapping;
-use crate::math::{argmax, rms_norm, rope, silu, softmax};
+use crate::math::{argmax, rms_norm, rope_scaled, silu, softmax};
 use crate::matvec;
 use crate::pool::Pool;
 
@@ -693,6 +693,9 @@ pub struct Model<'a> {
     layers: Vec<Layer<'a>>,
     final_norm: Tensor<'a>,
     output: Tensor<'a>,
+    /// The divisor of the angle of every RoPE pair, of a `llama3` scaling;
+    /// empty without one.
+    rope_factors: Vec<f32>,
     tensor_count: usize,
     emulate_llama: bool,
     /// Threads of the sessions started from now on.
@@ -810,7 +813,10 @@ impl<'a> Model<'a> {
             head
         };
 
+        let rope_factors = rope_factors(file, config.architecture, head_dim)?;
+
         Ok(Self {
+            rope_factors,
             dims: Dims {
                 hidden,
                 layers: layer_count,
@@ -1154,20 +1160,22 @@ impl Session<'_> {
 
             for head in 0..dims.q_heads {
                 let start = head * dims.head_dim;
-                rope(
+                rope_scaled(
                     &mut self.q[start..start + dims.head_dim],
                     self.position,
                     dims.rope_theta,
                     dims.rope_interleaved,
+                    &self.model.rope_factors,
                 )?;
             }
             for head in 0..dims.kv_heads {
                 let start = head * dims.head_dim;
-                rope(
+                rope_scaled(
                     &mut self.k[start..start + dims.head_dim],
                     self.position,
                     dims.rope_theta,
                     dims.rope_interleaved,
+                    &self.model.rope_factors,
                 )?;
             }
 
@@ -1685,6 +1693,26 @@ fn head_norm_tensor<'a>(
             Ok(None)
         }
     }
+}
+
+/// The frequency factors of a GGUF file with a `rope_freqs` tensor, which only
+/// a Llama has.
+fn rope_factors(file: &ModelFile, architecture: Architecture, head_dim: usize) -> Result<Vec<f32>> {
+    const NAME: &str = "model.rope_freqs.weight";
+    if file.header.find(NAME).is_none() {
+        return Ok(Vec::new());
+    }
+    let tensor = file.tensor(NAME)?;
+    require_vector(&tensor, head_dim / 2, NAME)?;
+    let mut factors = vec![0.0; head_dim / 2];
+    tensor.read_vector(&mut factors)?;
+    let valid = factors.iter().all(|f| f.is_finite() && *f > 0.0);
+    if architecture != Architecture::Llama || !valid {
+        return Err(Error::new(format!(
+            "model: {NAME} is only for a llama, with positive factors"
+        )));
+    }
+    Ok(factors)
 }
 
 /// The bias vectors of the query, key and value projections of one layer.

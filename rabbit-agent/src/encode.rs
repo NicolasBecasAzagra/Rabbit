@@ -31,7 +31,7 @@
 //! `merges.txt` is an error.
 
 use rabbit_infer::bpe::{Bpe, PreTokenizer};
-use rabbit_infer::chat::{self, Part};
+use rabbit_infer::chat::{ChatFormat, Part};
 use rabbit_infer::config::Architecture;
 use rabbit_infer::error::{Error, Result};
 use rabbit_infer::gguf_vocab::{self, Splitter};
@@ -93,10 +93,11 @@ impl Encoder {
         pre_tokenizer: PreTokenizer,
         chat_template: Option<&str>,
     ) -> Result<Self> {
-        if let Some(why) = gguf_vocab::refuse_template(chat_template) {
+        if let Some(why) = gguf_vocab::refuse_template(chat_template, pre_tokenizer) {
             return Err(Error::new(why));
         }
-        let mut encoder = Self::from_merges(vocab, architecture, Some(merges))?;
+        let format = ChatFormat::of(architecture, chat_template);
+        let mut encoder = Self::build(vocab, architecture, format, Some(merges))?;
         if let Text::Merge(bpe) = encoder.text {
             encoder.text = Text::Merge(bpe.with_pre_tokenizer(pre_tokenizer));
         }
@@ -109,14 +110,22 @@ impl Encoder {
         architecture: Architecture,
         merges: Option<&[u8]>,
     ) -> Result<Self> {
-        let mut missing = chat::missing_markers(vocab);
-        if architecture == Architecture::Qwen3 {
-            missing.extend(
-                chat::THINK_MARKERS
-                    .into_iter()
-                    .filter(|marker| vocab.find_token(marker).is_none()),
-            );
-        }
+        Self::build(vocab, architecture, architecture.into(), merges)
+    }
+
+    /// [`Encoder::from_merges`] for the chat format of the model.
+    fn build(
+        vocab: &Vocab,
+        architecture: Architecture,
+        format: ChatFormat,
+        merges: Option<&[u8]>,
+    ) -> Result<Self> {
+        let missing: Vec<&str> = format
+            .markers()
+            .iter()
+            .copied()
+            .filter(|marker| vocab.find_token(marker).is_none())
+            .collect();
         if !missing.is_empty() {
             // Only the synthetic development model, which has no merges, may
             // write a marker as its bytes: a real checkpoint without them was
@@ -127,7 +136,7 @@ impl Encoder {
                     missing.join(", ")
                 )));
             }
-            if architecture != Architecture::Llama {
+            if format != ChatFormat::ChatMl || architecture != Architecture::Llama {
                 return Err(Error::new(format!(
                     "encoder: the vocabulary has no token for {}",
                     missing.join(", ")

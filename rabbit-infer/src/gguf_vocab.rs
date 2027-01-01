@@ -17,12 +17,15 @@
 //! * the end of turn tokens, which the same function finds by their text
 //!   because files do not always name them: a chat model may give another id as
 //!   `eos_token_id` than the `<|im_end|>` that ends its turns;
-//! * the ChatML templates, `llm_chat_detect_template` of `src/llama-chat.cpp`.
+//! * `llama-bpe` is Llama 3, whose expression and `ignore_merges` the same
+//!   function sets;
+//! * the chat templates, `llm_chat_detect_template` of `src/llama-chat.cpp`.
 //!
 //! Another pre-tokenizer is refused and not approximated: the model would read
 //! other tokens than the ones it was trained on.
 
 use crate::bpe::PreTokenizer;
+use crate::chat::ChatFormat;
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, GgufError, Value, ValueType};
 use crate::mapping::Mapping;
@@ -34,10 +37,11 @@ const USER_DEFINED: i32 = 4;
 
 /// The end of turn tokens `llama.cpp` finds by their text, those of the
 /// vocabularies this runtime can meet.
-const STOP_TEXTS: [&str; 6] = [
+const STOP_TEXTS: [&str; 7] = [
     "<|im_end|>",
     "<|endoftext|>",
     "<|eot_id|>",
+    "<|eom_id|>",
     "<|end|>",
     "<|end_of_text|>",
     "<end_of_turn>",
@@ -76,18 +80,23 @@ pub fn tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
         "gpt-2" => PreTokenizer::Gpt2,
         "qwen2" => PreTokenizer::Qwen2,
         "smollm" => PreTokenizer::Smollm,
+        "llama-bpe" => PreTokenizer::Llama3,
         other => {
             return Err(Error::new(format!(
-                "gguf: pre-tokenizer `{other}` is not supported (gpt-2, qwen2 or smollm)"
+                "gguf: pre-tokenizer `{other}` is not supported (gpt-2, qwen2, smollm or llama-bpe)"
             )))
         }
     };
-    // The prompts here start at their first marker, without either.
-    for key in [
-        "tokenizer.ggml.add_bos_token",
-        "tokenizer.ggml.add_eos_token",
+    // Only a Llama 3 prompt starts with the beginning of text token: the others
+    // start at their first marker, without either.
+    for (key, written) in [
+        (
+            "tokenizer.ggml.add_bos_token",
+            pre_tokenizer == PreTokenizer::Llama3,
+        ),
+        ("tokenizer.ggml.add_eos_token", false),
     ] {
-        if gguf.get(key) == Some(&Value::Bool(true)) {
+        if !written && gguf.get(key) == Some(&Value::Bool(true)) {
             return Err(Error::new(format!("gguf: `{key}` is not supported")));
         }
     }
@@ -162,18 +171,23 @@ pub fn tokenizer(gguf: &Gguf<'_>) -> Result<GgufTokenizer> {
     })
 }
 
-/// Why the prompts of [`crate::chat`], which are ChatML, are not those of a
-/// chat template; `None` when they are. A file without a template is refused: a
-/// base model has the ChatML markers in its vocabulary and was never trained on
-/// them.
-pub fn refuse_template(template: Option<&str>) -> Option<&'static str> {
+/// Why the prompts of [`crate::chat`] are not those of a chat template; `None`
+/// when they are. A file without a template is refused: a base model has the
+/// markers in its vocabulary and was never trained on them. The Llama 3 format
+/// goes with the `llama-bpe` pre-tokenizer and with no other, which is all that
+/// was compared with `llama.cpp`.
+pub fn refuse_template(
+    template: Option<&str>,
+    pre_tokenizer: PreTokenizer,
+) -> Option<&'static str> {
     let Some(template) = template else {
         return Some("gguf: no chat template, a base model cannot be asked questions");
     };
-    let has = |marker: &str| template.contains(marker);
-    let chatml = has("<|im_start|>") && has("<|im_end|>");
-    (!chatml || has("<|im_sep|>") || has("<end_of_utterance>"))
-        .then_some("gguf: the chat template is not ChatML, the only one that is written")
+    let Some(format) = ChatFormat::detect(template) else {
+        return Some("gguf: the chat template is neither ChatML nor that of Llama 3");
+    };
+    ((format == ChatFormat::Llama3) != (pre_tokenizer == PreTokenizer::Llama3))
+        .then_some("gguf: the chat template and the pre-tokenizer are of different families")
 }
 
 /// What a prompt encoder needs besides the vocabulary.
@@ -296,7 +310,7 @@ mod tests {
     fn what_is_not_read_is_named() {
         for (change, named) in [
             (("tokenizer.ggml.model", 8, text("llama")), "`llama`"),
-            (("tokenizer.ggml.pre", 8, text("llama-bpe")), "`llama-bpe`"),
+            (("tokenizer.ggml.pre", 8, text("falcon3")), "`falcon3`"),
             (
                 ("tokenizer.ggml.add_bos_token", 7, vec![1]),
                 "add_bos_token",
@@ -310,15 +324,21 @@ mod tests {
     }
 
     #[test]
-    fn only_chatml_templates_are_written() {
-        assert!(refuse_template(Some("{{'<|im_start|>' + role + '<|im_end|>'}}")).is_none());
-        assert!(refuse_template(None).is_some());
+    fn only_the_written_templates_are_accepted() {
+        let smollm = PreTokenizer::Smollm;
+        let chatml = "{{'<|im_start|>' + role + '<|im_end|>'}}";
+        let llama3 = "<|start_header_id|><|end_header_id|>";
+        assert!(refuse_template(Some(chatml), smollm).is_none());
+        assert!(refuse_template(Some(llama3), PreTokenizer::Llama3).is_none());
+        assert!(refuse_template(Some(llama3), smollm).is_some());
+        assert!(refuse_template(Some(chatml), PreTokenizer::Llama3).is_some());
+        assert!(refuse_template(None, smollm).is_some());
         for other in [
             "[INST] {{ content }} [/INST]",
             "<|im_start|><|im_sep|><|im_end|>",
             "<|im_start|><|im_end|><end_of_utterance>",
         ] {
-            assert!(refuse_template(Some(other)).is_some(), "{other}");
+            assert!(refuse_template(Some(other), smollm).is_some(), "{other}");
         }
     }
 

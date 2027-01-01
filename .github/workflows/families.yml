@@ -71,3 +71,25 @@ jobs:
           echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $dir/model.gguf" | sha256sum -c -
           python3 bench/families/compare.py tokens "$RUNNER_TEMP/oracle" "$RABBIT" "$dir/model.gguf"
           python3 bench/families/compare.py greedy "$RUNNER_TEMP/llama_golden" "$RABBIT" "$dir/model.gguf" 24
+
+      - name: Tokenizers of llama.cpp's own tests
+        run: |
+          models="$RUNNER_TEMP/llama.cpp/models"
+          for vocab in qwen2 llama-bpe; do
+            python3 bench/families/compare.py vocab "$RUNNER_TEMP/oracle" "$RABBIT" \
+              "$models/ggml-vocab-$vocab.gguf"
+          done
+
+      # Llama's weights are gated: a random model with the tokenizer that
+      # llama.cpp tests with and the RoPE scaling of Llama 3.
+      - name: Llama 3, synthetic weights
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy==2.2.6
+          for type in F32 Q8_0; do
+            model="$RUNNER_TEMP/llama3-$type.gguf"
+            "$RUNNER_TEMP/venv/bin/python" bench/families/synthetic.py \
+              "$RUNNER_TEMP/llama.cpp/models/ggml-vocab-llama-bpe.gguf" "$model" "$type"
+            python3 bench/families/compare.py tokens "$RUNNER_TEMP/oracle" "$RABBIT" "$model"
+            python3 bench/families/compare.py synthetic "$RUNNER_TEMP/llama_golden" "$RABBIT" "$model" 32
+          done

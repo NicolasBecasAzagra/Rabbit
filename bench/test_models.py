@@ -364,6 +364,12 @@ class Gguf(Case):
         models.stage(output, [str(link)])
         self.assertTrue((output / "models" / "linked" / "model.gguf").is_file())
 
+    def test_a_llama_3_file_passes(self):
+        data = gguf(tokenizer__ggml__pre="llama-bpe", tokenizer__ggml__add_bos_token=True,
+                    tokenizer__ggml__tokens=list(models.LLAMA3_MARKERS),
+                    tokenizer__chat_template="<|start_header_id|><|end_header_id|>")
+        models.preflight_gguf(self.file(data))
+
     def test_what_cannot_run_is_refused_in_one_line(self):
         for data, why in (
             (b"not a model", "not a GGUF file"),
@@ -372,11 +378,13 @@ class Gguf(Case):
             (gguf(split__count=2), "2 shards"),
             (gguf(tensors=(("blk.0.attn_q.weight", 2),)), "ggml type 2"),
             (gguf(tokenizer__ggml__model="llama"), "tokenizer 'llama'"),
-            (gguf(tokenizer__ggml__pre="llama-bpe"), "pre-tokenizer 'llama-bpe'"),
+            (gguf(tokenizer__ggml__pre="falcon3"), "pre-tokenizer 'falcon3'"),
+            (gguf(tokenizer__ggml__pre="llama-bpe"), "different families"),
+            (gguf(tokenizer__chat_template="<|start_header_id|><|end_header_id|>"), "different families"),
             (gguf(tokenizer__ggml__add_bos_token=True), "add_bos_token"),
             (gguf(tokenizer__ggml__merges=None), "merges"),
             (gguf(tokenizer__ggml__tokens=["a"]), "not a ChatML chat model"),
-            (gguf(tokenizer__chat_template="[INST]"), "not ChatML"),
+            (gguf(tokenizer__chat_template="[INST]"), "neither ChatML nor"),
             (gguf(tokenizer__chat_template=None), "no chat template"),
             (gguf(general__architecture="qwen3"), "<think>"),
         ):

@@ -14,7 +14,7 @@ merges.txt and safetensors weights in F32, BF16 or F16, of the Llama family
 before anything is quantized; the converter checks the values of the weights.
 A FILE.gguf is a whole model, weights and tokenizer, named as the file. It goes
 in as it is. It takes the llama, qwen2 and qwen3 architectures, F32, F16, Q8_0, Q5_0,
-Q4_K and Q6_K tensors, a byte level BPE tokenizer and a ChatML chat template.
+Q4_K and Q6_K tensors, a byte level BPE tokenizer and a ChatML or Llama 3 chat template.
 `stage` writes OUTPUT/models/<name>/ with the weights in eight bits, and
 OUTPUT/models/default with the first name. The weights are kept under CACHE.
 """
@@ -39,6 +39,8 @@ CLASSES = {"LlamaForCausalLM": "llama", "Qwen2ForCausalLM": "qwen2", "Qwen3ForCa
 DTYPES = {"F32": 4, "BF16": 2, "F16": 2}
 # The markers the agent asks a Qwen3 vocabulary for.
 QWEN3_MARKERS = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+# The markers of a Llama 3 prompt.
+LLAMA3_MARKERS = ("<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>")
 # What make or the shell of its recipe would read as more than a character.
 UNSAFE = "$`\"\\\n"
 # The bytes a text can hold: new line, printable ASCII and what UTF-8 is made of
@@ -56,7 +58,7 @@ GGUF_STRING, GGUF_ARRAY = 8, 9
 # The ggml types gguf_model.rs binds: F32, F16, Q5_0, Q8_0, Q4_K and Q6_K.
 GGUF_TENSORS = (0, 1, 6, 8, 12, 14)
 # The pre-tokenizers gguf_vocab.rs splits with.
-GGUF_PRE = ("gpt-2", "qwen2", "smollm")
+GGUF_PRE = ("gpt-2", "qwen2", "smollm", "llama-bpe")
 
 
 class Refused(Exception):
@@ -442,20 +444,29 @@ def check_gguf(path):
     need(model == "gpt2", f"tokenizer {model!r} is not supported, only byte-level BPE ('gpt2')")
     pre = metadata.get("tokenizer.ggml.pre")
     need(pre in GGUF_PRE, f"pre-tokenizer {pre!r} is not supported ({', '.join(GGUF_PRE)})")
+    # Only a Llama 3 prompt starts with the beginning of text token.
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
-        need(not metadata.get(key), f"{key} is not supported")
+        need(not metadata.get(key) or (key, pre) == ("tokenizer.ggml.add_bos_token", "llama-bpe"),
+             f"{key} is not supported")
     tokens, merges = metadata.get("tokenizer.ggml.tokens"), metadata.get("tokenizer.ggml.merges")
     need(isinstance(tokens, list) and isinstance(merges, list)
          and "tokenizer.ggml.token_type" in metadata, "it has no tokens, token types or merges")
-    markers = QWEN3_MARKERS if architecture == "qwen3" else QWEN3_MARKERS[:2]
-    known = set(tokens)
-    for marker in markers:
-        need(marker in known, f"not a ChatML chat model: it has no {marker} token")
     template = metadata.get("tokenizer.chat_template")
     need(template is not None, "it has no chat template (a base model cannot be asked questions)")
-    need("<|im_start|>" in template and "<|im_end|>" in template
-         and "<|im_sep|>" not in template and "<end_of_utterance>" not in template,
-         "its chat template is not ChatML")
+    # The formats of chat.rs, found as llama.cpp finds them.
+    if "<|im_start|>" in template:
+        need("<|im_end|>" in template and "<|im_sep|>" not in template and "<end_of_utterance>" not in template,
+             "its chat template is not ChatML")
+        family, markers = "ChatML", QWEN3_MARKERS if architecture == "qwen3" else QWEN3_MARKERS[:2]
+    else:
+        need("<|start_header_id|>" in template and "<|end_header_id|>" in template,
+             "its chat template is neither ChatML nor that of Llama 3")
+        family, markers = "Llama 3", LLAMA3_MARKERS
+    need((family == "Llama 3") == (pre == "llama-bpe"),
+         "its chat template and its pre-tokenizer are of different families")
+    known = set(tokens)
+    for marker in markers:
+        need(marker in known, f"not a {family} chat model: it has no {marker} token")
 
 
 def preflight_gguf(path):

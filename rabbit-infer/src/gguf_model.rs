@@ -69,7 +69,8 @@
 //! matrices, `Q8_0`, `Q5_0`, `Q4_K` and `Q6_K`: the types a `Q8_0` or a
 //! `Q4_K_M` file of `llama-quantize` is made of. A key or a tensor the converter
 //! writes for a feature this runtime lacks is a named error and never silently
-//! ignored: a `rope_freqs` tensor, a RoPE scaling, a bias, a fused `attn_qkv`,
+//! ignored: a `rope_freqs` tensor outside a `llama` (that of a `llama3` scaling
+//! is applied), a RoPE scaling key, a bias outside a `qwen2`, a fused `attn_qkv`,
 //! the experts of a mixture, a quantized tensor of another type (`Q4_0`, `Q4_1`,
 //! `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`... are refused by name even where
 //! [`crate::gguf`] knows their sizes), a quantized norm, and a quantized tensor
@@ -265,8 +266,8 @@ pub enum GgufModelError {
     /// A metadata key that is not on [`ACCEPTED_KEYS`] and could change what the
     /// model computes.
     UnsupportedMetadata { key: String },
-    /// The file has a `rope_freqs.weight` tensor, the factors of a RoPE
-    /// scaling such as `llama3`.
+    /// A file of an architecture other than `llama` has a `rope_freqs.weight`
+    /// tensor, the factors of a RoPE scaling.
     UnsupportedRopeFreqs,
     /// A tensor of a type this decoder does not read: other than `F32` and `F16`
     /// and, for a matrix, `Q8_0`, `Q5_0`, `Q4_K` and `Q6_K`.
@@ -325,8 +326,8 @@ impl fmt::Display for GgufModelError {
             ),
             Self::UnsupportedRopeFreqs => write!(
                 formatter,
-                "gguf: the file has a `{ROPE_FREQS_TENSOR}` tensor, a RoPE scaling this runtime \
-                 does not apply"
+                "gguf: the file has a `{ROPE_FREQS_TENSOR}` tensor, which only a `llama` is read \
+                 with"
             ),
             Self::UnsupportedTensorType { name, ggml_type } => {
                 match crate::gguf::ggml_type_name(*ggml_type) {
@@ -542,7 +543,10 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
     check_rope_scaling(gguf, architecture)?;
     check_metadata(gguf, architecture)?;
 
-    if gguf.tensor(ROPE_FREQS_TENSOR).is_some() {
+    // The factors of a `llama3` scaling, which the converter computes for a
+    // `llama`; the other architectures here have none.
+    let rope_freqs = gguf.tensor(ROPE_FREQS_TENSOR).is_some();
+    if rope_freqs && family != Architecture::Llama {
         return Err(GgufModelError::UnsupportedRopeFreqs);
     }
 
@@ -652,6 +656,13 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
         name: "model.norm.weight".to_string(),
         dims: vec![h],
     });
+    if rope_freqs {
+        expected.push(Expected {
+            gguf: ROPE_FREQS_TENSOR.to_string(),
+            name: "model.rope_freqs.weight".to_string(),
+            dims: vec![head_dim as u64 / 2],
+        });
+    }
     let tied = gguf.tensor("output.weight").is_none();
     if !tied {
         expected.push(Expected {
@@ -1318,15 +1329,35 @@ mod tests {
     }
 
     #[test]
-    fn a_rope_freqs_tensor_is_a_named_error() {
+    fn the_rope_freqs_of_a_llama_are_bound_and_of_no_other() {
+        let freqs = |file: &mut GgufBuilder, count: u64| {
+            file.tensors.push(GgufTensorOut {
+                name: "rope_freqs.weight".into(),
+                dims: vec![count],
+                ggml_type: 0,
+                data: zeros(count as usize * 4),
+            });
+        };
         let mut file = builder();
-        file.tensors.push(GgufTensorOut {
-            name: "rope_freqs.weight".into(),
-            dims: vec![2],
-            ggml_type: 0,
-            data: zeros(8),
-        });
-        let error = load_builder(&file).unwrap_err();
+        freqs(&mut file, 2);
+        let model = load_builder(&file).unwrap();
+        let bound = model.tensors.last().map(|tensor| tensor.shape.clone());
+        assert_eq!(bound, Some(vec![2]));
+        assert!(model
+            .tensors
+            .iter()
+            .any(|t| t.name == "model.rope_freqs.weight"));
+
+        let mut short = builder();
+        freqs(&mut short, 1);
+        assert!(matches!(
+            load_builder(&short),
+            Err(GgufModelError::ShapeMismatch { .. })
+        ));
+
+        let mut qwen = qwen2_builder();
+        freqs(&mut qwen, 2);
+        let error = load_builder(&qwen).unwrap_err();
         assert_eq!(error, GgufModelError::UnsupportedRopeFreqs);
         assert!(error.to_string().contains("rope_freqs.weight"));
     }

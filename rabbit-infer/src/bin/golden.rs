@@ -74,7 +74,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use rabbit_infer::bpe::Bpe;
-use rabbit_infer::chat::{self, Part, Role};
+use rabbit_infer::chat::{self, ChatFormat, Part, Role};
 use rabbit_infer::config::{Architecture, Config};
 use rabbit_infer::error::{Error, Result};
 use rabbit_infer::gguf::Gguf;
@@ -227,6 +227,7 @@ fn print_ids(model_path: &str, path: &str, chat: bool) -> Result<()> {
         .map_err(|error| Error::new(error.to_string()))?
         .config
         .architecture;
+    let format = ChatFormat::of(architecture, tokenizer.chat_template.as_deref());
     let mut messages = Vec::new();
     for line in lines.chain(std::iter::once("")) {
         if let Some((role, content)) = line.split_once('\t') {
@@ -243,7 +244,7 @@ fn print_ids(model_path: &str, path: &str, chat: bool) -> Result<()> {
             continue;
         }
         let mut ids = Vec::new();
-        for part in chat::messages_prompt(architecture, &messages) {
+        for part in chat::messages_prompt(format, &messages) {
             match part {
                 Part::Marker(marker) => ids.push(
                     tokenizer

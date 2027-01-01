@@ -19,7 +19,7 @@ use super::{
 use crate::attn;
 use crate::fattn;
 use crate::fattn_tiled;
-use crate::math::{rms_norm, rope_angles, rope_with};
+use crate::math::{rms_norm, rope_angles_scaled, rope_with};
 use crate::matvec;
 use crate::q8int::{self, Activation};
 use crate::vexp::{self, softmax};
@@ -400,10 +400,11 @@ impl Session<'_> {
             ));
         }
         for token in 0..count {
-            rope_angles(
+            rope_angles_scaled(
                 first + token,
                 dims.rope_theta,
                 dims.head_dim,
+                &model.rope_factors,
                 &mut s.rope_sin[token * half..(token + 1) * half],
                 &mut s.rope_cos[token * half..(token + 1) * half],
             );

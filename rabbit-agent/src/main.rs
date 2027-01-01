@@ -919,7 +919,7 @@ struct ModelBackend {
 impl ModelBackend {
     /// The tokens of the prompt of `request`, when the server takes that many.
     fn prompt(&self, request: &openai::ChatRequest) -> Result<Vec<u32>, openai::Failure> {
-        let parts = chat::messages_prompt(self.server.architecture(), &request.messages);
+        let parts = chat::messages_prompt(self.server.chat_format(), &request.messages);
         let prompt = self
             .encoder
             .encode(self.server.vocab(), &parts)
@@ -1368,8 +1368,7 @@ fn run(task: &str, endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>
     };
 
     for step in 1..=MAX_STEPS {
-        let prompt =
-            chat::tool_prompt(server.architecture(), SYSTEM, task, &tools::NAMES, &history);
+        let prompt = chat::tool_prompt(server.chat_format(), SYSTEM, task, &tools::NAMES, &history);
         let asked = Instant::now();
         let ids = encoder.encode(server.vocab(), &prompt)?;
         let generation = server.generate(&ids, MAX_NEW_TOKENS, Some(&grammar))?;

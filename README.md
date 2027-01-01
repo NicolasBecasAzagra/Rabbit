@@ -276,15 +276,15 @@ model, `ask` says how to build one with it.
 
 They are small models and are often wrong. `make menu` asks which ones go into an image
 (`bench/models.py list` says which there are), and `make image MODELS="qwen3 /path/to/yours"`
-takes a model of your own, of the Llama family (SmolLM2), Qwen2, Qwen2.5 or Qwen3, with no
-other families supported. It can be one downloaded file, `make image MODELS=/path/to/model.gguf`: the model is
+takes a model of your own, of the Llama family (SmolLM2), Qwen2, Qwen2.5 or Qwen3. A Llama 3.x
+model goes in as a GGUF file. No other family is supported. It can be one downloaded file, `make image MODELS=/path/to/model.gguf`: the model is
 named after the file and goes in as it is, with the tokenizer the file carries. Such a file has:
 
 - the `llama`, `qwen2` or `qwen3` architecture, with `F32`, `F16`, `Q8_0`, `Q5_0`, `Q4_K` or `Q6_K` tensors;
-- a byte-level BPE tokenizer (`gpt2`) with the `gpt-2`, `smollm` or `qwen2` pre-tokenizer, not
-  SentencePiece;
-- a ChatML chat template and the `<|im_start|>` and `<|im_end|>` markers, so a base model is
-  refused.
+- a byte-level BPE tokenizer (`gpt2`) with the `gpt-2`, `smollm`, `qwen2` or `llama-bpe`
+  pre-tokenizer, not SentencePiece;
+- a ChatML chat template, or that of Llama 3 with `llama-bpe`, and its markers, so a base model
+  is refused.
 
 `models` also lists a `.gguf` file that lies loose in `/models` or `/disk/models` (tried in QEMU
 from `/models`, not from a disk). Or the model is a folder that holds:
@@ -299,7 +299,11 @@ from `/models`, not from a disk). Or the model is a folder that holds:
 Each family is compared with llama.cpp, token id by token id and greedy token by greedy token
 ([`bench/families`](bench/families/compare.py), the [Model families](.github/workflows/families.yml)
 workflow). Qwen2.5-0.5B-Instruct: the same ids, and the same tokens except at near ties. As for
-SmolLM2, no default system message is added to a question that has none.
+SmolLM2, no default system message is added to a question that has none. Llama 3.x: its weights
+are under a licence one has to accept, so none was run. The tokenizer gives the ids of llama.cpp
+on its own `llama-bpe` tests, and a model with random weights and the `llama3` RoPE scaling
+decodes the tokens of llama.cpp. Whether a published Llama 3 model loads, fits and answers well
+is not tried.
 
 The file or folder is checked first, and most of what cannot run is refused there with the reason; the
 converter refuses the rest, such as a weight that is not finite or an `lm_head.weight` that

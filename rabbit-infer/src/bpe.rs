@@ -72,6 +72,9 @@ pub enum PreTokenizer {
     Qwen2,
     /// Every digit alone, then the GPT-2 pattern, as SmolLM is split.
     Smollm,
+    /// The pattern of Llama 3 (`llama-bpe`): up to three digits together, and a
+    /// piece that is itself a token is not merged.
+    Llama3,
 }
 
 impl From<Architecture> for PreTokenizer {
@@ -218,6 +221,19 @@ impl Bpe {
             for byte in &text.as_bytes()[start..end] {
                 piece.push(alphabet[*byte as usize]);
             }
+            // `ignore_merges` of `llama.cpp`: a piece that is a token is that
+            // token, whether the merges reach it or not.
+            if self.pre_tokenizer == PreTokenizer::Llama3 {
+                let whole = match known.get(&piece) {
+                    Some(&id) => Some(id),
+                    None => vocab.find_token(&piece),
+                };
+                if let Some(id) = whole {
+                    known.insert(piece.clone(), id);
+                    ids.push(id);
+                    continue;
+                }
+            }
             self.merge(&piece, &mut symbols);
             ids.reserve(symbols.len());
             for &(symbol_start, symbol_end) in &symbols {
@@ -350,6 +366,7 @@ fn pieces(text: &str, pre_tokenizer: PreTokenizer) -> Vec<(usize, usize)> {
         PreTokenizer::Smollm => return smollm_pieces(text),
         PreTokenizer::Gpt2 => next_piece,
         PreTokenizer::Qwen2 => next_qwen2_piece,
+        PreTokenizer::Llama3 => next_llama3_piece,
     };
     let mut pieces = Vec::new();
     let mut at = 0usize;
@@ -439,9 +456,30 @@ fn next_piece(text: &str, at: usize) -> usize {
 /// The end of the Qwen2 piece that starts at `at`.
 fn next_qwen2_piece(text: &str, at: usize) -> usize {
     // `(?i:'s|'t|'re|'ve|'m|'ll|'d)`
-    if let Some(end) = contraction_end(text, at) {
-        return end;
+    match contraction_end(text, at) {
+        Some(end) => end,
+        None => next_word_piece(text, at, 1),
     }
+}
+
+/// The end of the Llama 3 piece that starts at `at`, by the expression of
+/// `LLAMA_VOCAB_PRE_TYPE_LLAMA3` of `llama-vocab.cpp`: its contractions are
+/// `'[sS]` and so on, ASCII only, and its digits `\p{N}{1,3}`.
+fn next_llama3_piece(text: &str, at: usize) -> usize {
+    let rest = &text.as_bytes()[at..];
+    let contraction = CONTRACTIONS.iter().find(|contraction| {
+        rest.get(..contraction.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(contraction.as_bytes()))
+    });
+    match contraction {
+        Some(contraction) => at + contraction.len(),
+        None => next_word_piece(text, at, 3),
+    }
+}
+
+/// The alternatives Qwen2 and Llama 3 share after the contractions, with at
+/// most `digits` numbers in one piece.
+fn next_word_piece(text: &str, at: usize, digits: usize) -> usize {
     let Some(first) = char_at(text, at) else {
         return text.len();
     };
@@ -454,9 +492,14 @@ fn next_qwen2_piece(text: &str, at: usize) -> usize {
     if end > word {
         return end;
     }
-    // `\p{N}`
+    // `\p{N}`, or up to `digits` of them.
     if is_qwen2_number(first) {
-        return after_first;
+        return text[at..]
+            .char_indices()
+            .take(digits)
+            .take_while(|&(_, c)| is_qwen2_number(c))
+            .last()
+            .map_or(after_first, |(last, c)| at + last + c.len_utf8());
     }
     // ` ?[^\s\p{L}\p{N}]+[\r\n]*`
     let after_space = if first == ' ' { after_first } else { at };

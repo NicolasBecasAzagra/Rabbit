@@ -3,17 +3,22 @@
 """Rabbit against llama.cpp for one model family.
 
 Usage:
+  compare.py vocab ORACLE RABBIT VOCAB.gguf
   compare.py tokens ORACLE RABBIT MODEL.gguf
   compare.py greedy LLAMA_GOLDEN RABBIT MODEL.gguf STEPS
+  compare.py synthetic LLAMA_GOLDEN RABBIT MODEL.gguf STEPS
   compare.py folder LLAMA_GOLDEN RABBIT MODEL.gguf MODEL_DIR STEPS
 
 ORACLE is `oracle.cpp` and LLAMA_GOLDEN `../gguf/llama_golden.cpp`, both built
 against the pinned llama.cpp; RABBIT is `rabbit-infer-golden`.
 
-`tokens` wants the ids of `texts.txt` and of the chat prompts of `chats.txt` to be
+`vocab` wants the ids of `texts.txt` and of the texts of `VOCAB.gguf.inp`, the
+tokenizer tests of llama.cpp, to be the same; it needs no weights. `tokens` wants the ids of `texts.txt` and of the chat prompts of `chats.txt` to be
 the same. `greedy` decodes those prompts with both on one GGUF file and lets
 `rabbit-infer-golden` judge (equal, or a near tie), plain and with integer
-activations. `folder` compares the safetensors folder of the same weights as the
+activations. `synthetic` is `greedy` with integer activations alone, the
+arithmetic of llama.cpp that the random weights of `synthetic.py` need: their
+logits are too close together for the plain one. `folder` compares the safetensors folder of the same weights as the
 GGUF file: a token may differ only where llama.cpp's two best logits are closer
 than TIE.
 """
@@ -57,6 +62,28 @@ def tokens(oracle, rabbit, model):
         raise SystemExit(f"TOKENS failed: {wrong}")
 
 
+def escape(text):
+    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+
+
+def vocab(oracle, rabbit, model):
+    records = pathlib.Path(str(model) + ".inp").read_text(encoding="utf-8").split("\n__ggml_vocab_test__\n")
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory) / "texts.txt"
+        own = (HERE / "texts.txt").read_text(encoding="utf-8")
+        path.write_text(own + "".join(escape(record) + "\n" for record in records), encoding="utf-8")
+        wanted = run(oracle, "encode", model, path).splitlines()
+        got = run(rabbit, "--encode", model, path).splitlines()
+        wrong = [number for number, (a, b) in enumerate(zip(wanted, got), 1) if a != b]
+        lines = path.read_text(encoding="utf-8").split("\n")
+        for number in wrong[:10]:
+            print(f"VOCAB text {number} {lines[number - 1]!r}\n  llama.cpp {wanted[number - 1]}\n"
+                  f"  rabbit    {got[number - 1]}")
+        print(f"VOCAB {pathlib.Path(model).name}: {len(wanted)} compared, {len(wrong)} differ")
+        if wrong or len(wanted) != len(got):
+            raise SystemExit("VOCAB failed")
+
+
 def golden(llama_golden, model, steps, directory):
     """The prompts of llama.cpp's own ids and its greedy run on them."""
     oracle = pathlib.Path(llama_golden).with_name("oracle")
@@ -68,16 +95,20 @@ def golden(llama_golden, model, steps, directory):
     return path, document
 
 
-def greedy(llama_golden, rabbit, model, steps):
+def greedy(llama_golden, rabbit, model, steps, ways=([], ["--int8-batch", "64"])):
     with tempfile.TemporaryDirectory() as directory:
         path, document = golden(llama_golden, model, steps, directory)
         failed = 0
-        for extra in ([], ["--int8-batch", "64"]):
+        for extra in ways:
             status = subprocess.run([rabbit, *extra, model, steps, str(path), str(document)],
                                     stdout=subprocess.DEVNULL).returncode
             failed += status != 0
         if failed:
             raise SystemExit("GREEDY failed")
+
+
+def synthetic(llama_golden, rabbit, model, steps):
+    greedy(llama_golden, rabbit, model, steps, ways=(["--int8-batch", "64"],))
 
 
 def folder(llama_golden, rabbit, model, model_dir, steps):
@@ -103,7 +134,7 @@ def folder(llama_golden, rabbit, model, model_dir, steps):
 
 
 def main():
-    commands = {"tokens": (tokens, 3), "greedy": (greedy, 4), "folder": (folder, 5)}
+    commands = {"vocab": (vocab, 3), "tokens": (tokens, 3), "greedy": (greedy, 4), "synthetic": (synthetic, 4), "folder": (folder, 5)}
     command, count = commands.get(sys.argv[1] if len(sys.argv) > 1 else "", (None, 0))
     if command is None or len(sys.argv) - 2 != count:
         raise SystemExit(__doc__)

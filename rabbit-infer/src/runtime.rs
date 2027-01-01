@@ -58,6 +58,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::chat::ChatFormat;
 use crate::config::{Architecture, Config};
 use crate::error::{Error, Result};
 use crate::gguf_vocab::{self, GgufTokenizer, Splitter};
@@ -679,6 +680,16 @@ impl Server {
     /// The architecture of the model, which decides how a prompt is encoded.
     pub fn architecture(&self) -> Architecture {
         self.config.architecture
+    }
+
+    /// How a conversation is written for the model.
+    pub fn chat_format(&self) -> ChatFormat {
+        let template = self
+            .splitter
+            .as_ref()
+            .and_then(|splitter| splitter.gguf.as_ref())
+            .and_then(|(_, template)| template.as_deref());
+        ChatFormat::of(self.config.architecture, template)
     }
 
     /// The shared open path. `report_pin` is false only for the one-shot
