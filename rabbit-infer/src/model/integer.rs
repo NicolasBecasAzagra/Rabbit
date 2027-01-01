@@ -13,13 +13,13 @@
 //! in the same logits as the same prompt read one token at a time.
 
 use super::{
-    norm_heads, project, quantized_layout, shared_rows_strided, DType, Error, Layer, MatmulClock,
-    Pool, Result, Session, Tensor,
+    add_bias, norm_heads, project, quantized_layout, shared_rows_strided, DType, Error, Layer,
+    MatmulClock, Pool, Result, Session, Tensor,
 };
 use crate::attn;
 use crate::fattn;
 use crate::fattn_tiled;
-use crate::math::{rms_norm, rope_angles, rope_with};
+use crate::math::{rms_norm, rope_angles_scaled, rope_with};
 use crate::matvec;
 use crate::q8int::{self, Activation};
 use crate::vexp::{self, softmax};
@@ -400,10 +400,11 @@ impl Session<'_> {
             ));
         }
         for token in 0..count {
-            rope_angles(
+            rope_angles_scaled(
                 first + token,
                 dims.rope_theta,
                 dims.head_dim,
+                &model.rope_factors,
                 &mut s.rope_sin[token * half..(token + 1) * half],
                 &mut s.rope_cos[token * half..(token + 1) * half],
             );
@@ -583,6 +584,11 @@ impl Session<'_> {
                 transposed(&mut s.clock),
             )
         })?;
+        if let Some([q, k, v]) = &layer.bias {
+            add_bias(&mut s.q[..count * q_dim], q);
+            add_bias(&mut s.k[..count * kv_dim], k);
+            add_bias(&mut s.v[..count * kv_dim], v);
+        }
         lap(&mut s.clock, Phase::ProductsQkv);
 
         let layer_base = index * cache_stride;

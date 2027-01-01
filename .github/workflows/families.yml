@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Model families
+
+# Builds the llama.cpp commit of bench/gguf/provenance.json and compares, for
+# every model family, the token ids and the greedy tokens of rabbit-infer with
+# its own. It builds llama.cpp and downloads models, so it runs on demand, once a
+# week and when one of its own inputs changes.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - .github/workflows/families.yml
+      - bench/families/**
+      - bench/gguf/llama_golden.cpp
+      - bench/gguf/provenance.json
+      - rabbit-infer/src/bin/golden.rs
+      - rabbit-infer/src/bpe.rs
+      - rabbit-infer/src/chat.rs
+      - rabbit-infer/src/config.rs
+      - rabbit-infer/src/gguf_model.rs
+      - rabbit-infer/src/gguf_vocab.rs
+      - rabbit-infer/src/math.rs
+      - rabbit-infer/src/model.rs
+      - rabbit-infer/src/model/integer.rs
+      - rabbit-infer/src/spm.rs
+      - rabbit-infer/src/vocab.rs
+
+permissions:
+  contents: read
+
+jobs:
+  families:
+    name: compare with llama.cpp
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-24
+          components: rust-src
+
+      - name: Build llama.cpp and the oracles
+        run: |
+          commit="$(jq -er .llama_cpp.commit bench/gguf/provenance.json)"
+          src="$RUNNER_TEMP/llama.cpp"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 \
+            https://github.com/ggml-org/llama.cpp "$commit"
+          git -C "$src" checkout -q FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+          cmake -S "$src" -B "$src/build" -DGGML_NATIVE=OFF -DGGML_CUDA=OFF \
+            -DGGML_BLAS=OFF -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$src/build" -j "$(nproc)" --target llama
+          for source in bench/families/oracle.cpp bench/gguf/llama_golden.cpp; do
+            g++ -O2 -std=c++17 -Wno-deprecated-declarations \
+              -I"$src/include" -I"$src/ggml/include" \
+              "$source" -o "$RUNNER_TEMP/$(basename "$source" .cpp)" \
+              -L"$src/build/bin" -lllama -lggml -lggml-base -lggml-cpu
+          done
+          echo "LD_LIBRARY_PATH=$src/build/bin" >> "$GITHUB_ENV"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo build --release --manifest-path rabbit-infer/Cargo.toml \
+            --target "$host" --target-dir "$RUNNER_TEMP/target" \
+            --bin rabbit-infer-golden
+          echo "RABBIT=$RUNNER_TEMP/target/$host/release/rabbit-infer-golden" >> "$GITHUB_ENV"
+
+      - name: Qwen2.5 (Apache 2.0)
+        run: |
+          dir="$RUNNER_TEMP/qwen2.5"
+          mkdir -p "$dir"
+          curl --fail --location --retry 3 -o "$dir/model.gguf" \
+            https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $dir/model.gguf" | sha256sum -c -
+          python3 bench/families/compare.py tokens "$RUNNER_TEMP/oracle" "$RABBIT" "$dir/model.gguf"
+          python3 bench/families/compare.py greedy "$RUNNER_TEMP/llama_golden" "$RABBIT" "$dir/model.gguf" 24
+
+      - name: Tokenizers of llama.cpp's own tests
+        run: |
+          models="$RUNNER_TEMP/llama.cpp/models"
+          for vocab in qwen2 llama-bpe llama-spm; do
+            python3 bench/families/compare.py vocab "$RUNNER_TEMP/oracle" "$RABBIT" \
+              "$models/ggml-vocab-$vocab.gguf"
+          done
+
+      # The weights of Llama 3 are gated and those of Mistral too large to
+      # download here: random models with the tokenizers that llama.cpp tests
+      # with, their chat templates and, for Llama 3, its RoPE scaling.
+      - name: Llama 3 and Mistral, synthetic weights
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy==2.2.6
+          vocabularies="$RUNNER_TEMP/llama.cpp/models"
+          for case in llama3:llama-bpe mistral-v1:llama-spm mistral-v3:llama-spm; do
+            family="${case%:*}"
+            model="$RUNNER_TEMP/$family.gguf"
+            "$RUNNER_TEMP/venv/bin/python" bench/families/synthetic.py "$family" \
+              "$vocabularies/ggml-vocab-${case#*:}.gguf" "$model"
+            python3 bench/families/compare.py tokens "$RUNNER_TEMP/oracle" "$RABBIT" "$model"
+            python3 bench/families/compare.py synthetic "$RUNNER_TEMP/llama_golden" "$RABBIT" "$model" 32
+          done

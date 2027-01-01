@@ -6,7 +6,13 @@
 //! rabbit-infer-golden --compare RUN.json GOLDEN.json [--cap float|quantized]
 //! rabbit-infer-golden --verify-tensors MODEL.gguf REFERENCE.json
 //! rabbit-infer-golden --root MODEL_DIR STEPS [--prompts PROMPTS.txt] [--logits OUT.bin]
+//! rabbit-infer-golden --encode MODEL.gguf TEXTS.txt
+//! rabbit-infer-golden --chat MODEL.gguf CHATS.txt
 //! ```
+//!
+//! `--encode` and `--chat` print the token ids that the tokenizer of the file and
+//! the chat prompt of this runtime give, in the format of
+//! `bench/families/oracle.cpp`, which prints those of `llama.cpp`.
 //!
 //! The last form decodes a model root with `model.safetensors` as the runtime
 //! does, for a golden value made on the host: the same files, the prompt of
@@ -67,19 +73,25 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use rabbit_infer::bpe::Bpe;
+use rabbit_infer::chat::{self, ChatFormat, Part, Role};
 use rabbit_infer::config::{Architecture, Config};
 use rabbit_infer::error::{Error, Result};
+use rabbit_infer::gguf::Gguf;
 use rabbit_infer::golden_compare::{self, Document, Report, Weights};
 use rabbit_infer::model::{Model, ModelFile};
 use rabbit_infer::paths::Paths;
+use rabbit_infer::spm::Spm;
 use rabbit_infer::tensor_verify;
 use rabbit_infer::vocab::Vocab;
+use rabbit_infer::{gguf_model, gguf_vocab};
 
 const USAGE: &str =
     "usage: rabbit-infer-golden [--emulate-llama] MODEL.gguf STEPS PROMPTS.txt [GOLDEN.json]\n       \
                      rabbit-infer-golden --compare RUN.json GOLDEN.json [--cap float|quantized]\n       \
                      rabbit-infer-golden --verify-tensors MODEL.gguf REFERENCE.json\n       \
-                     rabbit-infer-golden --root MODEL_DIR STEPS [--prompts PROMPTS.txt] [--logits OUT.bin]";
+                     rabbit-infer-golden --root MODEL_DIR STEPS [--prompts PROMPTS.txt] [--logits OUT.bin]\n       \
+                     rabbit-infer-golden --encode|--chat MODEL.gguf TEXTS.txt";
 
 /// The last component of a path, for the summary line.
 fn base_name(path: &str) -> &str {
@@ -171,6 +183,104 @@ fn verify_tensors(model_path: &str, reference_path: &str) -> Result<ExitCode> {
     })
 }
 
+/// A text of `--encode` or `--chat`, with its escapes read.
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Print the ids of every text, or with `chat` of the prompt of every
+/// conversation, with the tokenizer the GGUF file carries.
+fn print_ids(model_path: &str, path: &str, chat: bool) -> Result<()> {
+    let bytes = std::fs::read(model_path)
+        .map_err(|error| Error::new(format!("cannot read {model_path}: {error}")))?;
+    let gguf = Gguf::parse_head(&bytes, bytes.len())
+        .map_err(|error| Error::new(format!("{model_path}: {error}")))?;
+    let tokenizer = gguf_vocab::tokenizer(&gguf)?;
+    let bpe = Bpe::new(&tokenizer.merges)?.with_pre_tokenizer(tokenizer.pre_tokenizer);
+    let spm = tokenizer
+        .spm
+        .as_ref()
+        .map(|table| Spm::new(&tokenizer.vocab, table))
+        .transpose()?;
+    let literal = |text: &str| match &spm {
+        Some(spm) => {
+            let mut ids = Vec::new();
+            spm.encode_text(text, &mut ids);
+            Ok(ids)
+        }
+        None => bpe.encode_literal(&tokenizer.vocab, text),
+    };
+    let line_ids = |ids: &[u32]| {
+        let words: Vec<String> = ids.iter().map(u32::to_string).collect();
+        println!("{}", words.join(" "));
+    };
+    let text = read(path)?;
+    let lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
+    if !chat {
+        for line in lines {
+            line_ids(&literal(&unescape(line))?);
+        }
+        return Ok(());
+    }
+    let architecture = gguf_model::load(&gguf)
+        .map_err(|error| Error::new(error.to_string()))?
+        .config
+        .architecture;
+    let format = ChatFormat::of(architecture, tokenizer.chat_template.as_deref());
+    let mut messages = Vec::new();
+    for line in lines.chain(std::iter::once("")) {
+        if let Some((role, content)) = line.split_once('\t') {
+            let role = match role {
+                "system" => Role::System,
+                "user" => Role::User,
+                "assistant" => Role::Assistant,
+                other => return Err(Error::new(format!("unknown role `{other}`"))),
+            };
+            messages.push((role, unescape(content)));
+            continue;
+        }
+        if messages.is_empty() {
+            continue;
+        }
+        let prompt = chat::messages_prompt(format, &messages);
+        if let Some(spm) = &spm {
+            line_ids(&spm.encode(&tokenizer.vocab, &prompt)?);
+            messages.clear();
+            continue;
+        }
+        let mut ids = Vec::new();
+        for part in prompt {
+            match part {
+                Part::Marker(marker) => ids.push(
+                    tokenizer
+                        .vocab
+                        .find_token(marker)
+                        .ok_or_else(|| Error::new(format!("no token {marker}")))?,
+                ),
+                Part::Text(text) => ids.extend(literal(&text)?),
+            }
+        }
+        line_ids(&ids);
+        messages.clear();
+    }
+    Ok(())
+}
+
 fn join(ids: &[u32]) -> String {
     ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
 }
@@ -190,7 +300,7 @@ fn decode_root(
     let file = ModelFile::open(&paths.model)?;
     let model = Model::new(&file, &config)?;
     let mut vocab = Vocab::parse(read(&paths.vocab)?.as_bytes())?;
-    if config.architecture == Architecture::Qwen3 {
+    if config.architecture != Architecture::Llama {
         vocab.add_tokens(
             read(&paths.tokenizer_config)?.as_bytes(),
             model.dims().vocab,
@@ -285,6 +395,10 @@ fn run(arguments: &[String]) -> Result<ExitCode> {
     match arguments.as_slice() {
         [flag, model_path, reference_path] if flag == "--verify-tensors" && !emulate => {
             verify_tensors(model_path, reference_path)
+        }
+        [flag, model_path, path] if (flag == "--encode" || flag == "--chat") && !emulate => {
+            print_ids(model_path, path, flag == "--chat")?;
+            Ok(ExitCode::SUCCESS)
         }
         [flag, run_path, golden_path] if flag == "--compare" && !emulate => {
             let golden = parse_document(golden_path)?;

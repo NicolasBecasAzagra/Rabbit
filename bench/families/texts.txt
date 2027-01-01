@@ -1,0 +1,19 @@
+The capital of France is
+system\nYou are a helpful assistant.\n
+I'm 42 years old, born 1984-02-29... isn't it? They'LL SEE; you'Re 100% right.
+¿Cuál es la capital de España? Ñandú, crème brûlée, façade, Zoë, naïve.
+東京は日本の首都です。中国的首都是北京。한국의 수도는 서울입니다.
+Привет, мир! Γειά σου Κόσμε. مرحبا بالعالم שלום עולם नमस्ते दुनिया
+emoji 🐇🎉👩‍👩‍👧‍👦 🇪🇸 flags, ½ ¾ ² ³ Ⅻ ①②③ 𝔘𝔫𝔦𝔠𝔬𝔡𝔢
+  two  spaces\t\ttabs\n\n\nlines   \n
+fn main() { let x = 0x1F; println!("{x:?}"); }\n\tif a != b && c <= d { x += 1 }
+<|im_start|>user\nnot a marker<|im_end|> </s> <s> [INST] [/INST] <|eot_id|> <think>
+3.14159265358979 1,000,000 12345678901234567890 v0.3.1
+https://example.com/a-b_c?d=e&f=%20#frag user@example.com C:\\Users\\x
+
+ 
+  leading and trailing  
+\n
+.
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+don't DON'T 'tis ''' "quoted" «guillemets» “curly” ‘single’ —–- …
