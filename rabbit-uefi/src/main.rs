@@ -1562,6 +1562,9 @@ fn build_start_info(
         &[
             (buffers.handover, elf::PAGE_SIZE),
             (buffers.area, buffers.area_pages as u64 * elf::PAGE_SIZE),
+            // The firmware may have had room for it down here, and it is RAM in
+            // the map: the trampoline must not be written into it.
+            files.initramfs.unwrap_or((0, 0)),
         ],
     )
     .unwrap_or(0);
