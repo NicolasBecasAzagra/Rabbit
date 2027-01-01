@@ -84,8 +84,8 @@ shell: shell-image
 
 # The same twice: with the keyboard of the machine, PS/2, and with one on USB,
 # which the monitor then types at. The one on USB is on the second controller,
-# after three mice and a hub, and that controller has a single pair of slots: it
-# is found only if the slots of the other devices are given back.
+# after three mice and a hub, and that controller has a single pair of slots, one
+# of them the hub's: it is found only if the slots of the mice are given back.
 USB_CROWD := -device qemu-xhci,id=first -device usb-mouse,bus=first.0 \
 	-device nec-usb-xhci,id=second,slots=2,p2=8 -device usb-mouse,bus=second.0 \
 	-device usb-mouse,bus=second.0 -device usb-mouse,bus=second.0 \
@@ -96,6 +96,15 @@ run-shell: shell-image
 	@python3 bench/shell-test.py $(POSIX_DIR)/monitor.sock \
 		$(SHELL_COMMAND) $(USB_CROWD) \
 		-monitor unix:$(POSIX_DIR)/monitor.sock,server=on,wait=off
+
+# Keyboards behind hubs, plugged and unplugged while the shell runs. No PS/2
+# keyboard, so what is typed can only come through USB; the controller has few
+# slots, so that one kept by mistake is missed.
+run-usb-hub: shell-image
+	@python3 bench/usb-test.py $(POSIX_DIR)/usb-monitor.sock \
+		$(SHELL_COMMAND) -machine i8042=off \
+		-device nec-usb-xhci,id=xhci,slots=4,p2=8,p3=8 \
+		-monitor unix:$(POSIX_DIR)/usb-monitor.sock,server=on,wait=off
 
 # The image of a stick that boots into the shell, for a machine with UEFI. Write
 # it to a stick with `dd`: it destroys what the stick holds.
@@ -286,7 +295,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image menu chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-uefi-occupied run-fuzz run-uefi-no-pit run-x2apic
+.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image menu chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-listen-backlog run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-uefi-occupied run-fuzz run-uefi-no-pit run-x2apic run-usb-hub
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -429,6 +438,11 @@ run-listen: agent build
 	@rm -f $(LISTEN_DIR)/iommu.trace
 	@sh bench/mkinitramfs.sh $(LISTEN_DIR)/initramfs.cpio $(AGENT_ELF)
 	@sh bench/listen/gate.sh $(KERNEL) $(LISTEN_DIR)/initramfs.cpio $(LISTEN_DIR)
+
+# The backlog of a listener, against frames written by hand: half done
+# handshakes, another subnet and a close.
+run-listen-backlog: build
+	@sh bench/listen/backlog.sh $(KERNEL) $(LISTEN_DIR)/backlog
 
 # The HTTP transport of the Model Context Protocol: the agent serves /mcp on a port
 # that QEMU forwards, and a client of the host checks the rules of the transport.

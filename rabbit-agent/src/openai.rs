@@ -432,6 +432,14 @@ fn too_big(messages: &[(Role, String)]) -> Option<String> {
         .then(|| format!("the content has {total} bytes and this server takes {MAX_CONTENT_BYTES}"))
 }
 
+/// The most tokens of a prompt for a model trained for `context` positions: one
+/// has to stay for the answer, and never more than [`MAX_PROMPT_TOKENS`].
+pub fn prompt_limit(context: Option<usize>) -> usize {
+    context.map_or(MAX_PROMPT_TOKENS, |context| {
+        MAX_PROMPT_TOKENS.min(context.saturating_sub(1))
+    })
+}
+
 /// What the model produced for a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
@@ -448,8 +456,8 @@ pub struct Completion {
 /// Why the model could not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// The prompt has more tokens than the server takes.
-    TooLong(usize),
+    /// The prompt has more tokens than the server takes: how many, and the most.
+    TooLong(usize, usize),
     /// Anything else, with the words of the runtime.
     Model(String),
 }
@@ -543,14 +551,12 @@ fn event<W: Write>(stream: &mut W, data: &str) -> io::Result<()> {
 /// The error answer for a failure of the model.
 fn failure_reply(failure: &Failure) -> Reply {
     match failure {
-        Failure::TooLong(tokens) => Rejection {
+        Failure::TooLong(tokens, limit) => Rejection {
             status: 400,
             kind: "invalid_request_error",
             param: Some("messages".to_string()),
             code: Some("context_length_exceeded"),
-            message: format!(
-                "the prompt has {tokens} tokens and this server takes {MAX_PROMPT_TOKENS}"
-            ),
+            message: format!("the prompt has {tokens} tokens and this server takes {limit}"),
         }
         .reply(),
         Failure::Model(message) => Rejection {
@@ -564,17 +570,24 @@ fn failure_reply(failure: &Failure) -> Reply {
     }
 }
 
+fn client_left() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the client went away")
+}
+
 /// Answer a request of the API, writing to `stream`.
 ///
 /// Returns the status written, or `None` when the path is not one of the API (the
 /// caller then tries the other routes). `created` and `counter` make the `id` and
 /// the `created` of the answer: the caller owns the clock, so the tests own it too.
+/// `gone` says that the client left: nothing is generated for it, or the
+/// generation stops, and the answer is an error of kind `BrokenPipe`.
 pub fn handle<W: Write>(
     stream: &mut W,
     request: &Req,
     backend: &mut dyn Backend,
     created: u64,
     counter: u64,
+    gone: &dyn Fn() -> bool,
 ) -> io::Result<Option<u16>> {
     let reply = |stream: &mut W, reply: Reply| -> io::Result<Option<u16>> {
         let status = reply.status;
@@ -661,8 +674,24 @@ pub fn handle<W: Write>(
             } else {
                 chat.model.clone()
             };
+            // It may have left while it waited for its turn.
+            let mut left = gone();
+            if left {
+                return Err(client_left());
+            }
             if !chat.stream {
-                return match backend.complete(&chat, &mut |_| ControlFlow::Continue(())) {
+                let result = backend.complete(&chat, &mut |_| {
+                    left = left || gone();
+                    if left {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                if left {
+                    return Err(client_left());
+                }
+                return match result {
                     Ok(done) => reply(
                         stream,
                         Reply::json(200, completion_json(&id, created, &model, &done)),
@@ -691,6 +720,9 @@ pub fn handle<W: Write>(
             )?;
             let mut broken = None;
             let result = backend.complete(&chat, &mut |text| {
+                if broken.is_none() && gone() {
+                    broken = Some(client_left());
+                }
                 if broken.is_none() && !text.is_empty() {
                     let delta = format!("{{\"content\":{}}}", quote(text));
                     if let Err(error) =
@@ -718,7 +750,7 @@ pub fn handle<W: Write>(
                 Err(failure) => {
                     // The status is already written: the error travels as an event.
                     let body = match &failure {
-                        Failure::TooLong(_) | Failure::Model(_) => {
+                        Failure::TooLong(..) | Failure::Model(_) => {
                             String::from_utf8_lossy(&failure_reply(&failure).body).into_owned()
                         }
                     };
@@ -806,7 +838,7 @@ mod tests {
 
     fn run(req: &Req, backend: &mut Fake) -> (Option<u16>, String) {
         let mut out = Vec::new();
-        let status = handle(&mut out, req, backend, 1_700_000_000, 1).unwrap();
+        let status = handle(&mut out, req, backend, 1_700_000_000, 1, &|| false).unwrap();
         (status, String::from_utf8(out).unwrap())
     }
 
@@ -1000,10 +1032,30 @@ mod tests {
                 &mut backend,
                 1,
                 1,
+                &|| false,
             );
             assert!(result.is_err());
             assert!(backend.told <= room, "{} pieces after {room}", backend.told);
         }
+    }
+
+    #[test]
+    fn a_client_that_leaves_without_a_stream_stops_the_answer() {
+        // Gone before its turn: the model is not asked.
+        let mut backend = fake(&["a", "b", "c"]);
+        let chat = request("POST", "/v1/chat/completions", BASIC);
+        let mut out = Vec::new();
+        assert!(handle(&mut out, &chat, &mut backend, 1, 1, &|| true).is_err());
+        assert!(backend.seen.is_none() && out.is_empty());
+        // Gone during the answer: it stops at the next token.
+        let looks = std::cell::Cell::new(0);
+        let gone = || {
+            looks.set(looks.get() + 1);
+            looks.get() > 2
+        };
+        assert!(handle(&mut out, &chat, &mut backend, 1, 1, &gone).is_err());
+        assert_eq!(backend.told, 2);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -1094,12 +1146,19 @@ mod tests {
         let streamed = BASIC.replace("\"stream\":false", "\"stream\":true");
         for body in [BASIC, &streamed] {
             let mut backend = fake(&[]);
-            backend.fail = Some(Failure::TooLong(5000));
+            backend.fail = Some(Failure::TooLong(5000, 4096));
             let (status, text) = run(&request("POST", "/v1/chat/completions", body), &mut backend);
             assert_eq!(status, Some(400));
             assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
             assert!(text.contains("context_length_exceeded"));
         }
+    }
+
+    #[test]
+    fn the_context_of_the_model_bounds_the_prompt() {
+        assert_eq!(prompt_limit(None), MAX_PROMPT_TOKENS);
+        assert_eq!(prompt_limit(Some(2048)), 2047);
+        assert_eq!(prompt_limit(Some(131_072)), MAX_PROMPT_TOKENS);
     }
 
     #[test]

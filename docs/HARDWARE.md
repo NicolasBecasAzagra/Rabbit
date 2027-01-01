@@ -145,9 +145,10 @@ PC holds something you cannot lose, back it up first.
 runs it (`memory`, `pci`, `iommu`, `interrupts`, `clock`, `disk`, `network`, `usb`, `smp`,
 `self tests`), so the last one on the screen is where it stopped.
 A black screen means the loader or the firmware picture; no keys from a USB keyboard: the boot
-has a `[usb]` line that says which controller has it or why none was found. Plug it straight
-into a port of the PC, before turning it on (nothing behind a hub is read, nor what is plugged
-in later); a stop before the prompt is in the kernel. Note the make and model of the PC and its network card (issue 60).
+has a `[usb]` line that says which controller has it or why none was found. The published
+image reads a keyboard only when it is plugged straight into a port of the PC before turning it
+on; in a build from the source, hubs (monitors, docks) and plugging in later work too, so far in
+QEMU only, and if they fail, try a port of the PC. A stop before the prompt is in the kernel. Note the make and model of the PC and its network card (issue 60).
 
 **Afterwards**, turn Secure Boot back on in the firmware, start Windows, and run
 `Resume-BitLocker -MountPoint "C:"` if you suspended it.
