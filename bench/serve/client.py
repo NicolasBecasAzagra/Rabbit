@@ -59,19 +59,20 @@ def rpc(id_, method, params=None):
     return message
 
 
-# A client that stops in the middle of its request, for the whole run: the server
-# reads the others meanwhile and does not wait for its deadline of 30 seconds.
-slow = socket.create_connection((sys.argv[1], int(sys.argv[2])))
-slow.sendall(b"POST /mcp HTTP/1.1\r\nContent-Le")
-# The Rabbit kernel has no backlog: a connection that arrives before the one
-# before it is accepted waits for its retransmission.
-time.sleep(1)
+# Clients that stop in the middle of their request, for the whole run, and connect
+# in the same instant as the next one. The server reads the others meanwhile, and
+# the kernel keeps a connection that arrives before the one before it is accepted:
+# without that, it waits some seconds for its retransmission.
+slow = []
+for _ in range(4):
+    slow.append(socket.create_connection((sys.argv[1], int(sys.argv[2]))))
+    slow[-1].sendall(b"POST /mcp HTTP/1.1\r\nContent-Le")
 
 # 1. The handshake of the earlier revisions, with no headers of the new one.
 started = time.monotonic()
 status, _, text = send("POST", rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}))
 waited = time.monotonic() - started
-check("initialize", status == 200 and '"protocolVersion":"2025-06-18"' in text and waited < 20,
+check("initialize", status == 200 and '"protocolVersion":"2025-06-18"' in text and waited < 3,
       (status, waited, text[:120]))
 
 # 2. A notification has no answer.

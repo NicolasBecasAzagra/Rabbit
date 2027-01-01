@@ -80,8 +80,7 @@ slow client holds nobody; one generation runs at a time, and the others wait for
 their turn in the order their requests were whole (the MCP requests too). The
 seventeenth connection is told `503` with `Retry-After`. A client has 5 s to send its
 first byte and 30 s for its whole request. It is for a trusted client on a private
-address. The kernel of Rabbit keeps no backlog, so of two clients that connect in the same
-instant one waits until its system asks again. The speed is the one of the runtime.
+address. The speed is the one of the runtime.
 
 ## The proof
 

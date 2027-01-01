@@ -52,7 +52,7 @@
 //! delivering the next frame. A datagram receive still reports a would block
 //! instead of sleeping, exactly as before.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use core::cell::UnsafeCell;
 
@@ -96,6 +96,11 @@ pub const MESSAGE: &[u8] = b"ping";
 /// Number of sockets the table can hold.
 const MAX_SOCKETS: usize = 32;
 
+/// Connections that can wait at one listening socket until `accept` takes
+/// them. Each takes a slot of the table, so the others keep most of them. A
+/// connection that finds no room is dropped, and the other end asks again.
+const BACKLOG: usize = 8;
+
 /// Number of datagrams one socket can hold before it reports a would block.
 const QUEUE_DEPTH: usize = 4;
 
@@ -111,9 +116,10 @@ const MAX_SEGMENT: usize = 1460;
 /// Number of segments a poll of the card may leave waiting to be sent.
 ///
 /// The segments a received packet can answer with are the ones of the
-/// connections of the table, and a poll reads a handful of frames, so four
-/// slots are enough; a fifth answer waits for the next tick.
-const OUTGOING_DEPTH: usize = 4;
+/// connections of the table. One poll can read the first segment of every
+/// connection a listener keeps waiting ([`BACKLOG`]) beside a few others; an
+/// answer that finds no slot is lost until the other end asks again.
+const OUTGOING_DEPTH: usize = BACKLOG + 4;
 
 /// Accounting ticks of [`crate::pit`] that make one second.
 const TICKS_PER_SECOND: u64 = pit::TICK_HZ;
@@ -301,6 +307,11 @@ struct Stream {
     sent: [u8; MAX_SEGMENT],
     /// Accounting tick at which the connection last saw time pass.
     last_tick: u64,
+    /// The listening socket this connection waits at until `accept` takes it,
+    /// and `None` once a descriptor owns it.
+    parent: Option<usize>,
+    /// The order in which waiting connections arrived.
+    arrival: u64,
 }
 
 impl Stream {
@@ -317,6 +328,8 @@ impl Stream {
             sent_length: 0,
             sent: [0; MAX_SEGMENT],
             last_tick: 0,
+            parent: None,
+            arrival: 0,
         }
     }
 
@@ -1103,6 +1116,18 @@ pub fn socket_close(index: usize) {
                 let _ = emit(interface, stream, response);
             }
         }
+        // The connections nobody accepted end with their listener.
+        for slot in streams.iter_mut() {
+            let Some(waiting) = slot.as_mut().filter(|other| other.parent == Some(index)) else {
+                continue;
+            };
+            if let Some(interface) = interface.as_mut() {
+                if let Some(response) = close_response(waiting) {
+                    let _ = emit(interface, waiting, response);
+                }
+            }
+            *slot = None;
+        }
     }
 
     loop {
@@ -1159,7 +1184,13 @@ pub fn open_slots() -> u64 {
     let _guard = lock();
     let network = table();
     (0..MAX_SOCKETS)
-        .filter(|&index| network.sockets[index].open || network.streams[index].is_some())
+        .filter(|&index| {
+            // A connection that waits to be accepted is no descriptor yet.
+            network.sockets[index].open
+                || network.streams[index]
+                    .as_ref()
+                    .is_some_and(|stream| stream.parent.is_none())
+        })
         .fold(0u64, |mask, index| mask | (1 << index))
 }
 
@@ -1398,84 +1429,75 @@ pub fn socket_listen(index: usize) -> Result<(), SocketError> {
     Ok(())
 }
 
-/// Wait for a connection of a listening stream and return the slot it moves to.
+/// Wait for a connection of a listening stream and return its slot.
 ///
-/// The listening socket keeps its local port and listens again, so the same
-/// descriptor answers the next connection. The accepted socket carries the
-/// connection the handshake left in [`State::Established`].
+/// The listening socket stays as it is. Each connection was given a slot when
+/// its first segment arrived ([`deliver_segment`]), and the one that has waited
+/// longest of those whose handshake is over is taken.
 pub fn socket_accept(index: usize) -> Result<usize, SocketError> {
     let deadline = pit::ticks() + ACCEPT_TIMEOUT;
     loop {
-        let accepted = {
+        {
             let _guard = lock();
             let network = table();
             let _ = pump(network);
             let Network {
                 interface, streams, ..
             } = network;
-            let Some(stream) = streams.get_mut(index).and_then(Option::as_mut) else {
+            let Some(listener) = streams.get(index).and_then(Option::as_ref) else {
                 return Err(SocketError::NotSocket);
             };
-            if !stream.listening {
+            if !listener.listening {
                 return Err(SocketError::Invalid);
             }
-            let response = stream.advance(pit::ticks());
-            if let (Some(interface), Some(response)) = (interface.as_mut(), response) {
-                let _ = emit(interface, stream, response);
+            for stream in streams.iter_mut().flatten() {
+                if stream.parent != Some(index) {
+                    continue;
+                }
+                let response = stream.advance(pit::ticks());
+                if let (Some(interface), Some(response)) = (interface.as_mut(), response) {
+                    let _ = emit(interface, stream, response);
+                }
             }
-            if stream.state() == State::Established {
-                let connection = stream.connection.take();
-                let endpoints = (
-                    stream.local_address,
-                    stream.local_port,
-                    stream.remote_address,
-                    stream.remote_port,
-                    stream.last_tick,
-                );
-                let sequence = stream.initial_sequence();
-                let mut listening = Connection::new(stream.local_port, 0);
-                let _ = listening.on(Event::Listen { sequence });
-                stream.connection = Some(listening);
-                // The listener forgets the peer: its endpoints now belong to the
-                // accepted socket, and a listener that kept them would take the
-                // segments of that connection first, because it sits in a lower
-                // slot of the table.
-                stream.remote_address = [0; 4];
-                stream.remote_port = 0;
-                connection.map(|connection| (connection, endpoints))
-            } else {
-                None
+            drop_failed(streams, index);
+            if let Some(ready) = next_to_accept(streams, index) {
+                if let Some(stream) = streams[ready].as_mut() {
+                    stream.parent = None;
+                }
+                return Ok(ready);
             }
-        };
-
-        if let Some((connection, endpoints)) = accepted {
-            let _guard = lock();
-            let network = table();
-            let Some(new_index) = (0..MAX_SOCKETS)
-                .find(|&index| !network.sockets[index].open && network.streams[index].is_none())
-            else {
-                return Err(SocketError::NoBuffer);
-            };
-            let (local_address, local_port, remote_address, remote_port, last_tick) = endpoints;
-            let mut stream = Stream::new();
-            stream.local_address = local_address;
-            stream.local_port = local_port;
-            stream.remote_address = remote_address;
-            stream.remote_port = remote_port;
-            stream.last_tick = last_tick;
-            stream.connection = Some(connection);
-            if let Some(slot) = network.sockets.get_mut(new_index) {
-                *slot = Socket::EMPTY;
-            }
-            if let Some(slot) = network.streams.get_mut(new_index) {
-                *slot = Some(stream);
-            }
-            return Ok(new_index);
         }
         if pit::ticks() >= deadline {
             return Err(SocketError::TimedOut);
         }
         pause();
+    }
+}
+
+/// The waiting connection of `listener` that `accept` takes next. One that the
+/// other end already closed is still given: what it sent is there to read.
+fn next_to_accept(streams: &[Option<Stream>; MAX_SOCKETS], listener: usize) -> Option<usize> {
+    streams
+        .iter()
+        .enumerate()
+        .filter_map(|(index, stream)| Some((index, stream.as_ref()?)))
+        .filter(|(_, stream)| {
+            stream.parent == Some(listener)
+                && matches!(stream.state(), State::Established | State::CloseWait)
+        })
+        .min_by_key(|(_, stream)| stream.arrival)
+        .map(|(index, _)| index)
+}
+
+/// Free the waiting connections of `listener` that ended before their turn.
+fn drop_failed(streams: &mut [Option<Stream>; MAX_SOCKETS], listener: usize) {
+    for slot in streams.iter_mut() {
+        if slot.as_ref().is_some_and(|stream| {
+            stream.parent == Some(listener)
+                && matches!(stream.state(), State::Closed | State::Listen)
+        }) {
+            *slot = None;
+        }
     }
 }
 
@@ -1812,6 +1834,10 @@ pub fn socket_readable(index: usize) -> bool {
     let network = table();
     let _ = pump(network);
     if let Some(stream) = network.streams.get(index).and_then(Option::as_ref) {
+        // A listener is readable when `accept` has a connection to give.
+        if stream.listening {
+            return next_to_accept(&network.streams, index).is_some();
+        }
         if !stream.ready().is_empty() {
             return true;
         }
@@ -1838,6 +1864,9 @@ pub fn socket_writable(index: usize) -> bool {
         None => false,
     }
 }
+
+/// The count behind [`Stream::arrival`].
+static ARRIVALS: AtomicU64 = AtomicU64::new(0);
 
 /// One turn of a wait of the network, with the table unlocked.
 ///
@@ -1893,6 +1922,7 @@ fn pump(network: &mut Network) -> Result<usize, SocketError> {
                 destination_address,
                 segment,
             } => deliver_segment(
+                sockets,
                 streams,
                 &mut outgoing,
                 &mut queued,
@@ -1974,8 +2004,10 @@ fn deliver(
     crate::kprintln!("[net] drop port={}: no one asked for it", destination_port);
 }
 
-/// Hand one segment to the connection that owns its endpoints.
+/// Hand one segment to the connection that owns its endpoints, or open one that
+/// waits at the listener the segment asks for.
 fn deliver_segment(
+    sockets: &[Socket; MAX_SOCKETS],
     streams: &mut [Option<Stream>; MAX_SOCKETS],
     outgoing: &mut [Option<Outgoing>; OUTGOING_DEPTH],
     queued: &mut usize,
@@ -1984,35 +2016,53 @@ fn deliver_segment(
     segment: Segment<'_>,
 ) {
     let header = segment.header;
-    for stream in streams.iter_mut().flatten() {
-        if stream.local_port != header.destination_port {
-            continue;
+    let ours = |stream: &Stream| {
+        stream.local_port == header.destination_port
+            && (stream.local_address == [0; 4] || stream.local_address == destination_address)
+    };
+    // The connections first: a listener takes only what opens a new one.
+    let mut found = streams.iter().position(|slot| {
+        slot.as_ref().is_some_and(|stream| {
+            ours(stream)
+                && stream.remote_address == source_address
+                && stream.remote_port == header.source_port
+        })
+    });
+    if found.is_none() && header.flags.contains(Flags::SYN) && !header.flags.contains(Flags::ACK) {
+        let listener = streams.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|stream| ours(stream) && stream.listening)
+        });
+        if let Some(listener) = listener {
+            drop_failed(streams, listener);
+            let waiting = streams
+                .iter()
+                .flatten()
+                .filter(|stream| stream.parent == Some(listener))
+                .count();
+            let free =
+                (0..MAX_SOCKETS).find(|&index| !sockets[index].open && streams[index].is_none());
+            if let (true, Some(free), Some(listening)) =
+                (waiting < BACKLOG, free, streams[listener].as_ref())
+            {
+                let mut stream = Stream::new();
+                stream.local_address = listening.local_address;
+                stream.local_port = listening.local_port;
+                stream.remote_address = source_address;
+                stream.remote_port = header.source_port;
+                stream.last_tick = pit::ticks();
+                stream.parent = Some(listener);
+                stream.arrival = ARRIVALS.fetch_add(1, Ordering::Relaxed);
+                let sequence = stream.initial_sequence();
+                let mut connection = Connection::new(stream.local_port, header.source_port);
+                let _ = connection.on(Event::Listen { sequence });
+                stream.connection = Some(connection);
+                streams[free] = Some(stream);
+                found = Some(free);
+            }
         }
-        if stream.local_address != [0; 4] && stream.local_address != destination_address {
-            continue;
-        }
-
-        // A listener answers the SYN of anyone; every other state only takes a
-        // segment of the connection it already has.
-        let opening = stream.listening
-            && stream.state() == State::Listen
-            && header.flags.contains(Flags::SYN)
-            && !header.flags.contains(Flags::ACK);
-        let peer =
-            stream.remote_address == source_address && stream.remote_port == header.source_port;
-        if !opening && !peer {
-            continue;
-        }
-        if opening {
-            stream.remote_address = source_address;
-            stream.remote_port = header.source_port;
-            stream.last_tick = pit::ticks();
-            let sequence = stream.initial_sequence();
-            let mut connection = Connection::new(stream.local_port, header.source_port);
-            let _ = connection.on(Event::Listen { sequence });
-            stream.connection = Some(connection);
-        }
-
+    }
+    if let Some(stream) = found.and_then(|index| streams[index].as_mut()) {
         let response = match stream.connection.as_mut() {
             Some(connection) => connection.on(Event::Receive(segment)).response,
             None => None,
