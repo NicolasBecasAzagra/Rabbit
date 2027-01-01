@@ -525,7 +525,7 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
     let key = |name: &str| rekey(architecture, name);
 
     let layers = required_usize(gguf, &key(KEY_BLOCK_COUNT))?;
-    let _context = required_usize(gguf, &key(KEY_CONTEXT_LENGTH))?;
+    let context = required_usize(gguf, &key(KEY_CONTEXT_LENGTH))?;
     let hidden = required_usize(gguf, &key(KEY_EMBEDDING_LENGTH))?;
     let ffn = required_usize(gguf, &key(KEY_FEED_FORWARD_LENGTH))?;
     let heads = required_usize(gguf, &key(KEY_HEAD_COUNT))?;
@@ -779,6 +779,8 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
     let config = config
         .validate()
         .map_err(|error| GgufModelError::BadConfig(error.to_string()))?;
+    let mut config = config;
+    config.context_length = (context > 0).then_some(context);
 
     Ok(GgufModel {
         config,
@@ -830,6 +832,7 @@ mod tests {
         let model = load_builder(&builder()).unwrap();
         let config = &model.config;
         assert_eq!(config.hidden_size, 16);
+        assert_eq!(config.context_length, Some(2048));
         assert_eq!(config.num_hidden_layers, 2);
         assert_eq!(config.num_attention_heads, 4);
         assert_eq!(config.num_key_value_heads, 2);

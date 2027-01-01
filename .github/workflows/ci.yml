@@ -759,6 +759,8 @@ jobs:
           # network still works. QEMU does not translate the DMA of a legacy virtio device, so this
           # does not show that the unit limits the card (docs/ACCELERATOR.md, G4).
           make run-listen-iommu
+          # The backlog of a listener, against frames written by hand.
+          make run-listen-backlog
 
       - name: Serve the Model Context Protocol over HTTP, on Rabbit and on Linux
         run: |

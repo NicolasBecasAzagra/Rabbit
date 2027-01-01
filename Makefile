@@ -286,7 +286,7 @@ QEMU_FLAGS = -M q35 -m $(or $(QEMU_MEM),512M) \
 	-serial stdio \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image menu chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-uefi-occupied run-fuzz run-uefi-no-pit run-x2apic
+.PHONY: all build uefi run run-big-memory posix run-posix run-hog shell shell-image run-shell usb run-usb ask-root image menu chat run-ask run-device-msix run-uefi-device-memory run-device-memory run-device run-iommu run-nvme-iommu run-listen-iommu print-iommu-device run-uefi run-uefi-user run-nvme run-listen run-listen-backlog run-serve-mcp run-serve-api run-uefi-nvme infer-disk run-smp run-smp-user test fmt fmt-check clippy clippy-host check clean userland bench netclient netstream print-kernel-path infer infer-model infer-initramfs infer-gguf-initramfs matvec-check-initramfs matvec-check matvec-check-run matvec-check-gguf-gate infer-qwen3-initramfs infer-qwen3-archive infer-qwen3 infer-qwen3-run infer-big-dummy agent agent-initramfs agent-net-initramfs run-infer quantize run-store run-image run-device-bridge run-nvme-bridge run-device-unity run-device-alias run-uefi-screen run-uefi-occupied run-fuzz run-uefi-no-pit run-x2apic
 
 # The path of the built kernel, so the CI does not have to repeat it.
 print-kernel-path:
@@ -429,6 +429,11 @@ run-listen: agent build
 	@rm -f $(LISTEN_DIR)/iommu.trace
 	@sh bench/mkinitramfs.sh $(LISTEN_DIR)/initramfs.cpio $(AGENT_ELF)
 	@sh bench/listen/gate.sh $(KERNEL) $(LISTEN_DIR)/initramfs.cpio $(LISTEN_DIR)
+
+# The backlog of a listener, against frames written by hand: half done
+# handshakes, another subnet and a close.
+run-listen-backlog: build
+	@sh bench/listen/backlog.sh $(KERNEL) $(LISTEN_DIR)/backlog
 
 # The HTTP transport of the Model Context Protocol: the agent serves /mcp on a port
 # that QEMU forwards, and a client of the host checks the rules of the transport.

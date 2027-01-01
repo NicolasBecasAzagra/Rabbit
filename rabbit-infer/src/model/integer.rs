@@ -21,6 +21,7 @@ use crate::fattn;
 use crate::fattn_tiled;
 use crate::math::{rms_norm, rope_angles_scaled, rope_with};
 use crate::matvec;
+use crate::memory::zeros;
 use crate::q8int::{self, Activation};
 use crate::vexp::{self, softmax};
 
@@ -163,18 +164,18 @@ impl Scratch {
             act_hidden: slots(hidden)?,
             act_attn: slots(q_dim)?,
             act_ffn: slots(ffn)?,
-            tmp: vec![0.0; (widest * batch).max(vocab)],
-            x: vec![0.0; batch * hidden],
-            norm: vec![0.0; batch * hidden],
-            q: vec![0.0; batch * q_dim],
-            k: vec![0.0; batch * kv_dim],
-            v: vec![0.0; batch * kv_dim],
-            attn: vec![0.0; batch * q_dim],
-            projected: vec![0.0; batch * hidden],
-            gate: vec![0.0; batch * ffn],
-            up: vec![0.0; batch * ffn],
-            rope_sin: vec![0.0; batch * (head_dim / 2)],
-            rope_cos: vec![0.0; batch * (head_dim / 2)],
+            tmp: zeros((widest * batch).max(vocab))?,
+            x: zeros(batch * hidden)?,
+            norm: zeros(batch * hidden)?,
+            q: zeros(batch * q_dim)?,
+            k: zeros(batch * kv_dim)?,
+            v: zeros(batch * kv_dim)?,
+            attn: zeros(batch * q_dim)?,
+            projected: zeros(batch * hidden)?,
+            gate: zeros(batch * ffn)?,
+            up: zeros(batch * ffn)?,
+            rope_sin: zeros(batch * (head_dim / 2))?,
+            rope_cos: zeros(batch * (head_dim / 2))?,
             clock: profile.then(|| Clock {
                 nanos: [0; PHASE_NAMES.len()],
                 transposed: 0,
