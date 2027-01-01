@@ -36,8 +36,10 @@ curl http://HOST:8080/v1/chat/completions -H 'Content-Type: application/json' -d
 ```
 
 * The answer without `stream` is a `chat.completion` object, with `usage`.
-* A client that goes away stops the generation of a streamed answer only; one
-  without `stream` is generated to its end.
+* A client that goes away stops the generation at the next token, with or without
+  `stream`, and one that left while it waited for its turn is not generated for. A
+  client that shuts its sending side after the request counts as gone. A prompt that
+  is being read is finished first.
 * With `"stream": true` it is server sent events: a chunk with the role, a chunk
   for each piece of text, a chunk with the `finish_reason` (`stop` or `length`) and
   `data: [DONE]`. The tokens are joined into characters before they are written, so
@@ -59,9 +61,10 @@ pretend:
 | sampling: `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` | read and ignored; the answer is greedy |
 | `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `n` other than 1 | `400`, `unsupported_parameter`, `param` names the field; `null`, `false`, an empty `tools`, `functions` or `tool_calls` and `response_format` of type `text` ask for nothing and are accepted |
 | a message part that is not text (images, audio), the `tool` role | `400`, `unsupported_parameter` |
-| a prompt of more than 4096 tokens | `400`, `context_length_exceeded` |
+| a prompt of more than 4096 tokens, or one that fills the context the model was trained for | `400`, `context_length_exceeded` |
 | content of more than 512 KiB in all | `400`, `context_length_exceeded`, before the prompt is encoded |
-| more than 512 new tokens | `max_tokens` is cut to 512 |
+| more than 512 new tokens | `max_tokens` is cut to 512, and to what is left of the context (`finish_reason` `length`) |
+| a request the free memory cannot hold | `500`, `server_error`, naming both sizes |
 | `usage` inside a stream | the chunks carry none |
 | other endpoints (completions, embeddings, files, audio, images, the Responses API) | `404` (`/mcp` is the only other path) |
 | authentication | the `Authorization` header is not read |
@@ -77,10 +80,15 @@ page served by this host under a name is refused; open it by its address. A tool
 A request is at most 16 KiB of head and 1 MiB of body (a chunked body counts with its
 encoding on the way in), else `413`.
 
-One connection at a time, one request on it, no timeout: a client that stops in the
-middle of a request holds the server until it closes. It is for a trusted client on a
-private address. Generating a long answer holds the connection while the model runs;
-the speed is the one of the runtime on one thread.
+The server keeps 48 MiB free for the requests of its clients beside what a generation
+needs, and does not start on a machine that has not that much.
+
+One request on each connection. Up to 16 connections are read at the same time, so a
+slow client holds nobody; one generation runs at a time, and the others wait for
+their turn in the order their requests were whole (the MCP requests too). The
+seventeenth connection is told `503` with `Retry-After`. A client has 5 s to send its
+first byte and 30 s for its whole request. It is for a trusted client on a private
+address. The speed is the one of the runtime.
 
 ## The proof
 

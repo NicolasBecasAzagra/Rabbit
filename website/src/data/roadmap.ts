@@ -73,7 +73,7 @@ export const roadmapSteps: RoadmapStep[] = [
     question: 'Can someone else use it?',
     proof: 'A downloadable image, the API their apps speak and a list of tested machines.',
     work: [
-      { text: 'Done for chat: an API compatible with OpenAI’s, with streaming; the published client works with only the base URL changed (no sampling, no tools, one connection at a time)', issues: [36] },
+      { text: 'Done for chat: an API compatible with OpenAI’s, with streaming; the published client works with only the base URL changed (no sampling, no tools, one generation at a time)', issues: [36] },
       { text: 'Done in QEMU: ordinary software runs, with fork, pipes, signals from faults, dynamic linking against musl and glibc and a busybox shell; the output is the same as on Linux', issues: [16] },
       { text: 'Done in QEMU: an image that firmware boots from a USB disk, a store of models with hashes checked, and an update that keeps the models. Left: a physical stick, and physical machines on the list of tested ones', issues: [37, 38] },
     ],

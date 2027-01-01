@@ -367,7 +367,7 @@ export const milestones: Milestone[] = [
     id: 'M23',
     name: 'The chat endpoint of OpenAI',
     delivers:
-      'POST /v1/chat/completions with and without a stream, over the model of the guest. Sampling, tools, logprobs and other endpoints are refused by name. One connection at a time.',
+      'POST /v1/chat/completions with and without a stream, over the model of the guest. Sampling, tools, logprobs and other endpoints are refused by name. It reads up to 16 connections and generates one answer at a time.',
     state: 'done',
     exit: 'The tokens of every answer equal those of the runtime called directly, and the published openai package works with only its base URL changed.',
     verification: 'make run-serve-api in CI, with the library; docs/API.md.',
