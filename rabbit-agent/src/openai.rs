@@ -432,6 +432,14 @@ fn too_big(messages: &[(Role, String)]) -> Option<String> {
         .then(|| format!("the content has {total} bytes and this server takes {MAX_CONTENT_BYTES}"))
 }
 
+/// The most tokens of a prompt for a model trained for `context` positions: one
+/// has to stay for the answer, and never more than [`MAX_PROMPT_TOKENS`].
+pub fn prompt_limit(context: Option<usize>) -> usize {
+    context.map_or(MAX_PROMPT_TOKENS, |context| {
+        MAX_PROMPT_TOKENS.min(context.saturating_sub(1))
+    })
+}
+
 /// What the model produced for a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
@@ -448,8 +456,8 @@ pub struct Completion {
 /// Why the model could not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// The prompt has more tokens than the server takes.
-    TooLong(usize),
+    /// The prompt has more tokens than the server takes: how many, and the most.
+    TooLong(usize, usize),
     /// Anything else, with the words of the runtime.
     Model(String),
 }
@@ -543,14 +551,12 @@ fn event<W: Write>(stream: &mut W, data: &str) -> io::Result<()> {
 /// The error answer for a failure of the model.
 fn failure_reply(failure: &Failure) -> Reply {
     match failure {
-        Failure::TooLong(tokens) => Rejection {
+        Failure::TooLong(tokens, limit) => Rejection {
             status: 400,
             kind: "invalid_request_error",
             param: Some("messages".to_string()),
             code: Some("context_length_exceeded"),
-            message: format!(
-                "the prompt has {tokens} tokens and this server takes {MAX_PROMPT_TOKENS}"
-            ),
+            message: format!("the prompt has {tokens} tokens and this server takes {limit}"),
         }
         .reply(),
         Failure::Model(message) => Rejection {
@@ -718,7 +724,7 @@ pub fn handle<W: Write>(
                 Err(failure) => {
                     // The status is already written: the error travels as an event.
                     let body = match &failure {
-                        Failure::TooLong(_) | Failure::Model(_) => {
+                        Failure::TooLong(..) | Failure::Model(_) => {
                             String::from_utf8_lossy(&failure_reply(&failure).body).into_owned()
                         }
                     };
@@ -1094,12 +1100,19 @@ mod tests {
         let streamed = BASIC.replace("\"stream\":false", "\"stream\":true");
         for body in [BASIC, &streamed] {
             let mut backend = fake(&[]);
-            backend.fail = Some(Failure::TooLong(5000));
+            backend.fail = Some(Failure::TooLong(5000, 4096));
             let (status, text) = run(&request("POST", "/v1/chat/completions", body), &mut backend);
             assert_eq!(status, Some(400));
             assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
             assert!(text.contains("context_length_exceeded"));
         }
+    }
+
+    #[test]
+    fn the_context_of_the_model_bounds_the_prompt() {
+        assert_eq!(prompt_limit(None), MAX_PROMPT_TOKENS);
+        assert_eq!(prompt_limit(Some(2048)), 2047);
+        assert_eq!(prompt_limit(Some(131_072)), MAX_PROMPT_TOKENS);
     }
 
     #[test]

@@ -712,6 +712,11 @@ impl Server {
         &self.vocab
     }
 
+    /// The positions the model was trained for, when it says.
+    pub fn context_length(&self) -> Option<usize> {
+        self.config.context_length
+    }
+
     /// The architecture of the model, which decides how a prompt is encoded.
     pub fn architecture(&self) -> Architecture {
         self.config.architecture
@@ -744,7 +749,8 @@ impl Server {
         let pinned = file.pin();
         let pin_seconds = start.elapsed().as_secs_f64();
         // After the pin, so that what the weights took is not counted as free.
-        room_for(&model, &meter, SMALLEST_CONTEXT)?;
+        let smallest = config.context_length.unwrap_or(SMALLEST_CONTEXT);
+        room_for(&model, &meter, smallest.min(SMALLEST_CONTEXT))?;
         let mut server = Self {
             file,
             config,
@@ -926,6 +932,7 @@ fn generate_session(
     start: Instant,
     on_token: &mut dyn FnMut(u32, &[u8]) -> ControlFlow<()>,
 ) -> Result<Generation> {
+    let count = config.room(prompt.len(), count)?;
     let capacity = prompt
         .len()
         .checked_add(count)

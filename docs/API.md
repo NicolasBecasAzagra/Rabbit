@@ -54,9 +54,10 @@ pretend:
 | sampling: `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` | read and ignored; the answer is greedy |
 | `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `n` other than 1 | `400`, `unsupported_parameter`, `param` names the field; `null`, `false`, an empty `tools`, `functions` or `tool_calls` and `response_format` of type `text` ask for nothing and are accepted |
 | a message part that is not text (images, audio), the `tool` role | `400`, `unsupported_parameter` |
-| a prompt of more than 4096 tokens | `400`, `context_length_exceeded` |
+| a prompt of more than 4096 tokens, or one that fills the context the model was trained for | `400`, `context_length_exceeded` |
 | content of more than 512 KiB in all | `400`, `context_length_exceeded`, before the prompt is encoded |
-| more than 512 new tokens | `max_tokens` is cut to 512 |
+| more than 512 new tokens | `max_tokens` is cut to 512, and to what is left of the context (`finish_reason` `length`) |
+| a request the free memory cannot hold | `500`, `server_error`, naming both sizes |
 | `usage` inside a stream | the chunks carry none |
 | other endpoints (completions, embeddings, files, audio, images, the Responses API) | `404` (`/mcp` is the only other path) |
 | authentication | the `Authorization` header is not read |

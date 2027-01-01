@@ -259,6 +259,9 @@ pub struct Config {
     /// `false` leaves the weights on 4 KiB pages, with no `MADV_HUGEPAGE`
     /// advice on the mapping. On when the file says nothing.
     pub huge: Option<bool>,
+    /// Positions the model was trained for (`max_position_embeddings`, or the
+    /// `context_length` of a GGUF file), when the model says.
+    pub context_length: Option<usize>,
     /// The ids after the first of an `eos_token_id` list.
     more_eos: Vec<u32>,
     generation_eos: Vec<u32>,
@@ -292,6 +295,7 @@ impl Default for Config {
             avx512: None,
             pin: None,
             huge: None,
+            context_length: None,
             more_eos: Vec::new(),
             generation_eos: Vec::new(),
             sources: [Source::Default; 13],
@@ -411,6 +415,9 @@ impl Config {
                     config.expected_tokens = Some(parse_id_array(&mut scanner)?);
                     config.set(Field::ExpectedTokens);
                 }
+                "max_position_embeddings" => {
+                    config.context_length = parse_optional_usize(&mut scanner)?.filter(|&n| n > 0);
+                }
                 "new_tokens" => config.new_tokens = parse_optional_usize(&mut scanner)?,
                 "threads" => config.threads = parse_optional_usize(&mut scanner)?,
                 "int8" => config.int8 = parse_optional_bool(&mut scanner)?,
@@ -517,6 +524,19 @@ impl Config {
             }
         }
         Ok(self)
+    }
+
+    /// The new tokens a prompt of `prompt` tokens may ask for: `count`, cut to
+    /// what is left of the trained context. A prompt that fills it is an error,
+    /// because positions past it give wrong text.
+    pub fn room(&self, prompt: usize, count: usize) -> Result<usize> {
+        match self.context_length {
+            Some(limit) if prompt >= limit => Err(Error::new(format!(
+                "runtime: the prompt has {prompt} tokens and the context of the model is {limit} tokens"
+            ))),
+            Some(limit) => Ok(count.min(limit - prompt)),
+            None => Ok(count),
+        }
     }
 
     /// The config of a GGUF run: `self`, from the metadata of the model, plus
@@ -1174,6 +1194,22 @@ mod tests {
         assert!(config.tie_word_embeddings);
         assert_eq!(config.eos_token_id, 151_645);
         assert!(!config.rope_interleaved);
+    }
+
+    #[test]
+    fn the_trained_context_is_kept_and_bounds_a_request() {
+        let mut config = Config::parse(br#"{"max_position_embeddings":100}"#).unwrap();
+        assert_eq!(config.context_length, Some(100));
+        assert_eq!(config.room(60, 10).unwrap(), 10);
+        assert_eq!(config.room(60, 500).unwrap(), 40);
+        assert_eq!(config.room(99, 500).unwrap(), 1);
+        let error = config.room(100, 1).unwrap_err().to_string();
+        assert!(
+            error.contains("100 tokens") && error.contains("context"),
+            "{error}"
+        );
+        config.context_length = None;
+        assert_eq!(config.room(1000, 500).unwrap(), 500);
     }
 
     #[test]

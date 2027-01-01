@@ -924,8 +924,9 @@ impl ModelBackend {
             .encoder
             .encode(self.server.vocab(), &parts)
             .map_err(|error| openai::Failure::Model(error.to_string()))?;
-        if prompt.len() > openai::MAX_PROMPT_TOKENS {
-            return Err(openai::Failure::TooLong(prompt.len()));
+        let limit = openai::prompt_limit(self.server.context_length());
+        if prompt.len() > limit {
+            return Err(openai::Failure::TooLong(prompt.len(), limit));
         }
         Ok(prompt)
     }
