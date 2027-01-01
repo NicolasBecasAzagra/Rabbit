@@ -72,7 +72,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rabbit_arch::cpu;
 use rabbit_bootinfo::{BootInfo, HvmMemmapEntry, HvmModule, HvmStartInfo};
 use rabbit_drivers::debug_exit;
-use rabbit_mm::{phys_to_virt, DIRECT_MAP_BASE, DIRECT_MAP_SPAN};
+use rabbit_mm::{phys_to_virt, DIRECT_MAP_BASE, DIRECT_MAP_LIMIT, DIRECT_MAP_SPAN};
 
 use crate::console::console;
 
@@ -194,14 +194,13 @@ unsafe extern "C" fn _start(
     );
     kprintln!("[mm] direct map: 0x{:016x}", DIRECT_MAP_BASE);
 
-    // The trampoline maps the physical memory the boot information reports, up
-    // to the page directories it reserved. What is past them is never handed
-    // out, so a machine with more memory boots and uses the part below.
-    if highest_ram > DIRECT_MAP_SPAN {
+    // What is past the direct map is never handed out, so a machine with more
+    // memory boots and uses the part below.
+    if highest_ram > DIRECT_MAP_LIMIT {
         kprintln!(
             "[mm] memory reaches {} MiB, only the first {} MiB are used",
             highest_ram / (1024 * 1024),
-            DIRECT_MAP_SPAN / (1024 * 1024)
+            DIRECT_MAP_LIMIT / (1024 * 1024)
         );
     }
 
@@ -336,7 +335,7 @@ unsafe extern "C" fn _start(
     let free_frames = memory::with(|manager| manager.free_frames()).unwrap_or(0);
     kprintln!(
         "MEM describable: {} MiB ({} frames)",
-        DIRECT_MAP_SPAN / (1024 * 1024),
+        DIRECT_MAP_LIMIT / (1024 * 1024),
         memory::MAX_FRAMES
     );
     kprintln!(

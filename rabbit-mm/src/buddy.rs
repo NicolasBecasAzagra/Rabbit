@@ -33,6 +33,11 @@ const ORDER_MASK: u8 = 0x7F;
 /// Number of buddy orders, including order 0.
 const ORDERS: usize = MAX_ORDER as usize + 1;
 
+/// Frames of one chunk of the search summary, as an order: 1 GiB.
+const CHUNK_ORDER: usize = 18;
+/// Words of the summary of one order: 512 chunks, one bit each.
+const SUMMARY_WORDS: usize = 8;
+
 /// A buddy allocator over a contiguous range of 4 KiB frames.
 #[derive(Debug)]
 pub struct BuddyAllocator<S> {
@@ -44,6 +49,12 @@ pub struct BuddyAllocator<S> {
     /// forward while allocating and is pulled back when a block is freed, so a
     /// search rarely rescans the whole metadata.
     hint: [usize; ORDERS],
+    /// The chunks that may hold a free block of each order, one bit each. A
+    /// chunk is marked when a block is freed into it and unmarked by a search
+    /// that read all of it in vain, so a search does not walk the metadata of
+    /// hundreds of GiB to reach one block. Chunks past the last bit are always
+    /// searched.
+    free_chunks: [[u64; SUMMARY_WORDS]; ORDERS],
 }
 
 impl<S: BlockStore> BuddyAllocator<S> {
@@ -61,9 +72,7 @@ impl<S: BlockStore> BuddyAllocator<S> {
             });
         }
 
-        for index in 0..managed_frames {
-            store.set(index, RESERVED);
-        }
+        store.fill(0..managed_frames, RESERVED);
 
         Ok(Self {
             store,
@@ -71,6 +80,7 @@ impl<S: BlockStore> BuddyAllocator<S> {
             free_frames: 0,
             free_per_order: [0; ORDERS],
             hint: [0; ORDERS],
+            free_chunks: [[0; SUMMARY_WORDS]; ORDERS],
         })
     }
 
@@ -156,6 +166,7 @@ impl<S: BlockStore> BuddyAllocator<S> {
             let half = 1usize << current_order;
             self.store.set(current, FREE | current_order);
             self.store.set(current + half, FREE | current_order);
+            self.note_free(current + half, current_order);
             self.free_per_order[usize::from(current_order)] += 2;
             self.hint[usize::from(current_order)] =
                 self.hint[usize::from(current_order)].min(current + half);
@@ -234,6 +245,7 @@ impl<S: BlockStore> BuddyAllocator<S> {
         let mut head = frame;
         let mut level = order;
         self.store.set(head, FREE | level);
+        self.note_free(head, level);
         self.free_per_order[usize::from(level)] += 1;
         self.free_frames += size;
         self.hint[usize::from(level)] = self.hint[usize::from(level)].min(head);
@@ -250,6 +262,7 @@ impl<S: BlockStore> BuddyAllocator<S> {
             level += 1;
             head = head.min(buddy);
             self.store.set(head, FREE | level);
+            self.note_free(head, level);
             self.free_per_order[usize::from(level)] += 1;
             self.hint[usize::from(level)] = self.hint[usize::from(level)].min(head);
         }
@@ -257,26 +270,62 @@ impl<S: BlockStore> BuddyAllocator<S> {
         Ok(())
     }
 
+    /// Record that the chunk of `base` holds a free block of `order`.
+    fn note_free(&mut self, base: usize, order: u8) {
+        let chunk = base >> CHUNK_ORDER;
+        if let Some(word) = self.free_chunks[usize::from(order)].get_mut(chunk / 64) {
+            *word |= 1 << (chunk % 64);
+        }
+    }
+
     /// Find a free block of `order`, starting from the order hint.
     fn find_free(&mut self, order: u8) -> Option<usize> {
-        let wanted = FREE | order;
         let size = 1usize << order;
-        let start = self.hint[usize::from(order)].min(self.managed_frames);
+        // A block is aligned to its size, so no other index can head one.
+        let start = self.hint[usize::from(order)].min(self.managed_frames) & !(size - 1);
 
-        for index in start..self.managed_frames {
-            if self.store.get(index) == wanted {
-                self.hint[usize::from(order)] = (index + size).min(self.managed_frames);
-                return Some(index);
-            }
-        }
-        for index in 0..start {
-            if self.store.get(index) == wanted {
-                self.hint[usize::from(order)] = (index + size).min(self.managed_frames);
-                return Some(index);
-            }
-        }
+        let found = self
+            .scan(order, start, self.managed_frames)
+            .or_else(|| self.scan(order, 0, start));
+        self.hint[usize::from(order)] = match found {
+            Some(index) => (index + size).min(self.managed_frames),
+            None => 0,
+        };
+        found
+    }
 
-        self.hint[usize::from(order)] = 0;
+    /// The first free block of `order` in `[from, to)`, both aligned to it,
+    /// reading only the chunks the summary names.
+    fn scan(&mut self, order: u8, from: usize, to: usize) -> Option<usize> {
+        let size = 1usize << order;
+        let level = usize::from(order);
+        let mut index = from;
+        while index < to {
+            let chunk = index >> CHUNK_ORDER;
+            let chunk_end = (chunk + 1) << CHUNK_ORDER;
+            let bit = 1u64 << (chunk % 64);
+            let marked = self.free_chunks[level]
+                .get(chunk / 64)
+                .is_none_or(|word| word & bit != 0);
+            if marked {
+                let mut at = index;
+                while at < chunk_end.min(to) {
+                    if self.store.get(at) == FREE | order {
+                        return Some(at);
+                    }
+                    at += size;
+                }
+                // Only a chunk read from its first frame is known to be empty.
+                let whole = index == chunk << CHUNK_ORDER && chunk_end <= to;
+                if let Some(word) = self.free_chunks[level].get_mut(chunk / 64) {
+                    if whole {
+                        *word &= !bit;
+                    }
+                }
+            }
+            // A block larger than a chunk takes the next aligned index.
+            index = chunk_end.next_multiple_of(size);
+        }
         None
     }
 
@@ -284,9 +333,8 @@ impl<S: BlockStore> BuddyAllocator<S> {
     fn mark_free(&mut self, base: usize, order: u8) {
         let size = 1usize << order;
         self.store.set(base, FREE | order);
-        for offset in 1..size {
-            self.store.set(base + offset, COVERED);
-        }
+        self.note_free(base, order);
+        self.store.fill(base + 1..base + size, COVERED);
         self.free_per_order[usize::from(order)] += 1;
         self.free_frames += size;
         self.hint[usize::from(order)] = self.hint[usize::from(order)].min(base);

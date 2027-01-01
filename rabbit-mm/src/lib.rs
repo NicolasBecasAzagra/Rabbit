@@ -49,18 +49,20 @@ pub const DIRECT_MAP_BASE: u64 = 0xffff_8880_0000_0000;
 ///
 /// A page directory maps 1 GiB with 2 MiB pages, so the reservation covers
 /// 32 GiB of physical memory. It matches `DIRECT_MAP_DIRECTORIES` in
-/// `rabbit-kernel/src/trampoline.s`; the boot code refuses a guest with more
-/// RAM than that instead of leaving part of it unmapped, and the memory
-/// manager rejects the same case if the boot path ever hands it over.
+/// `rabbit-kernel/src/trampoline.s`, which maps no more than that.
 pub const DIRECT_MAP_DIRECTORIES: u64 = 32;
 
-/// Physical memory the direct map covers.
+/// Physical memory the boot code can map.
 pub const DIRECT_MAP_SPAN: u64 = DIRECT_MAP_DIRECTORIES * paging::DIRECTORY_SPAN;
+
+/// Largest physical address the direct map reaches: the 512 GiB of one top
+/// level entry. The memory manager maps what is above [`DIRECT_MAP_SPAN`].
+pub const DIRECT_MAP_LIMIT: u64 = 512 * paging::DIRECTORY_SPAN;
 
 /// Translate a physical address into its direct map virtual address.
 ///
-/// Only physical addresses below [`DIRECT_MAP_SPAN`] are mapped; the caller
-/// checks the memory map against that limit before it hands out frames.
+/// Only RAM below [`DIRECT_MAP_LIMIT`] is mapped, and device windows; the
+/// caller checks the memory map against that limit before it hands out frames.
 pub const fn phys_to_virt(physical: u64) -> u64 {
     DIRECT_MAP_BASE + physical
 }
@@ -72,7 +74,7 @@ pub const fn phys_to_virt(physical: u64) -> u64 {
 /// memory.
 pub const fn virt_to_phys(virtual_address: u64) -> Option<u64> {
     match virtual_address.checked_sub(DIRECT_MAP_BASE) {
-        Some(offset) if offset < DIRECT_MAP_SPAN => Some(offset),
+        Some(offset) if offset < DIRECT_MAP_LIMIT => Some(offset),
         _ => None,
     }
 }

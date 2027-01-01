@@ -210,7 +210,7 @@ Milestones M0 to M3 are implemented, verified locally and asserted in CI:
 - M2b: the kernel runs from the higher half with a direct map of physical
   memory, so a frame index is no longer a virtual address.
 - M2c: the frame metadata is carved out of the memory it describes, so a
-  guest is no longer limited to 1 GiB. The direct map describes 32 GiB.
+  guest is no longer limited to 1 GiB. The direct map reaches 512 GiB.
 - M3: kernel threads with a preemptive round-robin scheduler, interrupt safe
   locks and a recursion guard.
 - M4a: user mode. Ring 3 descriptors, `SYSCALL`/`SYSRET`, an ELF64 loader, and
@@ -497,11 +497,10 @@ crate with one function does not exist yet.
   carved out of the physical memory it describes: the kernel takes it from the
   top of the highest RAM region that can hold it, clear of the low megabyte,
   the kernel image and the initramfs, and reserves it before any frame is
-  released. The direct map reserves 32 page directories, so it describes
-  32 GiB, and the largest buddy order is 20, that is 4 GiB in one block. A
-  guest with more memory than the direct map can describe is refused at boot
-  with a clear message and exit status 37, never a partial mapping and never
-  a panic. The metadata needs 8 MiB for the largest supported guest.
+  released. The direct map reaches 512 GiB: the boot code maps the first 32 and
+  the memory manager the rest, before it places the metadata. The largest buddy
+  order is 20, that is 4 GiB in one block. Memory past 512 GiB is left alone.
+  The metadata needs 128 MiB for the largest supported guest.
 - **Residency (M4d):** a program can pin a range with `mlock`, and the
   kernel keeps those pages: they never go back to the allocator and never go
   to swap, because the kernel has no swap. The pin table remembers the range,

@@ -1064,8 +1064,8 @@ run-smp-user: build
 
 comma := ,
 
-# A guest with more memory than the direct map covers boots and uses what is
-# below. The memory is not reserved on a Linux host, which may have less than
+# A guest with more memory than the boot code maps uses all of it: the frame
+# metadata lands at the top. The memory is not reserved on a Linux host, which may have less than
 # the guest is told it has: the guest touches very little of it.
 BIG_MEMORY := 40G
 BIG_RESERVE := $(if $(filter Linux,$(shell uname)),$(comma)reserve=off)
@@ -1079,8 +1079,8 @@ run-big-memory: build
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04; status=$$?; \
 	cat $(TARGET_DIR)/big-memory.log; \
 	[ $$status -eq 33 ] || { echo "unexpected QEMU exit status $$status"; exit 1; }; \
-	grep -aF "[mm] memory reaches 43008 MiB, only the first 32768 MiB are used" $(TARGET_DIR)/big-memory.log >/dev/null \
-		|| { echo "no line of the memory left alone"; exit 1; }
+	grep -aF "MEM managed: 43008 MiB" $(TARGET_DIR)/big-memory.log >/dev/null \
+		|| { echo "the memory above 32 GiB is not managed"; exit 1; }
 
 run: build
 	@$(QEMU) $(QEMU_FLAGS); status=$$?; \

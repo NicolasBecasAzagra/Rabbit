@@ -140,11 +140,10 @@ The boot has three stages:
 Page table indices: the kernel image uses PML4 entry 511, PDPT entry 510 and
 PD entry 0; the direct map uses PML4 entry 273 and PDPT entry 0.
 
-The direct map reserves 32 page directories, one per gigabyte of physical
-memory, so it describes 32 GiB. The switch routine sizes the mapping from the
-memory the boot information reports instead of clamping it: a guest with more
-memory than that is refused at boot with a clear message, before any frame is
-handed out.
+The switch routine reserves 32 page directories, one per gigabyte of physical
+memory, and maps what the boot information reports up to those 32 GiB. The
+memory manager maps the rest, up to 512 GiB, with page directories it takes from
+the RAM below, one for each gigabyte that holds RAM.
 
 The linker script asserts that the image still fits in the 4 MiB that is
 mapped with 4 KiB pages, and that the entry point is the first byte of the
@@ -249,9 +248,9 @@ Limits of this first stage:
   `make run-uefi-nvme` adds an NVMe disk; both run in the CI. No physical machine
   has booted it.
 
-The kernel maps the first 32 GiB of physical memory and leaves what is past them alone, so a
-machine with more boots and uses those. The loader puts the initramfs below 4 GiB, since
-firmware hands out memory from the top. Both were run in QEMU with 40 GiB.
+The kernel uses physical memory up to 512 GiB and leaves what is past it alone, so a machine
+with more boots and uses that much. The loader puts the initramfs below 4 GiB, since
+firmware hands out memory from the top. Booted in QEMU with 40, 200 and 600 GiB.
 
 ## The screen
 

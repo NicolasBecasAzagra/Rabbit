@@ -127,10 +127,10 @@ jobs:
           grep -q 'Xen' note.txt
           grep -q '0x00000012' note.txt
 
-      - name: A guest with more memory than the kernel maps boots
+      - name: A guest with more memory than the boot code maps uses all of it
         run: |
-          # 40 GiB, past the 32 GiB of the direct map: the kernel uses what is
-          # below, and places nothing above it.
+          # 40 GiB, past the 32 GiB the boot code maps: the kernel maps the
+          # rest and puts its frame metadata up there.
           timeout 300 make run-big-memory
 
       - name: Boot kernel in QEMU

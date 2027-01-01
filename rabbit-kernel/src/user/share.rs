@@ -21,8 +21,8 @@ use crate::sync::IrqSpinLock;
 const CHUNK_ORDER: u8 = 4;
 /// Frames whose counts one block holds: 128 MiB of memory.
 const PER_CHUNK: usize = (FRAME_SIZE << CHUNK_ORDER) / 2;
-/// Blocks for 32 GiB, what the allocator can describe.
-const CHUNKS: usize = 256;
+/// Blocks for all the frames the allocator can describe.
+const CHUNKS: usize = memory::MAX_FRAMES.div_ceil(PER_CHUNK);
 
 /// Physical address of each block, zero while there is none.
 static BLOCKS: [AtomicU64; CHUNKS] = [const { AtomicU64::new(0) }; CHUNKS];
