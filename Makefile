@@ -919,7 +919,7 @@ run-nvme-bridge: run-nvme
 
 # The same disk through the UEFI loader: the firmware enumerates the NVMe
 # controller and assigns its registers an address of its own (above 4 GiB with
-# OVMF), and the kernel has to move them into the window it can map.
+# OVMF), where the kernel maps them.
 UEFI_NVME_DIR := $(TARGET_DIR)/nvme-uefi
 
 run-uefi-nvme: build

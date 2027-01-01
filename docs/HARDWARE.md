@@ -158,6 +158,7 @@ in later); a stop before the prompt is in the kernel. Note the make and model of
 | black screen or the logo of the PC, for minutes | try another USB port, and report it |
 | `rabbit-uefi: error: ...` | the loader cannot go on: photograph the line and report it |
 | on an AMD machine, the screen or a device stops after the `IOMMU` lines | add `rabbit.iommu=off` before `--` in `cmdline.txt` on the stick, and report it (v0.3.0 and earlier ignore it) |
+| the boot stops or the disk misbehaves at the `[nvme]` lines | add `rabbit.nvme=off` before `--` in `cmdline.txt`, and report it |
 | lines of the boot, then nothing, or `boot FAILED` | photograph the whole screen and report it |
 
 **Report every first boot, good or bad**, with the

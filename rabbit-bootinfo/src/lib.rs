@@ -154,6 +154,16 @@ pub fn iommu_off(cmdline: &[u8]) -> bool {
         .any(|word| word == b"rabbit.iommu=off")
 }
 
+/// Whether the command line has `rabbit.nvme=off` before the arguments of the
+/// program: the kernel then leaves NVMe controllers alone.
+pub fn nvme_off(cmdline: &[u8]) -> bool {
+    let end = cmdline.iter().position(|&byte| byte == 0);
+    cmdline[..end.unwrap_or(cmdline.len())]
+        .split(u8::is_ascii_whitespace)
+        .take_while(|word| *word != b"--")
+        .any(|word| word == b"rabbit.nvme=off")
+}
+
 /// Whether the command line has `rabbit.x2apic=on` before the arguments of the
 /// program. A switch for tests: the kernel then enters x2APIC mode itself, as
 /// some firmware does before it hands over.
@@ -309,6 +319,8 @@ mod tests {
         assert!(iommu_off(b"rabbit.tty rabbit.iommu=off -- shell\0"));
         assert!(!iommu_off(b"rabbit.iommu=offx"));
         assert!(!iommu_off(b"-- rabbit.iommu=off"));
+        assert!(nvme_off(b"rabbit.tty rabbit.nvme=off -- shell\0"));
+        assert!(!nvme_off(b"rabbit.nvme=offx -- rabbit.nvme=off"));
     }
 
     #[test]

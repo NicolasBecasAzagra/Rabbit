@@ -33,10 +33,10 @@
 //!
 //! ## Where the registers live
 //!
-//! Without firmware the base address register is zero, and the firmware of the
-//! UEFI path may have placed it above the part of the address space the direct
-//! map covers. The kernel owns the PCI configuration once it runs, so it always
-//! gives the controller its own window at [`BAR_BASE`] and maps it uncached.
+//! The firmware's address is kept. Without firmware the base address register
+//! is zero, and the kernel gives a controller on bus zero a window at
+//! [`BAR_BASE`]; it does the same for one the firmware placed past what it can
+//! map. The registers are mapped uncached either way.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -63,6 +63,9 @@ const BAR0_REGISTER: u8 = 0x10;
 /// 64-bit region.
 const BAR1_REGISTER: u8 = 0x14;
 
+/// Command register bit: the function decodes its I/O ports.
+const COMMAND_IO: u32 = 1 << 0;
+
 /// Command register bit: the function decodes its memory region.
 const COMMAND_MEMORY: u32 = 1 << 1;
 
@@ -75,7 +78,7 @@ const BAR_IO: u32 = 1;
 /// Base address register bits that hold flags, not address.
 const BAR_FLAGS: u32 = 0xf;
 
-/// Physical address the kernel gives the registers of the controller.
+/// Physical address the kernel gives the registers of a controller that has none.
 ///
 /// It lies in the 32-bit hole below the input output APIC at `0xfec00000`,
 /// where no RAM exists and the direct map can reach it.
@@ -330,34 +333,41 @@ fn setup(at: Function) -> Result<Controller, Error> {
     }
     // A 64-bit region (type bits 10) uses the next register for the high half.
     let wide = (low >> 1) & 0x3 == 0x2;
+    let high = if wide {
+        read_register_raw(bus, device, function, BAR1_REGISTER)
+    } else {
+        0
+    };
+    // The upper half of the register is the status, which a written one would
+    // clear.
+    let command = read_register(bus, device, function, COMMAND_REGISTER)
+        .map_err(|_| Error::BarUnsupported)?
+        & 0xffff;
+    // The function must not decode while the address register holds anything
+    // but its address (PCI Local Bus 3.0, 6.2.5.1).
+    write_register(
+        bus,
+        device,
+        function,
+        COMMAND_REGISTER,
+        command & !(COMMAND_IO | COMMAND_MEMORY),
+    );
 
     // Size the region: all ones in, the mask of the address bits comes out.
     write_register(bus, device, function, BAR0_REGISTER, u32::MAX);
-    let sized =
-        read_register(bus, device, function, BAR0_REGISTER).map_err(|_| Error::BarUnsupported)?;
-    let size = (!(sized & !BAR_FLAGS)).wrapping_add(1);
-    if size == 0 || !size.is_power_of_two() || !(0x2000..=BAR_LIMIT).contains(&size) {
-        return Err(Error::BarUnsupported);
-    }
+    let sized = read_register(bus, device, function, BAR0_REGISTER);
+    write_register(bus, device, function, BAR0_REGISTER, low);
 
-    // Behind a bridge the region has to stay where the firmware put it: the
-    // bridge forwards only its own window. On bus zero it is moved to the window
-    // of the kernel, the low half with the flags kept and the high half zero,
-    // so the region sits below 4 GiB whatever the firmware did.
-    let registers_at = if bus != 0 {
-        let high = if wide {
-            read_register_raw(bus, device, function, BAR1_REGISTER)
-        } else {
-            0
-        };
-        let placed = u64::from(high) << 32 | u64::from(low & !BAR_FLAGS);
-        // The size probe left all ones: put the firmware's address back.
-        write_register(bus, device, function, BAR0_REGISTER, low);
-        if placed == 0 {
-            return Err(Error::BarUnsupported);
-        }
-        placed
-    } else {
+    let sized = sized.unwrap_or(0);
+    let size = (!(sized & !BAR_FLAGS)).wrapping_add(1);
+    let sized_well = size.is_power_of_two() && (0x2000..=BAR_LIMIT).contains(&size);
+    let placed = u64::from(high) << 32 | u64::from(low & !BAR_FLAGS);
+    // The address stays where it was put: behind a bridge nothing else is
+    // forwarded, and on bus zero it may be one the platform needs. One that is
+    // missing or out of reach is replaced, on bus zero only.
+    let keep = placed != 0 && placed < memory::MMIO_SPAN;
+    let registers_at = if keep { placed } else { BAR_BASE };
+    if sized_well && !keep && bus == 0 {
         write_register(
             bus,
             device,
@@ -368,16 +378,22 @@ fn setup(at: Function) -> Result<Controller, Error> {
         if wide {
             write_register(bus, device, function, BAR1_REGISTER, 0);
         }
-        BAR_BASE
-    };
-    let command = read_register(bus, device, function, COMMAND_REGISTER)
-        .map_err(|_| Error::BarUnsupported)?;
+    }
+    write_register(bus, device, function, COMMAND_REGISTER, command);
+    if !sized_well || (!keep && bus != 0) {
+        return Err(Error::BarUnsupported);
+    }
+    crate::kprintln!(
+        "[nvme] registers at 0x{:x}, {}",
+        registers_at,
+        if keep { "where they were" } else { "assigned" }
+    );
     write_register(
         bus,
         device,
         function,
         COMMAND_REGISTER,
-        (command & 0xffff) | COMMAND_MEMORY | COMMAND_BUS_MASTER,
+        command | COMMAND_MEMORY | COMMAND_BUS_MASTER,
     );
 
     // The doorbells are in the first 8 KiB and the window is mapped by 2 MiB
@@ -388,6 +404,13 @@ fn setup(at: Function) -> Result<Controller, Error> {
     let registers = phys_to_virt(registers_at);
 
     let cap = read64(registers, REG_CAP);
+    if cap == u64::MAX {
+        return Err(Error::Unsupported("no registers at the address"));
+    }
+    // `CAP.TO`, bits 31:24: the longest `CSTS.RDY` takes to follow `CC.EN`, in
+    // units of 500 ms.
+    let ready_units = ((cap >> 24) & 0xff).max(1);
+    let ready_nanoseconds = ready_units * 500_000_000;
     let max_entries = (cap & 0xffff) as u16 + 1;
     let stride = 4usize << ((cap >> 32) & 0xf);
     let nvm_command_set = (cap >> 37) & 1 == 1;
@@ -404,7 +427,7 @@ fn setup(at: Function) -> Result<Controller, Error> {
 
     // 1. Disable and wait for the controller to stop.
     write32(registers, REG_CC, read32(registers, REG_CC) & !CC_ENABLE);
-    wait_ready(registers, false, "disable")?;
+    wait_ready(registers, false, ready_nanoseconds, "disable")?;
 
     // The IOMMU, when the machine has one, limits the controller to the memory the driver gives
     // it below: it gets a domain that maps nothing, and every block allocated next is mapped.
@@ -435,7 +458,7 @@ fn setup(at: Function) -> Result<Controller, Error> {
 
     // 3. Enable.
     write32(registers, REG_CC, CC_SETUP | CC_ENABLE);
-    wait_ready(registers, true, "enable")?;
+    wait_ready(registers, true, ready_nanoseconds, "enable")?;
 
     let mut controller = Controller {
         registers,
@@ -728,19 +751,37 @@ fn complete(registers: u64, queue: &mut Queue, id: u16) -> Result<(), Error> {
     Err(Error::Timeout("command"))
 }
 
-/// Wait for `CSTS.RDY` to take the value `ready`.
-fn wait_ready(registers: u64, ready: bool, step: &'static str) -> Result<(), Error> {
-    for _ in 0..SETUP_SPINS {
+/// Wait for `CSTS.RDY` to take the value `ready`, for `nanoseconds` at most,
+/// or for a number of reads where the clock stands still.
+fn wait_ready(
+    registers: u64,
+    ready: bool,
+    nanoseconds: u64,
+    step: &'static str,
+) -> Result<(), Error> {
+    let timed = crate::clock::tsc_hz() != 0;
+    let until = crate::clock::uptime_nanoseconds().saturating_add(nanoseconds);
+    let mut reads = 0;
+    loop {
         let status = read32(registers, REG_CSTS);
-        if status & CSTS_FATAL != 0 {
+        // A fatal status ends an enable. A disable is the reset that clears it.
+        if ready && status & CSTS_FATAL != 0 {
             return Err(Error::Fatal);
         }
         if (status & CSTS_READY != 0) == ready {
             return Ok(());
         }
+        reads += 1;
+        let late = if timed {
+            crate::clock::uptime_nanoseconds() >= until
+        } else {
+            reads >= SETUP_SPINS
+        };
+        if late {
+            return Err(Error::Timeout(step));
+        }
         core::hint::spin_loop();
     }
-    Err(Error::Timeout(step))
 }
 
 /// PCI identifier of the controller when the IOMMU limits it, or `u32::MAX`. Set once, during setup.

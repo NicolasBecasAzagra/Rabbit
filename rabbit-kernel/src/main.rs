@@ -483,7 +483,11 @@ unsafe extern "C" fn _start(
 
     // The disk is polled like the network card, so it comes up before the
     // interrupt controller too. A machine without one boots as before.
-    nvme::init();
+    if rabbit_bootinfo::nvme_off(&command_line) {
+        kprintln!("[nvme] left alone: rabbit.nvme=off");
+    } else {
+        nvme::init();
+    }
 
     // A device that no driver has claimed gets nothing from the IOMMU: the entries still left as
     // pass-through become blocked ones. The network card below attaches from that state.
