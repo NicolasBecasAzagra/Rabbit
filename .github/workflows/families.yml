@@ -13,12 +13,17 @@ on:
     paths:
       - .github/workflows/families.yml
       - bench/families/**
+      - bench/gguf/llama_golden.cpp
+      - bench/gguf/provenance.json
+      - rabbit-infer/src/bin/golden.rs
       - rabbit-infer/src/bpe.rs
       - rabbit-infer/src/chat.rs
       - rabbit-infer/src/config.rs
       - rabbit-infer/src/gguf_model.rs
       - rabbit-infer/src/gguf_vocab.rs
       - rabbit-infer/src/math.rs
+      - rabbit-infer/src/model.rs
+      - rabbit-infer/src/model/integer.rs
       - rabbit-infer/src/spm.rs
       - rabbit-infer/src/vocab.rs
 
