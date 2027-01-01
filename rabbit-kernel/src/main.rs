@@ -498,39 +498,6 @@ unsafe extern "C" fn _start(
         let _iommu = iommu::init(start.rsdp_paddr);
     }
 
-    console::progress(format_args!("  disk"));
-    // The disk is polled like the network card, so it comes up before the
-    // interrupt controller too. A machine without one boots as before.
-    if rabbit_bootinfo::nvme_off(&command_line) {
-        kprintln!("[nvme] left alone: rabbit.nvme=off");
-    } else if nvme::init() {
-        let bytes = nvme::capacity().unwrap_or(0);
-        console::progress(format_args!("  disk found   {} MiB", bytes / (1024 * 1024)));
-    }
-
-    // A device that no driver has claimed gets nothing from the IOMMU: the entries still left as
-    // pass-through become blocked ones. The network card below attaches from that state.
-    if iommu::enabled() {
-        match iommu::deny_unattached() {
-            Ok(count) => kprintln!("IOMMU default deny devices={}", count),
-            Err(reason) => kwarn!("[iommu] default deny failed: {}", reason),
-        }
-    }
-
-    console::progress(format_args!("  network"));
-    // Take the network card when the machine carries one. The legacy window
-    // is polled, so this stays before the interrupt controller is programmed
-    // too; a card that does not answer leaves the rest of the boot alone.
-    match virtio::probe() {
-        Ok(Some(device)) => {
-            if let Err(error) = net::run(device) {
-                kwarn!("[net] {:?}", error);
-            }
-        }
-        Ok(None) => {}
-        Err(error) => kwarn!("[virtio] net: {:?}", error),
-    }
-
     console::progress(format_args!("  interrupts"));
     user::init_cpu();
     pic::init();
@@ -555,6 +522,39 @@ unsafe extern "C" fn _start(
         }
         None => kprintln!("[time] RTC has no date: CLOCK_REALTIME counts from boot"),
     }
+    console::progress(format_args!("  disk"));
+    // The disk and the network card are polled, with interrupts still off. They
+    // come after the clock, which bounds the wait for a controller to be ready.
+    // A machine without a disk boots as before.
+    if rabbit_bootinfo::nvme_off(&command_line) {
+        kprintln!("[nvme] left alone: rabbit.nvme=off");
+    } else if nvme::init() {
+        let bytes = nvme::capacity().unwrap_or(0);
+        console::progress(format_args!("  disk found   {} MiB", bytes / (1024 * 1024)));
+    }
+
+    // A device that no driver has claimed gets nothing from the IOMMU: the entries still left as
+    // pass-through become blocked ones. The network card below attaches from that state.
+    if iommu::enabled() {
+        match iommu::deny_unattached() {
+            Ok(count) => kprintln!("IOMMU default deny devices={}", count),
+            Err(reason) => kwarn!("[iommu] default deny failed: {}", reason),
+        }
+    }
+
+    console::progress(format_args!("  network"));
+    // Take the network card when the machine carries one; a card that does not
+    // answer leaves the rest of the boot alone.
+    match virtio::probe() {
+        Ok(Some(device)) => {
+            if let Err(error) = net::run(device) {
+                kwarn!("[net] {:?}", error);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => kwarn!("[virtio] net: {:?}", error),
+    }
+
     // A machine can have a keyboard on USB only. Its setup waits on the clock,
     // and comes after the IOMMU is there.
     if user::tty::enabled() {

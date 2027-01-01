@@ -142,7 +142,7 @@ PC holds something you cannot lose, back it up first.
 | `reboot`, then `poweroff` | ACPI |
 
 **If something fails**, photograph the screen. A boot into the shell lists each step before it
-runs it (`memory`, `pci`, `iommu`, `disk`, `network`, `interrupts`, `clock`, `usb`, `smp`,
+runs it (`memory`, `pci`, `iommu`, `interrupts`, `clock`, `disk`, `network`, `usb`, `smp`,
 `self tests`), so the last one on the screen is where it stopped.
 A black screen means the loader or the firmware picture; no keys from a USB keyboard: the boot
 has a `[usb]` line that says which controller has it or why none was found. Plug it straight
