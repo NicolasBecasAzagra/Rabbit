@@ -323,14 +323,23 @@ impl Queue {
         self.ready.notify_one();
     }
 
-    /// Drop the waiting clients that left, which gives their places back.
+    /// Drop what holds a place for nothing: the waiting clients that left, and
+    /// the requests that could not be read, whose answer is already written.
     fn prune(&self) {
-        self.lock().retain(|client| {
-            let left = client.request.is_ok() && client_gone(&client.stream);
-            if left {
-                println!("SERVE waiting client went away");
+        self.lock().retain(|client| match client.request {
+            Ok(_) => {
+                let left = client_gone(&client.stream);
+                if left {
+                    println!("SERVE waiting client went away");
+                }
+                !left
             }
-            !left
+            Err(error) => {
+                if let Some(reply) = read_failure(error) {
+                    println!("SERVE request unreadable status={}", reply.status);
+                }
+                false
+            }
         });
     }
 }
@@ -1029,6 +1038,23 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let first = clients.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(first.request.unwrap().path(), "/next");
+    }
+
+    #[test]
+    fn a_request_that_could_not_be_read_gives_its_place_to_the_next() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let clients = accept_all(listener, 1);
+        let mut bad = connect(address, b"nonsense\r\n\r\n");
+        // Answered by its reader, and waiting only to be counted.
+        let mut answer = String::new();
+        bad.read_to_string(&mut answer).unwrap();
+        drop(bad);
+        std::thread::sleep(Duration::from_millis(300));
+        let _next = connect(address, WHOLE);
+        std::thread::sleep(Duration::from_millis(300));
+        let first = clients.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.request.unwrap().path(), "/v1/models");
     }
 
     #[test]
