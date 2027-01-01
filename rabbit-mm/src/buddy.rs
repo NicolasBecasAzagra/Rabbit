@@ -157,9 +157,37 @@ impl<S: BlockStore> BuddyAllocator<S> {
         // `free_per_order` said a block exists, so the scan must find it.
         let base = self.find_free(level as u8).ok_or(FrameError::OutOfMemory)?;
 
+        Ok(self.take(base, level as u8, order))
+    }
+
+    /// [`BuddyAllocator::allocate`] for a block that ends at or before frame
+    /// `end`, for a device that cannot reach higher.
+    pub fn allocate_below(&mut self, order: u8, end: usize) -> Result<usize, FrameError> {
+        if order > MAX_ORDER {
+            return Err(FrameError::OrderTooLarge {
+                requested: order,
+                max: MAX_ORDER,
+            });
+        }
+        // A block of any larger order starts where one of `order` may.
+        let end = end.min(self.managed_frames) & !((1usize << order) - 1);
+        for level in order..=MAX_ORDER {
+            if self.free_per_order[usize::from(level)] == 0 {
+                continue;
+            }
+            if let Some(base) = self.scan(level, 0, end) {
+                return Ok(self.take(base, level, order));
+            }
+        }
+        Err(FrameError::OutOfMemory)
+    }
+
+    /// Take a block of `order` from the start of the free block of `level` at
+    /// `base`.
+    fn take(&mut self, base: usize, level: u8, order: u8) -> usize {
         // Split the block down to the requested order, keeping the lower half.
         let current = base;
-        let mut current_order = level as u8;
+        let mut current_order = level;
         while current_order > order {
             self.free_per_order[usize::from(current_order)] -= 1;
             current_order -= 1;
@@ -179,7 +207,7 @@ impl<S: BlockStore> BuddyAllocator<S> {
         let size = 1usize << order;
         self.hint[usize::from(order)] = (current + size).min(self.managed_frames);
 
-        Ok(current)
+        current
     }
 
     /// Allocate a block of `1 << order` frames and hand it out as that many

@@ -173,6 +173,17 @@ impl MemoryManager {
             .map(|frame| frame as u64 * FRAME_SIZE as u64)
     }
 
+    /// [`MemoryManager::alloc_zeroed_frame`] below physical address `end`, for a
+    /// device that cannot reach higher.
+    pub fn alloc_zeroed_frame_below(&mut self, end: u64) -> Option<u64> {
+        let end = usize::try_from(end / FRAME_SIZE as u64).unwrap_or(usize::MAX);
+        let frame = self.frames.allocate_below(0, end).ok()?;
+        let physical = frame as u64 * FRAME_SIZE as u64;
+        // SAFETY: as in `alloc_zeroed_frame`.
+        unsafe { core::ptr::write_bytes(phys_to_virt(physical) as *mut u8, 0, FRAME_SIZE) };
+        Some(physical)
+    }
+
     /// Take `1 << order` frames at once, owned one by one, and return the first.
     ///
     /// The frames are not zeroed. See [`BuddyAllocator::allocate_split`].

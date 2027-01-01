@@ -273,12 +273,12 @@ fn pause(milliseconds: u64) {
 impl Controller {
     /// A zeroed frame the controller can reach.
     fn frame(&self) -> Option<u64> {
-        let physical = memory::with(|manager| manager.alloc_zeroed_frame()).flatten()?;
         // Without `AC64` the controller ignores the upper half of an address.
-        if !self.wide && physical >> 32 != 0 {
-            memory::with(|manager| manager.free_frame(physical));
-            return None;
-        }
+        let physical = memory::with(|manager| match self.wide {
+            true => manager.alloc_zeroed_frame(),
+            false => manager.alloc_zeroed_frame_below(1 << 32),
+        })
+        .flatten()?;
         if let Some(device) = self.device {
             iommu::map(device, physical, FRAME_SIZE).ok()?;
         }

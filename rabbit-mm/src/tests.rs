@@ -768,3 +768,28 @@ fn a_search_finds_blocks_chunks_apart() {
     allocator.release_range(0, 7).expect("release");
     assert_eq!(allocator.allocate(18), Ok(2 * CHUNK));
 }
+
+#[test]
+fn a_block_below_a_limit_comes_from_below_it() {
+    let mut allocator = BuddyAllocator::new(VecStore::new(64), 64).expect("a store");
+    allocator.release_range(32, 32).expect("release");
+    assert_eq!(
+        allocator.allocate_below(0, 32),
+        Err(FrameError::OutOfMemory)
+    );
+    allocator.release_range(8, 8).expect("release");
+    // The larger block above is left alone, the one below is split.
+    assert_eq!(allocator.allocate_below(0, 32), Ok(8));
+    // A block that would cross the limit is passed over.
+    assert_eq!(
+        allocator.allocate_below(2, 14),
+        Err(FrameError::OutOfMemory)
+    );
+    assert_eq!(allocator.allocate_below(1, 14), Ok(10));
+    assert_eq!(allocator.free_frames(), 32 + 8 - 1 - 2);
+    assert_eq!(
+        allocator.allocate_below(3, 32),
+        Err(FrameError::OutOfMemory)
+    );
+    assert_eq!(allocator.allocate(5), Ok(32));
+}
