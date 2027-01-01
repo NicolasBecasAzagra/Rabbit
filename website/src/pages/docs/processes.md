@@ -338,9 +338,9 @@ there is no screen.
 
 A keyboard behind an 8042 controller is read the same way,
 for the day the console is on a screen: many laptops emulate one. A keyboard on USB is read
-through the first xHCI controller, when it uses the boot protocol and is plugged into a port
-of the controller itself: one behind a hub is not found, and neither is one plugged in after
-the boot. The console of the screen takes a backspace and erases, and does not show the other
+on every xHCI controller (up to eight), when it uses the boot protocol: on a port of the
+controller itself or behind hubs, there at the boot or plugged in later, which a thread of the
+kernel sees (`make run-usb-hub`, in QEMU only, whose hub is a full speed one). The console of the screen takes a backspace and erases, and does not show the other
 control sequences.
 
 Its layout is US unless the command line says `rabbit.kbd=es`, or another of `latam`, `uk`,

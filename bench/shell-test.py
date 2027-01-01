@@ -146,6 +146,9 @@ def main() -> int:
         time.sleep(1)
         type_(b"a\x1b[Db\x01\x7f\r")
         expect(b"a^[[Db^A\x08 \x08\x08 \x08")
+        # What `cat` answers comes before the next keys are typed, or its bytes
+        # land in the middle of their echo.
+        expect(b"a\x1b[Db")
         # The same where it is the only thing on the line.
         type_(b"\r\x01\x7fz\r")
         expect(b"^A\x08 \x08\x08 \x08z")

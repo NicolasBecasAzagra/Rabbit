@@ -866,6 +866,12 @@ jobs:
           # UEFI, from a stick on USB, typed at on a keyboard on USB.
           timeout 900 make run-usb
 
+      - name: Keyboards behind hubs, plugged and unplugged
+        run: |
+          # Typed at on USB alone, behind two hubs, and on keyboards and hubs
+          # added and removed through the monitor while the shell runs.
+          timeout 600 make run-usb-hub
+
       - name: The shell asks a model
         run: |
           # SmolLM2-135M-Instruct at a pinned revision, checked by its

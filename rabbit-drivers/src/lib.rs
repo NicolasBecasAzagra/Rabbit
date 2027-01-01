@@ -14,3 +14,4 @@ pub mod ps2;
 pub mod scrollback;
 pub mod text;
 pub mod uart;
+pub mod usb_hub;
