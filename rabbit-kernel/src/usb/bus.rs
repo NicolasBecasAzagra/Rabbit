@@ -697,6 +697,18 @@ impl Bus {
             }
             if THREADED.load(Ordering::Relaxed) {
                 pause(DEBOUNCE);
+                // A plug bounces: what changed while it settled is no news.
+                let Some(status) = self.port_status(index, port) else {
+                    return false;
+                };
+                if status.connection_changed() {
+                    let clear = hub::clear_port_feature(hub::C_PORT_CONNECTION, port);
+                    let _ = self.ask_hub(index, clear, 0);
+                }
+                if !status.connected() {
+                    settled = false;
+                    continue;
+                }
             }
             let attached = match self.reset_hub_port(index, port) {
                 Some(status) => this
