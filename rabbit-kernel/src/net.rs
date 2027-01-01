@@ -1839,12 +1839,17 @@ pub fn socket_writable(index: usize) -> bool {
     }
 }
 
-/// Sleep until the next timer interrupt, with the table unlocked.
+/// One turn of a wait of the network, with the table unlocked.
 ///
-/// The system call arrives with interrupts masked and the lock is already
-/// dropped here, so enabling them lets the timer run: the call resumes on the
-/// next tick, or earlier when another thread wakes the program.
+/// A thread that waits here is runnable, so it must not halt the processor while
+/// another one has work: a server has a thread in `accept` for as long as it
+/// answers. [`crate::sched::wait_turn`] runs the others first. Before the first
+/// thread there is nobody to run, and the call halts until the next interrupt.
 fn pause() {
+    if crate::sched::current_id().is_some() {
+        crate::sched::wait_turn(|| true);
+        return;
+    }
     cpu::enable_interrupts();
     cpu::hlt();
     cpu::disable_interrupts();
