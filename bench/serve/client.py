@@ -12,6 +12,7 @@ status is 0 only when all nine do.
 """
 import http.client
 import json
+import socket
 import sys
 import time
 
@@ -58,9 +59,20 @@ def rpc(id_, method, params=None):
     return message
 
 
+# A client that stops in the middle of its request, for the whole run: the server
+# reads the others meanwhile and does not wait for its deadline of 30 seconds.
+slow = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+slow.sendall(b"POST /mcp HTTP/1.1\r\nContent-Le")
+# The Rabbit kernel has no backlog: a connection that arrives before the one
+# before it is accepted waits for its retransmission.
+time.sleep(1)
+
 # 1. The handshake of the earlier revisions, with no headers of the new one.
+started = time.monotonic()
 status, _, text = send("POST", rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}))
-check("initialize", status == 200 and '"protocolVersion":"2025-06-18"' in text, (status, text[:120]))
+waited = time.monotonic() - started
+check("initialize", status == 200 and '"protocolVersion":"2025-06-18"' in text and waited < 20,
+      (status, waited, text[:120]))
 
 # 2. A notification has no answer.
 status, _, text = send("POST", {"jsonrpc": "2.0", "method": "notifications/initialized"})

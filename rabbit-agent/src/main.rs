@@ -992,28 +992,6 @@ impl openai::Backend for ModelBackend {
     }
 }
 
-/// The connection of an `accept`, or `None` when it failed: one failure, a
-/// client that left early or a full table, does not end the server.
-#[cfg(target_os = "linux")]
-fn accepted(
-    stream: std::io::Result<std::net::TcpStream>,
-    failures: &mut u32,
-) -> Option<std::net::TcpStream> {
-    match stream {
-        Ok(stream) => {
-            *failures = 0;
-            httpd::bound_writes(&stream, httpd::WRITE_IDLE_TIME);
-            Some(stream)
-        }
-        Err(error) => {
-            *failures = failures.saturating_add(1);
-            println!("SERVE accept failed: {error}");
-            std::thread::sleep(httpd::accept_backoff(*failures));
-            None
-        }
-    }
-}
-
 /// Serve the model over HTTP on `http_port`: the chat endpoint of the API of OpenAI
 /// and the model context protocol, under the policy of the agent plus the one port.
 /// The files of the model are opened before the policy goes in and parsed under
@@ -1053,12 +1031,14 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
         TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
     println!("SERVE kernel={kernel} api port={port} ready");
     let mut served = 0usize;
-    let mut failures = 0u32;
-    for stream in listener.incoming() {
-        let Some(mut stream) = accepted(stream, &mut failures) else {
-            continue;
-        };
-        match httpd::read_request(&mut httpd::Timed::request(&stream)) {
+    // One generation at a time: this loop alone answers.
+    for client in httpd::accept_all(listener, httpd::MAX_CLIENTS) {
+        let httpd::Incoming {
+            mut stream,
+            request,
+            place: _place,
+        } = client;
+        match request {
             Ok(request) => {
                 let created = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1094,10 +1074,6 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
                 if error == httpd::ReadError::TimedOut {
                     println!("SERVE request timed out");
                 }
-                if let Some(reply) = httpd::read_failure(error) {
-                    let _ = httpd::write_reply(&mut stream, &reply);
-                    httpd::linger(&mut stream);
-                }
                 continue;
             }
         }
@@ -1112,7 +1088,7 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
 
 /// Serve the model context protocol over HTTP on `http_port`, under the policy of
 /// the agent plus the one port, until `requests` requests were answered (forever
-/// when there is no limit). One connection at a time, one request on each.
+/// when there is no limit). One request on each connection.
 #[cfg(target_os = "linux")]
 fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String> {
     use std::net::TcpListener;
@@ -1123,13 +1099,13 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
         TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("bind: {error}"))?;
     println!("SERVE kernel={kernel} mcp port={port} ready");
     let mut served = 0usize;
-    let mut failures = 0u32;
-    for stream in listener.incoming() {
-        let Some(mut stream) = accepted(stream, &mut failures) else {
-            continue;
-        };
-        let mut unread = false;
-        let reply = match httpd::read_request(&mut httpd::Timed::request(&stream)) {
+    for client in httpd::accept_all(listener, httpd::MAX_CLIENTS) {
+        let httpd::Incoming {
+            mut stream,
+            request,
+            place: _place,
+        } = client;
+        match request {
             Ok(request) => {
                 let reply = httpd::route_mcp(&request);
                 println!(
@@ -1138,14 +1114,12 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
                     sanitize(request.path()),
                     reply.status
                 );
-                reply
+                if let Err(error) = httpd::write_reply(&mut stream, &reply) {
+                    println!("SERVE write failed: {error}");
+                }
             }
             Err(error) => match httpd::read_failure(error) {
-                Some(reply) => {
-                    println!("SERVE request unreadable status={}", reply.status);
-                    unread = true;
-                    reply
-                }
+                Some(reply) => println!("SERVE request unreadable status={}", reply.status),
                 None => {
                     if error == httpd::ReadError::TimedOut {
                         println!("SERVE request timed out");
@@ -1153,12 +1127,6 @@ fn run_serve_mcp(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), Str
                     continue;
                 }
             },
-        };
-        if let Err(error) = httpd::write_reply(&mut stream, &reply) {
-            println!("SERVE write failed: {error}");
-        }
-        if unread {
-            httpd::linger(&mut stream);
         }
         served += 1;
         if requests.is_some_and(|limit| served >= limit) {

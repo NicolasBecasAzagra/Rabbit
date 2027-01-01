@@ -73,10 +73,13 @@ page served by this host under a name is refused; open it by its address. A tool
 A request is at most 16 KiB of head and 1 MiB of body (a chunked body counts with its
 encoding on the way in), else `413`.
 
-One connection at a time, one request on it, no timeout: a client that stops in the
-middle of a request holds the server until it closes. It is for a trusted client on a
-private address. Generating a long answer holds the connection while the model runs;
-the speed is the one of the runtime on one thread.
+One request on each connection. Up to 16 connections are read at the same time, so a
+slow client holds nobody; one generation runs at a time, and the others wait for
+their turn in the order their requests were whole (the MCP requests too). The
+seventeenth connection is told `503` with `Retry-After`. A client has 5 s to send its
+first byte and 30 s for its whole request. It is for a trusted client on a private
+address. The kernel of Rabbit keeps no backlog, so of two clients that connect in the same
+instant one waits until its system asks again. The speed is the one of the runtime.
 
 ## The proof
 
