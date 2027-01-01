@@ -142,12 +142,12 @@ pub fn init(rsdp_paddr: u64) -> Option<Found> {
             return None;
         }
         Err(error) => {
-            crate::kprintln!("[iommu] the IVRS table could not be read: {:?}", error);
+            crate::kwarn!("[iommu] the IVRS table could not be read: {:?}", error);
             return None;
         }
     };
     if !memory::map_mmio_uncached(unit.mmio_base) {
-        crate::kprintln!(
+        crate::kwarn!(
             "[iommu] registers at 0x{:x} are outside the direct map",
             unit.mmio_base
         );
@@ -189,7 +189,7 @@ pub fn init(rsdp_paddr: u64) -> Option<Found> {
     match enable(&found) {
         Ok(()) => Some(found),
         Err(reason) => {
-            crate::kprintln!("[iommu] translation not enabled: {}", reason);
+            crate::kwarn!("[iommu] translation not enabled: {}", reason);
             Some(found)
         }
     }
@@ -420,12 +420,12 @@ fn read_aliases(rsdp_paddr: u64) {
                 *slot = Some(alias);
                 count += 1;
             } else {
-                crate::kprintln!("[iommu] alias left out: the table holds {MAX_ALIASES}");
+                crate::kwarn!("[iommu] alias left out: the table holds {MAX_ALIASES}");
             }
         });
     });
     if let Err(error) = read {
-        crate::kprintln!("[iommu] aliases could not be read: {:?}", error);
+        crate::kwarn!("[iommu] aliases could not be read: {:?}", error);
     }
 }
 
@@ -455,12 +455,12 @@ fn read_unity(rsdp_paddr: u64) {
                 *slot = Some(range);
                 count += 1;
             } else {
-                crate::kprintln!("[iommu] unity map left out: the table holds {MAX_UNITY}");
+                crate::kwarn!("[iommu] unity map left out: the table holds {MAX_UNITY}");
             }
         }
     });
     if let Err(error) = read {
-        crate::kprintln!("[iommu] unity maps could not be read: {:?}", error);
+        crate::kwarn!("[iommu] unity maps could not be read: {:?}", error);
     }
 }
 
@@ -471,7 +471,7 @@ fn map_unity(root: u64, wanted: impl Fn(&Unity) -> bool) -> Result<(), &'static 
             if range.read { PTE_READ } else { 0 } | if range.write { PTE_WRITE } else { 0 };
         let end = range.start.saturating_add(range.length);
         if end > IOVA_LIMIT {
-            crate::kprintln!("[iommu] unity map at 0x{:x} is past 39 bits", range.start);
+            crate::kwarn!("[iommu] unity map at 0x{:x} is past 39 bits", range.start);
             continue;
         }
         map_pages(root, range.start, end, permissions)?;
