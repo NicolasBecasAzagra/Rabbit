@@ -426,14 +426,14 @@ fn load_model<'a>(
         Some(tokenizer) => tokenizer.vocab,
         None => {
             let mut vocab = Vocab::parse(present(&words.vocab, &paths.vocab)?)?;
-            if config.architecture == Architecture::Qwen3 {
+            if config.architecture != Architecture::Llama {
                 let added = present(&words.tokenizer_config, &paths.tokenizer_config)?;
                 vocab.add_tokens(added, dims.vocab)?;
             }
             vocab
         }
     };
-    // A Qwen3 model has more rows than its tokenizer has tokens.
+    // A Qwen model has more rows than its tokenizer has tokens.
     // So may the list of a GGUF file be shorter than the embedding.
     let covered = match config.architecture {
         Architecture::Llama if !from_gguf => vocab.covers(dims.vocab),

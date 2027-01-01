@@ -65,7 +65,7 @@
 //!
 //! ## What this commit reads
 //!
-//! Only the architecture `llama`, with `F32` and `F16` tensors and, for the
+//! The architectures `llama`, `qwen2` and `qwen3`, with `F32` and `F16` tensors and, for the
 //! matrices, `Q8_0`, `Q5_0`, `Q4_K` and `Q6_K`: the types a `Q8_0` or a
 //! `Q4_K_M` file of `llama-quantize` is made of. A key or a tensor the converter
 //! writes for a feature this runtime lacks is a named error and never silently
@@ -177,6 +177,12 @@ use crate::gguf::{Gguf, GgufError, TensorKind, Value};
 /// Its keys are written with this prefix in this module; those of another
 /// architecture are the same names under the prefix of that architecture.
 pub const ARCHITECTURE: &str = "llama";
+
+/// `MODEL_ARCH.QWEN2`: the layout of [`ARCHITECTURE`] with a bias on `attn_q`,
+/// `attn_k` and `attn_v` (`create_tensor_qkv` of `src/models/qwen2.cpp`), RoPE of
+/// the two halves (`LLAMA_ROPE_TYPE_NEOX`, the converter does not permute its
+/// matrices) and the same metadata keys under `qwen2.`.
+pub const ARCHITECTURE_QWEN2: &str = "qwen2";
 
 /// `MODEL_ARCH.QWEN3`: the layout of [`ARCHITECTURE`] with an RMSNorm over every
 /// query and key head (`attn_q_norm`, `attn_k_norm`), RoPE of the two halves
@@ -299,7 +305,8 @@ impl fmt::Display for GgufModelError {
             Self::Container(error) => write!(formatter, "gguf: {error}"),
             Self::UnsupportedArchitecture(name) => write!(
                 formatter,
-                "gguf: unsupported architecture `{name}`, only `{ARCHITECTURE}` and `{ARCHITECTURE_QWEN3}` are read"
+                "gguf: unsupported architecture `{name}`, only `{ARCHITECTURE}`, `{ARCHITECTURE_QWEN2}` \
+                 and `{ARCHITECTURE_QWEN3}` are read"
             ),
             Self::MissingKey(key) => write!(formatter, "gguf: missing metadata key `{key}`"),
             Self::WrongType { key, expected } => {
@@ -505,12 +512,15 @@ struct Expected {
 /// Read the model out of a parsed GGUF file.
 pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
     let architecture = gguf.get_str(KEY_ARCHITECTURE).map_err(key_error)?;
-    if architecture != ARCHITECTURE && architecture != ARCHITECTURE_QWEN3 {
-        return Err(GgufModelError::UnsupportedArchitecture(
-            architecture.to_string(),
-        ));
-    }
-    let qwen3 = architecture == ARCHITECTURE_QWEN3;
+    let family = match architecture {
+        ARCHITECTURE => Architecture::Llama,
+        ARCHITECTURE_QWEN2 => Architecture::Qwen2,
+        ARCHITECTURE_QWEN3 => Architecture::Qwen3,
+        other => {
+            return Err(GgufModelError::UnsupportedArchitecture(other.to_string()));
+        }
+    };
+    let qwen3 = family == Architecture::Qwen3;
     let key = |name: &str| rekey(architecture, name);
 
     let layers = required_usize(gguf, &key(KEY_BLOCK_COUNT))?;
@@ -617,6 +627,19 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
                 dims,
             });
         }
+        if family == Architecture::Qwen2 {
+            for (gguf_part, hf_part, width) in [
+                ("attn_q", "self_attn.q_proj", q as u64),
+                ("attn_k", "self_attn.k_proj", kv),
+                ("attn_v", "self_attn.v_proj", kv),
+            ] {
+                expected.push(Expected {
+                    gguf: format!("blk.{layer}.{gguf_part}.bias"),
+                    name: format!("model.layers.{layer}.{hf_part}.bias"),
+                    dims: vec![width],
+                });
+            }
+        }
         // A file that names more blocks than it has tensors for ends at the
         // first block it lacks, before the loop gets long.
         let last = expected.last().map(|entry| entry.gguf.as_str());
@@ -714,13 +737,12 @@ pub fn load(gguf: &Gguf<'_>) -> Result<GgufModel, GgufModelError> {
     config.tie_word_embeddings = tied;
     config.eos_token_id = eos.unwrap_or(0);
     // The converter permutes the query and key matrices of a `llama` so that its
-    // RoPE pairs neighbours; a `qwen3` is not permuted and rotates the two halves.
-    config.rope_interleaved = !qwen3;
-    if qwen3 {
-        config.architecture = Architecture::Qwen3;
-        if head_dim != hidden / heads {
-            config.head_dim = Some(head_dim);
-        }
+    // RoPE pairs neighbours; a `qwen2` or `qwen3` is not permuted and rotates the
+    // two halves.
+    config.rope_interleaved = family == Architecture::Llama;
+    config.architecture = family;
+    if head_dim != hidden / heads {
+        config.head_dim = Some(head_dim);
     }
     for field in [
         Field::HiddenSize,
@@ -963,6 +985,70 @@ mod tests {
         ));
     }
 
+    /// The synthetic file as a `qwen2`: the keys under `qwen2.` and the three
+    /// biases of every block.
+    fn qwen2_builder() -> GgufBuilder {
+        let mut file = builder();
+        for (key, value) in file.metadata.iter_mut() {
+            if let Some(rest) = key.strip_prefix("llama.") {
+                *key = format!("qwen2.{rest}");
+            }
+            if key == "general.architecture" {
+                *value = Meta::Str("qwen2".into());
+            }
+        }
+        let spec = spec();
+        let head_dim = spec.head_dim() as u64;
+        for layer in 0..spec.layers {
+            for (name, heads) in [
+                ("attn_q", spec.heads),
+                ("attn_k", spec.kv_heads),
+                ("attn_v", spec.kv_heads),
+            ] {
+                let width = heads as u64 * head_dim;
+                file.tensors.push(GgufTensorOut {
+                    name: format!("blk.{layer}.{name}.bias"),
+                    dims: vec![width],
+                    ggml_type: 0,
+                    data: zeros(width as usize * 4),
+                });
+            }
+        }
+        file
+    }
+
+    #[test]
+    fn a_qwen2_binds_the_biases_and_rotates_the_two_halves() {
+        let model = load_builder(&qwen2_builder()).unwrap();
+        assert_eq!(model.config.architecture, Architecture::Qwen2);
+        assert!(!model.config.rope_interleaved);
+        assert_eq!(model.tensors.len(), 2 + 2 * 12);
+        let bias = model
+            .tensors
+            .iter()
+            .find(|t| t.name == "model.layers.1.self_attn.k_proj.bias")
+            .unwrap();
+        assert_eq!(bias.gguf_name, "blk.1.attn_k.bias");
+        assert_eq!(bias.shape, [8]);
+        let mut missing = qwen2_builder();
+        missing.tensors.retain(|t| t.name != "blk.0.attn_v.bias");
+        assert!(matches!(
+            load_builder(&missing),
+            Err(GgufModelError::MissingTensor(name)) if name == "blk.0.attn_v.bias"
+        ));
+        let mut llama = builder();
+        llama.tensors.push(GgufTensorOut {
+            name: "blk.0.attn_q.bias".into(),
+            dims: vec![16],
+            ggml_type: 0,
+            data: zeros(64),
+        });
+        assert!(matches!(
+            load_builder(&llama),
+            Err(GgufModelError::UnexpectedTensor(_))
+        ));
+    }
+
     #[test]
     fn a_separate_output_matrix_unties_the_embedding() {
         let mut file = builder();
@@ -1003,13 +1089,13 @@ mod tests {
     #[test]
     fn another_architecture_is_refused_by_name() {
         let mut file = builder();
-        *file.meta("general.architecture").unwrap() = Meta::Str("qwen2".into());
+        *file.meta("general.architecture").unwrap() = Meta::Str("gemma2".into());
         let error = load_builder(&file).unwrap_err();
         assert_eq!(
             error,
-            GgufModelError::UnsupportedArchitecture("qwen2".into())
+            GgufModelError::UnsupportedArchitecture("gemma2".into())
         );
-        assert!(error.to_string().contains("qwen2"));
+        assert!(error.to_string().contains("gemma2"));
         file.remove_meta("general.architecture");
         assert_eq!(
             load_builder(&file).unwrap_err(),

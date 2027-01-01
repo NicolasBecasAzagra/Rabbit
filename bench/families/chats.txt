@@ -1,0 +1,9 @@
+user	hi
+
+system	be brief
+user	What is 2+2? Reply with a number.
+
+user	hi
+assistant	hello
+user	tell me a joke
+

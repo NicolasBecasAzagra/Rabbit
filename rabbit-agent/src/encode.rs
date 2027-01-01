@@ -27,7 +27,7 @@
 //! token per marker; the development run pays a few bytes and the log explains
 //! why.
 //!
-//! Neither fallback applies to a Qwen3 model: a missing marker or a missing
+//! Neither fallback applies to a Qwen model: a missing marker or a missing
 //! `merges.txt` is an error.
 
 use rabbit_infer::bpe::{Bpe, PreTokenizer};
@@ -127,7 +127,7 @@ impl Encoder {
                     missing.join(", ")
                 )));
             }
-            if architecture == Architecture::Qwen3 {
+            if architecture != Architecture::Llama {
                 return Err(Error::new(format!(
                     "encoder: the vocabulary has no token for {}",
                     missing.join(", ")
@@ -143,8 +143,11 @@ impl Encoder {
                 println!("AGENT encoder mode=merge source=merges.txt");
                 Text::Merge(Bpe::new(bytes)?.with_pre_tokenizer(architecture.into()))
             }
-            None if architecture == Architecture::Qwen3 => {
-                return Err(Error::new("encoder: a qwen3 model needs merges.txt"));
+            None if architecture != Architecture::Llama => {
+                return Err(Error::new(format!(
+                    "encoder: a {} model needs merges.txt",
+                    architecture.name()
+                )));
             }
             None => {
                 println!("AGENT encoder mode=bytes reason=no merges.txt");

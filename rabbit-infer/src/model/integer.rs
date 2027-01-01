@@ -13,8 +13,8 @@
 //! in the same logits as the same prompt read one token at a time.
 
 use super::{
-    norm_heads, project, quantized_layout, shared_rows_strided, DType, Error, Layer, MatmulClock,
-    Pool, Result, Session, Tensor,
+    add_bias, norm_heads, project, quantized_layout, shared_rows_strided, DType, Error, Layer,
+    MatmulClock, Pool, Result, Session, Tensor,
 };
 use crate::attn;
 use crate::fattn;
@@ -583,6 +583,11 @@ impl Session<'_> {
                 transposed(&mut s.clock),
             )
         })?;
+        if let Some([q, k, v]) = &layer.bias {
+            add_bias(&mut s.q[..count * q_dim], q);
+            add_bias(&mut s.k[..count * kv_dim], k);
+            add_bias(&mut s.v[..count * kv_dim], v);
+        }
         lap(&mut s.clock, Phase::ProductsQkv);
 
         let layer_base = index * cache_stride;

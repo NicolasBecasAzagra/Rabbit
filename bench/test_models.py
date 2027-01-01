@@ -177,6 +177,22 @@ class Preflight(Case):
         self.refused("model_type", settings=config(model_type="absent", architectures="absent"))
         self.refused("disagree", settings=config(model_type="qwen3"))
 
+    def test_a_qwen2_needs_the_biases_of_its_projections(self):
+        settings = config(architectures=["Qwen2ForCausalLM"], model_type="qwen2", vocab_size=260,
+                          attention_bias="absent")
+        tensors = shapes(vocab=260)
+        biases = {f"model.layers.0.self_attn.{part}_proj.bias": [width]
+                  for part, width in (("q", 64), ("k", 32), ("v", 32))}
+        markers = {str(256 + at): {"content": text} for at, text in enumerate(["<|im_start|>", "<|im_end|>"])}
+        files = {"vocab.json": vocabulary(markers=()),
+                 "tokenizer_config.json": json.dumps({"added_tokens_decoder": markers})}
+        models.preflight(folder(self.root, "qwen2", settings=settings,
+                                files={**files, "model.safetensors": safetensors({**tensors, **biases})}))
+        self.refused("self_attn.q_proj.bias", settings=settings,
+                     files={**files, "model.safetensors": safetensors(tensors)})
+        self.refused("bias weights are not supported",
+                     files={"model.safetensors": safetensors({**shapes(), **biases})})
+
     def test_settings_the_runtime_does_not_implement(self):
         for why, changes in (
             ("rope_scaling", {"rope_scaling": {"rope_type": "llama3", "factor": 8}}),

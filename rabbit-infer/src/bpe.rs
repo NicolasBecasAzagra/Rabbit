@@ -78,7 +78,7 @@ impl From<Architecture> for PreTokenizer {
     fn from(architecture: Architecture) -> Self {
         match architecture {
             Architecture::Llama => Self::Gpt2,
-            Architecture::Qwen3 => Self::Qwen2,
+            Architecture::Qwen2 | Architecture::Qwen3 => Self::Qwen2,
         }
     }
 }
