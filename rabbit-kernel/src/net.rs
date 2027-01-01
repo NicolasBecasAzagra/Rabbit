@@ -1128,23 +1128,35 @@ pub fn socket_close(index: usize) {
             }
             return;
         };
+        // A listener has nobody to say goodbye to, and it must take no
+        // connection once it closes: it is freed at once, with the connections
+        // nobody accepted, before the lock is given up.
+        if core::mem::take(&mut stream.listening) {
+            for slot in streams.iter_mut() {
+                let Some(waiting) = slot.as_mut().filter(|other| other.parent == Some(index))
+                else {
+                    continue;
+                };
+                if let Some(interface) = interface.as_mut() {
+                    if let Some(response) = close_response(waiting) {
+                        let _ = emit(interface, waiting, response);
+                    }
+                }
+                *slot = None;
+            }
+            if let Some(slot) = streams.get_mut(index) {
+                *slot = None;
+            }
+            if let Some(slot) = sockets.get_mut(index) {
+                *slot = Socket::EMPTY;
+            }
+            return;
+        }
         if let Some(interface) = interface.as_mut() {
             let response = close_response(stream);
             if let Some(response) = response {
                 let _ = emit(interface, stream, response);
             }
-        }
-        // The connections nobody accepted end with their listener.
-        for slot in streams.iter_mut() {
-            let Some(waiting) = slot.as_mut().filter(|other| other.parent == Some(index)) else {
-                continue;
-            };
-            if let Some(interface) = interface.as_mut() {
-                if let Some(response) = close_response(waiting) {
-                    let _ = emit(interface, waiting, response);
-                }
-            }
-            *slot = None;
         }
     }
 
