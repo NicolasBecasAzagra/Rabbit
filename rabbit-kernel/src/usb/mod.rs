@@ -29,6 +29,9 @@ const CMD_RUN: u32 = 1 << 0;
 const CMD_RESET: u32 = 1 << 1;
 const STS_HALTED: u32 = 1 << 0;
 const STS_NOT_READY: u32 = 1 << 11;
+/// Command Abort and Command Ring Running, of `CRCR`.
+const CRCR_ABORT: u32 = 1 << 2;
+const CRCR_RUNNING: u32 = 1 << 3;
 
 const PORT_CONNECTED: u32 = 1 << 0;
 const PORT_ENABLED: u32 = 1 << 1;
@@ -62,6 +65,7 @@ const DIRECTION_IN: u32 = 1 << 16;
 
 const SUCCESS: u32 = 1;
 const SHORT_PACKET: u32 = 13;
+const RING_STOPPED: u32 = 24;
 
 /// Controllers driven: a PC has one in its chipset, more in its processor and
 /// its Thunderbolt ports.
@@ -193,6 +197,8 @@ struct Workspace {
 enum Awaited {
     /// The completion of the command at this address.
     Command(u64),
+    /// The command ring saying that it stopped.
+    RingStopped,
     /// The end of a control transfer of `slot`: its status stage, or an error
     /// at an earlier one.
     Transfer {
@@ -208,6 +214,7 @@ impl Awaited {
         let kind = control >> 10 & 0x3f;
         match self {
             Awaited::Command(at) => kind == COMMAND_EVENT && block == at,
+            Awaited::RingStopped => kind == COMMAND_EVENT && status >> 24 == RING_STOPPED,
             Awaited::Transfer {
                 slot,
                 first,

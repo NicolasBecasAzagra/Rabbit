@@ -35,6 +35,11 @@ const LOOK: u64 = 250;
 /// A connection has to last this long before the port is reset (USB 2.0,
 /// 7.1.7.3), in milliseconds.
 const DEBOUNCE: u64 = 100;
+/// How long a command may take, and a ring asked to stop, in milliseconds.
+/// Addressing a device waits for the device, which is slow to give up.
+const COMMAND_WAIT: u64 = 5000;
+/// The same for a control transfer.
+const TRANSFER_WAIT: u64 = 1000;
 /// The change bit of a port that says something was plugged or unplugged.
 const PORT_CONNECT_CHANGE: u32 = 1 << 17;
 
@@ -204,9 +209,9 @@ impl Bus {
     }
 
     /// Wait for what the controller was asked: completion code and slot.
-    fn answer(&self) -> Option<(u32, u32)> {
+    fn answer(&self, milliseconds: u64) -> Option<(u32, u32)> {
         let mut answer = None;
-        wait(1000, || {
+        wait(milliseconds, || {
             answer = with(self.index, |controller| {
                 // Until the thread runs, no tick takes the events, and no
                 // keyboard has been asked for a report.
@@ -233,11 +238,50 @@ impl Bus {
             controller.answer = None;
             controller.awaited = Some(Awaited::Command(at));
         })?;
-        let Some((code, slot)) = self.answer() else {
-            self.dead = true;
+        let Some((code, slot)) = self.answer(COMMAND_WAIT) else {
+            if !STOPPED.load(Ordering::Acquire) {
+                self.abort(control >> 10 & 0x3f);
+            }
             return None;
         };
         (code == SUCCESS).then_some(slot)
+    }
+
+    /// Give up the command the controller is stuck on, and have it go on with
+    /// the ones after it (xHCI 4.6.1.2). A controller whose ring does not stop
+    /// is left alone from then on.
+    fn abort(&mut self, kind: u32) {
+        let Function {
+            bus,
+            device,
+            function,
+        } = self.at;
+        crate::kprintln!(
+            "[usb] controller {bus:02x}:{device:02x}.{function}: command {kind} \
+             not answered, aborting it"
+        );
+        let register = self.operational + CRCR as u64;
+        let stopped = with(self.index, |controller| {
+            // A ring that does not run takes what is written for its address.
+            if read32(register) & CRCR_RUNNING == 0 {
+                return false;
+            }
+            controller.answer = None;
+            controller.awaited = Some(Awaited::RingStopped);
+            write32(register, CRCR_ABORT);
+            write32(register + 4, 0);
+            true
+        }) == Some(true);
+        if stopped && self.answer(COMMAND_WAIT).is_none() && read32(register) & CRCR_RUNNING != 0 {
+            crate::kprintln!(
+                "[usb] controller {bus:02x}:{device:02x}.{function}: it does not stop, \
+                 nothing more is set up on it"
+            );
+            self.dead = true;
+            return;
+        }
+        // It goes on after the command it gave up.
+        with(self.index, |controller| controller.doorbell(0, 0));
     }
 
     /// A control transfer on the first endpoint, with `length` bytes read into
@@ -275,7 +319,7 @@ impl Bus {
             });
             controller.doorbell(slot, 1);
         })?;
-        let (code, _) = self.answer()?;
+        let (code, _) = self.answer(TRANSFER_WAIT)?;
         if code == SUCCESS || code == SHORT_PACKET {
             return Some(());
         }
