@@ -65,6 +65,9 @@ const DRAIN_TIME: Duration = Duration::from_secs(5);
 
 /// Connections that are being read, wait for their turn or are being answered.
 pub const MAX_CLIENTS: usize = 16;
+/// Bytes one connection may hold while it is read or waits: the buffer of the
+/// reader, the decoded body, the request and the stack of its thread.
+pub const CLIENT_BYTES: usize = 3 * 1024 * 1024;
 /// How long the request of a client over the limit is read after its `503`. It
 /// holds the next `accept`, so it is short.
 const REFUSAL_DRAIN_TIME: Duration = Duration::from_millis(200);

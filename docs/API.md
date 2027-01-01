@@ -75,6 +75,9 @@ page served by this host under a name is refused; open it by its address. A tool
 A request is at most 16 KiB of head and 1 MiB of body (a chunked body counts with its
 encoding on the way in), else `413`.
 
+The server keeps 48 MiB free for the requests of its clients beside what a generation
+needs, and does not start on a machine that has not that much.
+
 One request on each connection. Up to 16 connections are read at the same time, so a
 slow client holds nobody; one generation runs at a time, and the others wait for
 their turn in the order their requests were whole (the MCP requests too). The

@@ -32,14 +32,27 @@ pub fn zeros<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
 }
 
 /// The free memory of the machine. The file is opened once, so that a program
-/// can still ask after it gave up its right to open files.
+/// can still ask after it gave up its right to open files, and what the program
+/// keeps for itself beside the sessions.
 #[derive(Debug, Default)]
-pub struct Meter(Option<File>);
+pub struct Meter(Option<File>, u64);
 
 impl Meter {
     /// Open `/proc/meminfo`. Without it nothing is refused.
     pub fn open() -> Self {
-        Self(File::open("/proc/meminfo").ok())
+        Self(File::open("/proc/meminfo").ok(), 0)
+    }
+
+    /// Leave `bytes` more free than a session needs, from now on.
+    pub fn keep(&mut self, bytes: u64) {
+        self.1 = bytes;
+    }
+
+    /// Refuse `need` bytes (`None`: more than can be counted), and what is
+    /// kept, when the machine does not have them. `what` names them.
+    pub fn fits(&self, need: Option<u64>, what: &str) -> Result<()> {
+        let need = need.map(|need| need.saturating_add(self.1));
+        fits(need, self.available(), what)
     }
 
     /// The bytes free for a program, when the system says.
@@ -66,7 +79,7 @@ fn parse_available(text: &str) -> Option<u64> {
 
 /// Refuse `need` bytes (`None`: more than can be counted) that the machine does
 /// not have. `what` names them in the error.
-pub fn fits(need: Option<u64>, available: Option<u64>, what: &str) -> Result<()> {
+fn fits(need: Option<u64>, available: Option<u64>, what: &str) -> Result<()> {
     let need = need.unwrap_or(u64::MAX);
     match available {
         Some(free) if need.saturating_add(RESERVE) > free => Err(Error::new(format!(
@@ -87,6 +100,18 @@ mod tests {
         let text = "MemTotal:   900 kB\nMemFree:    100 kB\nMemAvailable:    512 kB\n";
         assert_eq!(parse_available(text), Some(512 * 1024));
         assert_eq!(parse_available("MemTotal: 900 kB\n"), None);
+    }
+
+    #[test]
+    fn what_a_program_keeps_for_itself_is_not_given_to_a_session() {
+        let path = std::env::temp_dir().join(format!("meminfo-{}", std::process::id()));
+        std::fs::write(&path, "MemAvailable:    102400 kB\n").unwrap();
+        let mut meter = Meter(File::open(&path).ok(), 0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(meter.fits(Some(40 << 20), "x").is_ok());
+        meter.keep(48 << 20);
+        let error = meter.fits(Some(40 << 20), "x").unwrap_err();
+        assert!(error.to_string().contains("needs 104 MiB"), "{error}");
     }
 
     #[test]

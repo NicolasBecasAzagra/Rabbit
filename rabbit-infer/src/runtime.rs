@@ -64,7 +64,7 @@ use crate::gguf_vocab::{self, GgufTokenizer, Splitter};
 use crate::grammar::{Grammar, State};
 use crate::mapping::{open_readonly_optional, Mapping};
 use crate::matvec;
-use crate::memory::{self, Meter};
+use crate::memory::Meter;
 use crate::model::{Dims, Model, ModelFile};
 use crate::paths::{choose_model, parse_path_request, resolve, ModelChoice, Paths};
 use crate::q8int;
@@ -283,11 +283,16 @@ const SMALLEST_CONTEXT: usize = 256;
 
 /// Refuse a session of `capacity` tokens that the free memory cannot hold.
 fn room_for(model: &Model<'_>, meter: &Meter, capacity: usize) -> Result<()> {
-    memory::fits(
+    meter.fits(
         model.session_bytes(capacity),
-        meter.available(),
         &format!("a context of {capacity} tokens"),
     )
+}
+
+/// The context a model has to have room for.
+fn smallest_context(config: &Config) -> usize {
+    let trained = config.context_length.unwrap_or(SMALLEST_CONTEXT);
+    trained.min(SMALLEST_CONTEXT)
 }
 
 impl Files {
@@ -712,6 +717,14 @@ impl Server {
         &self.vocab
     }
 
+    /// Keep `bytes` free beside the sessions from now on, for what the caller
+    /// allocates while a generation runs. An error when the model then has no
+    /// room for a short one.
+    pub fn keep_free(&mut self, bytes: u64) -> Result<()> {
+        self.meter.keep(bytes);
+        room_for(&self.model, &self.meter, smallest_context(&self.config))
+    }
+
     /// The positions the model was trained for, when it says.
     pub fn context_length(&self) -> Option<usize> {
         self.config.context_length
@@ -749,8 +762,7 @@ impl Server {
         let pinned = file.pin();
         let pin_seconds = start.elapsed().as_secs_f64();
         // After the pin, so that what the weights took is not counted as free.
-        let smallest = config.context_length.unwrap_or(SMALLEST_CONTEXT);
-        room_for(&model, &meter, smallest.min(SMALLEST_CONTEXT))?;
+        room_for(&model, &meter, smallest_context(&config))?;
         let mut server = Self {
             file,
             config,

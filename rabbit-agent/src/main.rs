@@ -1007,6 +1007,11 @@ fn run_serve(endpoint: &Endpoint, requests: Option<usize>) -> Result<(), String>
     let kernel = enforce_serving(endpoint, port)?;
     let mut server = Server::load(files).map_err(|error| format!("model: {error}"))?;
     use_threads(&mut server, threads);
+    // The readers of the clients allocate while a generation runs, and the
+    // program is ended by an allocation that fails.
+    server
+        .keep_free((httpd::MAX_CLIENTS * httpd::CLIENT_BYTES) as u64)
+        .map_err(|error| format!("model: {error}"))?;
     let encoder = encode::Encoder::new(server.vocab(), server.architecture(), server.splitter())
         .map_err(|error| format!("encoder: {error}"))?;
     let mut backend = ModelBackend { server, encoder };
