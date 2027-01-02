@@ -68,7 +68,7 @@ export const roadmapSteps: RoadmapStep[] = [
   },
   {
     title: 'A system people install',
-    state: 'Partly done in QEMU; a v0.3.2 image is published',
+    state: 'Partly done in QEMU; a v0.3.3 image is published',
     done: false,
     question: 'Can someone else use it?',
     proof: 'A downloadable image, the API their apps speak and a list of tested machines.',
